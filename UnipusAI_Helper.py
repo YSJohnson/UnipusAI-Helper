@@ -10657,7 +10657,9 @@ class AISolver:
                         return 'stopped'
                     select_course_unit(self.driver, unit_tabs[unit_index], self.stop_requested, settle_timeout=0)
                 except Exception as e:
-                    if self._is_fatal_driver_error(e) or self._is_driver_timeout_error(e):
+                    if (AISolver._is_window_closed_error(e)
+                            or AISolver._is_fatal_driver_error(e)
+                            or AISolver._is_driver_timeout_error(e)):
                         raise
                     err_summary = _format_webdriver_error(e, self.driver)
                     print(f"    切换Unit失败: {err_summary}")
