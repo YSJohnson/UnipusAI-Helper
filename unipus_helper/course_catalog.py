@@ -116,6 +116,8 @@ def select_course_unit(driver, target, stop_requested=None,
                 signature: headers.join('|') + '\\n' + taskSig};
     """
     before = driver.execute_script(state_script, target)
+    if not isinstance(before, dict):
+        before = {}
     previous = driver.find_elements(By.CSS_SELECTOR, CourseCatalogMixin.TASK_ITEM_SELECTOR)
     driver.execute_script("arguments[0].click();", target)
 
@@ -128,10 +130,12 @@ def select_course_unit(driver, target, stop_requested=None,
             raise TimeoutException('单元切换已停止')
         state = driver.execute_script(state_script, target)
         last_state = state
-        if not state['active'] or not state['ready']:
+        if not isinstance(state, dict):
+            return bool(state)
+        if not state.get('active') or not state.get('ready'):
             stable_since = None
             return False
-        if before['active'] or state['linked'] or state['signature'] != before['signature']:
+        if before.get('active') or state.get('linked') or state.get('signature') != before.get('signature'):
             return True
         all_gone = True
         for element in previous:

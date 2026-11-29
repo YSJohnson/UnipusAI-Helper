@@ -34,9 +34,9 @@ ApplicationWindow {
         target: configEditor
         function onSaved(message, ok) { window.notice = message; window.noticeOk = ok; if (ok && configEditor.firstRun) window.close() }
     }
-    Shortcut { sequence: StandardKey.Save; onActivated: window.saveSettings() }
+    Shortcut { sequences: [StandardKey.Save]; onActivated: window.saveSettings() }
     Shortcut { sequence: "Escape"; onActivated: window.close() }
-    Shortcut { sequence: StandardKey.Close; onActivated: window.close() }
+    Shortcut { sequences: [StandardKey.Close]; onActivated: window.close() }
 
     ColumnLayout {
         anchors.fill: parent
