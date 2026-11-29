@@ -12,17 +12,22 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import inspect
+import ipaddress
 import json
 import os
 import re
+import tempfile
 import threading
 import time
-from datetime import datetime
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-try:  # requests 是项目运行环境里的既有依赖，这里只做兜底，避免导入期崩溃
+try:  # requests 是推荐依赖，缺失时回退到标准库 urllib
     import requests
 except Exception:  # pragma: no cover - 仅在缺依赖时触发
     requests = None  # type: ignore[assignment]
@@ -41,10 +46,20 @@ CIPHER_PREFIX = "unipus."
 MIN_REQUEST_INTERVAL = 0.8
 #: 网络抖动重试间隔。
 RETRY_DELAYS = (1.0, 3.0)
+#: 本地缓存条目上限，避免长期使用后缓存文件无限膨胀。
+MAX_CACHE_ENTRIES = 500
+#: 服务端 ``k`` 按北京时间（UTC+8）按日轮换。
+_CN_TZ = timezone(timedelta(hours=8))
 
 HEX32_PATTERN = re.compile(r"^[0-9a-fA-F]{32}$")
 HEX_SEGMENT_PATTERN = re.compile(r"^[0-9a-f]{12,}$", re.I)
 COURSEWARE_NODE_PATTERN = re.compile(r"^[a-zA-Z]\d+[a-zA-Z0-9_-]*$")
+INSTANCE_PATTERN = re.compile(r"^course-[A-Za-z0-9:._+-]{1,180}$")
+NODE_PATTERN = re.compile(r"^[A-Za-z0-9_-]{2,128}$")
+_SAFE_HOSTNAME_PATTERN = re.compile(r"^[a-z0-9.-]+$")
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+_URL_IN_TEXT_RE = re.compile(r"[a-z][a-z0-9+.-]*://[^\s'\"<>()]+", re.IGNORECASE)
+_JWT_IN_TEXT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b")
 ANSWER_API_PATH = "/course/api/v3/answer/{instance}/{node}/default"
 
 CODE_MESSAGES: Dict[int, str] = {
@@ -84,6 +99,91 @@ def mask_open_id(value: Any) -> str:
     return text[:4] + "…" if len(text) > 4 else "…"
 
 
+def _is_valid_instance(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    return bool(text) and ".." not in text and bool(INSTANCE_PATTERN.fullmatch(text))
+
+
+def _is_valid_node(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    return bool(text) and ".." not in text and bool(NODE_PATTERN.fullmatch(text))
+
+
+def validate_answer_api_host(host: Any) -> str:
+    """校验答案接口基地址：仅允许无内嵌凭据的 HTTPS ``*.unipus.cn`` 主机。"""
+    if not isinstance(host, str):
+        raise ValueError("答案接口地址必须是字符串")
+    cleaned = host.strip()
+    if not cleaned:
+        raise ValueError("答案接口地址为空")
+    if _CONTROL_CHAR_RE.search(cleaned):
+        raise ValueError("答案接口地址包含非法控制字符")
+    parsed = urlsplit(cleaned)
+    if (parsed.scheme or "").lower() != "https":
+        raise ValueError("答案接口仅允许使用 https:// 协议")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError("答案接口地址不允许包含内嵌凭据")
+    if parsed.query or parsed.fragment:
+        raise ValueError("答案接口基地址不允许包含查询串或片段")
+    if parsed.path not in ("", "/"):
+        raise ValueError("答案接口基地址不允许包含自定义路径")
+    hostname = parsed.hostname
+    if not hostname:
+        raise ValueError("答案接口地址缺少主机名")
+    try:
+        ipaddress.ip_address(hostname)
+        raise ValueError("答案接口不允许直接指向 IP 地址")
+    except ValueError as exc:
+        if "不允许直接指向" in str(exc):
+            raise
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("答案接口端口无效") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("答案接口端口超出合法范围")
+    try:
+        ascii_host = hostname.encode("idna").decode("ascii")
+    except UnicodeError as exc:
+        raise ValueError("答案接口主机名 IDNA 编码无效") from exc
+    host_norm = ascii_host.rstrip(".").lower()
+    if not host_norm or not _SAFE_HOSTNAME_PATTERN.fullmatch(host_norm):
+        raise ValueError("答案接口主机名包含非法字符")
+    if not (host_norm == "unipus.cn" or host_norm.endswith(".unipus.cn")):
+        raise ValueError(f"答案接口仅允许访问 *.unipus.cn 域名，已拒绝：{host_norm}")
+    return f"https://{host_norm}:{port}" if port is not None else f"https://{host_norm}"
+
+
+def _redact_error_text(text: Any, *, secrets: Sequence[str] = ()) -> str:
+    """对网络异常文本脱敏，避免日志泄露 URL 凭据、查询参数或签名密钥。"""
+    raw = str(text or "")
+    for secret in secrets:
+        value = str(secret or "")
+        if len(value) >= 6:
+            raw = raw.replace(value, "<redacted>")
+
+    def _mask_url(match: re.Match) -> str:
+        try:
+            parts = urlsplit(match.group(0))
+            scheme = parts.scheme or "https"
+            host = parts.hostname or "<host>"
+            path = parts.path or ""
+            if len(path) > 64:
+                path = path[:61] + "..."
+            query = "?<redacted>" if parts.query else ""
+            return f"{scheme}://{host}{path}{query}"
+        except Exception:
+            return "<redacted-url>"
+
+    raw = _URL_IN_TEXT_RE.sub(_mask_url, raw)
+    raw = _JWT_IN_TEXT_RE.sub("<redacted-jwt>", raw)
+    return raw
+
+
 def build_token(open_id: str = PLACEHOLDER_OPEN_ID,
                 secret: str = DEFAULT_SECRET,
                 issuer: str = ISSUER,
@@ -120,7 +220,7 @@ def build_token(open_id: str = PLACEHOLDER_OPEN_ID,
 def parse_player_url(url: str) -> Tuple[str, str]:
     """从播放器地址里取出 ``(courseInstanceId, taskId)``。
 
-    - ``courseInstanceId``：hash 里第一个以 ``course-`` 开头的段（也兼容查询串）；
+    - ``courseInstanceId``：hash 里第一个以 ``course-`` 开头的合法段（也兼容查询串）；
     - ``taskId``：hash 里最后一个 12 位以上的 hex 段。
     """
     text = str(url or "").strip()
@@ -131,26 +231,27 @@ def parse_player_url(url: str) -> Tuple[str, str]:
     frag_path = fragment.split("?", 1)[0]
     segments = [seg for seg in re.split(r"[/?#]", frag_path) if seg]
 
-    instance = next((seg for seg in segments if seg.startswith("course-")), "")
+    instance = next((seg for seg in segments if _is_valid_instance(seg)), "")
     if not instance:
         query = parse_qs(parts.query)
         for key in ("courseInstanceId", "course_instance_id", "courseId"):
             for value in query.get(key, []):
-                if value.startswith("course-"):
-                    instance = value
+                cleaned_val = str(value or "").strip()
+                if _is_valid_instance(cleaned_val):
+                    instance = cleaned_val
                     break
             if instance:
                 break
     if not instance:
         raise ValueError("地址里找不到课程实例 id（course-…）")
 
-    hexes = [seg for seg in segments if HEX_SEGMENT_PATTERN.match(seg)]
+    hexes = [seg for seg in segments if HEX_SEGMENT_PATTERN.match(seg) and _is_valid_node(seg)]
     if hexes:
         return instance, hexes[-1]
 
     if "courseware" in segments:
         tail = segments[segments.index("courseware") + 1:]
-        nodes = [seg for seg in tail if COURSEWARE_NODE_PATTERN.match(seg)]
+        nodes = [seg for seg in tail if COURSEWARE_NODE_PATTERN.match(seg) and _is_valid_node(seg)]
         if nodes:
             return instance, nodes[-1]
 
@@ -214,8 +315,13 @@ def decrypt_answers(data: str, k: str) -> List[Dict[str, Any]]:
         raw = bytes.fromhex(data[len(CIPHER_PREFIX):])
     except ValueError as exc:
         raise AnswerApiError("答案密文不是合法 hex") from exc
+    if not raw or len(raw) % 16 != 0:
+        raise AnswerApiError("答案密文长度不是 AES 分组（16 字节）的整数倍")
     AES = load_aes()
-    plain = AES.new(key, AES.MODE_ECB).decrypt(raw).rstrip(b"\x00")
+    try:
+        plain = AES.new(key, AES.MODE_ECB).decrypt(raw).rstrip(b"\x00")
+    except ValueError as exc:
+        raise AnswerApiError("答案密文 AES 解密失败") from exc
     try:
         payload = json.loads(plain.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as exc:
@@ -291,12 +397,63 @@ def is_objective_answers(values: Optional[Sequence[Sequence[str]]]) -> bool:
 # --------------------------------------------------------------------------- #
 # 网络请求
 # --------------------------------------------------------------------------- #
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class _UrllibResponse:
+    def __init__(self, status_code: int, body: bytes):
+        self.status_code = int(status_code)
+        self._body = body
+
+    def json(self) -> Any:
+        return json.loads(self._body.decode("utf-8"))
+
+
+class _UrllibSession:
+    """``requests`` 缺失时的标准库兜底客户端，禁用 3xx 重定向。"""
+
+    def get(self, url: str, *, headers: Optional[Dict[str, str]] = None,
+            timeout: float = 30.0, allow_redirects: bool = False) -> _UrllibResponse:
+        del allow_redirects
+        opener = urllib.request.build_opener(_NoRedirectHandler())
+        req = urllib.request.Request(url, headers=dict(headers or {}), method="GET")
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                status = getattr(resp, "status", None) or resp.getcode() or 0
+                return _UrllibResponse(int(status), resp.read())
+        except urllib.error.HTTPError as exc:
+            try:
+                body = exc.read()
+            except Exception:
+                body = b""
+            return _UrllibResponse(int(exc.code or 0), body)
+
+
 def _session(session: Any = None):
     if session is not None:
         return session
-    if requests is None:  # pragma: no cover - 仅在缺依赖时触发
-        raise AnswerApiError("缺少 requests 依赖，无法访问答案接口")
-    return requests
+    if requests is not None:
+        return requests
+    return _UrllibSession()
+
+
+def _call_session_get(boss: Any, url: str, headers: Dict[str, str], timeout: float) -> Any:
+    getter = boss.get
+    supports_no_redirect = False
+    try:
+        params = inspect.signature(getter).parameters
+        supports_no_redirect = (
+            "allow_redirects" in params
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        )
+    except (TypeError, ValueError):
+        supports_no_redirect = False
+
+    if supports_no_redirect:
+        return getter(url, headers=headers, timeout=timeout, allow_redirects=False)
+    return getter(url, headers=headers, timeout=timeout)
 
 
 def fetch_answers(instance: str, node: str,
@@ -318,20 +475,35 @@ def fetch_answers(instance: str, node: str,
     node = str(node or "").strip()
     if not instance or not node:
         return {"ok": False, "code": -1, "message": "课程实例或任务节点为空"}
-    boss = _session(session)
-    url = f"{host.rstrip('/')}" + ANSWER_API_PATH.format(instance=instance, node=node)
+    if not _is_valid_instance(instance) or not _is_valid_node(node):
+        return {"ok": False, "code": -1, "message": "课程实例或任务节点格式非法"}
+    try:
+        safe_host = validate_answer_api_host(host)
+    except ValueError as exc:
+        return {"ok": False, "code": -1, "message": str(exc)}
+    try:
+        token = build_token(open_id, secret=secret)
+        boss = _session(session)
+    except AnswerApiError as exc:
+        return {"ok": False, "code": -1, "message": str(exc)}
+
+    url = safe_host + ANSWER_API_PATH.format(
+        instance=quote(instance, safe=":-_.+"),
+        node=quote(node, safe="-_"),
+    )
     headers = {
-        "x-annotator-auth-token": build_token(open_id, secret=secret),
+        "x-annotator-auth-token": token,
         "Accept": "application/json",
     }
     nap = sleep if sleep is not None else time.sleep
     attempts = max(0, int(retries)) + 1
     last_error = ""
+    sensitive = (secret, open_id, token)
     for attempt in range(attempts):
         try:
-            response = boss.get(url, headers=headers, timeout=timeout)
+            response = _call_session_get(boss, url, headers=headers, timeout=timeout)
         except Exception as exc:
-            last_error = f"{type(exc).__name__}: {exc}"
+            last_error = _redact_error_text(f"{type(exc).__name__}: {exc}", secrets=sensitive)
         else:
             status = int(getattr(response, "status_code", 0) or 0)
             if status == 200:
@@ -349,7 +521,11 @@ def fetch_answers(instance: str, node: str,
                 try:
                     items = decrypt_answers(str(body.get("data") or ""), k)
                 except AnswerApiError as exc:
-                    return {"ok": False, "code": code, "message": str(exc), "k": k}
+                    err_msg = str(exc)
+                    res: Dict[str, Any] = {"ok": False, "code": code, "message": err_msg, "k": k}
+                    if "pycryptodome" in err_msg.lower():
+                        res["missing_dependency"] = True
+                    return res
                 return {
                     "ok": True,
                     "code": 0,
@@ -359,6 +535,9 @@ def fetch_answers(instance: str, node: str,
                     "flat": flatten_items(items),
                 }
             last_error = f"HTTP {status}"
+            if 300 <= status < 400:
+                return {"ok": False, "code": status, "http_status": status,
+                        "message": f"HTTP {status}（答案接口拒绝重定向）"}
             if status in (400, 401, 403, 404):
                 return {"ok": False, "code": status, "http_status": status,
                         "message": f"HTTP {status}（签名、iss 或任务标识不正确）"}
@@ -386,8 +565,9 @@ def default_cache_path() -> Path:
 
 
 def today_stamp(moment: Optional[float] = None) -> str:
+    """按北京时间（UTC+8）返回 YYYYMMDD，与服务端 ``k`` 轮换周期一致。"""
     clock = time.time() if moment is None else float(moment)
-    return datetime.fromtimestamp(clock).strftime("%Y%m%d")
+    return datetime.fromtimestamp(clock, tz=_CN_TZ).strftime("%Y%m%d")
 
 
 def task_key(instance: str, node: str) -> str:
@@ -403,9 +583,11 @@ class AnswerCache:
 
     VERSION = 1
 
-    def __init__(self, path: Optional[Any] = None, *, enabled: bool = True):
+    def __init__(self, path: Optional[Any] = None, *, enabled: bool = True,
+                 max_entries: int = MAX_CACHE_ENTRIES):
         self.path = Path(path) if path is not None else Path(default_cache_path())
         self.enabled = bool(enabled)
+        self._max_entries = max(1, int(max_entries))
         self._lock = threading.Lock()
 
     def _read(self) -> Dict[str, Any]:
@@ -424,18 +606,25 @@ class AnswerCache:
     def _write(self, entries: Dict[str, Any]) -> None:
         if not self.enabled:
             return
+        tmp_path: Optional[str] = None
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(self.path.suffix + f".{os.getpid()}.tmp")
-            with tmp.open("w", encoding="utf-8") as handle:
+            fd, tmp_path = tempfile.mkstemp(
+                prefix=f".{self.path.name}.",
+                suffix=".tmp",
+                dir=str(self.path.parent),
+            )
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 json.dump({"version": self.VERSION, "entries": entries}, handle,
                           ensure_ascii=False)
-            os.replace(tmp, self.path)
+            os.replace(tmp_path, self.path)
+            tmp_path = None
         except Exception:
-            try:
-                tmp.unlink()  # type: ignore[possibly-undefined]
-            except Exception:
-                pass
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
     def get(self, instance: str, node: str, *, k: Optional[str] = None,
             moment: Optional[float] = None) -> Optional[Dict[str, Any]]:
@@ -453,14 +642,26 @@ class AnswerCache:
 
     def put(self, instance: str, node: str, *, k: str,
             items: Sequence[Dict[str, Any]], publish_version: Any = None) -> None:
+        stamp = str(k or "")
         with self._lock:
             entries = self._read()
+            if stamp:
+                entries = {
+                    key: val for key, val in entries.items()
+                    if isinstance(val, dict) and str(val.get("k") or "") == stamp
+                }
             entries[task_key(instance, node)] = {
-                "k": str(k or ""),
+                "k": stamp,
                 "publish_version": publish_version,
                 "ts": int(time.time()),
                 "items": list(items),
             }
+            if len(entries) > self._max_entries:
+                ordered = sorted(
+                    entries.items(),
+                    key=lambda kv: int(kv[1].get("ts") or 0) if isinstance(kv[1], dict) else 0,
+                )
+                entries = dict(ordered[-self._max_entries:])
             self._write(entries)
 
     def clear(self) -> bool:
@@ -535,6 +736,8 @@ class OfficialAnswerProvider:
         self.reason = "尚未准备" if self.enabled else "已在配置里关闭官方答案接口"
         self._cursor = 0
         self._last_request = 0.0
+        self._aes_checked = False
+        self._aes_unavailable_reason = ""
         self.stats = {"requests": 0, "cache_hits": 0, "used": 0, "fallback": 0}
 
     # -- 状态 ------------------------------------------------------------- #
@@ -544,7 +747,7 @@ class OfficialAnswerProvider:
 
     @property
     def remaining(self) -> int:
-        return max(0, len(self.flat) - self._cursor) if self.flat else 0
+        return max(0, len(self.items) - self._cursor) if self.items else 0
 
     @property
     def task_key(self) -> str:
@@ -587,6 +790,23 @@ class OfficialAnswerProvider:
             self._sleep(MIN_REQUEST_INTERVAL - elapsed)
         self._last_request = self._clock()
 
+    def _ensure_aes_ready(self) -> bool:
+        if self._aes_unavailable_reason:
+            self.reason = self._aes_unavailable_reason
+            return False
+        if self._aes_checked:
+            return True
+        self._aes_checked = True
+        try:
+            load_aes()
+            return True
+        except AnswerApiError as exc:
+            self._aes_unavailable_reason = str(exc)
+            self.enabled = False
+            self.reason = self._aes_unavailable_reason
+            self.log(f"    官方答案接口已停用：{self._aes_unavailable_reason}")
+            return False
+
     def prepare(self, url: Optional[str] = None, driver: Any = None,
                 candidates: Optional[Sequence[str]] = None) -> bool:
         """定位当前任务并拉取答案；失败只记录原因，不抛异常。
@@ -596,7 +816,7 @@ class OfficialAnswerProvider:
         """
         self.reset()
         if not self.enabled:
-            self.reason = "已在配置里关闭官方答案接口"
+            self.reason = self._aes_unavailable_reason or "已在配置里关闭官方答案接口"
             return False
 
         urls: List[str] = [str(url or "").strip()]
@@ -641,14 +861,31 @@ class OfficialAnswerProvider:
                          f"{len(self.flat)} 个小题")
             return self.active
 
+        if not self._ensure_aes_ready():
+            self.active = False
+            return False
+
         self._throttle()
         self.stats["requests"] += 1
-        result = fetch_answers(instance, node, self.open_id, secret=self.secret,
-                               host=self.host, timeout=self.timeout,
-                               session=self._session, log=self.log,
-                               sleep=self._sleep)
+        try:
+            result = fetch_answers(instance, node, self.open_id, secret=self.secret,
+                                   host=self.host, timeout=self.timeout,
+                                   session=self._session, log=self.log,
+                                   sleep=self._sleep)
+        except Exception as exc:
+            self.reason = _redact_error_text(
+                f"答案接口异常：{type(exc).__name__}: {exc}",
+                secrets=(self.secret, self.open_id),
+            )
+            self.active = False
+            return False
+
         if not result.get("ok"):
             self.reason = str(result.get("message") or "答案接口未返回答案")
+            if result.get("missing_dependency"):
+                self._aes_unavailable_reason = self.reason
+                self.enabled = False
+                self.log(f"    官方答案接口已停用：{self.reason}")
             self.active = False
             return False
 
@@ -673,13 +910,13 @@ class OfficialAnswerProvider:
 
     def peek_aligned(self, child_count: int, lookahead: int = 2,
                      ) -> Optional[Tuple[int, List[List[str]]]]:
-        """按「小题数一致」在游标附近找可用大题，不推进游标。"""
+        """按「小题数一致且全为客观题」在游标附近找可用大题，不推进游标。"""
         if not self.active or self.abandoned or child_count <= 0:
             return None
         limit = min(len(self.items), self._cursor + max(0, int(lookahead)) + 1)
         for index in range(self._cursor, limit):
             values = child_answers(self.items[index])
-            if values is None or len(values) != child_count:
+            if values is None or len(values) != child_count or not is_objective_answers(values):
                 continue
             return index, values
         return None
