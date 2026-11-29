@@ -10370,27 +10370,44 @@ class AISolver:
             print(f"\n  [{task_idx + 1}/{len(selected_tabs)}] {task_label}")
             try:
                 status = self._process_selected_tab(tab, task_idx, len(selected_tabs), chapter_name, course_home_url)
-                consecutive_driver_timeouts = 0
             except Exception as exc:
-                if AISolver._is_fatal_driver_error(exc):
+                if AISolver._is_window_closed_error(exc):
+                    recovered = False
+                    try:
+                        recovered = self._ensure_active_window()
+                    except Exception as recover_exc:
+                        exc = recover_exc
+                    if recovered:
+                        print(f"  当前任务执行中标签页关闭，已切换到存活标签页，保留勾选并继续后续任务: {str(exc)[:120]}")
+                        logger.warning(f"任务执行中途断窗已自愈: {exc}", exc_info=True)
+                        status = 'error'
+                    else:
+                        print(f"  浏览器连接异常，已中断批量处理；剩余勾选保持原样（请点击「重启浏览器」后继续）: {str(exc)[:120]}")
+                        logger.error(f"浏览器连接中断: {exc}", exc_info=True)
+                        aborted = True
+                        break
+                elif AISolver._is_fatal_driver_error(exc):
                     print(f"  浏览器连接异常，已中断批量处理；剩余勾选保持原样（请点击「重启浏览器」后继续）: {str(exc)[:120]}")
                     logger.error(f"浏览器连接中断: {exc}", exc_info=True)
                     aborted = True
                     break
-                if AISolver._is_driver_timeout_error(exc):
+                elif AISolver._is_driver_timeout_error(exc):
                     consecutive_driver_timeouts += 1
                     if consecutive_driver_timeouts >= 2:
                         print("  浏览器连续响应超时，已中断批量处理；剩余勾选保持原样（请检查页面或点击「重启浏览器」后继续）")
                         logger.error(f"浏览器连续响应超时中断: {exc}", exc_info=True)
                         aborted = True
                         break
+                    print(f"  该任务处理异常，已保留勾选，继续处理剩余任务: {str(exc)[:120]}")
+                    logger.error(f"任务处理异常: {exc}", exc_info=True)
+                    status = 'error'
                 else:
-                    consecutive_driver_timeouts = 0
-                print(f"  该任务处理异常，已保留勾选，继续处理剩余任务: {str(exc)[:120]}")
-                logger.error(f"任务处理异常: {exc}", exc_info=True)
-                status = 'error'
+                    print(f"  该任务处理异常，已保留勾选，继续处理剩余任务: {str(exc)[:120]}")
+                    logger.error(f"任务处理异常: {exc}", exc_info=True)
+                    status = 'error'
 
             if status == 'done':
+                consecutive_driver_timeouts = 0
                 self._retry_hint = ''
                 non_graded_types = {
                     QuestionType.VIDEO, QuestionType.AUDIO,
@@ -10431,25 +10448,28 @@ class AISolver:
                     try:
                         retry_status = self._process_selected_tab(
                             tab, task_idx, len(selected_tabs), chapter_name, course_home_url)
-                        consecutive_driver_timeouts = 0
                     except Exception as exc:
                         logger.error(f"重做任务异常: {exc}", exc_info=True)
+                        if AISolver._is_window_closed_error(exc):
+                            recovered = False
+                            try:
+                                recovered = self._ensure_active_window()
+                            except Exception:
+                                recovered = False
+                            if not recovered:
+                                aborted = True
+                            retry_status = 'error'
+                            break
                         if AISolver._is_fatal_driver_error(exc):
                             aborted = True
                             retry_status = 'error'
                             break
                         if AISolver._is_driver_timeout_error(exc):
                             consecutive_driver_timeouts += 1
-                            if consecutive_driver_timeouts >= 2:
-                                print("  浏览器连续响应超时，已中断批量处理；剩余勾选保持原样（请检查页面或点击「重启浏览器」后继续）")
-                                aborted = True
-                                retry_status = 'error'
-                                break
-                        else:
-                            consecutive_driver_timeouts = 0
                         retry_status = 'error'
                     if retry_status != 'done':
                         break
+                    consecutive_driver_timeouts = 0
                     score = self._read_task_score()
 
                 if retry_status != 'done':
@@ -10637,6 +10657,8 @@ class AISolver:
                         return 'stopped'
                     select_course_unit(self.driver, unit_tabs[unit_index], self.stop_requested, settle_timeout=0)
                 except Exception as e:
+                    if self._is_fatal_driver_error(e) or self._is_driver_timeout_error(e):
+                        raise
                     err_summary = _format_webdriver_error(e, self.driver)
                     print(f"    切换Unit失败: {err_summary}")
                     logger.warning(f"切换Unit失败 ({tab.get('display') or tab_name}): {err_summary}")
@@ -14674,12 +14696,15 @@ class PopupWatcher:
         self._stop_event.set()
 
     def _is_session_dead(self, exc: Exception) -> bool:
-        if isinstance(exc, InvalidSessionIdException):
+        if isinstance(exc, (InvalidSessionIdException, ConnectionRefusedError)):
             return True
         msg = str(exc).lower()
         if any(token in msg for token in (
             'invalid session id', 'disconnected', 'not connected to devtools',
-            'chrome not reachable', 'unable to connect', 'connection refused', 'session deleted',
+            'chrome not reachable', 'unable to connect', 'connection refused',
+            'session deleted', 'max retries exceeded',
+            'failed to establish a new connection', 'newconnectionerror',
+            'connection aborted', 'remote end closed connection',
         )):
             return True
         if isinstance(exc, NoSuchWindowException) or any(token in msg for token in (
@@ -14707,6 +14732,9 @@ class PopupWatcher:
                 continue
             except Exception as e:
                 if self._stop_event.is_set():
+                    break
+                if self._is_session_dead(e):
+                    logger.warning(f"弹窗监控已停止，浏览器会话不可用: {str(e)[:120]}")
                     break
                 error_msg = str(e)
                 print(f"操作失败: {error_msg[:50]}")
