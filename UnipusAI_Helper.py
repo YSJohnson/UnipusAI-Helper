@@ -96,7 +96,7 @@ gui_log_queue = queue.Queue()
 
 DEBUG_MODE = False
 
-APP_VERSION = "3.9.19"
+APP_VERSION = "3.9.20"
 
 DEFAULT_LOGIN_URL = "https://uai.unipus.cn/sso/index.html?service=https%3A%2F%2Fucloud.unipus.cn%2Fhome"
 UCLOUD_HOME_URL = "https://ucloud.unipus.cn/home"
@@ -2322,6 +2322,184 @@ RECORD_MIC_BOOTSTRAP_JS = r"""
   md.getUserMedia = function () { return Promise.resolve(api.stream()); };
   md.getDisplayMedia = md.getDisplayMedia || function () { return Promise.resolve(api.silent()); };
   window.__ucRec = api;
+})();
+"""
+
+BACKGROUND_GUARD_JS = r"""
+(function () {
+  if (typeof window === 'undefined' || window.__ucBgGuard) { return; }
+  const guard = { installed: true, rafFallbackActive: false };
+  window.__ucBgGuard = guard;
+
+  const docProto = (typeof Document !== 'undefined' && Document.prototype) || null;
+  const docTarget = docProto || (typeof document !== 'undefined' ? document : null);
+  const defineGetter = function (target, prop, value) {
+    if (!target) { return; }
+    try {
+      Object.defineProperty(target, prop, { configurable: true, get: function () { return value; } });
+    } catch (_) {}
+  };
+  defineGetter(docTarget, 'hidden', false);
+  defineGetter(docTarget, 'webkitHidden', false);
+  defineGetter(docTarget, 'visibilityState', 'visible');
+  defineGetter(docTarget, 'webkitVisibilityState', 'visible');
+  if (docTarget) {
+    try {
+      Object.defineProperty(docTarget, 'hasFocus', {
+        configurable: true,
+        writable: true,
+        value: function hasFocus() { return true; }
+      });
+    } catch (_) {}
+  }
+
+  const stopVisibility = function (e) {
+    if (e && typeof e.stopImmediatePropagation === 'function') {
+      e.stopImmediatePropagation();
+    }
+  };
+  const stopWindowBlur = function (e) {
+    if (e && e.target === window && typeof e.stopImmediatePropagation === 'function') {
+      e.stopImmediatePropagation();
+    }
+  };
+  if (typeof window.addEventListener === 'function') {
+    window.addEventListener('visibilitychange', stopVisibility, true);
+    window.addEventListener('webkitvisibilitychange', stopVisibility, true);
+    window.addEventListener('blur', stopWindowBlur, true);
+  }
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', stopVisibility, true);
+    document.addEventListener('webkitvisibilitychange', stopVisibility, true);
+  }
+
+  const origSetTimeout = typeof window.setTimeout === 'function' ? window.setTimeout.bind(window) : setTimeout;
+  const origClearTimeout = typeof window.clearTimeout === 'function' ? window.clearTimeout.bind(window) : clearTimeout;
+  const origRaf = typeof window.requestAnimationFrame === 'function' ? window.requestAnimationFrame.bind(window) : null;
+  const origCancelRaf = typeof window.cancelAnimationFrame === 'function' ? window.cancelAnimationFrame.bind(window) : null;
+  const now = function () {
+    return (typeof performance !== 'undefined' && typeof performance.now === 'function')
+      ? performance.now()
+      : Date.now();
+  };
+
+  if (origRaf || typeof origSetTimeout === 'function') {
+    const pending = new Map();
+    let nextId = 1;
+    let probePending = false;
+    let lastProbe = 0;
+    let probeRafId = null;
+    let probeTimerId = null;
+
+    const runEntry = function (id, cb, ts) {
+      const entry = pending.get(id);
+      if (!entry) { return; }
+      pending.delete(id);
+      if (entry.rafId !== null && origCancelRaf) {
+        try { origCancelRaf(entry.rafId); } catch (_) {}
+      }
+      if (entry.timerId !== null) {
+        try { origClearTimeout(entry.timerId); } catch (_) {}
+      }
+      if (typeof cb === 'function') {
+        cb(typeof ts === 'number' ? ts : now());
+      }
+    };
+
+    const maybeProbeNative = function () {
+      if (!origRaf || probePending) { return; }
+      const t = Date.now();
+      if (t - lastProbe < 2000) { return; }
+      lastProbe = t;
+      probePending = true;
+      let settled = false;
+      probeTimerId = origSetTimeout(function () {
+        if (settled) { return; }
+        settled = true;
+        probePending = false;
+        probeTimerId = null;
+        if (probeRafId !== null && origCancelRaf) {
+          try { origCancelRaf(probeRafId); } catch (_) {}
+        }
+        probeRafId = null;
+      }, 50);
+      probeRafId = origRaf(function () {
+        if (settled) { return; }
+        settled = true;
+        if (probeTimerId !== null) {
+          try { origClearTimeout(probeTimerId); } catch (_) {}
+          probeTimerId = null;
+        }
+        probePending = false;
+        probeRafId = null;
+        guard.rafFallbackActive = false;
+      });
+    };
+
+    window.requestAnimationFrame = function requestAnimationFrame(cb) {
+      const id = nextId++;
+      const entry = { rafId: null, timerId: null };
+      pending.set(id, entry);
+      if (guard.rafFallbackActive || !origRaf) {
+        if (origRaf) { maybeProbeNative(); }
+        entry.timerId = origSetTimeout(function () { runEntry(id, cb, now()); }, 16);
+        return id;
+      }
+      entry.timerId = origSetTimeout(function () {
+        guard.rafFallbackActive = true;
+        lastProbe = Date.now();
+        runEntry(id, cb, now());
+      }, 80);
+      entry.rafId = origRaf(function (ts) {
+        runEntry(id, cb, ts);
+      });
+      return id;
+    };
+
+    window.cancelAnimationFrame = function cancelAnimationFrame(id) {
+      const entry = pending.get(id);
+      if (!entry) { return; }
+      pending.delete(id);
+      if (entry.rafId !== null && origCancelRaf) {
+        try { origCancelRaf(entry.rafId); } catch (_) {}
+      }
+      if (entry.timerId !== null) {
+        try { origClearTimeout(entry.timerId); } catch (_) {}
+      }
+    };
+  }
+
+  const wrapAudioContext = function (name) {
+    const Orig = window[name];
+    if (typeof Orig !== 'function' || Orig.__ucBgWrapped) { return; }
+    const Wrapped = function () {
+      const ctx = new Orig(...arguments);
+      try {
+        if (ctx && typeof ctx.addEventListener === 'function' && typeof ctx.resume === 'function') {
+          let lastResume = 0;
+          ctx.addEventListener('statechange', function () {
+            if (ctx.state === 'suspended') {
+              const t = Date.now();
+              if (t - lastResume >= 200) {
+                lastResume = t;
+                try {
+                  const res = ctx.resume();
+                  if (res && typeof res.catch === 'function') { res.catch(function () {}); }
+                } catch (_) {}
+              }
+            }
+          });
+        }
+      } catch (_) {}
+      return ctx;
+    };
+    Wrapped.prototype = Orig.prototype;
+    try { Object.setPrototypeOf(Wrapped, Orig); } catch (_) {}
+    Wrapped.__ucBgWrapped = true;
+    window[name] = Wrapped;
+  };
+  wrapAudioContext('AudioContext');
+  wrapAudioContext('webkitAudioContext');
 })();
 """
 
@@ -10326,6 +10504,7 @@ class AISolver:
             try:
                 self.driver.switch_to.window(handle)
                 _ = self.driver.current_url
+                UCampusBot._apply_background_keepalive(self.driver)
                 print("  检测到当前标签页已关闭，已自动切换到存活标签页继续")
                 return True
             except Exception:
@@ -13651,7 +13830,17 @@ class AISolver:
         try:
             res = self.driver.execute_script("""
                 const clean = t => (t || '').replace(/\\s+/g, ' ').trim();
-                const vis = el => !!el && !!el.getClientRects().length;
+                const styleVisible = el => {
+                    if (!el) return false;
+                    const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
+                    return !style || (style.display !== 'none' && style.visibility !== 'hidden');
+                };
+                const vis = el => {
+                    if (!el) return false;
+                    if (el.getClientRects && el.getClientRects().length) return true;
+                    const wrap = typeof el.closest === 'function' ? el.closest('.ant-modal-wrap') : null;
+                    return !!(wrap && styleVisible(wrap) && styleVisible(el));
+                };
                 const containers = [...document.querySelectorAll(
                     '[role="dialog"], .ant-modal, .ant-modal-confirm, [class*="modal"], [class*="dialog"]'
                 )].filter(el => vis(el) && !el.classList.contains('ant-modal-mask'));
@@ -14068,10 +14257,34 @@ class AISolver:
         resubmit_count = 0
         last_click_elapsed = 0.0
         grading_notified = False
+        grace_used = False
 
         while not self._should_stop():
             elapsed = time.time() - start
             if elapsed >= effective_timeout:
+                if not grace_used and not self._should_stop():
+                    try:
+                        if self._handle_confirm_dialog():
+                            dialog_kind = getattr(self, '_last_dialog_kind', None)
+                            if dialog_kind == 'validation_error':
+                                dialog_text = str(getattr(self, '_last_dialog_text', '') or '')[:80]
+                                print(f"   提交被页面拦截（{dialog_text}），保留任务为未完成")
+                                return False
+                            grace_used = True
+                            effective_timeout = elapsed + 8
+                            if dialog_kind == 'info_overlay':
+                                net_state = _read_submit_network_state(self.driver)
+                                no_req = net_state is None or (
+                                    net_state.get('reqCount', 0) == 0 and net_state.get('inFlight', 0) == 0
+                                )
+                                if no_req and resubmit_count < 2:
+                                    print("   已关闭提示遮罩，重新点击提交")
+                                    if self.executor.submit():
+                                        resubmit_count += 1
+                                        last_click_elapsed = elapsed
+                            continue
+                    except Exception:
+                        pass
                 break
             try:
                 self._last_dialog_kind = None
@@ -14303,7 +14516,7 @@ class UCampusBot:
         options.add_argument('--disable-blink-features=AutomationControlled')
         options.add_argument('--window-size=1600,1000')
         options.add_experimental_option("excludeSwitches", ["enable-automation"])
-        if self.browser.key == 'edge':
+        if getattr(self.browser, 'key', '') == 'edge':
             try:
                 options.add_experimental_option('prefs', {'edge.sleeping_tabs.enabled': False})
             except Exception:
@@ -14362,7 +14575,20 @@ class UCampusBot:
             })
         except Exception as exc:
             logger.warning(f"录音注入脚本安装失败: {str(exc)[:100]}")
+        self._apply_background_keepalive(driver)
         return driver
+
+    @staticmethod
+    def _apply_background_keepalive(driver) -> None:
+        for cmd, params, label in (
+            ("Emulation.setFocusEmulationEnabled", {"enabled": True}, "焦点保活"),
+            ("Page.setWebLifecycleState", {"state": "active"}, "活跃生命周期"),
+            ("Page.addScriptToEvaluateOnNewDocument", {"source": BACKGROUND_GUARD_JS}, "后台可见性守卫"),
+        ):
+            try:
+                driver.execute_cdp_cmd(cmd, params)
+            except Exception as exc:
+                logger.debug(f"{label}设置跳过: {str(exc)[:100]}")
 
     def _create_driver(self):
         temp_dir = ensure_writable_temp_dir()

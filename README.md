@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-3.9.19-2561C7">
+  <img alt="Version" src="https://img.shields.io/badge/version-3.9.20-2561C7">
   <img alt="Python" src="https://img.shields.io/badge/python-3.9+-3776AB">
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS-555555">
   <img alt="Browser" src="https://img.shields.io/badge/browser-Edge%20%7C%20Chrome-43B02A">
@@ -321,10 +321,10 @@ UnipusAI-Helper/
 
 近期版本摘要（完整记录见 [CHANGELOG.md](CHANGELOG.md)）：
 
+- **v3.9.20（2026-11-30）**：全面解决浏览器切后台/最小化节流与断联问题（issue #79、PR #81），并修复多教材扫描、分数误判、词汇跟读翻页与内嵌下拉多空作答（PR #76、#77、#80）：新增后台防休眠参数、CDP 焦点与活跃生命周期保活、可见性/窗口 `blur` 守卫、最小化 `requestAnimationFrame` 定时器垫片、`AudioContext` 自动恢复及确认弹窗零矩形/超时宽限兜底；支持任务断窗自愈与连续超时熔断，修复 `course-v3` 计分与瞬态状态等待、页面分数导航误匹配及下拉多空字母选项映射。
 - **v3.9.19（2026-11-27）**：修复长文本框不自动聚焦输入与视频任务重复播放问题（issue #75），并补齐新版单元测试选词填空与翻译题型适配（issue #74）：改为瞬时滚动并校验焦点与清空状态、超 120 字改用原生 setter 快速写入、失败时输出长度/maxlength/焦点诊断；为视频预处理增加一次性完成标记以消除重复播放。
 - **v3.9.18（2026-11-26）**：修复批量切换 Unit 超时与长文本提交确认超时（issue #73）：支持课程目录慢加载自动重载与完整状态诊断、同模板 Unit 切换防超时、长文本 iCorrect 异步评测延长等待至 60s、弹窗容器化分类处理及 My voice 附件上传完成校验。
 - **v3.9.17（2026-11-26）**：新增实验性官方答案接口（`answer_api_enabled`，默认开启），客观题优先直填平台答案并跳过不必要的原文读取与音频转写、支持与 `target_accuracy` 配合控分；大模型 API 改为可选（未配置时需 AI 任务自动跳过），右上角模型检测改为手动触发。
-- **v3.9.16（2026-11-25）**：新增客观题目标正确率控制（`target_accuracy`）与三档自动跳过跟读/录音任务（`skip_record_mode`）两项实验性功能（issue #66）。
 
 ---
 
