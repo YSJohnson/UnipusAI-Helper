@@ -6657,38 +6657,45 @@ class AnswerExecutor:
                         '//div[contains(@class,"ant-select-item-option-content") and contains(text(),"{}")]'.format(target_text)
                     ]
 
+                    def _pick_matching_option(candidates):
+                        target_lower = target_text.lower()
+                        visible = [opt for opt in candidates if opt.is_displayed()]
+                        for exact in (True, False):
+                            for opt in visible:
+                                label = (opt.text or '').strip()
+                                if not label:
+                                    continue
+                                label_lower = label.lower()
+                                if (label_lower == target_lower) if exact else (target_lower in label_lower):
+                                    return opt, label
+                        return None, ""
+
                     for selector in option_selectors[:3]:
                         try:
                             options = self.driver.find_elements(
                                 By.CSS_SELECTOR,
                                 selector.replace(f':contains("{target_text}")', ''))
-                            for opt in options:
-                                if target_text.lower() in opt.text.lower() and opt.is_displayed():
-                                    ActionChains(self.driver).move_to_element(opt).click().perform()
-                                    print(f"         点击选项: {opt.text[:20]}")
-                                    clicked_label = (opt.text or '').strip()
-                                    option_clicked = True
-                                    break
-                            if option_clicked:
+                            opt, label = _pick_matching_option(options)
+                            if opt is not None:
+                                ActionChains(self.driver).move_to_element(opt).click().perform()
+                                print(f"         点击选项: {label[:20]}")
+                                clicked_label = label
+                                option_clicked = True
                                 break
                         except Exception:
                             continue
 
                     if not option_clicked:
                         try:
-                            for opt in self.driver.find_elements(
-                                    By.CSS_SELECTOR,
-                                    '[role="option"], .ant-select-item-option, '
-                                    '.ant-dropdown-menu-item, li[class*="option"]'):
-                                if not opt.is_displayed():
-                                    continue
-                                label = (opt.text or '').strip()
-                                if label and target_text.lower() in label.lower():
-                                    ActionChains(self.driver).move_to_element(opt).click().perform()
-                                    print(f"         通用候选项点击: {label[:20]}")
-                                    clicked_label = label
-                                    option_clicked = True
-                                    break
+                            opt, label = _pick_matching_option(self.driver.find_elements(
+                                By.CSS_SELECTOR,
+                                '[role="option"], .ant-select-item-option, '
+                                '.ant-dropdown-menu-item, li[class*="option"]'))
+                            if opt is not None:
+                                ActionChains(self.driver).move_to_element(opt).click().perform()
+                                print(f"         通用候选项点击: {label[:20]}")
+                                clicked_label = label
+                                option_clicked = True
                         except Exception:
                             pass
 
@@ -6711,18 +6718,21 @@ class AnswerExecutor:
                         try:
                             scope = dropdown_menu.find_element(
                                 By.XPATH,
-                                './self::*[contains(@class, "dropdown") or @role="listbox"]'
+                                './self::*[not(self::li) and (contains(@class, "dropdown") or @role="listbox")]'
                                 ' | ./ancestor::*[contains(@class, "dropdown") or @role="listbox"][1]')
                         except Exception:
                             scope = None
                         visible_options = []
-                        for root in ([scope] if scope is not None else [self.driver]):
+                        roots = [scope, self.driver] if scope is not None else [self.driver]
+                        for root in roots:
                             for opt in root.find_elements(
                                     By.CSS_SELECTOR,
                                     '[role="option"], .ant-select-item-option, '
                                     '.ant-dropdown-menu-item, li[class*="option"]'):
                                 if opt.is_displayed() and opt not in visible_options:
                                     visible_options.append(opt)
+                            if visible_options:
+                                break
                         if 0 <= option_index < len(visible_options):
                             option = visible_options[option_index]
                             ActionChains(self.driver).move_to_element(option).click().perform()
@@ -11856,7 +11866,7 @@ class AISolver:
             if self._should_stop():
                 return False
             self._harvest_vocabulary()
-            self._last_question_types |= {q.q_type for q in questions}
+            self._last_question_types = set(getattr(self, '_last_question_types', None) or ()) | {q.q_type for q in questions}
             print(f"\n    处理第 {page_num} 页题目...")
             print(f"    找到 {len(questions)} 个可见题目")
 
@@ -12288,7 +12298,7 @@ class AISolver:
         if videos is None:
             return False
         if videos:
-            self._last_question_types.add(QuestionType.VIDEO)
+            self._last_question_types = set(getattr(self, '_last_question_types', None) or ()) | {QuestionType.VIDEO}
         reading = self._publish_read_task()
         if reading is None:
             return False
@@ -12540,7 +12550,7 @@ class AISolver:
                         return False
                     group_passages = [] if state['type'] == 'translation_group' else list(active_passages)
                     seen_question_since_passage = True
-                    self._last_question_types |= {q.q_type for q in questions}
+                    self._last_question_types = set(getattr(self, '_last_question_types', None) or ()) | {q.q_type for q in questions}
                     parsed.append((state, kind, questions, group_passages))
                 if not parsed:
                     return False
@@ -12768,7 +12778,7 @@ class AISolver:
             print("    该题目组没有可解析的题目，跳过")
             self._publish_processed_groups.add(key)
             return 'skipped'
-        self._last_question_types |= {q.q_type for q in questions}
+        self._last_question_types = set(getattr(self, '_last_question_types', None) or ()) | {q.q_type for q in questions}
         nodes = parser._question_nodes(group)
         if nodes and len(questions) != len(nodes):
             print("    本组有小题未能解析，不提交，请检查页面结构")

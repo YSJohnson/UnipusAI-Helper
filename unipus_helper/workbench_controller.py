@@ -252,15 +252,19 @@ class WorkbenchController(CourseCatalogMixin):
         try:
             if action.startswith("scan"):
                 tasks = self.scan_tasks(current_unit_only=action == "scan_unit")
-                if not tasks:
+                stopped = self._stop_requested.is_set() or (self.solver is not None and self.solver._should_stop())
+                if not tasks and not stopped:
                     raise RuntimeError("没有找到课程任务。请先在浏览器中打开课程目录，再重新扫描。")
-                with self._lock:
-                    for index, task in enumerate(tasks):
-                        task["id"] = f"task-{index}"
-                    self._tasks = tasks
-                    self._selected = {t["id"] for t in tasks if t.get("is_compulsory")
-                                      and t.get("status") != "done" and selectable_task(t, self._exclude_ungraded)}
-                self._add_log(f"扫描完成，共发现 {len(tasks)} 项任务。", "success")
+                if tasks:
+                    with self._lock:
+                        for index, task in enumerate(tasks):
+                            task["id"] = f"task-{index}"
+                        self._tasks = tasks
+                        self._selected = {t["id"] for t in tasks if t.get("is_compulsory")
+                                          and t.get("status") != "done" and selectable_task(t, self._exclude_ungraded)}
+                    self._add_log(f"扫描完成，共发现 {len(tasks)} 项任务。", "success")
+                else:
+                    self._add_log("扫描已停止。", "warning")
             else:
                 if action == "run":
                     with self._lock:
