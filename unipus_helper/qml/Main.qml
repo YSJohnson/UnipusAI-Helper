@@ -236,7 +236,7 @@ ApplicationWindow {
                             RowLayout {
                                 spacing: 8
                                 Repeater {
-                                    model: [{key:"all",title:"全部"},{key:"pending",title:"未完成"},{key:"required",title:"必修"},{key:"done",title:"已完成"}]
+                                    model: [{key:"all",title:"全部"},{key:"pending",title:"未完成"},{key:"required",title:"必修"},{key:"done",title:"已完成"},{key:"ungraded",title:"不计分"}]
                                     Button {
                                         id: filterButton
                                         required property var modelData
@@ -365,7 +365,6 @@ ApplicationWindow {
                         }
                     }
                     UiCheck { objectName: "excludeUngraded"; visible: window.currentPage === 0; text: "排除不计分题目"; hint: "开启后取消并禁止选择明确不计分的任务，计分待确认的任务仍可选择"; checked: !!window.appState.excludeUngraded; enabled: !window.busy; onClicked: workbench.excludeUngraded(checked) }
-                    ActionButton { objectName: "selectUngraded"; visible: window.currentPage === 0; text: "选不计分"; hint: "选中所有明确不计分的任务（与排除不计分范围相同）；只选中，不启动"; implicitHeight: 32; enabled: !window.busy && summary.ungraded > 0; onClicked: workbench.selectUngraded() }
                     Rectangle { visible: window.currentPage === 0; width: 1; height: 24; color: Theme.line }
                     ActionButton {
                         objectName: "startTasks"; Layout.preferredWidth: window.width < 1100 ? 136 : 164; implicitHeight: window.compactHeight ? 40 : 44

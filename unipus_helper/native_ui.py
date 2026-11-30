@@ -343,19 +343,6 @@ class NativeBridge(QObject):
         self._result(self.controller.set_selection(
             [r["taskId"] for r in rows], not (rows and all(r["chosen"] for r in rows))))
 
-    @Slot()
-    def selectUngraded(self):
-        """只选中当前单元里明确不计分的任务，不启动处理。
-
-        与「选择未完成必修」等按钮一致，范围限于当前单元筛选；
-        传全部任务会把其它单元的不计分任务也勾上。
-        """
-        # 按当前单元筛选全量任务（不受搜索/状态筛选影响），
-        # 与「排除不计分」的作用范围保持一致，但只限当前单元。
-        ids = [t["id"] for t in self._state["tasks"]
-               if self._unit == "all" or t["unit"] == self._unit]
-        self._result(self.controller.select_tasks("ungraded", ids))
-
     def clearSelection(self):
         self._result(self.controller.select_tasks("none", [t["id"] for t in self._state["tasks"]]))
 
@@ -407,13 +394,15 @@ class NativeBridge(QObject):
         scoped = [t for t in tasks if self._unit == "all" or t["unit"] == self._unit]
         counts = {"all": len(scoped), "pending": sum(t["status"] != "done" for t in scoped),
                   "done": sum(t["status"] == "done" for t in scoped),
-                  "required": sum(t["required"] for t in scoped)}
+                  "required": sum(t["required"] for t in scoped),
+                  "ungraded": sum(t["scored"] is False for t in scoped)}
         visible = [t for t in scoped if (
             self._query in (f'{t["title"]} {t["section"]} {t["unit"]} {score_text(t.get("score"))} ' + (
                 "不计分" if t["scored"] is False else "计分未知" if t["scored"] is None else "计分")).casefold()) and (
             self._filter == "all" or self._filter == "pending" and t["status"] != "done"
             or self._filter == "done" and t["status"] == "done"
-            or self._filter == "required" and t["required"])]
+            or self._filter == "required" and t["required"]
+            or self._filter == "ungraded" and t["scored"] is False)]
         statuses = {"done": "已完成", "doing": "进行中", "todo": "未开始", "unknown": "待确认"}
         rows = [dict(t, taskId=t["id"], chosen=t["selected"], isRequired=t["required"],
                      statusName=statuses.get(t["status"], "待确认"),
@@ -436,8 +425,6 @@ class NativeBridge(QObject):
             "counts": counts, "visible": len(visible), "selected": len(selected),
             "selectedUnits": len(set(t["unit"] for t in selected)),
             "selectableVisible": len(selectable),
-            "ungraded": sum(t["scored"] is False and t["status"] != "done"
-                            for t in tasks),
             "selectedVisible": selected_visible, "selectedHidden": len(selected) - selected_visible,
             "allChecked": bool(selectable) and all(t["selected"] for t in selectable),
             "someChecked": any(t["selected"] for t in selectable),

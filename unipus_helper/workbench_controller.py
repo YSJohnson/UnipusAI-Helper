@@ -204,7 +204,7 @@ class WorkbenchController(CourseCatalogMixin):
             return {"ok": True}
 
     def select_tasks(self, mode, ids):
-        if mode not in ("all", "required", "pending", "none", "ungraded") or not isinstance(ids, list):
+        if mode not in ("all", "required", "pending", "none") or not isinstance(ids, list):
             return {"ok": False, "error": "选择方式无效。"}
         with self._lock:
             if self._operation:
@@ -214,12 +214,6 @@ class WorkbenchController(CourseCatalogMixin):
             if mode != "none":
                 for task in self._tasks:
                     if task["id"] not in scope:
-                        continue
-                    if mode == "ungraded":
-                        # 与「排除不计分」范围完全相同：只认明确不计分的任务，
-                        # 「计分未知」一律不碰。
-                        if task.get("is_scored") is False and task.get("status") != "done":
-                            self._selected.add(task["id"])
                         continue
                     if not selectable_task(task, self._exclude_ungraded):
                         continue
