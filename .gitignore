@@ -15,9 +15,9 @@ config.real.json
 config.test.json
 config-backups/
 .vscode/
-# 测试脚本只在本地跑，不进版本库
-test_*.py
-tests/
+# 根目录本地测试脚本与含真实样本的测试不进版本库；公开 CI 单元测试统一放在 tests/
+/test_*.py
+tests/test_answer_api.py
 .pytest_cache/
 # 本地排查产物（截图、真机扫描快照、探针脚本）
 output/
@@ -25,3 +25,7 @@ output/
 /.tmp/
 pip-*/
 unipus-workbench-*/
+# 官方答案接口的本地答案缓存（按天失效）
+.cache/
+# 本地分析文档，不进版本库
+docs/answer-api.md

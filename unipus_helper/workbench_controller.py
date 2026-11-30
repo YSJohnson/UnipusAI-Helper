@@ -1,4 +1,3 @@
-"""UI-independent course state and operations for the native workbench."""
 from __future__ import annotations
 
 import copy
@@ -14,12 +13,12 @@ import urllib.request
 from datetime import datetime
 from types import SimpleNamespace
 
+from .browser import quit_driver as close_browser_driver
 from .course_catalog import CourseCatalogMixin
 from .task_grading import selectable_task
 
 
 def log_level(message):
-    """Classify the backend's plain-text messages for the native log view."""
     text = message.casefold()
     if any(word in text for word in ("失败", "异常", "错误", "阻断")) or re.search(r"\b(error|exception|traceback|fatal)\b", text):
         return "error"
@@ -33,7 +32,6 @@ def log_level(message):
 
 
 class WorkbenchController(CourseCatalogMixin):
-    """Python state and operations shared with the existing automation backend."""
     def __init__(self, driver=None, solver=None, bot=None, app_globals=None):
         self.driver, self.solver, self.bot = driver, solver, bot
         self._globals = app_globals or {}
@@ -58,13 +56,36 @@ class WorkbenchController(CourseCatalogMixin):
         self._random_fill = False
         self._completed = 0
         self._total = 0
-        self._api_status, self._api_ok, self._api_fail = "正在检测接口", False, False
+        self._api_testing = False
+        self._api_status, self._api_ok, self._api_fail = (
+            ("未检测", False, False) if self._has_ai_config() else ("未配置 API", False, False)
+        )
         self._log_worker = threading.Thread(target=self._collect_logs, daemon=True, name="workbench-logs")
         self._log_worker.start()
-        threading.Thread(target=self._probe_api, daemon=True, name="workbench-api").start()
+
+    def _has_ai_config(self):
+        config = getattr(self.bot, "config", None)
+        base = str(getattr(config, "base_url", "") or "").strip()
+        key = str(getattr(config, "api_key", "") or "").strip()
+        model = str(getattr(config, "model", "") or "").strip()
+        return bool(base and key and model)
+
+    def test_api(self):
+        with self._lock:
+            if self._closed.is_set():
+                return {"ok": False, "error": "工作台已关闭。"}
+            if self._api_testing:
+                return {"ok": False, "error": "正在检测接口，请稍候。"}
+            if not self._has_ai_config():
+                self._api_status, self._api_ok, self._api_fail = "未配置 API", False, False
+                self._add_log("模型接口检测：未配置 API，跳过检测。", "info")
+                return {"ok": True}
+            self._api_testing = True
+            self._api_status, self._api_ok, self._api_fail = "检测中…", False, False
+            threading.Thread(target=self._probe_api, daemon=True, name="workbench-api").start()
+        return {"ok": True}
 
     def _api_request(self, config):
-        """发一个最小的对话请求，返回耗时；异常原样抛出。"""
         base = str(getattr(config, "base_url", "") or "").rstrip("/")
         payload = json.dumps({
             "model": getattr(config, "model", "") or "",
@@ -81,25 +102,27 @@ class WorkbenchController(CourseCatalogMixin):
         return (time.monotonic() - started) * 1000
 
     def _probe_api(self):
-        config = getattr(self.bot, "config", None)
-        base = str(getattr(config, "base_url", "") or "").strip()
-        key = str(getattr(config, "api_key", "") or "").strip()
-        if not base or not key:
-            status, ok, fail = "未配置 API", False, False
-        else:
-            probe = getattr(self, "_api_request", None)
-            try:
-                elapsed = probe(config) if probe else 0
-                status, ok, fail = "接口正常 · %.1f s" % (elapsed / 1000), True, False
-            except urllib.error.HTTPError as exc:
-                hidden = exc.code in (401, 403)
-                status, ok, fail = ("API Key 无效 · %d" % exc.code if hidden
-                                    else "接口异常 · %d" % exc.code), False, True
-            except Exception as exc:  # noqa: BLE001
-                status, ok, fail = "接口连不上 · %s" % type(exc).__name__, False, True
-        with self._lock:
-            self._api_status, self._api_ok, self._api_fail = status, ok, fail
-            self._add_log("模型接口检测：%s" % status, "success" if ok else "warning" if fail else "info")
+        try:
+            config = getattr(self.bot, "config", None)
+            if not self._has_ai_config():
+                status, ok, fail = "未配置 API", False, False
+            else:
+                probe = getattr(self, "_api_request", None)
+                try:
+                    elapsed = probe(config) if probe else 0
+                    status, ok, fail = "接口正常 · %.1f s" % (elapsed / 1000), True, False
+                except urllib.error.HTTPError as exc:
+                    hidden = exc.code in (401, 403)
+                    status, ok, fail = ("API Key 无效 · %d" % exc.code if hidden
+                                        else "接口异常 · %d" % exc.code), False, True
+                except Exception as exc:  # noqa: BLE001
+                    status, ok, fail = "接口连不上 · %s" % type(exc).__name__, False, True
+            with self._lock:
+                self._api_status, self._api_ok, self._api_fail = status, ok, fail
+                self._add_log("模型接口检测：%s" % status, "success" if ok else "warning" if fail else "info")
+        finally:
+            with self._lock:
+                self._api_testing = False
 
     @staticmethod
     def after(ms, callback):
@@ -159,13 +182,15 @@ class WorkbenchController(CourseCatalogMixin):
             username = str(getattr(config, "username", ""))
             account = f"{username[:3]}••••{username[-4:]}" if len(username) > 7 else "已连接账号" if username else "未连接账号"
             return copy.deepcopy({
-                "version": self._globals.get("APP_VERSION", "3.9.11"),
+                "version": self._globals.get("APP_VERSION", "3.9.20"),
                 "ready": self._ready, "busy": self._operation is not None, "operation": self._operation,
                 "status": self._status, "error": self._error,
                 "excludeUngraded": self._exclude_ungraded, "debug": bool(self._globals.get("DEBUG_MODE")),
                 "randomFill": self._random_fill,
                 "tasks": tasks, "logs": self._logs, "account": account,
                 "model": getattr(config, "model", "") or "未配置",
+                "apiConfigured": self._has_ai_config(),
+                "apiTesting": self._api_testing,
                 "apiStatus": self._api_status, "apiOk": self._api_ok, "apiFail": self._api_fail,
                 "progress": {"completed": self._completed, "total": self._total},
             })
@@ -260,20 +285,25 @@ class WorkbenchController(CourseCatalogMixin):
         try:
             if action.startswith("scan"):
                 tasks = self.scan_tasks(current_unit_only=action == "scan_unit")
-                if not tasks:
+                stopped = self._stop_requested.is_set() or (self.solver is not None and self.solver._should_stop())
+                if not tasks and not stopped:
                     raise RuntimeError("没有找到课程任务。请先在浏览器中打开课程目录，再重新扫描。")
-                with self._lock:
-                    for index, task in enumerate(tasks):
-                        task["id"] = f"task-{index}"
-                    self._tasks = tasks
-                    self._selected = {t["id"] for t in tasks if t.get("is_compulsory")
-                                      and t.get("status") != "done" and selectable_task(t, self._exclude_ungraded)}
-                self._add_log(f"扫描完成，共发现 {len(tasks)} 项任务。", "success")
+                if tasks:
+                    with self._lock:
+                        for index, task in enumerate(tasks):
+                            task["id"] = f"task-{index}"
+                        self._tasks = tasks
+                        self._selected = {t["id"] for t in tasks if t.get("is_compulsory")
+                                          and t.get("status") != "done" and selectable_task(t, self._exclude_ungraded)}
+                    self._add_log(f"扫描完成，共发现 {len(tasks)} 项任务。", "success")
+                else:
+                    self._add_log("扫描已停止。", "warning")
             else:
                 if action == "run":
                     with self._lock:
                         selected = [t for t in self._tasks if t["id"] in self._selected]
-                    self.solver.process_selected_tabs(selected, on_task_done=self._task_done)
+                    self.solver.process_selected_tabs(
+                        selected, on_task_done=self._task_done, on_task_skipped=self._task_skipped)
                 else:
                     self.solver.processed_hashes.clear()
                     if not self.solver.solve_current_page() and not self.solver._should_stop():
@@ -302,6 +332,17 @@ class WorkbenchController(CourseCatalogMixin):
         score = task.get("session_score")
         suffix = f"，得分 {score:g}" if isinstance(score, (int, float)) else "，本次未读到成绩"
         self._add_log(f"已完成：{task.get('l1_title', '')}{suffix}", "success")
+
+    def _task_skipped(self, task):
+        with self._lock:
+            self._selected.discard(task["id"])
+            self._completed += 1
+        if task.get("skip_reason") == "record":
+            self._add_log(f"已跳过（跟读/录音任务，保留未完成）：{task.get('l1_title', '')}", "warning")
+        elif task.get("skip_reason") == "no_ai":
+            self._add_log(f"已跳过（未配置 AI 接口，保留未完成）：{task.get('l1_title', '')}", "warning")
+        else:
+            self._add_log(f"已跳过（无需作答）：{task.get('l1_title', '')}", "info")
 
     def stop(self):
         self._stop_requested.set()
@@ -361,7 +402,6 @@ class WorkbenchController(CourseCatalogMixin):
         finally:
             with self._lock:
                 self._operation = None
-                # 重建并登录成功后才恢复可操作。
                 self._ready = succeeded and not self._closed.is_set()
 
     def close(self):
@@ -380,7 +420,7 @@ class WorkbenchController(CourseCatalogMixin):
             driver, self.driver = self.driver, None
             def quit_driver():
                 try:
-                    driver.quit()
+                    close_browser_driver(driver)
                 except Exception:
                     pass
             worker = threading.Thread(target=quit_driver, daemon=True, name="browser-cleanup")
