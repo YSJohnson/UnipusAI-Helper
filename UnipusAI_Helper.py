@@ -12708,11 +12708,14 @@ class AISolver:
                 print(f'    单元测试处理失败: {str(exc)[:100]}')
                 return False
 
-    def _publish_prepare_scope(self, task_name: str = '', timeout: float = 30.0) -> bool:
+    def _publish_prepare_scope(self, task_name: str = '', timeout: float = 45.0) -> bool:
         self._publish_scope = None
         deadline = time.monotonic() + timeout
+        started = time.monotonic()
+        reopened = False
         reason = '未能进入任务内容'
         while not self._should_stop() and time.monotonic() < deadline:
+            anchor_missing = False
             try:
                 route = self._publish_current_url()
                 frame = PublishPlayer.find_frame(self.driver)
@@ -12742,7 +12745,15 @@ class AISolver:
                     return True
             except Exception as exc:
                 reason = str(exc)
-            if self.stop_requested.wait(0.2):
+                anchor_missing = '锚点' in reason
+            if (anchor_missing and not reopened and task_name
+                    and not task_name.startswith('quick_current_page_')
+                    and time.monotonic() - started >= 15.0):
+                reopened = True
+                print("    阅读器未渲染出任务锚点，改用新标签页重新打开...")
+                if self._publish_open_task_in_new_tab():
+                    continue
+            if self.stop_requested.wait(0.3):
                 return False
         print(f"    无法确认当前任务范围：{reason}，停止当前任务")
         return False
@@ -13347,6 +13358,20 @@ class AISolver:
             return self.driver.current_url or ''
         except Exception:
             return ''
+
+    def _publish_open_task_in_new_tab(self) -> bool:
+        """阅读器会话偶发只挂载首屏正文；在新标签页重开可恢复完整渲染。"""
+        url = self._publish_current_url()
+        if not url:
+            return False
+        try:
+            PublishPlayer.reset(self.driver)
+            self.driver.switch_to.new_window('tab')
+            self.driver.get(url)
+        except Exception as exc:
+            print(f"    新标签页打开任务失败：{str(exc)[:80]}")
+            return False
+        return True
 
     def _publish_content_length(self) -> int:
         with PublishFrameContext(self.driver) as context:
