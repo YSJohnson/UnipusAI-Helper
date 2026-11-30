@@ -117,6 +117,9 @@ class SelectedCssClassesTests(unittest.TestCase):
             "item-selectable",
             "item-noselect",
             "option-inactive",
+            "selectItem",
+            "selectItem__abc",
+            "selectOption",
             "ant-select-selector",
             "scoop-select-wrapper",
         ):

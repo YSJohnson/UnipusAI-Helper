@@ -1786,7 +1786,12 @@ def _is_selected_css_classes(classes: str, *, include_active: bool = False,
         if (include_select_token or include_sele_token) \
                 and _SELECTED_SELECT_TOKEN_RE.search(parts) \
                 and not _SELECT_WIDGET_CLASS_RE.search(parts):
-            return True
+            semantic = token.split('__', 1)[0]
+            semantic_parts = [
+                p for p in re.split(r'[-_\s]+', re.sub(r'([a-z0-9])([A-Z])', r'\1 \2', semantic).lower()) if p
+            ]
+            if semantic_parts and semantic_parts[-1] == 'select':
+                return True
     return False
 
 
