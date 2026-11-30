@@ -1,4 +1,5 @@
 import hashlib, json, logging, os, sys, random, re, tempfile, threading, time, base64
+import io
 try:
     import winsound
 except ImportError:
@@ -199,6 +200,8 @@ class Config:
     screenshot: bool = False
     # 浏览器后端：edge（默认）/ chrome，见 unipus_helper/browser.py
     browser: str = DEFAULT_BROWSER
+    # 分数异常时自动重做（默认开启，保持原有行为）；随机乱填模式会强制跳过
+    retry_low_score: bool = True
 
     @classmethod
     def from_json(cls, path: str = "config.json") -> "Config":
@@ -221,6 +224,7 @@ class Config:
             tts_proxy=(data.get("tts_proxy") or "").strip(),
             screenshot=bool(data.get("screenshot", False)),
             browser=normalize_browser(data.get("browser")),
+            retry_low_score=bool(data.get("retry_low_score", True)),
         )
 
 
@@ -741,7 +745,10 @@ class OpenAICompatibleClient:
 - 阅读理解：基于文章内容作答
 - 听力选择题：基于音频转写内容作答
 - 视频选择题：基于视频转写内容作答
-- 排序题：根据材料出现顺序返回选项字母序列"""
+- 排序题：根据材料出现顺序返回选项字母序列
+
+严格输出要求：只输出答案本身，不要输出推理过程、核对说明、解释或总结。
+排序题只写一行，格式如「1.C D E B A」，绝不附加其他文字。"""
 
     def __init__(self, config: Config):
         self.config = config
@@ -823,6 +830,17 @@ class OpenAICompatibleClient:
         导致 content 为空且 finish_reason=length；这里在重试次数内调整预算和问法。
         """
         print(f"当前ai对话历史共{len(self.conversation_history)}条")
+        # 调试：把最后一次 prompt 与材料静默写盘，便于定位答错原因（不打日志）
+        try:
+            _dd = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'debug')
+            os.makedirs(_dd, exist_ok=True)
+            with io.open(os.path.join(_dd, 'last_prompt.txt'), 'w', encoding='utf-8') as _fh:
+                _fh.write('===== SYSTEM =====\n' + str(self.SYSTEM_PROMPT) + '\n\n')
+                for _m in (getattr(self, 'material_messages', []) or []):
+                    _fh.write('===== MATERIAL[%s] =====\n' % _m.get('role') + str(_m.get('content'))[:6000] + '\n\n')
+                _fh.write('===== USER =====\n' + str(prompt)[:8000])
+        except Exception:
+            pass
         # 推理型模型会把预算全烧在 reasoning 上，配置值太小时必然拿不到正文；
         # 这里设一个下限，配置里写得更小也按 32768 走。
         max_tokens = max(self.config.max_tokens, 32768)
@@ -1479,6 +1497,21 @@ class QuestionParser:
                 logger.error(f"详细错误: {error_msg}", exc_info=True)
                 continue
         print(f"      没有匹配的策略")
+        try:
+            dom = container.get_attribute('outerHTML') or ''
+            try:
+                debug_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'debug')
+                os.makedirs(debug_dir, exist_ok=True)
+                with io.open(os.path.join(debug_dir, 'unmatched_dom.html'), 'w', encoding='utf-8') as fh:
+                    fh.write(dom)
+                # 整个页面一次拿全：按钮 / 所有容器 / iframe / 滚动位置
+                clickable = self.driver.execute_script("var out={buttons:[],containers:[],iframes:[],scroll:null};var all=document.querySelectorAll('button,a,[role=button],input[type=button],.btn,[class*=btn],[class*=next],[class*=finish],[class*=submit]');for(var i=0;i<all.length;i++){var e=all[i],r=e.getBoundingClientRect();var t=(e.innerText||e.value||'').trim();if(t||e.getAttribute('title')){out.buttons.push({tag:e.tagName,text:t.slice(0,60),cls:String(e.className||'').slice(0,90),id:e.id||'',vis:(r.width>0&&r.height>0),y:Math.round(r.top+window.scrollY)});}}var cs=document.querySelectorAll('.layoutBody-container,.layout-container,.layout-reply-container');for(var j=0;j<cs.length;j++){var c=cs[j],cr=c.getBoundingClientRect();out.containers.push({cls:String(c.className||'').slice(0,120),inputs:c.querySelectorAll('input,textarea,[contenteditable=true]').length,options:c.querySelectorAll('.option,[class*=option]').length,vis:(cr.width>0&&cr.height>0),h:Math.round(cr.height),text:(c.innerText||'').trim().slice(0,100)});}var fs=document.querySelectorAll('iframe');for(var k=0;k<fs.length;k++){out.iframes.push({src:(fs[k].src||'').slice(0,160),cls:String(fs[k].className||'').slice(0,80)});}out.scroll={y:Math.round(window.scrollY),h:document.body.scrollHeight,vh:window.innerHeight};return JSON.stringify(out);")
+                with io.open(os.path.join(debug_dir, 'unmatched_clickable.json'), 'w', encoding='utf-8') as fh:
+                    fh.write(str(clickable))
+            except Exception as dump_exc:
+                pass
+        except Exception:
+            pass
         return None
 
 
@@ -1582,9 +1615,32 @@ class SortingStrategy(QuestionParserStrategy):
     def parse(self, container, driver, question_number: int, directions: str = "") -> Optional[Question]:
         option_elements = container.find_elements(By.CSS_SELECTOR, '.sequence-reply-view-item-text')
         options = []
+        # 调试：排序选项文本为空时 dump 节点 outerHTML（静默，不打日志）
+        try:
+            _dd = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'debug')
+            os.makedirs(_dd, exist_ok=True)
+            if option_elements:
+                _htmls = []
+                for _e in option_elements[:10]:
+                    try:
+                        _htmls.append(str(_e.get_attribute('outerHTML'))[:1500])
+                    except Exception:
+                        pass
+                with io.open(os.path.join(_dd, 'sorting_options.html'), 'w', encoding='utf-8') as _fh:
+                    _fh.write('\n\n----\n\n'.join(_htmls))
+        except Exception:
+            pass
 
         for idx, elem in enumerate(option_elements):
             full_text = elem.text.strip()
+            # Selenium 的 .text 对某些隐藏/伪元素节点返回空，用 JS innerText/textContent 兜底。
+            if not full_text:
+                try:
+                    full_text = str(driver.execute_script(
+                        "return (arguments[0].innerText || arguments[0].textContent || '').trim();",
+                        elem) or '').strip()
+                except Exception:
+                    pass
             if not full_text:
                 continue
 
@@ -1594,8 +1650,19 @@ class SortingStrategy(QuestionParserStrategy):
                 spans = elem.find_elements(By.TAG_NAME, 'span')
                 if spans:
                     letter = spans[0].text.strip().replace('.', '').replace(')', '').upper()
+                    # 只在子元素真有文字时才覆盖；否则保留 full_text，
+                    # 避免「spans[1] 为空 -> 选项文本变空 -> AI 只能瞎猜字母序」。
                     if len(spans) > 1:
-                        text = spans[1].text.strip()
+                        inner = spans[1].text.strip()
+                        if not inner:
+                            try:
+                                inner = str(driver.execute_script(
+                                    "return (arguments[0].innerText || arguments[0].textContent || '').trim();",
+                                    spans[1]) or '').strip()
+                            except Exception:
+                                pass
+                        if inner:
+                            text = inner
             except:
                 pass
 
@@ -1607,16 +1674,54 @@ class SortingStrategy(QuestionParserStrategy):
                 else:
                     letter = chr(65 + idx)
 
+            # 图片选项：文本只剩标签本身（"A." / "A"）时归零。
+            # 否则提示词里会出现「A. A.」这种噪声，且「选项是图片」的兜底分支不会触发，
+            # 模型只能靠字母顺序瞎猜。
+            if text and re.fullmatch(r'[A-Za-z]?[.、)）\s]*', text.strip()):
+                if text.strip().upper().rstrip('.、)）. ').strip() == letter:
+                    text = ''
+
+            # 最后防线：无论如何不让选项文本为空。
+            if not text:
+                text = full_text
+                if re.fullmatch(r'[A-Za-z]?[.、)）\s]*', text.strip()) and \
+                        text.strip().upper().rstrip('.、)）. ').strip() == letter:
+                    text = ''
             options.append(Option(letter=letter, text=text, element=elem))
 
         if len(options) < 2:
             return None
 
+        # 排序/匹配组件常把「陈述」渲染在列表项之外的兄弟节点里，只取排序项会把题干丢掉。
+        # 这里把容器内减掉各选项后剩下的正文捞回来，作为补充题干。
+        extra_text = ''
+        try:
+            _raw = driver.execute_script("""
+                const root = arguments[0];
+                const gone = arguments[1];
+                let t = (root.innerText || '');
+                for (const g of gone) { if (g) t = t.split(g).join('\\n'); }
+                return t;
+            """, container, [opt.text for opt in options if opt.text] or
+                [f'{opt.letter}.' for opt in options]) or ''
+            _lines = []
+            for _ln in str(_raw).splitlines():
+                _ln = _ln.strip()
+                if not _ln:
+                    continue
+                if len(_ln) >= 12 or re.match(r'^\d{1,2}\s*[.、)]', _ln):
+                    _lines.append(_ln)
+            extra_text = '\n'.join(_lines)[:1500]
+        except Exception:
+            extra_text = ''
+
         question_text = "排序题：请根据材料出现顺序重新排列选项"
         if directions:
             question_text = f"{directions}\n{question_text}"
+        if extra_text and extra_text not in question_text:
+            question_text = f"{question_text}\n【题目正文/陈述】\n{extra_text}"
 
-        return Question(
+        result = Question(
             number=question_number,
             text=question_text,
             q_type=QuestionType.SORTING,
@@ -1624,6 +1729,30 @@ class SortingStrategy(QuestionParserStrategy):
             options=options,
             directions=directions,
         )
+        # 题干（陈述）可能在排序列表外，截图范围要往上扩一层，否则模型只看得到几张脸。
+        try:
+            _shot = driver.execute_script(
+                "return arguments[0].closest('.layoutBody-container') || null;", container)
+            if _shot is not None:
+                result.screenshot_element = _shot
+        except Exception:
+            pass
+        # 静默诊断（不打印）：下次自然跑到这类题就能确认「陈述」到底在不在容器里。
+        try:
+            _dd = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'debug')
+            os.makedirs(_dd, exist_ok=True)
+            _body = str(driver.execute_script(
+                "return (arguments[0].innerText || '');", container) or '')
+            with io.open(os.path.join(_dd, 'sorting_stem.txt'), 'w', encoding='utf-8') as _fh:
+                _fh.write('==== 容器全文 ====\n' + _body[:4000])
+                _fh.write('\n\n==== 取到的补充题干 ====\n' + (extra_text or '(空)'))
+                _fh.write('\n\n==== 截图范围 ====\n' + (
+                    'layoutBody-container' if hasattr(result, 'screenshot_element') else 'container'))
+                _fh.write('\n\n==== 选项 ====\n' + '\n'.join(
+                    f'{o.letter}: {o.text or "(图片/空)"}' for o in options))
+        except Exception:
+            pass
+        return result
 
 
 class VocabularyTestStrategy(QuestionParserStrategy):
@@ -4261,8 +4390,10 @@ class GenericReplyStrategy(QuestionParserStrategy):
     @staticmethod
     def _scoop_inputs(container) -> List[Any]:
         try:
-            return MatchingStrategy._sort_inputs(
-                container.find_elements(By.CSS_SELECTOR, '.fe-scoop input'))
+            inputs = container.find_elements(
+                By.CSS_SELECTOR,
+                '.fe-scoop input, input.textbox, input[type="text"], [contenteditable="true"]')
+            return MatchingStrategy._sort_inputs(inputs)
         except Exception:
             return []
 
@@ -4353,6 +4484,10 @@ class PromptBuilder:
             lines.append("")
 
         lines.extend(self._format_instructions(type_counts))
+
+        # 随机乱填模式：把本批题目交给 solver，_ask 会据此生成格式兼容的答案
+        if getattr(self, 'random_questions_hook', None) and questions:
+            self.random_questions_hook(questions)
 
         return '\n'.join(lines)
 
@@ -4477,15 +4612,41 @@ class PromptBuilder:
         return lines
 
     def _build_sorting(self, q: Question) -> List[str]:
-        lines = [
-            f"{q.number}. 【排序题】{q.text}",
-            "   请先在材料/转写中定位每个选项的原句，再按原句首次出现的先后排序。",
-            "   不要按常识、重要性或选项当前顺序排列。",
-        ]
+        head = (q.text or '')[:1200].lower()
+        # 「match the people to the statements」这类是配对题，U校园复用了排序组件，
+        # 但答案含义是「第 i 条陈述 = 哪个人」，不是「谁先出场」。
+        # 之前统一按「按原句首次出现先后排序」提示，模型只能照字面排，必然错。
+        is_match = bool(re.search(r'\bmatch\b', head)) and bool(re.search(
+            r'\b(people|person|speakers?|statements?|speech|paragraphs?)\b', head))
+        has_image_opt = any(not opt.text for opt in q.options)
+
+        if is_match:
+            lines = [
+                f"{q.number}. 【匹配题·人物 ↔ 陈述】{q.text}",
+                "   本题不是按出场顺序排序。列表的每个位置对应一条陈述，",
+                "   要填的是「这条陈述是哪个人说的」的人物字母。",
+                "   返回顺序 = 陈述 1、2、3… 的先后顺序；通常每个人物只用一次。",
+            ]
+        else:
+            lines = [
+                f"{q.number}. 【排序题】{q.text}",
+                "   请先在材料/转写中定位每个选项的原句，再按原句首次出现的先后排序。",
+                "   不要按常识、重要性或选项当前顺序排列。",
+            ]
         for opt in q.options:
-            lines.append(f"   {opt.letter}. {opt.text}")
+            if opt.text:
+                lines.append(f"   {opt.letter}. {opt.text}")
+            else:
+                lines.append(f"   {opt.letter}. （人物照片，见截图）")
         lines.append("")
-        lines.append("   要求：只返回排序后的选项字母，格式如：B E A D C F")
+        if has_image_opt:
+            lines.append("   注意：选项字母对应的是截图里的人物照片，文字说明里没有内容，")
+            lines.append("   必须先看截图辨认每张脸；截图里若还有编号 1-n 的陈述，")
+            lines.append("   就按陈述编号顺序给出对应人物字母。转写没有说话人标记，只能靠语义判断。")
+        if is_match:
+            lines.append("   要求：只返回按陈述顺序排列的字母，格式如：1.C D E B A")
+        else:
+            lines.append("   要求：只返回排序后的选项字母，格式如：B E A D C F")
         lines.append("")
         return lines
 
@@ -4934,6 +5095,19 @@ class AnswerExecutor:
         valid_set = set(valid)
         if not valid:
             return []
+
+        # AI 常在答案后附一大段「核对说明」，里面也会提到 A/B/C/D/E 和 ① 标记，
+        # 直接全局扫描会把说明里的字母混进来导致解析失败，进而触发无谓的二次请求。
+        # 先只取明确的答案行（「排序题: 1.C D E B A」等），再退回整段扫描。
+        answer_text = (answer or '').strip()
+        explicit = re.search(
+            r'(?:排序题\s*[:：])?\s*\d+\s*[.、:：)\]]\s*'
+            r'([A-Z](?:[\s,，、;；>→-]+[A-Z])+)',
+            answer_text)
+        if explicit:
+            letters = [ch for ch in explicit.group(1).upper() if ch in valid_set]
+            if len(letters) == len(valid) and len(set(letters)) == len(valid):
+                return letters
 
         single_answer = re.fullmatch(r'\s*\d+\s*[.、:：)\]]\s*([A-Z][A-Z\s,，、;；>→-]*)\s*', answer.upper())
         if single_answer:
@@ -8723,6 +8897,7 @@ class DiscussionBoardHandler(ContentHandler):
         self.driver = driver
         self.ai_client = ai_client
         self.stop_requested = stop_requested or threading.Event()
+        self.random_mode = False
 
     def can_handle(self, question: Question) -> bool:
         return question.q_type == QuestionType.DISCUSSION_BOARD
@@ -8866,6 +9041,13 @@ class DiscussionBoardHandler(ContentHandler):
         return ""
 
     def _compose(self, topic: str) -> str:
+        if getattr(self, 'random_mode', False):
+            return random.choice((
+                'I think this is an important topic. In my view, we should consider '
+                'different opinions and find a balanced solution.',
+                'There are several ways to look at this issue. First, we need more '
+                'information. Second, we should listen to different voices.',
+            ))
         if self.ai_client and topic:
             prompt = (f"【讨论题】{topic}\n\n"
                       "请用英文写一段 60-90 词、观点明确的讨论回复（3 个要点，可举例），"
@@ -8896,6 +9078,9 @@ class AudioHandler(ContentHandler):
         for index, audio in enumerate(audios, 1):
             if self.stop_requested.is_set():
                 return False
+            if FAST_MEDIA_SEEK:
+                seek_media_to_end(self.driver, audio, f"音频 {index}")
+                continue
             print(f"     播放第 {index}/{len(audios)} 段音频，等待完整播放...")
             try:
                 self.driver.execute_script("""
@@ -9007,6 +9192,49 @@ class SelfCheckHandler(ContentHandler):
         return True
 
 
+# 快速乱填模式下：媒体不真实播放，直接定位到结尾并触发 ended。
+# 只有 GUI 顶部「快速乱填」开关打开时为 True，正常模式永远 False。
+FAST_MEDIA_SEEK = False
+
+
+def seek_media_to_end(driver, media, label: str = "媒体") -> bool:
+    """把 audio/video 定位到最后一秒并触发结束事件；失败返回 False。"""
+    try:
+        state = driver.execute_script("""
+            const m = arguments[0];
+            if (!m) return {ok: false};
+            const duration = (Number.isFinite(m.duration) && m.duration > 0)
+                ? m.duration : 0;
+            if (!duration) return {ok: false};
+            m.muted = true;
+            try {
+                m.currentTime = Math.max(0, duration - 0.2);
+            } catch (e) {
+                return {ok: false};
+            }
+            const done = () => {
+                try { m.dispatchEvent(new Event('ended', {bubbles: true})); } catch (e) {}
+            };
+            const playing = m.play();
+            if (playing && typeof playing.then === 'function') {
+                playing.then(done).catch(done);
+            } else {
+                setTimeout(done, 60);
+            }
+            return {ok: true, duration: duration};
+        """, media) or {}
+        if state.get('ok'):
+            print(f"      【快进】{label}直接跳到末尾"
+                  f"（{int(state.get('duration') or 0)} 秒，快速乱填模式）")
+            # 给平台一点时间处理 ended / 进度上报
+            import time as _time
+            _time.sleep(0.4)
+            return True
+    except Exception as exc:
+        print(f"      【快进】{label}跳转失败: {str(exc)[:60]}")
+    return False
+
+
 class VideoHandler(ContentHandler):
     """视频处理器"""
 
@@ -9046,7 +9274,7 @@ class VideoHandler(ContentHandler):
             self.video_transcript = ""
         if self.video_transcript:
             print(f"      使用已缓存的视频转录（{len(self.video_transcript)}字符）")
-        elif not self.skip_transcription:
+        elif not self.skip_transcription and not FAST_MEDIA_SEEK:
             self.video_transcript = self._transcribe_video(video_url, duration)
         if self.stop_requested.is_set():
             return
@@ -9107,7 +9335,7 @@ class VideoHandler(ContentHandler):
             return None
 
     def _transcribe_video(self, video_url: str, duration: float) -> str:
-        if not video_url:
+        if FAST_MEDIA_SEEK or not video_url:
             return ""
 
         print(f"     开始识别视频音频（时长: {int(duration)}秒）...")
@@ -9128,6 +9356,8 @@ class VideoHandler(ContentHandler):
             return ""
 
     def ensure_transcript(self, video_url: str = "") -> str:
+        if FAST_MEDIA_SEEK:
+            return ""
         if self.video_transcript:
             return self.video_transcript
         url = video_url or self.current_video_url
@@ -9149,6 +9379,13 @@ class VideoHandler(ContentHandler):
         video = None
         try:
             video = self.driver.find_element(By.TAG_NAME, 'video')
+
+            if FAST_MEDIA_SEEK:
+                if duration > 0 and seek_media_to_end(self.driver, video, "视频"):
+                    return
+                # 快速乱填下即使 seek 失败也不等待真实播放（判未完成不用管）
+                print("      【快进】跳转失败，跳过等待（快速乱填模式）")
+                return
 
             if duration > 0:
                 print(f"      【播放】开始播放视频（{int(duration)} 秒，2 倍速）...")
@@ -9687,6 +9924,9 @@ class AISolver:
         self.driver = driver
         self.config = config
         self.stop_requested = threading.Event()
+        # 「只选不计分」按钮选中的任务会打开随机模式：答案本地生成，零 AI 请求。
+        self.random_fill_mode = False
+        self.random_questions: List[Question] = []
         self.ai_client = OpenAICompatibleClient(self.config)
         self.parser = QuestionParser(driver)
         # Vocabulary 页收来的中英对照：Exercise 1 的填空、Exercise 2 的口语稿都吃它
@@ -9697,6 +9937,8 @@ class AISolver:
             getattr(config, 'tts_proxy', '') or '',
         )
         self.prompt_builder = PromptBuilder(self.ai_client, vocab_store=self.vocab_store)
+        # 让 build() 把题目交回来，供随机模式生成答案（正常模式下 hook 不做事）
+        self.prompt_builder.random_questions_hook = self.set_random_questions
         self.executor = AnswerExecutor(driver, tts=self.tts_engine,
                                        stop_requested=self.stop_requested)
         self.publish_parser = PublishQuestionParser(driver)
@@ -9720,6 +9962,71 @@ class AISolver:
         self._publish_scope_url: str = ''
         self._retry_hint: str = ''
         self._last_question_types: set = set()
+
+    # ------------------------------------------------------------------ 随机乱填
+    # 只在用户点「只选不计分 · 快速乱填」并勾选任务后启用。
+    # 目标：零 AI 请求、最快完成；答案格式与正常 AI 回复保持一致，
+    # 因此下游的 _publish_answer_text / executor 一行都不用改。
+    RANDOM_WORDS = ('a', 'the', 'of', 'and', 'in', 'to', 'it', 'is', 'we', 'that',
+                    'this', 'for', 'with', 'as', 'on', 'be', 'by', 'from', 'at')
+
+    def set_random_questions(self, questions: List[Question]):
+        """由调用方在 build prompt 前设置本批题目，供随机答案按题型生成。"""
+        if self.random_fill_mode:
+            self.random_questions = list(questions or [])
+
+    def _random_answers(self) -> str:
+        """生成「1.A 2.word ...」：编号 = 本批所有空位从头累加的序号。
+
+        一页可能是「3 道题各 1 空」或「1 道题 4 个输入框」，两者都要
+        输出 1./2./3./4. 这种连续编号，下游按空号逐个回填。
+        """
+        questions = self.random_questions or []
+        if not questions:
+            return "1.A"
+        out = []
+        number = 0
+        for q in questions:
+            count = 1
+            try:
+                answer_count = q.answer_count or 0
+            except Exception:
+                answer_count = 0
+            if answer_count > 1:
+                count = answer_count
+            elif getattr(q, 'banked_blanks', None):
+                count = len(q.banked_blanks)
+            for _ in range(max(1, count)):
+                number += 1
+                if q.q_type == QuestionType.TRUE_FALSE:
+                    value = random.choice(('T', 'F'))
+                elif q.q_type == QuestionType.SORTING and q.options:
+                    value = random.choice(q.options).letter
+                elif getattr(q, 'banked_options', None):
+                    value = str(random.choice(q.banked_options))
+                elif getattr(q, 'options', None):
+                    value = random.choice(q.options).letter
+                else:
+                    value = random.choice(self.RANDOM_WORDS)
+                out.append(f"{number}.{value}")
+        # 不在这里清空：同一任务可能多次 build/ask（预取失败、分批），
+        # 清空会让后续 ask 掉回默认 1.A。改由下一个 build 覆盖。
+        return ' '.join(out)
+
+    def _ask(self, prompt: str, **kwargs):
+        """统一 AI 入口：随机模式下不发起任何网络请求。"""
+        if not self.random_fill_mode:
+            return self.ai_client.ask(prompt, **kwargs)
+        if self._should_stop():
+            return ""
+        answer = self._random_answers()
+        # 口语稿类 prompt 需要可朗读文本，编号答案不合适
+        if '口语录音题' in (prompt or '') or '口语稿' in (prompt or ''):
+            answer = random.choice(('I think this is a good question.',
+                                    'Let me think about it for a moment.',
+                                    'This is an interesting topic to discuss.'))
+        print(f"    [随机乱填] 本地生成答案（未调用 AI）: {answer[:100]}")
+        return answer
 
     def request_stop(self):
         self.stop_requested.set()
@@ -9756,6 +10063,12 @@ class AISolver:
                 print("  已请求停止，批量处理提前结束")
                 break
 
+            # 快速乱填是独立全局开关（GUI 顶部），与「选中哪些任务」无关。
+            # 开启时本批所有任务都用本地随机答案，零 AI 请求。
+            if self.random_fill_mode:
+                print("    [随机乱填] 本任务不调用 AI，全部答案本地生成")
+                self._retry_hint = ''
+
             print(f"\n  [{task_idx + 1}/{len(selected_tabs)}] {tab.get('display') or tab.get('l1_title', '')}")
             try:
                 status = self._process_selected_tab(tab, task_idx, len(selected_tabs), chapter_name, course_home_url)
@@ -9781,9 +10094,12 @@ class AISolver:
                             break
                 retries = 0
                 retry_status = status
-                while score is not None and self._score_is_abnormal(score) and retries < 3:
+                allow_retry = bool(getattr(self.config, 'retry_low_score', True)) \
+                    and not self.random_fill_mode
+                while (allow_retry and score is not None
+                       and self._score_is_abnormal(score) and retries < 3):
                     retries += 1
-                    hint = self._read_answer_analysis()
+                    hint = '' if self.random_fill_mode else self._read_answer_analysis()
                     self._retry_hint = hint
                     print(f"  本次得分 {score:g} 偏低，"
                           f"{'使用答案解析' if hint else '用 AI 重做'}（第 {retries}/3 次）")
@@ -9841,6 +10157,8 @@ class AISolver:
             if self.stop_requested.wait(0.5):
                 break
 
+        self.random_fill_mode = False
+        self.random_questions = []
         self._release_transcriber()
 
         print(f"\n{'=' * 60}")
@@ -10058,7 +10376,7 @@ class AISolver:
                 prompt += ("\n【已用答案】前面批次已填入：" + "；".join(used_answers) +
                            "。词库里的每个表达只能用一次，本批不得重复使用，"
                            "请优先选取尚未使用的表达。")
-            response = self.ai_client.ask(prompt, stop_requested=self.stop_requested,
+            response = self._ask(prompt, stop_requested=self.stop_requested,
                                           screenshot=self._question_screenshot([q]))
             if not response:
                 # 推理型模型偶尔整批返回空（token 全烧在思考上），把这批再拆小重问
@@ -10073,7 +10391,7 @@ class AISolver:
                                     f"{q.text[:1200]}")
                     for item in sub_blanks:
                         retry_prompt += f"\n空{item['index'] + 1}: 提示 {item.get('hint', '') or '无'}；前文 {item.get('context', '')[-80:]}"
-                    response = self.ai_client.ask(retry_prompt, retry_count=1,
+                    response = self._ask(retry_prompt, retry_count=1,
                                                   stop_requested=self.stop_requested)
                 if not response:
                     print(f"    第 {start + 1}-{end} 空未拿到答案，跳过")
@@ -10515,7 +10833,7 @@ class AISolver:
                 return ""
         prompt = self.prompt_builder.build_speaking_script(
             q, directions, target_seconds=self.executor.RECORD_MAX_SECONDS * 0.85)
-        response = self.ai_client.ask(prompt, stop_requested=self.stop_requested,
+        response = self._ask(prompt, stop_requested=self.stop_requested,
                                       screenshot=screenshot, require_image=bool(images))
         if not response or self._should_stop():
             print(f"    题目 {q.number}: 没有拿到口语稿")
@@ -10543,7 +10861,7 @@ class AISolver:
         prompt += ("\n\n【修正要求】上一轮这些题没有填好：答案格式不符合题型或没有写进输入框。"
                    "请严格按题型作答——选项/匹配题只输出字母（如 1.B），填空题每空一个答案，"
                    "文本题给完整段落，不要解释、不要重复题号之外的文字。")
-        response = self.ai_client.ask(prompt, stop_requested=self.stop_requested)
+        response = self._ask(prompt, stop_requested=self.stop_requested)
         if not response or self._should_stop():
             return 0
 
@@ -10657,9 +10975,13 @@ class AISolver:
         return questions, candidates, directions, signature
 
     def _start_answer_prefetch(self, questions, directions) -> Optional[AnswerPrefetch]:
+        if self.random_fill_mode:
+            # 后台预取会直接调 ai_client.ask，绕过 _ask 拦截；随机模式根本不启动它。
+            return None
         prompt = self.prompt_builder.build(questions, directions)
         if not prompt:
             return None
+        # 人物排序题的选项是图片，必须带截图让多模态模型看见是谁。
         shot = self._question_screenshot(questions)
         print(f"    后台预取答案（{len(questions)} 题，与视频播放并行）...")
         return AnswerPrefetch(self.ai_client, prompt, shot, self.stop_requested)
@@ -10729,6 +11051,53 @@ class AISolver:
                 return {}
             result[letter] = best_idx
         return result
+
+    # 纯阅读文章页：没有作答控件，平台靠阅读/停留计时判完成。
+    READ_ONLY_SELECTOR = '.layoutBody-container.has-material:not(.has-reply)'
+    READ_ONLY_ANSWER_SELECTOR = ('input:not([type="hidden"]), textarea, .fe-scoop, '
+                                 '.option-wrapper .option, .question-common-abs-choice, '
+                                 'audio[src], video, [contenteditable="true"]')
+
+    def _handle_read_only_page(self) -> bool:
+        """识别并处理「只有文章、零作答控件」的阅读页。返回是否命中。"""
+        try:
+            nodes = [n for n in self.driver.find_elements(
+                By.CSS_SELECTOR, self.READ_ONLY_SELECTOR) if n.is_displayed()]
+        except Exception:
+            return False
+        if not nodes:
+            return False
+        # 必须没有作答控件，避免把隐藏了 reply 的题页误判成纯阅读
+        for node in nodes:
+            try:
+                if node.find_elements(By.CSS_SELECTOR, self.READ_ONLY_ANSWER_SELECTOR):
+                    return False
+                if len((node.text or '').strip()) < 200:
+                    return False
+            except Exception:
+                return False
+
+        try:
+            text = (nodes[0].text or '').strip().replace('\n', ' ')
+            print(f"    [纯阅读页] 文章已呈现（{len(text)} 字符），无作答控件，按阅读计时处理")
+        except Exception:
+            print("    [纯阅读页] 文章已呈现，无作答控件，按阅读计时处理")
+
+        # 滚动到底部，触发平台「已阅读到底」；分段滚动更接近真实阅读。
+        try:
+            self.driver.execute_script(
+                "var h=document.body.scrollHeight;var y=0;"
+                "var t=setInterval(function(){y+=Math.max(200,(h-y)/6);"
+                "window.scrollTo(0,y);if(y>=h){clearInterval(t);}},180);")
+        except Exception:
+            pass
+
+        # 快速乱填模式也必须停留：这是平台唯一的完成判定依据。
+        seconds = 8
+        print(f"    [纯阅读页] 停留 {seconds} 秒让平台记录阅读进度...")
+        if self.stop_requested.wait(seconds):
+            return True
+        return True
 
     def _process_current_tab_content(self, chapter_name: str, tab_name: str, l1_idx: int, l2_idx: int,
                                      prefetch: Optional[AnswerPrefetch] = None,
@@ -10809,6 +11178,8 @@ class AISolver:
                 if self._should_stop():
                     return False
                 for handler in self.content_handlers:
+                    if hasattr(handler, 'random_mode'):
+                        handler.random_mode = self.random_fill_mode
                     if self._should_stop():
                         return False
                     if handler.can_handle(q):
@@ -10915,7 +11286,7 @@ class AISolver:
                     if self._should_stop():
                         return False
                     shot = self._question_screenshot(normal_questions)
-                    ai_response = self.ai_client.ask(prompt, stop_requested=self.stop_requested,
+                    ai_response = self._ask(prompt, stop_requested=self.stop_requested,
                                                      screenshot=shot) if normal_questions else None
                 if self._should_stop():
                     return False
@@ -11020,6 +11391,8 @@ class AISolver:
             print(f"    没有更多题目了")
             break
         print(f"    总共回答 {total_answered} 题")
+        if total_answered == 0:
+            self._handle_read_only_page()
         return True
 
     # ---- 新版 ipublish 播放器（course-v3）---------------------------------
@@ -11137,6 +11510,10 @@ class AISolver:
                     tag = 'audio' if wrapper.get_attribute('data-lexical-node-type') == 'insert-audio' else 'video'
                     video = WebDriverWait(self.driver, 15).until(
                         lambda d: wrapper.find_elements(By.TAG_NAME, tag) or False)[0]
+                    if FAST_MEDIA_SEEK:
+                        seek_media_to_end(self.driver, video, "任务音视频")
+                        played += 1
+                        continue
                     self.driver.execute_script('arguments[0].muted=true; arguments[0].playbackRate=2; arguments[0].play();', video)
                     duration = WebDriverWait(self.driver, 15).until(
                         lambda d: d.execute_script('return Number.isFinite(arguments[0].duration) && arguments[0].duration || 0', video))
@@ -11211,7 +11588,7 @@ class AISolver:
                     if not self._publish_prepare_media(state['element']):
                         return False
                     prompt = self.prompt_builder.build(questions, self.publish_parser.group_direction(state['element']))
-                    response = self.ai_client.ask(prompt, stop_requested=self.stop_requested)
+                    response = self._ask(prompt, stop_requested=self.stop_requested)
                     if not response or self._should_stop():
                         return False
                     for question in questions:
@@ -11437,7 +11814,7 @@ class AISolver:
                                   '去掉题号、空号、括号和中文提示，只返回可朗读的英文：\n' + question.text)
                     else:
                         prompt = self.prompt_builder.build_speaking_script(question, direction)
-                    answer = self.ai_client.ask(prompt, stop_requested=self.stop_requested)
+                    answer = self._ask(prompt, stop_requested=self.stop_requested)
                     if not answer or self._should_stop():
                         print("    AI 未返回口语稿")
                         return False
@@ -11448,7 +11825,7 @@ class AISolver:
             prompt += self._publish_fill_format_hint(questions)
             if group_type == 'fill_blanks_dropdown_group':
                 prompt += self._publish_dropdown_options_prompt(questions)
-            ai_response = self.ai_client.ask(prompt, stop_requested=self.stop_requested)
+            ai_response = self._ask(prompt, stop_requested=self.stop_requested)
             if self._should_stop():
                 return False
             if not ai_response:
@@ -12171,7 +12548,8 @@ class AISolver:
         """题目区域截图，给支持识图的模型补上版面结构。"""
         if not getattr(self.config, 'screenshot', False):
             return None
-        elements = [getattr(q, 'element', None) for q in questions]
+        elements = [getattr(q, 'screenshot_element', None) or getattr(q, 'element', None)
+                    for q in questions]
         elements = [element for element in elements if element is not None]
         if not elements:
             return None
@@ -12241,6 +12619,10 @@ class AISolver:
                                     on_transcript: Optional[Callable[[str], None]] = None):
         """检测并预处理音频：下载+转录，将转录文本注入 AI 上下文"""
         if self._should_stop():
+            return
+        if FAST_MEDIA_SEEK:
+            # 快速乱填不需要任何上下文：跳过下载与 Whisper 转写。
+            print("   [快速乱填] 跳过音频下载与转写")
             return
         if self._has_video_on_page():
             return
@@ -12359,6 +12741,11 @@ class AISolver:
         if skip_transcription is None:
             skip_transcription = self._skip_transcription(tab_name)
         skip_transcription = bool(skip_transcription)
+        if FAST_MEDIA_SEEK:
+            # 随机模式不下载视频音频、不做 Whisper 转写；
+            # 播放由 _play_video 直接 seek 到末尾完成。
+            skip_transcription = True
+            print("   [快速乱填] 跳过视频下载与转写")
         self.video_handler.skip_transcription = skip_transcription
 
         try:

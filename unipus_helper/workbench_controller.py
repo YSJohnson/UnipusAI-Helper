@@ -54,6 +54,8 @@ class WorkbenchController(CourseCatalogMixin):
         self._status = "正在登录"
         self._error = ""
         self._exclude_ungraded = False
+        # 快速乱填是独立开关，与「选中哪些任务」解耦
+        self._random_fill = False
         self._completed = 0
         self._total = 0
         self._api_status, self._api_ok, self._api_fail = "正在检测接口", False, False
@@ -151,7 +153,8 @@ class WorkbenchController(CourseCatalogMixin):
                       "scored": t.get("is_scored"), "score": t.get("score"),
                       "score_abnormal": bool(t.get("score_abnormal")),
                       "progress": t.get("progress"), "status": t.get("status", "unknown"),
-                      "selected": t["id"] in self._selected} for t in self._tasks]
+                      "selected": t["id"] in self._selected,
+                      "randomFill": bool(t.get("random_fill"))} for t in self._tasks]
             config = getattr(self.bot, "config", SimpleNamespace(username="", model=""))
             username = str(getattr(config, "username", ""))
             account = f"{username[:3]}••••{username[-4:]}" if len(username) > 7 else "已连接账号" if username else "未连接账号"
@@ -160,6 +163,7 @@ class WorkbenchController(CourseCatalogMixin):
                 "ready": self._ready, "busy": self._operation is not None, "operation": self._operation,
                 "status": self._status, "error": self._error,
                 "excludeUngraded": self._exclude_ungraded, "debug": bool(self._globals.get("DEBUG_MODE")),
+                "randomFill": self._random_fill,
                 "tasks": tasks, "logs": self._logs, "account": account,
                 "model": getattr(config, "model", "") or "未配置",
                 "apiStatus": self._api_status, "apiOk": self._api_ok, "apiFail": self._api_fail,
@@ -179,18 +183,32 @@ class WorkbenchController(CourseCatalogMixin):
             return {"ok": True}
 
     def select_tasks(self, mode, ids):
-        if mode not in ("all", "required", "pending", "none") or not isinstance(ids, list):
+        if mode not in ("all", "required", "pending", "none", "ungraded") or not isinstance(ids, list):
             return {"ok": False, "error": "选择方式无效。"}
         with self._lock:
             if self._operation:
                 return {"ok": False, "error": "当前操作进行中。"}
             scope = {item for item in ids if isinstance(item, str)}
             self._selected.difference_update(scope)
+            # 任何选择操作都会清掉旧的随机标记，只有 ungraded 模式会重新打上，
+            # 避免用户手动选择的任务被误当成「可以乱填」。
+            for task in self._tasks:
+                task.pop("random_fill", None)
             if mode != "none":
-                self._selected.update(t["id"] for t in self._tasks if t["id"] in scope
-                                      and selectable_task(t, self._exclude_ungraded)
-                                      and (mode == "all" or t.get("is_compulsory"))
-                                      and (mode != "pending" or t.get("status") != "done"))
+                for task in self._tasks:
+                    if task["id"] not in scope:
+                        continue
+                    if mode == "ungraded":
+                        # 与「排除不计分」范围完全相同：只认明确不计分的任务，
+                        # 「计分未知」一律不碰；这里只负责选中，随机作答由独立开关决定。
+                        if task.get("is_scored") is False and task.get("status") != "done":
+                            self._selected.add(task["id"])
+                        continue
+                    if not selectable_task(task, self._exclude_ungraded):
+                        continue
+                    if mode == "all" or task.get("is_compulsory"):
+                        if mode != "pending" or task.get("status") != "done":
+                            self._selected.add(task["id"])
             return {"ok": True}
 
     def set_exclude_ungraded(self, enabled):
@@ -200,6 +218,19 @@ class WorkbenchController(CourseCatalogMixin):
             self._exclude_ungraded = bool(enabled)
             if enabled:
                 self._selected.difference_update(t["id"] for t in self._tasks if t.get("is_scored") is False)
+        return {"ok": True}
+
+    def set_random_fill(self, enabled):
+        """快速乱填开关：开启后所有选中任务都用本地随机答案，零 AI 请求。"""
+        with self._lock:
+            if self._operation:
+                return {"ok": False, "error": "当前操作进行中。"}
+            self._random_fill = bool(enabled)
+            self._globals["FAST_MEDIA_SEEK"] = self._random_fill
+            if self.solver:
+                self.solver.random_fill_mode = self._random_fill
+        self._add_log("已开启快速乱填：处理时不调用 AI，全部答案本地生成。" if self._random_fill
+                      else "已关闭快速乱填：恢复正常 AI 作答。", "info")
         return {"ok": True}
 
     def start_action(self, action):
@@ -217,6 +248,8 @@ class WorkbenchController(CourseCatalogMixin):
             self._stop_requested.clear()
             if self.solver:
                 self.solver.clear_stop()
+                self.solver.random_fill_mode = self._random_fill
+            self._globals["FAST_MEDIA_SEEK"] = self._random_fill
             self._status = "正在扫描" if action.startswith("scan") else "正在处理"
             self._worker = threading.Thread(target=self._run_operation, args=(action,),
                                             daemon=True, name="course-operation")
