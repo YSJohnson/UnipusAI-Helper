@@ -981,10 +981,13 @@ class OpenAICompatibleClient:
                     ask_prompt = prompt + "\n\n【重要】请直接给出最终答案，不要输出推理过程，不要解释。"
                 user_message: Dict[str, Any] = {"role": "user", "content": ask_prompt}
                 if screenshot:
+                    # 截图来源有两种：CDP 直出的 JPEG 与元素截图的 PNG，按魔数区分
+                    mime = ('image/png' if screenshot[:4] == b'\x89PNG'
+                            else 'image/jpeg')
                     user_message = {"role": "user", "content": [
                         {"type": "text", "text": ask_prompt},
                         {"type": "image_url", "image_url": {
-                            "url": "data:image/png;base64," +
+                            "url": f"data:{mime};base64," +
                                    base64.b64encode(screenshot).decode('ascii')}},
                     ]}
                 messages = [
@@ -12286,12 +12289,40 @@ class AISolver:
         count = question.answer_count or len(values)
         if not count or len(values) != count:
             return ''
+        # 选项文本 -> 字母 的映射表：接口答案可能存原文而不是字母
+        option_map: Dict[str, str] = {}
+        for opt in (getattr(question, 'options', None) or []):
+            letter = str(getattr(opt, 'letter', '') or '').strip().upper()
+            text = re.sub(r'<[^>]+>', '', str(getattr(opt, 'text', '') or '')).strip()
+            if letter and text:
+                option_map[text.casefold()] = letter
         letters: List[str] = []
         for value in values:
-            match = re.fullmatch(r'\s*\d*\s*[.\-:：)）]?\s*([A-Za-z])\s*', value or '')
-            if not match:
+            text = str(value or '').strip()
+            match = re.fullmatch(
+                r'[\(\（\[【]?\s*\d*\s*[.\-:：、)）\]】]?\s*([A-Za-z])\s*[.\-:：、)）\]】]?',
+                text)
+            if match:
+                letters.append(match.group(1).upper())
+                continue
+            # 值不是纯字母（如「A. the environment」「1、A poverty」或选项原文）：
+            # 先剥掉编号/括号/标点前缀，再按「字母. 文本」或选项文本映射回字母
+            probe = re.sub(r'^[\(\（\[【]?\s*\d*\s*[.\-:：、)）\]】]?\s*', '', text).strip()
+            mapped = ''
+            m2 = re.match(r'^([A-Za-z])\s*[.\-:：、)）\]】]\s*(.+)$', probe, re.S)
+            if m2:
+                mapped = m2.group(1).upper()
+            if not mapped:
+                mapped = option_map.get(probe.casefold(), '')
+            if not mapped:
+                folded = probe.casefold()
+                for opt_text, letter in option_map.items():
+                    if opt_text and (opt_text in folded or folded in opt_text):
+                        mapped = letter
+                        break
+            if not mapped:
                 return ''
-            letters.append(match.group(1).upper())
+            letters.append(mapped)
         if count == 1:
             return letters[0]
         return ' '.join(f'{index}.{letter}' for index, letter in enumerate(letters, 1))
@@ -12459,6 +12490,43 @@ class AISolver:
             return False
         return self._answer_api_align(provider, normal) is not None
 
+    def _answer_api_dump_mismatch(self, provider: Any,
+                                  questions: List[Question]) -> None:
+        """官方答案取到了但对齐/转换失败：静默落盘原始数据，便于定位格式差异。"""
+        try:
+            _dd = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'debug')
+            os.makedirs(_dd, exist_ok=True)
+            payload = {
+                'provider_active': bool(getattr(provider, 'active', False)),
+                'group_count': len(getattr(provider, 'items', []) or []),
+                'flat_count': len(getattr(provider, 'flat', []) or []),
+                'items': (getattr(provider, 'items', []) or [])[:3],
+                'questions': [
+                    {
+                        'q_type': str(getattr(q, 'q_type', '')),
+                        'number': getattr(q, 'number', None),
+                        'answer_count': getattr(q, 'answer_count', None),
+                        'inputs': len(getattr(q, 'inputs', None) or []),
+                        'banked_blanks': len(getattr(q, 'banked_blanks', None) or []),
+                        'banked_options': [str(x)[:80] for x in
+                                           (getattr(q, 'banked_options', None) or [])[:12]],
+                        'options': [{'letter': getattr(o, 'letter', None),
+                                     'text': re.sub(r'<[^>]+>', '',
+                                                    str(getattr(o, 'text', '') or ''))[:80]}
+                                    for o in (getattr(q, 'options', None) or [])[:12]],
+                        'text': re.sub(r'<[^>]+>', '',
+                                       str(getattr(q, 'text', '') or ''))[:300],
+                        'directions': re.sub(r'<[^>]+>', '',
+                                             str(getattr(q, 'directions', '') or ''))[:300],
+                    } for q in questions],
+            }
+            path = os.path.join(_dd, 'answer_api_mismatch.json')
+            with io.open(path, 'w', encoding='utf-8') as _fh:
+                json.dump(payload, _fh, ensure_ascii=False, indent=2)
+            print("    [诊断] 官方答案与应用结构不匹配，原始数据已写入 debug/answer_api_mismatch.json")
+        except Exception:
+            pass
+
     def _answer_api_page_answers(self, questions: List[Question]) -> Optional[List[str]]:
         """老播放器：按「本页空位/小题数」在接口答案里对齐取用。
 
@@ -12477,6 +12545,7 @@ class AISolver:
         matched = self._answer_api_align(provider, questions)
         if matched is None:
             provider.mark_fallback()
+            self._answer_api_dump_mismatch(provider, questions)
             provider.abandon('本页题目无可用官方答案（主观题或结构不匹配）')
             return None
         index, answers = matched
@@ -12813,9 +12882,16 @@ class AISolver:
                                      (m['role'], m['content']) for m in self.ai_client.material_messages))
                 if used_prefetch:
                     print(f"    等待播放期间的 AI 预取答案（已运行 {prefetch.elapsed:.1f}s）...")
-                    ai_response = prefetch.wait(timeout=180)
+                    ai_response = prefetch.wait(timeout=120)
+                    if not ai_response and not prefetch.done:
+                        # 预取线程还在跑：再给一轮收割窗口，不要重发一模一样的请求——
+                        # 实测慢模型单次 210-230s，重复请求只会双倍耗配额，返回后还被丢弃
+                        print("    预取仍在请求中，延长等待...")
+                        ai_response = prefetch.wait(timeout=120)
                     if ai_response:
                         print(f"    预取答案已就绪（总耗时 {prefetch.elapsed:.1f}s）")
+                    elif prefetch.error:
+                        print(f"    预取请求失败（{str(prefetch.error)[:60]}），改为同步请求")
                     else:
                         print("    预取未返回，改为同步请求")
                 if not ai_response:
@@ -14446,8 +14522,10 @@ class AISolver:
                 if width < 40 or height < 20:
                     return None
                 scale = 1.5 if width <= 900 else 1.0
+                # JPEG 直出：同样的内容 PNG 实测 400+ KB，omni 模型延迟与体积正相关；
+                # q80 对人脸/文字辨识无实质影响，体积降到约 1/5-1/8。
                 shot = self.driver.execute_cdp_cmd('Page.captureScreenshot', {
-                    'format': 'png',
+                    'format': 'jpeg', 'quality': 80,
                     'captureBeyondViewport': True,
                     'clip': {'x': rect['x'], 'y': rect['y'], 'width': width,
                              'height': height, 'scale': scale},
