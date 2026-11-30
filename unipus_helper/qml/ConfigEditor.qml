@@ -219,7 +219,7 @@ ApplicationWindow {
                             ColumnLayout {
                                 Layout.fillWidth: true; spacing: 4
                                 UiCheck { id: retryCheck; objectName: "field_retry_low_score"; text: "分数异常时自动重做（最多 3 次）"; checked: configEditor.values.retry_low_score == null ? true : !!configEditor.values.retry_low_score; Layout.fillWidth: true }
-                                UiText { text: "关闭后低分只标红，不再用答案解析或 AI 重做；随机乱填模式始终跳过重做。"; color: Theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                                UiText { text: "关闭后低分只标红，不再用答案解析或 AI 重做。"; color: Theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                             }
                         }
                         RowLayout {

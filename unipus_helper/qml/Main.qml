@@ -204,12 +204,6 @@ ApplicationWindow {
                     objectName: "processPage"; visible: window.currentPage === 0; text: "处理当前页"; iconName: "page"; implicitHeight: window.compactHeight ? 36 : 40
                     hint: "直接处理课程浏览器中已打开的题目"; enabled: window.appState.ready && !window.busy; onClicked: quickDialog.open()
                 }
-                UiCheck {
-                    objectName: "randomFillCheck"; visible: window.currentPage === 0
-                    text: "快速乱填"; checked: !!window.appState.randomFill; enabled: !window.busy
-                    hint: "开启后处理选中任务不调用 AI，答案全部本地随机生成（最快）"
-                    onClicked: workbench.setRandomFill(checked)
-                }
                 UiText { visible: window.currentPage === 1; text: (window.appState.logs || []).length + " 条日志"; font.pixelSize: 13; color: Theme.muted }
                 Item { Layout.fillWidth: true }
                 ActionButton {

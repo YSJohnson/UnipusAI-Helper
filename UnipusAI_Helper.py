@@ -208,7 +208,7 @@ class Config:
     tts_proxy: str = ""
     screenshot: bool = False
     browser: str = DEFAULT_BROWSER
-    # 分数异常时自动重做（默认开启，保持原有行为）；随机乱填模式会强制跳过
+    # 分数异常时自动重做（默认开启，保持原有行为）
     retry_low_score: bool = True
 
     record_score_threshold: float = 70
@@ -4753,10 +4753,6 @@ class PromptBuilder:
             lines.append("")
 
         lines.extend(self._format_instructions(type_counts))
-
-        # 随机乱填模式：把本批题目交给 solver，_ask 会据此生成格式兼容的答案
-        if getattr(self, 'random_questions_hook', None) and questions:
-            self.random_questions_hook(questions)
 
         return '\n'.join(lines)
 
@@ -9303,7 +9299,6 @@ class DiscussionBoardHandler(ContentHandler):
         self.driver = driver
         self.ai_client = ai_client
         self.stop_requested = stop_requested or threading.Event()
-        self.random_mode = False
 
     def can_handle(self, question: Question) -> bool:
         return question.q_type == QuestionType.DISCUSSION_BOARD
@@ -9465,13 +9460,6 @@ class DiscussionBoardHandler(ContentHandler):
         return ""
 
     def _compose(self, topic: str) -> str:
-        if getattr(self, 'random_mode', False):
-            return random.choice((
-                'I think this is an important topic. In my view, we should consider '
-                'different opinions and find a balanced solution.',
-                'There are several ways to look at this issue. First, we need more '
-                'information. Second, we should listen to different voices.',
-            ))
         if self.ai_client and topic:
             prompt = (f"【讨论题】{topic}\n\n"
                       "请用英文写一段 60-90 词、观点明确的讨论回复（3 个要点，可举例），"
@@ -9501,9 +9489,6 @@ class AudioHandler(ContentHandler):
         for index, audio in enumerate(audios, 1):
             if self.stop_requested.is_set():
                 return False
-            if FAST_MEDIA_SEEK:
-                seek_media_to_end(self.driver, audio, f"音频 {index}")
-                continue
             print(f"     播放第 {index}/{len(audios)} 段音频，等待完整播放...")
             try:
                 self.driver.execute_script("""
@@ -9611,49 +9596,6 @@ class SelfCheckHandler(ContentHandler):
         return True
 
 
-# 快速乱填模式下：媒体不真实播放，直接定位到结尾并触发 ended。
-# 只有 GUI 顶部「快速乱填」开关打开时为 True，正常模式永远 False。
-FAST_MEDIA_SEEK = False
-
-
-def seek_media_to_end(driver, media, label: str = "媒体") -> bool:
-    """把 audio/video 定位到最后一秒并触发结束事件；失败返回 False。"""
-    try:
-        state = driver.execute_script("""
-            const m = arguments[0];
-            if (!m) return {ok: false};
-            const duration = (Number.isFinite(m.duration) && m.duration > 0)
-                ? m.duration : 0;
-            if (!duration) return {ok: false};
-            m.muted = true;
-            try {
-                m.currentTime = Math.max(0, duration - 0.2);
-            } catch (e) {
-                return {ok: false};
-            }
-            const done = () => {
-                try { m.dispatchEvent(new Event('ended', {bubbles: true})); } catch (e) {}
-            };
-            const playing = m.play();
-            if (playing && typeof playing.then === 'function') {
-                playing.then(done).catch(done);
-            } else {
-                setTimeout(done, 60);
-            }
-            return {ok: true, duration: duration};
-        """, media) or {}
-        if state.get('ok'):
-            print(f"      【快进】{label}直接跳到末尾"
-                  f"（{int(state.get('duration') or 0)} 秒，快速乱填模式）")
-            # 给平台一点时间处理 ended / 进度上报
-            import time as _time
-            _time.sleep(0.4)
-            return True
-    except Exception as exc:
-        print(f"      【快进】{label}跳转失败: {str(exc)[:60]}")
-    return False
-
-
 class VideoHandler(ContentHandler):
 
     def __init__(self, driver, config: Config, stop_requested: threading.Event):
@@ -9754,7 +9696,7 @@ class VideoHandler(ContentHandler):
             self.video_transcript = ""
         if self.video_transcript:
             print(f"      使用已缓存的视频转录（{len(self.video_transcript)}字符）")
-        elif not self.skip_transcription and not FAST_MEDIA_SEEK:
+        elif not self.skip_transcription:
             self.video_transcript = self._transcribe_video(video_url, duration)
         if self.stop_requested.is_set():
             return False
@@ -9822,7 +9764,7 @@ class VideoHandler(ContentHandler):
             return None
 
     def _transcribe_video(self, video_url: str, duration: float) -> str:
-        if FAST_MEDIA_SEEK or not video_url:
+        if not video_url:
             return ""
 
         print(f"     开始识别视频音频（时长: {int(duration)}秒）...")
@@ -9843,8 +9785,6 @@ class VideoHandler(ContentHandler):
             return ""
 
     def ensure_transcript(self, video_url: str = "") -> str:
-        if FAST_MEDIA_SEEK:
-            return ""
         if self.video_transcript:
             return self.video_transcript
         url = video_url or self.current_video_url
@@ -9868,13 +9808,6 @@ class VideoHandler(ContentHandler):
         video = None
         try:
             video = self.driver.find_element(By.TAG_NAME, 'video')
-
-            if FAST_MEDIA_SEEK:
-                if duration > 0 and seek_media_to_end(self.driver, video, "视频"):
-                    return
-                # 快速乱填下即使 seek 失败也不等待真实播放（判未完成不用管）
-                print("      【快进】跳转失败，跳过等待（快速乱填模式）")
-                return
 
             if duration > 0:
                 print(f"      【播放】开始播放视频（{int(duration)} 秒，2 倍速）...")
@@ -10804,9 +10737,6 @@ class AISolver:
         self.driver = driver
         self.config = config
         self.stop_requested = threading.Event()
-        # 「只选不计分」按钮选中的任务会打开随机模式：答案本地生成，零 AI 请求。
-        self.random_fill_mode = False
-        self.random_questions: List[Question] = []
         self.ai_client = OpenAICompatibleClient(self.config)
         self.parser = QuestionParser(driver)
         self.vocab_store = VocabularyStore()
@@ -10816,8 +10746,6 @@ class AISolver:
             getattr(config, 'tts_proxy', '') or '',
         )
         self.prompt_builder = PromptBuilder(self.ai_client, vocab_store=self.vocab_store)
-        # 让 build() 把题目交回来，供随机模式生成答案（正常模式下 hook 不做事）
-        self.prompt_builder.random_questions_hook = self.set_random_questions
         self.executor = AnswerExecutor(driver, tts=self.tts_engine,
                                        stop_requested=self.stop_requested)
         self.publish_parser = PublishQuestionParser(driver)
@@ -10895,70 +10823,9 @@ class AISolver:
             return 'skipped_no_answer'
         return 'error'
 
-    # ------------------------------------------------------------------ 随机乱填
-    # 只在用户点「只选不计分 · 快速乱填」并勾选任务后启用。
-    # 目标：零 AI 请求、最快完成；答案格式与正常 AI 回复保持一致，
-    # 因此下游的 _publish_answer_text / executor 一行都不用改。
-    RANDOM_WORDS = ('a', 'the', 'of', 'and', 'in', 'to', 'it', 'is', 'we', 'that',
-                    'this', 'for', 'with', 'as', 'on', 'be', 'by', 'from', 'at')
-
-    def set_random_questions(self, questions: List[Question]):
-        """由调用方在 build prompt 前设置本批题目，供随机答案按题型生成。"""
-        if getattr(self, 'random_fill_mode', False):
-            self.random_questions = list(questions or [])
-
-    def _random_answers(self) -> str:
-        """生成「1.A 2.word ...」：编号 = 本批所有空位从头累加的序号。
-
-        一页可能是「3 道题各 1 空」或「1 道题 4 个输入框」，两者都要
-        输出 1./2./3./4. 这种连续编号，下游按空号逐个回填。
-        """
-        questions = self.random_questions or []
-        if not questions:
-            return "1.A"
-        out = []
-        number = 0
-        for q in questions:
-            count = 1
-            try:
-                answer_count = q.answer_count or 0
-            except Exception:
-                answer_count = 0
-            if answer_count > 1:
-                count = answer_count
-            elif getattr(q, 'banked_blanks', None):
-                count = len(q.banked_blanks)
-            for _ in range(max(1, count)):
-                number += 1
-                if q.q_type == QuestionType.TRUE_FALSE:
-                    value = random.choice(('T', 'F'))
-                elif q.q_type == QuestionType.SORTING and q.options:
-                    value = random.choice(q.options).letter
-                elif getattr(q, 'banked_options', None):
-                    value = str(random.choice(q.banked_options))
-                elif getattr(q, 'options', None):
-                    value = random.choice(q.options).letter
-                else:
-                    value = random.choice(self.RANDOM_WORDS)
-                out.append(f"{number}.{value}")
-        # 不在这里清空：同一任务可能多次 build/ask（预取失败、分批），
-        # 清空会让后续 ask 掉回默认 1.A。改由下一个 build 覆盖。
-        return ' '.join(out)
-
     def _ask(self, prompt: str, **kwargs):
-        """统一 AI 入口：随机模式下不发起任何网络请求。"""
-        if not getattr(self, 'random_fill_mode', False):
-            return self.ai_client.ask(prompt, **kwargs)
-        if self._should_stop():
-            return ""
-        answer = self._random_answers()
-        # 口语稿类 prompt 需要可朗读文本，编号答案不合适
-        if '口语录音题' in (prompt or '') or '口语稿' in (prompt or ''):
-            answer = random.choice(('I think this is a good question.',
-                                    'Let me think about it for a moment.',
-                                    'This is an interesting topic to discuss.'))
-        print(f"    [随机乱填] 本地生成答案（未调用 AI）: {answer[:100]}")
-        return answer
+        """统一 AI 入口。"""
+        return self.ai_client.ask(prompt, **kwargs)
 
     def request_stop(self):
         self.stop_requested.set()
@@ -11057,12 +10924,6 @@ class AISolver:
                 print("  已请求停止，批量处理提前结束")
                 break
 
-            # 快速乱填是独立全局开关（GUI 顶部），与「选中哪些任务」无关。
-            # 开启时本批所有任务都用本地随机答案，零 AI 请求。
-            if getattr(self, 'random_fill_mode', False):
-                print("    [随机乱填] 本任务不调用 AI，全部答案本地生成")
-                self._retry_hint = ''
-
             task_label = tab.get('display') or tab.get('l1_title', '')
             print(f"\n  [{task_idx + 1}/{len(selected_tabs)}] {task_label}")
             try:
@@ -11131,12 +10992,11 @@ class AISolver:
                             break
                 retries = 0
                 retry_status = status
-                allow_retry = bool(getattr(getattr(self, 'config', None), 'retry_low_score', True)) \
-                    and not getattr(self, 'random_fill_mode', False)
+                allow_retry = bool(getattr(getattr(self, 'config', None), 'retry_low_score', True))
                 while (allow_retry and score is not None
                        and self._score_is_abnormal(score) and retries < 3):
                     retries += 1
-                    hint = '' if getattr(self, 'random_fill_mode', False) else self._read_answer_analysis()
+                    hint = self._read_answer_analysis()
                     self._retry_hint = hint
                     print(f"  本次得分 {score:g} 偏低，"
                           f"{'使用答案解析' if hint else '用 AI 重做'}（第 {retries}/3 次）")
@@ -11247,8 +11107,6 @@ class AISolver:
             if self.stop_requested.wait(0.5):
                 break
 
-        self.random_fill_mode = False
-        self.random_questions = []
         self._release_transcriber()
 
         print(f"\n{'=' * 60}")
@@ -12169,9 +12027,6 @@ class AISolver:
         return questions, candidates, directions, signature
 
     def _start_answer_prefetch(self, questions, directions) -> Optional[AnswerPrefetch]:
-        if getattr(self, 'random_fill_mode', False):
-            # 后台预取会直接调 ai_client.ask，绕过 _ask 拦截；随机模式根本不启动它。
-            return None
         prompt = self.prompt_builder.build(questions, directions)
         if not prompt:
             return None
@@ -12286,7 +12141,7 @@ class AISolver:
         except Exception:
             pass
 
-        # 快速乱填模式也必须停留：这是平台唯一的完成判定依据。
+        # 停留是平台唯一的完成判定依据。
         seconds = 8
         print(f"    [纯阅读页] 停留 {seconds} 秒让平台记录阅读进度...")
         if self.stop_requested.wait(seconds):
@@ -12741,8 +12596,6 @@ class AISolver:
                 if self._should_stop():
                     return False
                 for handler in self.content_handlers:
-                    if hasattr(handler, 'random_mode'):
-                        handler.random_mode = getattr(self, 'random_fill_mode', False)
                     if self._should_stop():
                         return False
                     if handler.can_handle(q):
@@ -13269,10 +13122,6 @@ class AISolver:
                     tag = 'audio' if wrapper.get_attribute('data-lexical-node-type') == 'insert-audio' else 'video'
                     video = WebDriverWait(self.driver, 15).until(
                         lambda d: wrapper.find_elements(By.TAG_NAME, tag) or False)[0]
-                    if FAST_MEDIA_SEEK:
-                        seek_media_to_end(self.driver, video, "任务音视频")
-                        played += 1
-                        continue
                     self.driver.execute_script('arguments[0].muted=true; arguments[0].playbackRate=2; arguments[0].play();', video)
                     duration = WebDriverWait(self.driver, 15).until(
                         lambda d: d.execute_script('return Number.isFinite(arguments[0].duration) && arguments[0].duration || 0', video))
@@ -14616,10 +14465,6 @@ class AISolver:
                                     on_transcript: Optional[Callable[[str], None]] = None):
         if self._should_stop():
             return False
-        if FAST_MEDIA_SEEK:
-            # 快速乱填不需要任何上下文：跳过下载与 Whisper 转写。
-            print("   [快速乱填] 跳过音频下载与转写")
-            return True
         if self._has_video_on_page():
             return True
 
@@ -14736,11 +14581,6 @@ class AISolver:
         if skip_transcription is None:
             skip_transcription = self._skip_transcription(tab_name)
         skip_transcription = bool(skip_transcription)
-        if FAST_MEDIA_SEEK:
-            # 随机模式不下载视频音频、不做 Whisper 转写；
-            # 播放由 _play_video 直接 seek 到末尾完成。
-            skip_transcription = True
-            print("   [快速乱填] 跳过视频下载与转写")
         self.video_handler.skip_transcription = skip_transcription
 
         try:

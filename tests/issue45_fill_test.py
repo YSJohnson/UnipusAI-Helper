@@ -95,7 +95,6 @@ class Issue45FillTests(unittest.TestCase):
     def second_chunk_prompt(self, directions='', options=()):
         solver = object.__new__(app.AISolver)
         solver._should_stop = lambda: False
-        solver.random_fill_mode = False
         solver._accuracy_controller = lambda: SimpleNamespace(
             apply_to_blank_list=lambda answers, **kwargs: (list(answers), []))
         solver.stop_requested = None

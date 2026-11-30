@@ -98,7 +98,6 @@ class AudioLogicTests(unittest.TestCase):
         solver = object.__new__(app.AISolver)
         solver.stop_requested = threading.Event()
         solver.processed_hashes = set()
-        solver.random_fill_mode = False
         solver._is_publish_page = Mock(return_value=False)
         solver._generate_content_hash_from_direction = Mock(return_value='audio')
         solver._preprocess_video_if_needed = Mock()

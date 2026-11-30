@@ -25,7 +25,7 @@ def solver_stub():
     solver.content_handlers = []
     solver._is_publish_page.return_value = False
     solver._is_skipped_record_only_page.return_value = False
-    # AISolver 的统一入口 _ask 在随机乱填模式下会拦截请求，这里还原真实转发行为
+    # AISolver 的统一入口 _ask 是对 ai_client.ask 的薄封装，这里保持同样转发行为
     solver._ask = lambda *args, **kwargs: solver.ai_client.ask(*args, **kwargs)
     solver._ai_available.return_value = True
     solver._skip_record_mode.return_value = 'off'

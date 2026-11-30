@@ -343,10 +343,6 @@ class NativeBridge(QObject):
         self._result(self.controller.set_selection(
             [r["taskId"] for r in rows], not (rows and all(r["chosen"] for r in rows))))
 
-    @Slot(bool)
-    def setRandomFill(self, enabled):
-        self._result(self.controller.set_random_fill(enabled))
-
     @Slot()
     def selectUngraded(self):
         """只选中当前单元里明确不计分的任务，不启动处理。
@@ -442,8 +438,6 @@ class NativeBridge(QObject):
             "selectableVisible": len(selectable),
             "ungraded": sum(t["scored"] is False and t["status"] != "done"
                             for t in tasks),
-            "randomSelected": sum(t["selected"] and t.get("randomFill")
-                                  for t in tasks),
             "selectedVisible": selected_visible, "selectedHidden": len(selected) - selected_visible,
             "allChecked": bool(selectable) and all(t["selected"] for t in selectable),
             "someChecked": any(t["selected"] for t in selectable),
