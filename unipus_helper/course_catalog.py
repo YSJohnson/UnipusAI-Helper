@@ -131,7 +131,8 @@ def select_course_unit(driver, target, stop_requested=None,
         state = driver.execute_script(state_script, target)
         last_state = state
         if not isinstance(state, dict):
-            return bool(state)
+            stable_since = None
+            return False
         if not state.get('active') or not state.get('ready'):
             stable_since = None
             return False

@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import urllib.request
 import queue
+import weakref
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -594,9 +595,7 @@ class VocabularyStore:
             if not candidate or len(candidate) < 2:
                 continue
             if len(key) >= 2 and (key in candidate or candidate in key):
-                ratio = min(len(key), len(candidate)) / max(len(key), len(candidate))
-                if ratio >= 0.5:
-                    return en
+                return en
 
         best, best_score = None, 0.0
         for candidate, en in self.pairs.items():
@@ -1746,33 +1745,47 @@ class SortingStrategy(QuestionParserStrategy):
 
 
 _SELECTED_NEGATED_CLASS_RE = re.compile(
-    r'(?:^|[\s_-])(?:unselected|deselected|not[\s_-]?selected|non[\s_-]?selected|'
+    r'(?:^|[\s_-])(?:unselected|deselected|unselect|not[\s_-]?selected|non[\s_-]?selected|'
     r'inactive|unchecked|selectable|noselect)(?:$|[\s_-])',
     re.I,
 )
-_SELECTED_POSITIVE_CLASS_RE = re.compile(
-    r'(?:^|[\s_-])(?:selected|is[\s_-]?selected|checked|is[\s_-]?checked|active|is[\s_-]?active)(?:$|[\s_-])',
+_SELECTED_STRICT_CLASS_RE = re.compile(
+    r'(?:^|[\s_-])(?:selected|is[\s_-]?selected|checked|is[\s_-]?checked)(?:$|[\s_-])',
+    re.I,
+)
+_SELECTED_ACTIVE_CLASS_RE = re.compile(
+    r'(?:^|[\s_-])(?:active|is[\s_-]?active)(?:$|[\s_-])',
+    re.I,
+)
+_SELECTED_SELE_TOKEN_RE = re.compile(r'(?:^|[\s_-])sele(?:$|[\s_-])', re.I)
+_SELECTED_SELECT_TOKEN_RE = re.compile(r'(?:^|[\s_-])select(?:$|[\s_-])', re.I)
+_SELECT_WIDGET_CLASS_RE = re.compile(
+    r'(?:^|[\s_-])(?:ant|el|mui|rc|scoop|dropdown|wrapper|selector|menu|trigger|box|input|control|container|list)(?:$|[\s_-])',
     re.I,
 )
 
 
 def _is_selected_css_classes(classes: str, *, include_active: bool = False,
-                             include_sele_token: bool = False) -> bool:
+                             include_sele_token: bool = False,
+                             include_select_token: bool = False) -> bool:
     """按 CSS 类名边界判断选项是否选中，避免把 unselected / selectable / not_selected 误判为已选。"""
     raw = str(classes or '').strip()
     if not raw:
         return False
     for token in raw.split():
-        # 将 camelCase / CSS Module 哈希后缀拆分（如 itemSelected__abc -> item selected abc）
+        # 将 camelCase / CSS Module 哈希后缀拆分（如 strongItem_seleActive__abc -> strong item_sele active abc）
         parts = re.sub(r'([a-z0-9])([A-Z])', r'\1 \2', token).replace('__', ' ').lower()
         if _SELECTED_NEGATED_CLASS_RE.search(parts):
             continue
-        if _SELECTED_POSITIVE_CLASS_RE.search(parts):
-            if not include_active and re.search(r'(?:^|[\s_-])active(?:$|[\s_-])', parts) \
-                    and not re.search(r'(?:^|[\s_-])(?:selected|checked)(?:$|[\s_-])', parts):
-                continue
+        if _SELECTED_STRICT_CLASS_RE.search(parts):
             return True
-        if include_sele_token and re.search(r'(?:^|[\s_-])sele(?:$|[\s_-])', parts):
+        if include_active and _SELECTED_ACTIVE_CLASS_RE.search(parts):
+            return True
+        if include_sele_token and _SELECTED_SELE_TOKEN_RE.search(parts):
+            return True
+        if (include_select_token or include_sele_token) \
+                and _SELECTED_SELECT_TOKEN_RE.search(parts) \
+                and not _SELECT_WIDGET_CLASS_RE.search(parts):
             return True
     return False
 
@@ -6434,9 +6447,9 @@ class AnswerExecutor:
         valid = {str(ch).upper() for ch in pool if str(ch).strip()} if pool else set("ABCDEFGH")
 
         numbered = {}
-        # 要求编号后带显式分隔符且仅匹配单字母选项，避免误抓英文正文的冠词 "a" 或句首单词
+        # 要求编号后带显式分隔符且仅匹配单字母选项，兼容 "1. A：说明"、"1.A、2.B"，同时避免误抓英文正文冠词 "a"
         for match in re.finditer(
-            r'(?:^|[\s,;，；])(\d{1,2})\s*[.、:：)）=\-]\s*([A-Za-z])(?=$|[\s,.;，；、)）\]\n（(])',
+            r'(?:^|[\s,;，；、])(\d{1,2})\s*[.、:：)）=\-]\s*([A-Za-z])(?=$|[\s,.;:：，；、)）\]\n（(])',
             raw,
         ):
             idx = int(match.group(1)) - 1
@@ -6451,11 +6464,25 @@ class AnswerExecutor:
         if numbered:
             return [numbered.get(i, "") for i in range(total)]
 
-        # 无编号兜底：忽略包含英文多字母单词的正文行，仅提取纯字母答案行
+        # 无编号兜底：先剥离 "Answer:" / "答案：" 前缀，兼容紧凑字母序列（如 "ABCD"）与分隔字母行，忽略英文正文行
         seq = []
         for line in raw.splitlines():
-            cleaned = line.strip()
-            if not cleaned or re.search(r'[A-Za-z]{2,}', cleaned):
+            cleaned = re.sub(
+                r'^(?:答案|参考答案|Answer|Answers|Result)\s*[：:]\s*',
+                '',
+                line.strip(),
+                flags=re.I,
+            ).strip()
+            if not cleaned:
+                continue
+            if re.fullmatch(r'[A-Z]{2,}', cleaned) and all(ch in valid for ch in cleaned):
+                seq.extend(cleaned)
+                continue
+            if re.fullmatch(r'[a-z]{2,}', cleaned) and len(cleaned) == total \
+                    and all(ch.upper() in valid for ch in cleaned):
+                seq.extend(cleaned.upper())
+                continue
+            if re.search(r'[A-Za-z]{2,}', cleaned):
                 continue
             for ch in re.findall(r'(?<![A-Za-z])([A-Za-z])(?![A-Za-z])', cleaned):
                 up = ch.upper()
@@ -7047,8 +7074,7 @@ class PublishPlayer:
 
     @staticmethod
     def reset(driver) -> None:
-        global _PUBLISH_IFRAME_DEPTH
-        _PUBLISH_IFRAME_DEPTH = 0
+        _set_publish_iframe_depth(driver, 0)
         try:
             driver.switch_to.default_content()
         except Exception:
@@ -7113,11 +7139,37 @@ class PublishPlayer:
         return re.sub(r'\s+', '', text)
 
 
-_PUBLISH_IFRAME_DEPTH = 0
+_PUBLISH_IFRAME_DEPTHS: "weakref.WeakKeyDictionary[Any, int]" = weakref.WeakKeyDictionary()
+_PUBLISH_IFRAME_DEPTH_FALLBACK: Dict[int, int] = {}
+
+
+def _get_publish_iframe_depth(driver: Any) -> int:
+    if driver is None:
+        return 0
+    try:
+        return int(_PUBLISH_IFRAME_DEPTHS.get(driver, 0))
+    except TypeError:
+        return int(_PUBLISH_IFRAME_DEPTH_FALLBACK.get(id(driver), 0))
+
+
+def _set_publish_iframe_depth(driver: Any, value: int) -> None:
+    if driver is None:
+        return
+    depth = max(0, int(value))
+    try:
+        if depth == 0:
+            _PUBLISH_IFRAME_DEPTHS.pop(driver, None)
+        else:
+            _PUBLISH_IFRAME_DEPTHS[driver] = depth
+    except TypeError:
+        if depth == 0:
+            _PUBLISH_IFRAME_DEPTH_FALLBACK.pop(id(driver), None)
+        else:
+            _PUBLISH_IFRAME_DEPTH_FALLBACK[id(driver)] = depth
 
 
 class PublishFrameContext:
-    """新版播放器 iframe 上下文（支持嵌套重入，避免内层退出把外层切回顶层文档）。"""
+    """新版播放器 iframe 上下文（按 driver 隔离嵌套深度，避免内层退出把外层切回顶层文档）。"""
 
     def __init__(self, driver):
         self.driver = driver
@@ -7126,38 +7178,43 @@ class PublishFrameContext:
 
     @staticmethod
     def _currently_in_iframe(driver) -> bool:
+        if driver is None:
+            return False
         try:
-            return bool(driver.execute_script("return window !== window.top;"))
+            return driver.execute_script("return window !== window.top;") is True
         except Exception:
-            return True
+            return False
 
     def __enter__(self):
-        global _PUBLISH_IFRAME_DEPTH
-        if _PUBLISH_IFRAME_DEPTH > 0 and self._currently_in_iframe(self.driver):
-            _PUBLISH_IFRAME_DEPTH += 1
+        depth = _get_publish_iframe_depth(self.driver)
+        if depth > 0 and self._currently_in_iframe(self.driver):
+            _set_publish_iframe_depth(self.driver, depth + 1)
             self._nested = True
             self.entered = True
             return self
-        _PUBLISH_IFRAME_DEPTH = 0
+        _set_publish_iframe_depth(self.driver, 0)
         self.entered = self.enter()
-        if self.entered:
-            _PUBLISH_IFRAME_DEPTH = 1
         return self
 
     def __exit__(self, *_exc):
-        global _PUBLISH_IFRAME_DEPTH
+        depth = _get_publish_iframe_depth(self.driver)
         if self._nested:
-            _PUBLISH_IFRAME_DEPTH = max(0, _PUBLISH_IFRAME_DEPTH - 1)
+            _set_publish_iframe_depth(self.driver, max(0, depth - 1))
             return False
         if self.entered:
-            _PUBLISH_IFRAME_DEPTH = max(0, _PUBLISH_IFRAME_DEPTH - 1)
-            if _PUBLISH_IFRAME_DEPTH == 0:
+            new_depth = max(0, depth - 1)
+            _set_publish_iframe_depth(self.driver, new_depth)
+            if new_depth == 0:
                 PublishPlayer.reset(self.driver)
-        elif _PUBLISH_IFRAME_DEPTH == 0:
+        elif depth == 0:
             PublishPlayer.reset(self.driver)
         return False
 
     def enter(self) -> bool:
+        if self._currently_in_iframe(self.driver):
+            self.entered = True
+            _set_publish_iframe_depth(self.driver, max(1, _get_publish_iframe_depth(self.driver)))
+            return True
         for _ in range(3):
             frame = PublishPlayer.find_frame(self.driver)
             if frame is None:
@@ -7165,6 +7222,7 @@ class PublishFrameContext:
             try:
                 self.driver.switch_to.frame(frame)
                 self.entered = True
+                _set_publish_iframe_depth(self.driver, max(1, _get_publish_iframe_depth(self.driver)))
                 return True
             except Exception:
                 time.sleep(0.5)
@@ -7751,7 +7809,7 @@ class PublishQuestionParser:
                 letter=letter,
                 text='True' if letter == 'T' else 'False',
                 element=row,
-                is_selected=_is_selected_css_classes(classes, include_active=True),
+                is_selected=_is_selected_css_classes(classes, include_active=True, include_select_token=True),
             ))
         return options
 
@@ -8554,7 +8612,10 @@ class PublishAnswerExecutor(AnswerExecutor):
         return False
 
     _DROPDOWN_PLACEHOLDER_CHROME = frozenset({
-        '请选择', '选择', '请作答', 'select', 'choose', '...', '…', '-', '--',
+        '请选择', '请选择...', '请选择…', '请作答', '点击选择',
+        'please select', 'please choose', 'select one', 'choose one',
+        'select an option', 'choose an option', 'click to select',
+        '...', '…', '-', '--',
     })
 
     def _dropdown_options_from_popup(self) -> List[str]:
@@ -8757,6 +8818,7 @@ class PublishAnswerExecutor(AnswerExecutor):
             messages = []
         if not messages:
             in_content = False
+            prev_depth = _get_publish_iframe_depth(self.driver)
             try:
                 in_content = self.driver.execute_script('return window !== window.top;') is True
                 PublishPlayer.reset(self.driver)
@@ -8764,8 +8826,8 @@ class PublishAnswerExecutor(AnswerExecutor):
             except Exception:
                 messages = []
             finally:
-                if in_content:
-                    PublishFrameContext(self.driver).enter()
+                if in_content and PublishFrameContext(self.driver).enter() and prev_depth > 1:
+                    _set_publish_iframe_depth(self.driver, prev_depth)
         return ' | '.join(messages)
 
     def submit(self, group=None, timeout: float = 20.0, resolver=None) -> bool:
@@ -8973,9 +9035,12 @@ class DiscussionBoardHandler(ContentHandler):
                 if after_count > before_count:
                     return True
             if textarea is not None:
-                val = self.driver.execute_script("return (arguments[0].value || '').trim();", textarea)
-                if isinstance(val, str) and not val:
-                    return True
+                try:
+                    val = self.driver.execute_script("return (arguments[0].value || '').trim();", textarea)
+                    if isinstance(val, str) and not val:
+                        return True
+                except Exception:
+                    pass
             return bool(self.driver.execute_script("""
                 const area = document.querySelector('.ds-discussion-bottom textarea, textarea[placeholder*="评论"]');
                 if (area && (area.value || '').trim().length === 0) return true;
