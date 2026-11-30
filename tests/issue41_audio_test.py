@@ -13,6 +13,8 @@ import unittest
 from unittest.mock import Mock, patch
 import wave
 
+from selenium import webdriver  # 上游把 webdriver 收进了 unipus_helper.browser，不再从主模块导出
+
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 import UnipusAI_Helper as app
 
@@ -120,12 +122,12 @@ class AudioBrowserTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.work = tempfile.TemporaryDirectory(prefix='issue41_')
-        options = app.webdriver.EdgeOptions()
-        for arg in app.UCampusBot.COMPAT_EDGE_ARGS + app.UCampusBot.MIC_EDGE_ARGS:
+        options = webdriver.EdgeOptions()
+        for arg in app.UCampusBot.COMPAT_BROWSER_ARGS + app.UCampusBot.MIC_BROWSER_ARGS:
             options.add_argument(arg)
         options.add_argument('--headless=new')
         options.add_argument('--user-data-dir=' + cls.work.name + '/profile')
-        cls.driver = app.webdriver.Edge(options=options)
+        cls.driver = webdriver.Edge(options=options)
         wav = io.BytesIO()
         with wave.open(wav, 'wb') as clip:
             clip.setnchannels(1)
