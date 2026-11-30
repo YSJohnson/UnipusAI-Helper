@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-try:  # requests 是推荐依赖，缺失时回退到标准库 urllib
+try:  # requests 是项目运行环境里的既有依赖，这里只做兜底，避免导入期崩溃
     import requests
 except Exception:  # pragma: no cover - 仅在缺依赖时触发
     requests = None  # type: ignore[assignment]
@@ -74,6 +74,10 @@ class AnswerApiError(RuntimeError):
     """答案接口在本机侧失败（解密、依赖缺失等）。"""
 
 
+class AnswerApiDependencyError(AnswerApiError):
+    """答案接口缺少必需依赖（如 requests / pycryptodome）。"""
+
+
 # --------------------------------------------------------------------------- #
 # 基础工具
 # --------------------------------------------------------------------------- #
@@ -113,15 +117,19 @@ def _is_valid_node(value: Any) -> bool:
     return bool(text) and ".." not in text and bool(NODE_PATTERN.fullmatch(text))
 
 
-def validate_answer_api_host(host: Any) -> str:
-    """校验答案接口基地址：仅允许无内嵌凭据的 HTTPS ``*.unipus.cn`` 主机。"""
+def validate_answer_api_host(host: Any, *, restrict_to_unipus: bool = False) -> str:
+    """校验答案接口基地址：要求 HTTPS 且禁止内嵌凭据、控制字符、自定义路径/查询串。
+
+    ``restrict_to_unipus=True`` 时额外限定主机必须属于 ``*.unipus.cn``（禁止 IP）。
+    默认允许合法的自定义 HTTPS 域名（如反代、镜像或离线测试地址）。
+    """
     if not isinstance(host, str):
         raise ValueError("答案接口地址必须是字符串")
     cleaned = host.strip()
     if not cleaned:
         raise ValueError("答案接口地址为空")
-    if _CONTROL_CHAR_RE.search(cleaned):
-        raise ValueError("答案接口地址包含非法控制字符")
+    if _CONTROL_CHAR_RE.search(cleaned) or any(ch.isspace() for ch in cleaned):
+        raise ValueError("答案接口地址包含非法控制或空白字符")
     parsed = urlsplit(cleaned)
     if (parsed.scheme or "").lower() != "https":
         raise ValueError("答案接口仅允许使用 https:// 协议")
@@ -134,26 +142,31 @@ def validate_answer_api_host(host: Any) -> str:
     hostname = parsed.hostname
     if not hostname:
         raise ValueError("答案接口地址缺少主机名")
+    is_ip = False
     try:
         ipaddress.ip_address(hostname)
+        is_ip = True
+    except ValueError:
+        is_ip = False
+    if restrict_to_unipus and is_ip:
         raise ValueError("答案接口不允许直接指向 IP 地址")
-    except ValueError as exc:
-        if "不允许直接指向" in str(exc):
-            raise
     try:
         port = parsed.port
     except ValueError as exc:
         raise ValueError("答案接口端口无效") from exc
     if port is not None and not (1 <= port <= 65535):
         raise ValueError("答案接口端口超出合法范围")
-    try:
-        ascii_host = hostname.encode("idna").decode("ascii")
-    except UnicodeError as exc:
-        raise ValueError("答案接口主机名 IDNA 编码无效") from exc
-    host_norm = ascii_host.rstrip(".").lower()
-    if not host_norm or not _SAFE_HOSTNAME_PATTERN.fullmatch(host_norm):
-        raise ValueError("答案接口主机名包含非法字符")
-    if not (host_norm == "unipus.cn" or host_norm.endswith(".unipus.cn")):
+    if is_ip:
+        host_norm = f"[{hostname}]" if ":" in hostname else hostname
+    else:
+        try:
+            ascii_host = hostname.encode("idna").decode("ascii")
+        except UnicodeError as exc:
+            raise ValueError("答案接口主机名 IDNA 编码无效") from exc
+        host_norm = ascii_host.rstrip(".").lower()
+        if not host_norm or ".." in host_norm or not _SAFE_HOSTNAME_PATTERN.fullmatch(host_norm):
+            raise ValueError("答案接口主机名包含非法字符")
+    if restrict_to_unipus and not (host_norm == "unipus.cn" or host_norm.endswith(".unipus.cn")):
         raise ValueError(f"答案接口仅允许访问 *.unipus.cn 域名，已拒绝：{host_norm}")
     return f"https://{host_norm}:{port}" if port is not None else f"https://{host_norm}"
 
@@ -299,7 +312,7 @@ def load_aes():
         from Crypto.Cipher import AES  # type: ignore
         return AES
     except Exception as exc:  # pragma: no cover - 仅在缺依赖时触发
-        raise AnswerApiError(
+        raise AnswerApiDependencyError(
             "缺少 pycryptodome 依赖，无法解密答案，请运行 `pip install -r requirements.txt` 安装"
         ) from exc
 
@@ -412,7 +425,7 @@ class _UrllibResponse:
 
 
 class _UrllibSession:
-    """``requests`` 缺失时的标准库兜底客户端，禁用 3xx 重定向。"""
+    """可选的标准库 HTTP 客户端实现，禁用 3xx 重定向。"""
 
     def get(self, url: str, *, headers: Optional[Dict[str, str]] = None,
             timeout: float = 30.0, allow_redirects: bool = False) -> _UrllibResponse:
@@ -428,15 +441,20 @@ class _UrllibSession:
                 body = exc.read()
             except Exception:
                 body = b""
+            finally:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
             return _UrllibResponse(int(exc.code or 0), body)
 
 
 def _session(session: Any = None):
     if session is not None:
         return session
-    if requests is not None:
-        return requests
-    return _UrllibSession()
+    if requests is None:  # pragma: no cover - 仅在缺依赖时触发
+        raise AnswerApiDependencyError("缺少 requests 依赖，无法访问答案接口")
+    return requests
 
 
 def _call_session_get(boss: Any, url: str, headers: Dict[str, str], timeout: float) -> Any:
@@ -481,9 +499,9 @@ def fetch_answers(instance: str, node: str,
         safe_host = validate_answer_api_host(host)
     except ValueError as exc:
         return {"ok": False, "code": -1, "message": str(exc)}
+    boss = _session(session)
     try:
         token = build_token(open_id, secret=secret)
-        boss = _session(session)
     except AnswerApiError as exc:
         return {"ok": False, "code": -1, "message": str(exc)}
 
@@ -520,12 +538,16 @@ def fetch_answers(instance: str, node: str,
                 k = str(body.get("k") or "")
                 try:
                     items = decrypt_answers(str(body.get("data") or ""), k)
+                except AnswerApiDependencyError as exc:
+                    return {
+                        "ok": False,
+                        "code": code,
+                        "message": str(exc),
+                        "k": k,
+                        "missing_dependency": True,
+                    }
                 except AnswerApiError as exc:
-                    err_msg = str(exc)
-                    res: Dict[str, Any] = {"ok": False, "code": code, "message": err_msg, "k": k}
-                    if "pycryptodome" in err_msg.lower():
-                        res["missing_dependency"] = True
-                    return res
+                    return {"ok": False, "code": code, "message": str(exc), "k": k}
                 return {
                     "ok": True,
                     "code": 0,
@@ -568,6 +590,16 @@ def today_stamp(moment: Optional[float] = None) -> str:
     """按北京时间（UTC+8）返回 YYYYMMDD，与服务端 ``k`` 轮换周期一致。"""
     clock = time.time() if moment is None else float(moment)
     return datetime.fromtimestamp(clock, tz=_CN_TZ).strftime("%Y%m%d")
+
+
+def _is_date_stamp(value: str) -> bool:
+    if len(value) != 8 or not value.isdigit():
+        return False
+    try:
+        datetime.strptime(value, "%Y%m%d")
+        return True
+    except ValueError:
+        return False
 
 
 def task_key(instance: str, node: str) -> str:
@@ -641,15 +673,22 @@ class AnswerCache:
         return entry
 
     def put(self, instance: str, node: str, *, k: str,
-            items: Sequence[Dict[str, Any]], publish_version: Any = None) -> None:
+            items: Sequence[Dict[str, Any]], publish_version: Any = None,
+            moment: Optional[float] = None) -> None:
         stamp = str(k or "")
+        today = today_stamp(moment)
         with self._lock:
             entries = self._read()
-            if stamp:
-                entries = {
-                    key: val for key, val in entries.items()
-                    if isinstance(val, dict) and str(val.get("k") or "") == stamp
-                }
+            cleaned: Dict[str, Any] = {}
+            for key, val in entries.items():
+                if not isinstance(val, dict):
+                    continue
+                entry_k = str(val.get("k") or "")
+                # 仅清理严格早于当天日期的历史条目，避免零点前后短时返回旧 k 误清当天缓存
+                if _is_date_stamp(entry_k) and entry_k < today:
+                    continue
+                cleaned[key] = val
+            entries = cleaned
             entries[task_key(instance, node)] = {
                 "k": stamp,
                 "publish_version": publish_version,
@@ -737,7 +776,7 @@ class OfficialAnswerProvider:
         self._cursor = 0
         self._last_request = 0.0
         self._aes_checked = False
-        self._aes_unavailable_reason = ""
+        self._disabled_reason = ""
         self.stats = {"requests": 0, "cache_hits": 0, "used": 0, "fallback": 0}
 
     # -- 状态 ------------------------------------------------------------- #
@@ -747,6 +786,10 @@ class OfficialAnswerProvider:
 
     @property
     def remaining(self) -> int:
+        return max(0, len(self.flat) - self._cursor) if self.flat else 0
+
+    @property
+    def remaining_items(self) -> int:
         return max(0, len(self.items) - self._cursor) if self.items else 0
 
     @property
@@ -790,9 +833,15 @@ class OfficialAnswerProvider:
             self._sleep(MIN_REQUEST_INTERVAL - elapsed)
         self._last_request = self._clock()
 
+    def _disable_for_dependency(self, reason: str) -> None:
+        self._disabled_reason = str(reason or "缺少必需依赖")
+        self.enabled = False
+        self.reason = self._disabled_reason
+        self.log(f"    官方答案接口已停用：{self._disabled_reason}")
+
     def _ensure_aes_ready(self) -> bool:
-        if self._aes_unavailable_reason:
-            self.reason = self._aes_unavailable_reason
+        if self._disabled_reason:
+            self.reason = self._disabled_reason
             return False
         if self._aes_checked:
             return True
@@ -800,11 +849,11 @@ class OfficialAnswerProvider:
         try:
             load_aes()
             return True
+        except AnswerApiDependencyError as exc:
+            self._disable_for_dependency(str(exc))
+            return False
         except AnswerApiError as exc:
-            self._aes_unavailable_reason = str(exc)
-            self.enabled = False
-            self.reason = self._aes_unavailable_reason
-            self.log(f"    官方答案接口已停用：{self._aes_unavailable_reason}")
+            self._disable_for_dependency(str(exc))
             return False
 
     def prepare(self, url: Optional[str] = None, driver: Any = None,
@@ -816,7 +865,7 @@ class OfficialAnswerProvider:
         """
         self.reset()
         if not self.enabled:
-            self.reason = self._aes_unavailable_reason or "已在配置里关闭官方答案接口"
+            self.reason = self._disabled_reason or "已在配置里关闭官方答案接口"
             return False
 
         urls: List[str] = [str(url or "").strip()]
@@ -872,6 +921,10 @@ class OfficialAnswerProvider:
                                    host=self.host, timeout=self.timeout,
                                    session=self._session, log=self.log,
                                    sleep=self._sleep)
+        except AnswerApiDependencyError as exc:
+            self._disable_for_dependency(str(exc))
+            self.active = False
+            return False
         except Exception as exc:
             self.reason = _redact_error_text(
                 f"答案接口异常：{type(exc).__name__}: {exc}",
@@ -883,9 +936,7 @@ class OfficialAnswerProvider:
         if not result.get("ok"):
             self.reason = str(result.get("message") or "答案接口未返回答案")
             if result.get("missing_dependency"):
-                self._aes_unavailable_reason = self.reason
-                self.enabled = False
-                self.log(f"    官方答案接口已停用：{self.reason}")
+                self._disable_for_dependency(self.reason)
             self.active = False
             return False
 
@@ -910,13 +961,13 @@ class OfficialAnswerProvider:
 
     def peek_aligned(self, child_count: int, lookahead: int = 2,
                      ) -> Optional[Tuple[int, List[List[str]]]]:
-        """按「小题数一致且全为客观题」在游标附近找可用大题，不推进游标。"""
+        """按「小题数一致」在游标附近找可用大题，不推进游标。"""
         if not self.active or self.abandoned or child_count <= 0:
             return None
         limit = min(len(self.items), self._cursor + max(0, int(lookahead)) + 1)
         for index in range(self._cursor, limit):
             values = child_answers(self.items[index])
-            if values is None or len(values) != child_count or not is_objective_answers(values):
+            if values is None or len(values) != child_count:
                 continue
             return index, values
         return None
@@ -928,9 +979,10 @@ class OfficialAnswerProvider:
             return None
         if group_index is not None and int(group_index) >= 0:
             values = self.answers_at(int(group_index))
-            if values is not None and len(values) == child_count \
-                    and is_objective_answers(values):
-                return int(group_index), values
+            if values is not None and len(values) == child_count:
+                if is_objective_answers(values):
+                    return int(group_index), values
+                return None
         return self.peek_aligned(child_count, lookahead)
 
     def consume(self, index: int) -> None:
@@ -965,6 +1017,8 @@ class OfficialAnswerProvider:
     # -- 诊断 ------------------------------------------------------------- #
     def describe(self) -> str:
         if not self.enabled:
+            if self._disabled_reason:
+                return f"官方答案接口已停用（{self._disabled_reason}）"
             return "官方答案接口已关闭"
         if not self.active:
             return f"官方答案接口未命中（{self.reason}）"
