@@ -1,0 +1,2561 @@
+/**
+ * 统一作答编排器（`TaskOrchestrator`）。
+ *
+ * 负责把 parser / executor / 官方答案 / AI / 准确率控分 / 音视频 / 口语串成
+ * `solveV2Task`、`solveV3InDocument`、`solvePublishQuizInDocument` 三条流水线。
+ *
+ * 安全不变量：
+ * - `parser.incomplete === true` → 立即 error，绝不答题/提交；
+ * - 未确认提交成功（`waitForSubmitComplete === false`）→ error；
+ * - 单元测试预扫描失败 → false，且零 AI 调用、零执行；
+ * - 提交前必须校验 `答题卡共计 N 题 N/N`。
+ */
+
+import type { Question, TaskOutcome, UserConfig } from '../types/models';
+import {
+  ANSWER_API_ITEM_KINDS,
+  answerApiAlign,
+  answerApiConvert,
+  OfficialAnswerProvider,
+} from '../api/answerApi';
+import { OpenAICompatibleClient, PromptBuilder, VocabularyStore } from '../api/aiClient';
+import { AudioTranscriber, SpeechSynthesizer } from '../api/speechApi';
+import { effectiveScoreThreshold, parseTargetAccuracy, AccuracyController } from '../core/accuracyControl';
+import {
+  extractAnswerByNumber,
+  extractSingleAnswer,
+  isExpressionBankQuestion,
+  parseBankedAnswer,
+  parseNumberedMap,
+} from '../core/answerParser';
+import { DEFAULT_CONFIG, isAiConfigured } from '../core/config';
+import { Logger } from '../core/logger';
+import { sleep } from '../core/py';
+import { shouldSkipPublishGroupFast, shouldSkipRecordQuestion } from '../core/recordSkip';
+import {
+  findNextPageButton,
+  findVisibleSubmitButton,
+  generateQuestionsSignature,
+  PublishTaskScope,
+  waitForSubmitComplete,
+} from '../browser/navigator';
+import { isReallyVisible, isLayoutAvailable, readPageScore, resolveDocument, safeClick } from '../browser/domUtils';
+import { dismissKnownPopups } from '../browser/bootstrap';
+import { findPublishIframe } from '../browser/playerDetect';
+import { isValidOpenId, openIdFromToken, readLiveToken } from '../api/token';
+import { questionAnswerCount, questionTypeName } from '../types/models';
+import {
+  extractDirectionsFromPage,
+  extractReadingPassages,
+  extractVocabPairsFromPage,
+  V2QuestionParser,
+} from './v2Parser';
+import { V2AnswerExecutor } from './v2Executor';
+import {
+  GROUP_KINDS,
+  PublishQuestionParser,
+  type PublishGroupKind,
+  type PublishGroupRef,
+  type PublishQuestion,
+} from './v3Parser';
+import { preparePublishAnswers, PublishAnswerExecutor, type SubmitStatus } from './v3Executor';
+import {
+  preprocessAudioTranscriptIfNeeded as defaultPreprocessAudio,
+  solveAudioQuestion as defaultSolveAudio,
+  solveVideoQuestion as defaultSolveVideo,
+} from './mediaSolvers';
+import {
+  solveRecordQuestion as defaultSolveRecord,
+  type SpeakingDeps,
+  type SpeakingOutcome,
+} from './speakingSolvers';
+
+export interface AnswerProviderLike {
+  enabled?: boolean;
+  active: boolean;
+  abandoned?: boolean;
+  reason?: string;
+  instance?: string;
+  node?: string;
+  itemCount?: number;
+  openId?: string;
+  prepare?(url?: string, driver?: unknown, candidates?: readonly string[]): Promise<boolean>;
+  answersFor(
+    groupIndex: number | null | undefined,
+    childCount: number,
+    lookahead?: number,
+  ): [number, string[][]] | null;
+  peekAligned(childCount: number, lookahead?: number): [number, string[][]] | null;
+  consume?(index: number): void;
+  markFallback?(): void;
+  abandon?(reason?: string): void;
+  reset?(): void;
+  setOpenId?(openId?: string | null): void;
+}
+
+export interface AiClientLike {
+  enabled: boolean;
+  ask(prompt: string, options?: Record<string, unknown>): Promise<string | null>;
+  addPassageIfNew?(text: string): boolean;
+  addAudioTranscriptIfNew?(text: string): boolean;
+  addVideoTranscriptIfNew?(text: string): boolean;
+  forceReset?(id: string): void;
+  materialMessages?: unknown[];
+  /** 已缓存材料份数（材料/音频转写），用于 `【注意】本章节共有 N 份材料`。 */
+  accumulatedPassages?: { size: number };
+}
+
+export interface TranscriberLike {
+  enabled?: boolean;
+  transcribe(url: string, language?: string): Promise<string>;
+}
+
+export interface SynthesizerLike {
+  synthesize(text: string, options?: { voice?: string; model?: string }): Promise<ArrayBuffer | null>;
+}
+
+export interface MediaSolversLike {
+  solveVideoQuestion?: typeof defaultSolveVideo;
+  solveAudioQuestion?: typeof defaultSolveAudio;
+  solveRecordQuestion?: typeof defaultSolveRecord;
+  preprocessAudioTranscriptIfNeeded?: typeof defaultPreprocessAudio;
+}
+
+export interface TaskOrchestratorOptions {
+  config?: Partial<UserConfig> | UserConfig;
+  logger?: Logger;
+  log?: (message: string, level?: 'info' | 'warning' | 'error' | 'success' | 'debug') => void;
+  aiClient?: AiClientLike | null;
+  vocabStore?: VocabularyStore | null;
+  transcriber?: TranscriberLike | null;
+  synthesizer?: SynthesizerLike | null;
+  answerProvider?: AnswerProviderLike | null;
+  accuracy?: AccuracyController | null;
+  v2Parser?: V2QuestionParser;
+  v2Executor?: V2AnswerExecutor;
+  v3Parser?: PublishQuestionParser;
+  v3Executor?: PublishAnswerExecutor;
+  media?: MediaSolversLike;
+  promptBuilder?: PromptBuilder;
+  doc?: Document | null;
+  win?: Window | null;
+  now?: () => number;
+  sleepFn?: (ms: number) => Promise<void>;
+  signal?: AbortSignal;
+  /** 低分重做时平台给出的答案解析；非空时追加到 AI prompt 并禁用预取。 */
+  retryHint?: string;
+}
+
+export interface SolveV2Options {
+  doc?: Document | null;
+  win?: Window | null;
+  url?: string;
+  /** 官方答案接口候选地址（外壳 / iframe src / referrer 等）。 */
+  urlCandidates?: readonly string[];
+  /** 父端（或顶层 window）解析出的 openId。 */
+  openId?: string;
+  signal?: AbortSignal;
+  autoSubmit?: boolean;
+  skipTranscription?: boolean;
+  onTranscript?: (kind: 'audio') => void;
+  maxPages?: number;
+  submitTimeoutMs?: number;
+  /** 首屏容器未渲染时的最长等待（真实浏览器默认 6000ms，测试可传 0）。 */
+  readyTimeoutMs?: number;
+  /** 外部传入的初始翻页签名（防死循环）。 */
+  pageSignature?: string;
+  /** 翻页后等待内容变化的上限 / 轮询间隔（真实浏览器默认 30000ms / 500ms）。 */
+  pageChangeTimeoutMs?: number;
+  pageChangePollMs?: number;
+  /** 低分重做时平台给出的答案解析。 */
+  retryHint?: string;
+}
+
+export interface SolveV2Result {
+  outcome: TaskOutcome;
+  score?: number | null;
+  reason?: string;
+  question_types?: string[];
+  pages?: number;
+  answered?: number;
+}
+
+export interface SolveV3Options {
+  doc?: Document | null;
+  win?: Window | null;
+  scope?: PublishTaskScope | null;
+  scopeAnchor?: string;
+  publishQuiz?: boolean;
+  autoSubmit?: boolean;
+  signal?: AbortSignal;
+  maxGroups?: number;
+  /** 官方答案接口候选地址（外壳 / iframe src / referrer 等）。 */
+  urlCandidates?: readonly string[];
+  /** 父端（或顶层 window）解析出的 openId。 */
+  openId?: string;
+  /** 测试可注入的任务媒体播放器。 */
+  playMedia?: () => Promise<void>;
+  /** 已命中官方答案 / 用户显式指定时不转写题组内音视频。 */
+  skipTranscription?: boolean;
+  /** LINK_MATCH 节点渲染等待（真实浏览器 12000ms / 300ms）。 */
+  linkNodeTimeoutMs?: number;
+  linkNodePollMs?: number;
+  /** 任务音视频播放等待上限 / 轮询间隔（默认 duration + 60s / 500ms）。 */
+  mediaTimeoutMs?: number;
+  mediaPollMs?: number;
+  /** 空题组懒渲染等待上限（真实浏览器默认 3000ms，JSDOM 默认 0）。 */
+  groupRenderTimeoutMs?: number;
+  /** 跨域单元测试 iframe 桥接 / 父文档确认按钮点击。 */
+  onCrossOriginQuizFrame?: (frameWin: Window) => Promise<boolean>;
+  confirmInParent?: () => Promise<boolean>;
+  /** 低分重做时平台给出的答案解析。 */
+  retryHint?: string;
+}
+
+export interface SolveV3Result {
+  outcome: TaskOutcome;
+  groups?: number;
+  reason?: string;
+  rejected?: boolean;
+}
+
+export interface SolveQuizOptions {
+  doc?: Document | null;
+  win?: Window | null;
+  scope?: PublishTaskScope | null;
+  quizDocument?: Document | null;
+  signal?: AbortSignal;
+  maxGroups?: number;
+  quizTimeoutMs?: number;
+  /** acknowledge 按钮 / 测试 iframe / 题组渲染三阶段等待（默认 15s / 15s / 20s）。 */
+  ackTimeoutMs?: number;
+  iframeTimeoutMs?: number;
+  groupsTimeoutMs?: number;
+  /** 提交后寻找确认按钮的上限（默认 10000ms）。 */
+  confirmTimeoutMs?: number;
+  /** 三阶段轮询间隔（默认 100ms）。 */
+  quizPollMs?: number;
+  linkNodeTimeoutMs?: number;
+  linkNodePollMs?: number;
+  /** 跨域 iframe：通过 FrameBridgeHost 调子 iframe 的 `solvePublishQuiz`。 */
+  onCrossOriginQuizFrame?: (frameWin: Window) => Promise<boolean>;
+  /** 确认弹窗渲染在外壳文档时的点击回调（跨域场景）。 */
+  confirmInParent?: () => Promise<boolean>;
+  /** 当前文档已经是测试 iframe 内容（跨域桥接子页面直跑，不寻找 quiz-paper-link）。 */
+  publishQuiz?: boolean;
+  retryHint?: string;
+}
+
+const ALLOWED_QUIZ_KINDS: ReadonlySet<PublishGroupKind> = new Set([
+  'choice',
+  'true_false',
+  'fill',
+  'dropdown',
+  'text',
+  'sorting',
+  'link_match',
+]);
+
+const SKIP_ANSWER_API_TYPES: ReadonlySet<string> = new Set([
+  'VIDEO',
+  'AUDIO',
+  'VOCABULARY_FLASHCARD',
+  'SELF_CHECK',
+  'DISCUSSION_BOARD',
+]);
+
+const RECORD_TYPES: ReadonlySet<string> = new Set(['RECORD', 'ORAL_ALOUD']);
+
+const MEDIA_ELEMENT_SELECTOR =
+  '[data-lexical-node-type="insert-video"] video, [data-lexical-node-type="insert-audio"] audio';
+
+function attrOf(element: Element | null | undefined, name: string): string {
+  return String(element?.getAttribute(name) ?? '').trim();
+}
+
+function normalizeConfig(config: Partial<UserConfig> | UserConfig | undefined): UserConfig {
+  return { ...DEFAULT_CONFIG, ...(config ?? {}) } as UserConfig;
+}
+
+function asElement(value: unknown): Element | null {
+  return value && typeof value === 'object' && (value as Node).nodeType === 1
+    ? (value as Element)
+    : null;
+}
+
+/** 日志用：去掉 query（可能含 token），保留 origin/path 与截断后的 hash。 */
+function maskUrlForLog(url: string): string {
+  const text = String(url ?? '').trim();
+  if (!text) return '';
+  try {
+    const parsed = new URL(text);
+    const hash = parsed.hash ? parsed.hash.slice(0, 96) : '';
+    return `${parsed.origin}${parsed.pathname}${parsed.search ? '?…' : ''}${hash}`;
+  } catch {
+    return text.replace(/[?#].*$/, '').slice(0, 120);
+  }
+}
+
+export class TaskOrchestrator {
+  readonly config: UserConfig;
+  readonly logger: Logger;
+  readonly aiClient: AiClientLike | null;
+  readonly vocabStore: VocabularyStore;
+  readonly transcriber: TranscriberLike | null;
+  readonly synthesizer: SynthesizerLike | null;
+  readonly answerProvider: AnswerProviderLike | null;
+  readonly accuracy: AccuracyController;
+  readonly v2Parser: V2QuestionParser;
+  readonly v2Executor: V2AnswerExecutor;
+  readonly v3Parser: PublishQuestionParser;
+  readonly v3Executor: PublishAnswerExecutor;
+  readonly promptBuilder: PromptBuilder;
+  readonly media: Required<MediaSolversLike>;
+  readonly sleepFn: (ms: number) => Promise<void>;
+  readonly now: () => number;
+
+  private readonly _doc: Document | null;
+  private readonly _win: Window | null;
+  private readonly _signal?: AbortSignal;
+  private readonly _retryHint: string;
+  private readonly _logHook?: (
+    message: string,
+    level?: 'info' | 'warning' | 'error' | 'success' | 'debug',
+  ) => void;
+  private readonly _solvesMedia: Required<MediaSolversLike>;
+  private _providerPrepared = false;
+  private _processedGroups = new Set<string>();
+  private _processedVideos = new Set<string>();
+  private _playedMediaElements = new Set<Element>();
+  private _transcribedMediaUrls = new Set<string>();
+  private _quizFrameHandled = false;
+  lastQuizOutcome: 'done' | 'skipped_no_ai' | 'failed' | null = null;
+
+  constructor(options: TaskOrchestratorOptions = {}) {
+    this.config = normalizeConfig(options.config);
+    this._doc = options.doc ?? null;
+    this._win = options.win ?? null;
+    this._signal = options.signal;
+    this._retryHint = String(options.retryHint ?? '').trim();
+    this._logHook = options.log;
+    this.logger = options.logger ?? new Logger({ config: this.config });
+    this.aiClient =
+      options.aiClient !== undefined
+        ? options.aiClient
+        : isAiConfigured(this.config)
+          ? (new OpenAICompatibleClient({
+              config: this.config,
+              log: (message: string) => this._log(message),
+            }) as unknown as AiClientLike)
+          : null;
+    this.vocabStore = options.vocabStore ?? new VocabularyStore();
+    if (!options.vocabStore) this.vocabStore.loadFromStorage();
+    this.transcriber =
+      options.transcriber !== undefined
+        ? options.transcriber
+        : new AudioTranscriber(this.config, { log: (message) => this._log(message) });
+    this.synthesizer =
+      options.synthesizer !== undefined
+        ? options.synthesizer
+        : new SpeechSynthesizer(this.config, { log: (message) => this._log(message) });
+    this.answerProvider =
+      options.answerProvider !== undefined
+        ? options.answerProvider
+        : new OfficialAnswerProvider(this.config, {
+            log: (message) => this._log(message),
+            document: this._doc,
+            win: this._win,
+            openId: openIdFromToken(readLiveToken(this._win as (Window & typeof globalThis) | null)) ?? '',
+          });
+    this.accuracy =
+      options.accuracy ??
+      AccuracyController.fromConfigValue(this.config.target_accuracy);
+    this.sleepFn = options.sleepFn ?? ((ms: number) => (ms > 0 ? sleep(ms, options.signal) : Promise.resolve()));
+    this.now = options.now ?? (() => Date.now());
+    this.promptBuilder = options.promptBuilder ?? new PromptBuilder(this.vocabStore);
+    this.v2Parser = options.v2Parser ?? new V2QuestionParser({ win: this._win, log: this._log });    this.v2Executor =
+      options.v2Executor ??
+      new V2AnswerExecutor({
+        win: this._win,
+        log: this._log,
+        sleepFn: this.sleepFn,
+        now: this.now,
+        signal: this._signal,
+      });
+    this.v3Parser =
+      options.v3Parser ??
+      new PublishQuestionParser({
+        win: this._win,
+        log: this._log,
+        sleepFn: this.sleepFn,
+        now: this.now,
+      });
+    this.v3Executor =
+      options.v3Executor ??
+      new PublishAnswerExecutor({
+        win: this._win,
+        log: this._log,
+        sleepFn: this.sleepFn,
+        now: this.now,
+        signal: this._signal,
+        config: this.config,
+        synthesizer: this.synthesizer,
+      });
+    this.media = {
+      solveVideoQuestion: options.media?.solveVideoQuestion ?? defaultSolveVideo,
+      solveAudioQuestion: options.media?.solveAudioQuestion ?? defaultSolveAudio,
+      solveRecordQuestion: options.media?.solveRecordQuestion ?? defaultSolveRecord,
+      preprocessAudioTranscriptIfNeeded:
+        options.media?.preprocessAudioTranscriptIfNeeded ?? defaultPreprocessAudio,
+    };
+    this._solvesMedia = this.media;
+  }
+
+  get document(): Document | null {
+    return resolveDocument(this._doc, this._win);
+  }
+
+  private _log = (message: string, level?: 'info' | 'warning' | 'error' | 'success' | 'debug'): void => {
+    try {
+      this._logHook?.(message, level);
+    } catch {
+      // ignore
+    }
+    try {
+      if (level) this.logger.log(message, level);
+      else this.logger.info(message);
+    } catch {
+      // ignore
+    }
+  };
+
+  private _stop(signal?: AbortSignal): boolean {
+    return Boolean((signal ?? this._signal)?.aborted);
+  }
+
+  private _sleepWith(signal?: AbortSignal): (ms: number) => Promise<void> {
+    if (!(signal ?? this._signal)) return this.sleepFn;
+    return async (ms: number) => {
+      if ((signal ?? this._signal)?.aborted) throw new Error('已停止');
+      await this.sleepFn(ms);
+    };
+  }
+
+  /**
+   * `_wait_for_content_change`：翻页后轮询 `parseAll + generateQuestionsSignature`，
+   * 直到签名变化且不为 `empty`（Python 默认 30s / 0.5s）。
+   */
+  async waitForContentChange(
+    doc: Document,
+    prevSignature: string,
+    timeoutMs = 30000,
+    pollMs = 500,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    const timeout = Math.max(0, timeoutMs);
+    const interval = Math.max(1, Math.trunc(pollMs));
+    const maxAttempts = Math.max(1, Math.ceil(timeout / interval) + 1);
+    const start = this.now();
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      if (this._stop(signal)) return false;
+      const signature = generateQuestionsSignature(this.v2Parser.parseAll(doc));
+      if (signature !== prevSignature && signature !== 'empty') return true;
+      if (this.now() - start >= timeout) return false;
+      try {
+        await this.sleepFn(interval);
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  private _retryHintFor(options: { retryHint?: string }): string {
+    return String(options.retryHint ?? this._retryHint ?? '').trim();
+  }
+
+  /** 低分重做：把平台解析追加到 prompt，且不再复用预取材料。 */
+  private _withRetryHint(prompt: string, hint: string): string {
+    const clean = String(hint ?? '').trim();
+    if (!clean) return prompt;
+    return `${prompt}\n\n【平台答案解析】\n${clean.slice(0, 2000)}`;
+  }
+
+  /** `_score_is_abnormal`：按题型选择录音阈值或目标正确率派生阈值。 */
+  isScoreAbnormal(score: number | null | undefined, questionTypes: readonly string[] = []): boolean {
+    if (score === null || score === undefined || !Number.isFinite(Number(score))) return false;
+    const [low, high] = parseTargetAccuracy(this.config.target_accuracy);
+    const isRecordOrSubjective = questionTypes.some(
+      (type) => type === 'RECORD' || type === 'ORAL_ALOUD' || type === 'MY_VOICE_TEXT',
+    );
+    const threshold = effectiveScoreThreshold(
+      Number(this.config.score_threshold),
+      [low, high],
+      {
+        isRecordOrSubjective,
+        recordScoreThreshold: Number(this.config.record_score_threshold),
+      },
+    );
+    return Number(score) < threshold;
+  }
+
+  // ----------------------------------------------------------------------- //
+  // v2
+  // ----------------------------------------------------------------------- //
+
+  async solveV2Task(options: SolveV2Options = {}): Promise<SolveV2Result> {
+    const doc = resolveDocument(options.doc ?? this._doc, options.win ?? this._win);
+    if (!doc) return { outcome: 'error', reason: '无法定位当前文档' };
+    const win = options.win ?? this._win ?? doc.defaultView;
+    const signal = options.signal ?? this._signal;
+    const retryHint = this._retryHintFor(options);
+    const pageChangeTimeoutMs = Math.max(0, options.pageChangeTimeoutMs ?? 30000);
+    const pageChangePollMs = Math.max(1, Math.trunc(options.pageChangePollMs ?? 500));
+    const maxPages = Math.max(1, Math.min(50, options.maxPages ?? 50));
+    this._processedVideos.clear();
+    const questionTypes: string[] = [];
+    let pages = 0;
+    let answered = 0;
+    let lastSignature = String(options.pageSignature ?? '');
+    let finalScore: number | null = null;
+    let sawSkippedRecord = false;
+    const readyTimeoutMs = Math.max(
+      0,
+      options.readyTimeoutMs ?? (isLayoutAvailable(doc.defaultView) ? 6000 : 0),
+    );
+
+    for (let page = 0; page < maxPages; page += 1) {
+      if (this._stop(signal)) return { outcome: 'error', reason: '已停止' };
+      let questions = this.v2Parser.parseAll(doc);
+      if (this.v2Parser.incomplete) {
+        this._log('页面存在未解析的交互容器，安全中止且不提交', 'error');
+        return { outcome: 'error', reason: '解析不完整' };
+      }
+
+      // 首屏没有任何题目时，先区分「纯展示页」与「容器尚未渲染」
+      if (!questions.length && page === 0) {
+        let probe = this.v2Parser.pageNeedsAnswer(doc);
+        let incomplete = this.v2Parser.incomplete;
+        if (!probe.needsAnswer && probe.nonAnswerContainers === 0 && readyTimeoutMs > 0) {
+          const start = this.now();
+          while (this.now() - start < readyTimeoutMs && !this._stop(signal)) {
+            await this.sleepFn(250);
+            questions = this.v2Parser.parseAll(doc);
+            incomplete = this.v2Parser.incomplete;
+            probe = this.v2Parser.pageNeedsAnswer(doc);
+            if (questions.length || probe.needsAnswer || probe.nonAnswerContainers > 0) break;
+          }
+        }
+        if (!questions.length) {
+          if (!incomplete && probe.nonAnswerContainers > 0 && !probe.needsAnswer) {
+            this._log('该页无需作答（未检测到作答控件），跳过并继续');
+            return { outcome: 'skipped_no_answer', pages, question_types: questionTypes };
+          }
+          this._log('未确认有可处理内容，保留任务为未完成', 'error');
+          return {
+            outcome: 'error',
+            reason: '未确认有可处理内容，保留任务为未完成',
+            pages,
+            question_types: questionTypes,
+          };
+        }
+        if (incomplete) {
+          this._log('页面存在未解析的交互容器，安全中止且不提交', 'error');
+          return { outcome: 'error', reason: '解析不完整' };
+        }
+      }
+
+      const signature = generateQuestionsSignature(questions);
+      if (lastSignature && signature === lastSignature) {
+        this._log('翻页后题目未变化，停止并保留未完成', 'warning');
+        return { outcome: 'error', reason: '翻页未生效' };
+      }
+      lastSignature = signature;
+      pages += 1;
+      questionTypes.push(...questions.map((question) => questionTypeName(question)));
+      this._populateVocabulary(doc);
+
+      if (!questions.length) {
+        break;
+      }
+
+      const answerable = questions.filter(
+        (question) => !['VIDEO', 'AUDIO'].includes(questionTypeName(question)),
+      );
+      const recordQuestions = answerable.filter((question) =>
+        RECORD_TYPES.has(questionTypeName(question)),
+      );
+      const textQuestions = answerable.filter(
+        (question) => !RECORD_TYPES.has(questionTypeName(question)),
+      );
+
+      // 纯媒体页：播放完即完成。
+      if (!answerable.length) {
+        let mediaDone = true;
+        for (const question of questions) {
+          const outcome =
+            questionTypeName(question) === 'VIDEO'
+              ? await this._solvesMedia.solveVideoQuestion(question, this._mediaDeps())
+              : await this._solvesMedia.solveAudioQuestion(question, this._mediaDeps());
+          if (!outcome) mediaDone = false;
+        }
+        if (!mediaDone) return { outcome: 'error', reason: '音视频播放失败' };
+        if (page === maxPages - 1) break;
+        const next = findNextPageButton(doc);
+        if (!next) break;
+        safeClick(next, win);
+        const changed = await this.waitForContentChange(
+          doc,
+          generateQuestionsSignature(questions),
+          pageChangeTimeoutMs,
+          pageChangePollMs,
+          signal,
+        );
+        if (!changed) {
+          this._log('存在下一页按钮但内容未变化，停止翻页', 'warning');
+          return { outcome: 'error', reason: '翻页未生效', pages, question_types: questionTypes };
+        }
+        continue;
+      }
+
+      // P1-5：混合页（视频 + 题目）先播放视频并处理弹窗，再进入文字题作答。
+      const hybridVideo = doc.querySelector('video');
+      if (hybridVideo && answerable.length > 0) {
+        const key =
+          String(hybridVideo.getAttribute('src') ?? '') ||
+          String((hybridVideo as unknown as { currentSrc?: unknown }).currentSrc ?? '') ||
+          'inline-video';
+        if (!this._processedVideos.has(key)) {
+          this._processedVideos.add(key);
+          this._log('检测到混合页视频，先播放视频并处理弹窗，再作答文字题');
+          const played = await this._solvesMedia.solveVideoQuestion(
+            {
+              number: 0,
+              text: '',
+              q_type: 'VIDEO',
+              element: hybridVideo.parentElement ?? doc.body,
+            } as Question,
+            this._mediaDeps(),
+          );
+          if (!played) {
+            return {
+              outcome: 'error',
+              reason: '视频播放失败',
+              pages,
+              question_types: questionTypes,
+            };
+          }
+        }
+      }
+
+      // 讨论区/口语题需要 AI 的场景提前阻断。
+      const discussion = answerable.find(
+        (question) => questionTypeName(question) === 'DISCUSSION_BOARD',
+      );
+      if (discussion && !this._aiEnabled()) {
+        this._log('讨论区发帖需要 AI 作答，但未配置 AI 接口，跳过该任务', 'warning');
+        return { outcome: 'skipped_no_ai', pages, question_types: questionTypes };
+      }
+
+      let answers: string[] = [];
+      let exactOfficialMode = false;
+      const textQuestionsToAnswer = textQuestions;
+      const needsAiQuestions = textQuestionsToAnswer.filter((question) =>
+        this._questionNeedsAi(question),
+      );
+
+      const providerNeeded = textQuestionsToAnswer.some(
+        (question) =>
+          !['SELF_CHECK', 'CHECKLIST', 'VOCABULARY_FLASHCARD'].includes(
+            questionTypeName(question),
+          ),
+      );
+      const official = providerNeeded
+        ? await this._prepareProvider(doc, options.url, options.urlCandidates, options.openId)
+        : null;
+      const coverage = official ? this._officialCoverage(textQuestionsToAnswer) : null;
+      if (official && coverage) {
+        const aligned = answerApiAlign(official, textQuestionsToAnswer, null);
+        if (aligned) {
+          const [index, converted] = aligned;
+          answers = converted;
+          exactOfficialMode = true;
+          official.consume?.(index);
+          this._log(`官方答案命中本页（${converted.length} 题），跳过转写与 AI`);
+        } else {
+          official.markFallback?.();
+          official.abandon?.('本页题目无可用官方答案（主观题或结构不匹配）');
+          this._log('官方答案与本页结构不匹配，回落 AI', 'warning');
+        }
+      } else if (official && coverage === false) {
+        official.abandon?.('本页含接口未覆盖的题型');
+        this._log('官方答案接口未覆盖本页题型，本任务后续改用 AI', 'warning');
+      }
+
+      const buildAiAnswers = async (): Promise<string[] | null> => {
+        const preprocessed = await this._solvesMedia.preprocessAudioTranscriptIfNeeded({
+          doc,
+          win,
+          aiClient: this.aiClient as never,
+          transcriber: this.transcriber as never,
+          skipTranscription:
+            options.skipTranscription ??
+            (questions.every((question) => RECORD_TYPES.has(questionTypeName(question))) ||
+              questions.some((question) => questionTypeName(question) === 'VIDEO')),
+          stopRequested: () => this._stop(signal),
+          // 低分重做时禁用预取（onTranscript 会启动预取答案）。
+          onTranscript: retryHint ? undefined : options.onTranscript,
+          log: this._log,
+          signal,
+          parser: this.v2Parser,
+        });
+        if (!preprocessed) return null;
+        if (!retryHint) this._addPageContext(doc);
+        const aiAnswers = await this._askV2Questions(needsAiQuestions, doc, options, signal);
+        if (!aiAnswers) return null;
+        const byQuestion = new Map<Question, string>();
+        needsAiQuestions.forEach((question, index) => byQuestion.set(question, aiAnswers[index] ?? ''));
+        let result = textQuestionsToAnswer.map((question) => byQuestion.get(question) ?? '');
+        if (this.accuracy.enabled && result.length) {
+          const applied = this.accuracy.applyToItems(
+            textQuestionsToAnswer.map((question, index) => [question, result[index]] as const),
+            { enforceSubmitFloor: false },
+          );
+          result = applied[0];
+        }
+        return result;
+      };
+
+      if (!answers.length && !needsAiQuestions.length) {
+        answers = textQuestionsToAnswer.map(() => '');
+      } else if (!answers.length) {
+        if (!this._aiEnabled() && needsAiQuestions.length) {
+          this._log('未配置 AI 接口，跳过该任务', 'warning');
+          return { outcome: 'skipped_no_ai', pages, question_types: questionTypes };
+        }
+        const aiAnswers = await buildAiAnswers();
+        if (!aiAnswers) {
+          this._log('音频转写或 AI 作答失败，安全中止且不答题', 'error');
+          return { outcome: 'error', reason: 'AI 未返回答案' };
+        }
+        answers = aiAnswers;
+      } else if (this.accuracy.enabled) {
+        const applied = this.accuracy.applyToItems(
+          textQuestionsToAnswer.map((question, index) => [question, answers[index]] as const),
+          { enforceSubmitFloor: false },
+        );
+        answers = applied[0];
+      }
+
+      const fillTextQuestions = async (): Promise<number | null> => {
+        for (let index = 0; index < textQuestionsToAnswer.length; index += 1) {
+          if (this._stop(signal)) return null;
+          const question = textQuestionsToAnswer[index];
+          const ok = await this.v2Executor.execute(question, answers[index] ?? '', {
+            exactOfficialMode,
+            signal,
+          });
+          if (!ok) {
+            this._log(`题目 ${question.number} 作答失败`, 'warning');
+            return index;
+          }
+        }
+        return textQuestionsToAnswer.length;
+      };
+
+      // 执行客观/文本题（官方路径 exactOfficialMode=true）。
+      let filled = await fillTextQuestions();
+      if (filled === null) return { outcome: 'error', reason: '已停止' };
+      if (filled < textQuestionsToAnswer.length && exactOfficialMode) {
+        // Python：官方答案仅写入 x/y 题时整页改回 AI 流程
+        this._log(
+          `官方答案写入未完全成功（${filled}/${textQuestionsToAnswer.length}），回落 AI 流程`,
+          'warning',
+        );
+        official?.markFallback?.();
+        answers = [];
+        exactOfficialMode = false;
+        if (!this._aiEnabled()) {
+          this._log('官方答案未能完成本页且未配置 AI 接口，跳过该任务', 'warning');
+          return { outcome: 'skipped_no_ai', pages, question_types: questionTypes };
+        }
+        const aiAnswers = await buildAiAnswers();
+        if (!aiAnswers) {
+          this._log('音频转写或 AI 作答失败，安全中止且不答题', 'error');
+          return { outcome: 'error', reason: 'AI 未返回答案' };
+        }
+        answers = aiAnswers;
+        filled = await fillTextQuestions();
+        if (filled === null) return { outcome: 'error', reason: '已停止' };
+      }
+      if (filled < textQuestionsToAnswer.length) {
+        const question = textQuestionsToAnswer[filled];
+        this._log(`题目 ${question.number} 作答失败，保留未完成`, 'error');
+        return { outcome: 'error', reason: `题目 ${question.number} 作答失败` };
+      }
+      answered += textQuestionsToAnswer.length;
+
+      // 录音/口语题：未被 skip_record_mode 跳过但执行失败 → 保留未完成
+      for (const question of recordQuestions) {
+        const outcome = await this._solveSpeaking(question, signal);
+        if (outcome === 'skipped_no_ai') {
+          return { outcome: 'skipped_no_ai', pages, question_types: questionTypes };
+        }
+        if (outcome === 'skipped_record') {
+          sawSkippedRecord = true;
+          continue;
+        }
+        if (outcome !== 'done') {
+          this._log('录音题未完成，停止当前页', 'error');
+          return {
+            outcome: 'error',
+            reason: '录音题未完成',
+            pages,
+            question_types: questionTypes,
+          };
+        }
+        answered += 1;
+      }
+
+      const autoSubmit = options.autoSubmit ?? this.config.auto_submit !== false;
+      const needsSubmit = textQuestionsToAnswer.some(
+        (question) =>
+          ![
+            'SELF_CHECK',
+            'CHECKLIST',
+            'VOCABULARY_FLASHCARD',
+            'DISCUSSION_BOARD',
+          ].includes(questionTypeName(question)),
+      );
+      const selfSubmittingOnly = this._isSelfSubmittingRecordPage(
+        textQuestionsToAnswer,
+        recordQuestions,
+      );
+      const selfSubmittingPage =
+        textQuestionsToAnswer.length > 0 &&
+        textQuestionsToAnswer.every((question) =>
+          ['SELF_CHECK', 'CHECKLIST', 'VOCABULARY_FLASHCARD', 'DISCUSSION_BOARD'].includes(
+            questionTypeName(question),
+          ),
+        );
+
+      // P0-3 / P0-4：先找「下一题」，翻页成功就 continue；只有末页才提交。
+      // 对齐 Python `12678-12706`，绝不在第 1 页就点提交。
+      if (this._stop(signal)) return { outcome: 'error', reason: '已停止' };
+      const next = selfSubmittingPage ? null : findNextPageButton(doc);
+      if (next) {
+        safeClick(next, win);
+        const changed = await this.waitForContentChange(
+          doc,
+          signature,
+          pageChangeTimeoutMs,
+          pageChangePollMs,
+          signal,
+        );
+        if (!changed) {
+          this._log('存在下一页按钮但内容未变化，停止翻页', 'warning');
+          return {
+            outcome: 'error',
+            reason: '翻页未生效',
+            pages,
+            question_types: questionTypes,
+            answered,
+          };
+        }
+        continue;
+      }
+
+      if (autoSubmit && needsSubmit) {
+        const button = findVisibleSubmitButton(doc);
+        if (button) {
+          safeClick(button, win);
+          const completed = await waitForSubmitComplete({
+            doc,
+            win,
+            signal,
+            timeoutMs: options.submitTimeoutMs ?? 18000,
+            logger: (message: string) => this._log(message),
+            submitFn: () => {
+              const target = findVisibleSubmitButton(doc);
+              if (!target) return false;
+              return safeClick(target, win);
+            },
+            sleepFn: this._sleepWith(signal),
+            nowFn: this.now,
+            pollMs: 50,
+          });
+          if (!completed) {
+            this._log('提交未被确认，保留任务为未完成', 'error');
+            return {
+              outcome: 'error',
+              reason: '提交未被确认',
+              pages,
+              question_types: questionTypes,
+              answered,
+            };
+          }
+          finalScore = readPageScore(doc);
+        } else {
+          this._log('未找到提交按钮，保留任务为未完成', 'error');
+          return { outcome: 'error', reason: '未找到提交按钮', pages, question_types: questionTypes };
+        }
+      } else if (selfSubmittingOnly) {
+        this._log('本页录音已逐条上传/评分，无需点击提交');
+      }
+
+      // 闪卡 / 自评等自提交页没有翻页语义；提交完（或手动模式）即结束本任务。
+      break;
+    }
+
+    if (answered === 0 && sawSkippedRecord) {
+      return { outcome: 'skipped_record', reason: '录音题已跳过', pages, question_types: questionTypes };
+    }
+    this._log(
+      `v2 任务完成：${answered} 题${finalScore !== null ? `，得分 ${finalScore}` : ''}`,
+      'success',
+    );
+    return {
+      outcome: 'done',
+      score: finalScore,
+      pages,
+      question_types: questionTypes,
+      answered,
+    };
+  }
+
+  private _mediaDeps(): SpeakingDeps & Record<string, unknown> {
+    return {
+      doc: this.document,
+      win: this._win,
+      config: this.config,
+      aiClient: this.aiClient as never,
+      synthesizer: this.synthesizer as never,
+      log: this._log,
+      now: this.now,
+      sleepFn: this.sleepFn,
+      signal: this._signal,
+      transcriber: this.transcriber as never,
+      parser: this.v2Parser,
+    } as SpeakingDeps & Record<string, unknown>;
+  }
+
+  private async _solveSpeaking(
+    question: Question,
+    signal?: AbortSignal,
+  ): Promise<SpeakingOutcome> {
+    if (shouldSkipRecordQuestion(question, this.config.skip_record_mode)) {
+      this._log('命中 skip_record_mode，跳过录音题', 'warning');
+      return 'skipped_record';
+    }
+    const outcome = await this._solvesMedia.solveRecordQuestion(question, {
+      ...this._mediaDeps(),
+      signal,
+    });
+    if (outcome !== 'done') {
+      this._log(`录音题未完成（${outcome}）`, outcome === 'skipped_record' ? 'warning' : 'error');
+    }
+    return outcome;
+  }
+
+  private _questionNeedsAi(question: Question): boolean {
+    const name = questionTypeName(question);
+    if (name === 'SELF_CHECK' || name === 'CHECKLIST' || name === 'VOCABULARY_FLASHCARD') {
+      return false;
+    }
+    if (RECORD_TYPES.has(name)) return false;
+    return true;
+  }
+
+  /** 纯自提交录音页：vocab / role_play / ORAL_ALOUD，逐条上传评分，无需点「提交」。 */
+  private _isSelfSubmittingRecordPage(
+    textQuestions: readonly Question[],
+    recordQuestions: readonly Question[],
+  ): boolean {
+    if (textQuestions.length || !recordQuestions.length) return false;
+    return recordQuestions.every((question) => {
+      const name = questionTypeName(question);
+      if (!RECORD_TYPES.has(name)) return false;
+      if (name === 'ORAL_ALOUD') return true;
+      return (question.record_items ?? []).some(
+        (item) => item.vocab === true || item.role_play === true,
+      );
+    });
+  }
+
+  private _populateVocabulary(doc: Document): void {
+    let added = 0;
+    for (const [english, chinese] of extractVocabPairsFromPage(doc)) {
+      if (this.vocabStore.add(english, chinese)) added += 1;
+    }
+    if (added) this.vocabStore.saveToStorage();
+  }
+
+  private _addPageContext(doc: Document): void {
+    const passage = extractReadingPassages(doc);
+    if (passage) this.aiClient?.addPassageIfNew?.(passage);
+  }
+
+  private _aiEnabled(): boolean {
+    if (this.aiClient) return this.aiClient.enabled !== false;
+    return isAiConfigured(this.config);
+  }
+
+  private async _prepareProvider(
+    doc: Document,
+    url?: string,
+    extraCandidates?: readonly string[],
+    openId?: string,
+  ): Promise<AnswerProviderLike | null> {
+    const provider = this.answerProvider;
+    if (!provider || provider.enabled === false) return null;
+    if (this._providerPrepared) return provider.active ? provider : null;
+    this._providerPrepared = true;
+    const current = String(url ?? '') || this._documentHref(doc);
+    const candidates = this._answerCandidates(doc, current, extraCandidates);
+    this._applyProviderOpenId(provider, openId);
+    if (typeof provider.prepare !== 'function') {
+      return provider.active ? provider : null;
+    }
+    try {
+      const ok = await provider.prepare(current, null, candidates);
+      if (ok) {
+        this._log(
+          `官方答案接口已就绪：${provider.instance ?? ''}/${provider.node ?? ''}` +
+            `（${provider.itemCount ?? 0} 个大题）`,
+          'success',
+        );
+      } else {
+        const reason = String(provider.reason ?? '').trim() || '未知原因';
+        this._log(`官方答案接口未命中：${reason}`, 'warning');
+        if (this.config.debug_mode) {
+          this._log(
+            `官方答案候选地址（已脱敏）：${candidates.map(maskUrlForLog).join(' | ') || '(空)'}`,
+            'debug',
+          );
+        }
+      }
+    } catch (error) {
+      this._log(`官方答案接口异常：${error instanceof Error ? error.message : String(error)}`, 'warning');
+      return null;
+    }
+    return provider.active ? provider : null;
+  }
+
+  private _documentHref(doc: Document): string {
+    try {
+      return String(doc.defaultView?.location?.href ?? '');
+    } catch {
+      return '';
+    }
+  }
+
+  /**
+   * 官方答案候选地址（去重保序）：请求 URL → 外部候选 → 当前文档 → 内容 iframe src → referrer。
+   */
+  private _answerCandidates(
+    doc: Document,
+    current: string,
+    extraCandidates?: readonly string[],
+  ): string[] {
+    const out: string[] = [];
+    const push = (value: unknown): void => {
+      const text = typeof value === 'string' ? value.trim() : '';
+      if (text && !out.includes(text)) out.push(text);
+    };
+    push(current);
+    for (const candidate of extraCandidates ?? []) push(candidate);
+    push(this._documentHref(doc));
+    try {
+      push(findPublishIframe(doc)?.getAttribute('src') ?? '');
+    } catch {
+      // ignore
+    }
+    try {
+      push(doc.referrer);
+    } catch {
+      // ignore
+    }
+    return out;
+  }
+
+  /** 把父端下发的 openId（否则当前 window 的 live token）传给 provider。 */
+  private _applyProviderOpenId(provider: AnswerProviderLike, openId?: string): string {
+    let resolved = isValidOpenId(openId) ? String(openId).trim() : '';
+    if (!resolved) {
+      try {
+        resolved =
+          openIdFromToken(readLiveToken(this._win as (Window & typeof globalThis) | null)) ??
+          '';
+      } catch {
+        resolved = '';
+      }
+    }
+    if (!resolved) return '';
+    if (typeof provider.setOpenId === 'function') {
+      provider.setOpenId(resolved);
+    } else if (!isValidOpenId(provider.openId)) {
+      provider.openId = resolved;
+    }
+    return resolved;
+  }
+
+  private _officialCoverage(questions: readonly Question[]): boolean {
+    if (!questions.length) return false;
+    for (const question of questions) {
+      const name = questionTypeName(question);
+      if (SKIP_ANSWER_API_TYPES.has(name)) return false;
+      if (RECORD_TYPES.has(name)) return false;
+      if (!ANSWER_API_ITEM_KINDS.has(name === 'PARAGRAPH_MATCH' ? 'matching' : name.toLowerCase())) {
+        // 官方答案支持集合按大写枚举；使用 answerApiAlign 内部集合做最终校验。
+        if (
+          ![
+            'SINGLE_CHOICE',
+            'MULTIPLE_CHOICE',
+            'LISTENING_CHOICE',
+            'VIDEO_CHOICE',
+            'VOCABULARY_TEST',
+            'TRUE_FALSE',
+            'SORTING',
+            'LINK_MATCH',
+            'MATCHING',
+            'PARAGRAPH_MATCH',
+            'FILL_IN',
+            'BANKED_CLOZE',
+            'LISTENING_FILL_IN',
+            'DROPDOWN_SELECT',
+            'TEXT',
+          ].includes(name)
+        ) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  private _questionAnswerCount(question: Question): number {
+    return Math.max(1, questionAnswerCount(question) || 1);
+  }
+
+  /** C-29：本任务已积累的材料/音频转写份数（低分重做时禁用预取材料）。 */
+  private _materialCount(retryHint = ''): number {
+    if (retryHint) return 0;
+    const passages = this.aiClient?.accumulatedPassages?.size;
+    if (typeof passages === 'number' && Number.isFinite(passages)) return passages;
+    return this.aiClient?.materialMessages?.length ?? 0;
+  }
+
+  private _parseQuestionAnswer(question: Question, answer: string): string {
+    const name = questionTypeName(question);
+    if (['SINGLE_CHOICE', 'MULTIPLE_CHOICE', 'TRUE_FALSE', 'SORTING'].includes(name)) {
+      return (
+        extractAnswerByNumber(answer, question.number) ||
+        extractSingleAnswer(answer, question.number) ||
+        String(answer ?? '').trim()
+      );
+    }
+    // A-P0-2：多空 MATCHING / PARAGRAPH_MATCH / LINK_MATCH 必须保留完整答案（`1.C 2.A 3.H`），
+    // 一旦走 `extractAnswerByNumber` 就会被截成第一空。
+    if (['MATCHING', 'PARAGRAPH_MATCH', 'LINK_MATCH'].includes(name)) {
+      if (this._questionAnswerCount(question) <= 1) {
+        return (
+          extractAnswerByNumber(answer, question.number) ||
+          extractSingleAnswer(answer, question.number) ||
+          String(answer ?? '').trim()
+        );
+      }
+      return String(answer ?? '').trim();
+    }
+    if (name === 'TEXT' || name === 'MY_VOICE_TEXT') {
+      const numbered = extractAnswerByNumber(answer, question.number);
+      if (numbered) return numbered;
+      const single = extractSingleAnswer(answer, question.number);
+      return single || String(answer ?? '').trim();
+    }
+    const count = this._questionAnswerCount(question);
+    if (count <= 1) {
+      return (
+        extractSingleAnswer(answer, question.number) ||
+        extractAnswerByNumber(answer, question.number) ||
+        String(answer ?? '').trim()
+      );
+    }
+    if (
+      ['FILL_IN', 'BANKED_CLOZE', 'LISTENING_FILL_IN', 'DROPDOWN_SELECT'].includes(name)
+    ) {
+      const direct = parseBankedAnswer(answer, count).map((value) => String(value ?? '').trim());
+      if (direct.length === count && direct.every(Boolean)) return String(answer ?? '').trim();
+    }
+    return extractAnswerByNumber(answer, question.number) || String(answer ?? '').trim();
+  }
+
+  private async _askV2Questions(
+    questions: readonly Question[],
+    doc: Document,
+    options: SolveV2Options,
+    signal?: AbortSignal,
+  ): Promise<string[] | null> {
+    if (!this._aiEnabled()) return null;
+    const directions = extractDirectionsFromPage(doc);
+    const retryHint = this._retryHintFor(options);
+    const answers: string[] = questions.map(() => '');
+    // P1-7：任意 1 道填空题空位 > 8 且非表达库题就分批作答。
+    const chunked = questions.filter((question) => {
+      const name = questionTypeName(question);
+      return (
+        (name === 'FILL_IN' || name === 'BANKED_CLOZE' || name === 'LISTENING_FILL_IN') &&
+        this._questionAnswerCount(question) > 8 &&
+        !isExpressionBankQuestion(question)
+      );
+    });
+    const batch = questions.filter((question) => !chunked.includes(question));
+    if (batch.length) {
+      if (this._stop(signal)) return null;
+      const prompt = this._withRetryHint(
+        this.promptBuilder.build(batch, directions, {
+          // C-29：低分重做时禁用预取材料，避免旧答案污染重做；否则显示「共有 N 份材料」。
+          materialCount: this._materialCount(retryHint),
+        }),
+        retryHint,
+      );
+      const answer = await this.aiClient?.ask(prompt, {
+        stopRequested: () => this._stop(signal),
+      });
+      if (!answer) return null;
+      this._assignBatchAnswers(batch, answer, answers, questions);
+    }
+    for (const question of chunked) {
+      if (this._stop(signal)) return null;
+      const index = questions.indexOf(question);
+      answers[index] = (await this._chunkedFillAnswer(question, directions, retryHint)) ?? '';
+    }
+
+    const failures = questions
+      .map((question, index) => ({ question, index }))
+      .filter(({ index }) => !String(answers[index] ?? '').trim());
+    if (failures.length && this._aiEnabled()) {
+      const repaired = await this._repairQuestions(
+        failures.map(({ question }) => question),
+        answers,
+        failures.map(({ index }) => index),
+        directions,
+        retryHint,
+      );
+      for (const [index, answer] of repaired) {
+        if (answer) answers[index] = answer;
+      }
+    }
+    return answers;
+  }
+
+  private _assignBatchAnswers(
+    batch: readonly Question[],
+    answer: string,
+    answers: string[],
+    allQuestions: readonly Question[],
+  ): void {
+    const fillLike = batch.filter((question) =>
+      ['FILL_IN', 'BANKED_CLOZE', 'LISTENING_FILL_IN', 'DROPDOWN_SELECT'].includes(
+        questionTypeName(question),
+      ),
+    );
+    if (fillLike.length > 1) {
+      const counts = fillLike.map((question) => this._questionAnswerCount(question));
+      const total = counts.reduce((sum, count) => sum + count, 0);
+      const map = parseNumberedMap(answer);
+      const global: string[] = [];
+      for (let index = 1; index <= total; index += 1) {
+        global.push(String(map.get(index) ?? '').trim());
+      }
+      if (global.every(Boolean)) {
+        let offset = 0;
+        for (const question of fillLike) {
+          const count = this._questionAnswerCount(question);
+          const local = global.slice(offset, offset + count);
+          offset += count;
+          answers[allQuestions.indexOf(question)] = local
+            .map((value, index) => `${index + 1}.${value}`)
+            .join(' ');
+        }
+        for (const question of batch) {
+          if (fillLike.includes(question)) continue;
+          answers[allQuestions.indexOf(question)] = this._parseQuestionAnswer(question, answer);
+        }
+        return;
+      }
+    }
+    batch.forEach((question) => {
+      answers[allQuestions.indexOf(question)] = this._parseQuestionAnswer(question, answer);
+    });
+  }
+
+  private async _repairQuestions(
+    questions: readonly Question[],
+    previous: readonly string[],
+    indices: readonly number[],
+    directions: string,
+    retryHint = '',
+  ): Promise<Array<[number, string]>> {
+    if (!questions.length || !this.aiClient) return [];
+    const prompt = [
+      '【修正要求】以下题目上一次作答为空或格式不正确，请重新作答。',
+      '选项/匹配题只输出字母（如 1.B），填空题每空一个答案，文本题给完整段落。',
+      directions ? `【题目指示】${directions}` : '',
+      ...questions.map((question, position) => {
+        const index = indices[position] ?? 0;
+        return [
+          `${question.number}. ${question.text}`,
+          ...(question.options ?? []).map((option) => `${option.letter}. ${option.text}`),
+          `上一次答案：${String(previous[index] ?? '').slice(0, 200)}`,
+        ].join('\n');
+      }),
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+    const answer = await this.aiClient.ask(this._withRetryHint(prompt, retryHint), {
+      retryCount: 2,
+    });
+    if (!answer) return [];
+    return questions.map((question, position) => {
+      const index = indices[position] ?? 0;
+      return [index, this._parseQuestionAnswer(question, answer)] as [number, string];
+    });
+  }
+
+  /**
+   * `_chunked_fill_answer`：按 8 空一批作答；`only once` 方向把已用答案传给下一批，
+   * 无答案且跨度 > 2 时二分拆批重试，每批经 `applyToBlankList` 控分。
+   */
+  private async _chunkedFillAnswer(
+    question: Question,
+    directions: string,
+    retryHint = '',
+  ): Promise<string | null> {
+    if (!this.aiClient) return null;
+    const count = this._questionAnswerCount(question);
+    if (!count) return null;
+    const onlyOnce = /only\s+once|once\s+only/i.test(directions);
+    const hints = (question.banked_blanks ?? []).map((blank) => String(blank.hint ?? ''));
+    const bankedOptions = (question.banked_options ?? []).map((option) => String(option));
+    const values: string[] = [];
+    for (let start = 1; start <= count; start += 8) {
+      const end = Math.min(count, start + 7);
+      const chunk = await this._fillChunkRange(
+        question,
+        directions,
+        start,
+        end,
+        onlyOnce ? values.filter(Boolean) : [],
+        retryHint,
+        onlyOnce,
+      );
+      if (!chunk) return null;
+      const [adjusted] = this.accuracy.applyToBlankList(chunk, {
+        hints: hints.slice(start - 1, end),
+        bankedOptions,
+        enforceSubmitFloor: false,
+      });
+      values.push(...adjusted);
+    }
+    return values.map((value, index) => `${index + 1}.${value}`).join(' ');
+  }
+
+  private async _fillChunkRange(
+    question: Question,
+    directions: string,
+    start: number,
+    end: number,
+    usedAnswers: readonly string[],
+    retryHint: string,
+    shareUsed: boolean,
+  ): Promise<string[] | null> {
+    if (!this.aiClient) return null;
+    const base = this.promptBuilder.build([question], directions);
+    const lines = [
+      base,
+      `\n【本批要求】本批只包含第 ${start}-${end} 空，` +
+        `请按整组空号作答，格式：${Array.from(
+          { length: end - start + 1 },
+          (_, index) => `${start + index}.答案`,
+        ).join(' ')}`,
+    ];
+    if (usedAnswers.length) {
+      lines.push(`【已使用答案】${usedAnswers.join(', ')}（这些答案只能使用一次，不要重复）`);
+    }
+    const answer = await this.aiClient.ask(this._withRetryHint(lines.join('\n'), retryHint), {
+      retryCount: 1,
+    });
+    if (!answer) return null;
+    const map = parseNumberedMap(answer);
+    const values: string[] = [];
+    let missing = false;
+    for (let index = start; index <= end; index += 1) {
+      const value = String(map.get(index) ?? '').trim();
+      if (!value) missing = true;
+      values.push(value);
+    }
+    if (!missing) return values;
+    const span = end - start + 1;
+    if (span <= 2) return null;
+    // 无答案且跨度 > 2：二分拆批重试（`only once` 时左批结果继续传给右批）。
+    const middle = start + Math.floor(span / 2) - 1;
+    this._log(`填空分批第 ${start}-${end} 空未完整返回，拆分为 ${start}-${middle} / ${middle + 1}-${end} 重试`, 'warning');
+    const left = await this._fillChunkRange(
+      question,
+      directions,
+      start,
+      middle,
+      usedAnswers,
+      retryHint,
+      shareUsed,
+    );
+    const right = await this._fillChunkRange(
+      question,
+      directions,
+      middle + 1,
+      end,
+      shareUsed
+        ? [...usedAnswers, ...(left ?? [])].filter(Boolean)
+        : usedAnswers,
+      retryHint,
+      shareUsed,
+    );
+    if (!left || !right) return null;
+    return [...left, ...right];
+  }
+
+  // ----------------------------------------------------------------------- //
+  // v3
+  // ----------------------------------------------------------------------- //
+
+  private _scopeFor(
+    doc: Document,
+    options: { scope?: PublishTaskScope | null; scopeAnchor?: string },
+  ): PublishTaskScope | null {
+    if (options.scope) return options.scope;
+    try {
+      if (options.scopeAnchor) return PublishTaskScope.capture(doc, options.scopeAnchor);
+      return PublishTaskScope.captureVisible(doc);
+    } catch (error) {
+      this._log(
+        `无法捕获 v3 任务范围：${error instanceof Error ? error.message : String(error)}`,
+        'error',
+      );
+      return null;
+    }
+  }
+
+  private async _revealGroup(element: Element): Promise<void> {
+    const reveal = (this.v3Executor as unknown as { revealGroup?: (el: Element) => Promise<number> })
+      .revealGroup;
+    if (typeof reveal !== 'function') return;
+    try {
+      await reveal.call(this.v3Executor, element);
+    } catch {
+      // 展开失败不阻断后续解析/作答
+    }
+  }
+
+  /**
+   * `_publish_play_task_media`：播放任务内 `insert-video` / `insert-audio` 媒体，
+   * 跳过已提交题组，等到 `ended === true` 才算完成；任一媒体失败返回 `null`。
+   */
+  private async _playTaskMedia(
+    doc: Document,
+    scope?: PublishTaskScope | null,
+    signal?: AbortSignal,
+    options: { mediaTimeoutMs?: number; mediaPollMs?: number } = {},
+  ): Promise<number | null> {
+    const media = [...doc.querySelectorAll(MEDIA_ELEMENT_SELECTOR)] as HTMLMediaElement[];
+    let played = 0;
+    for (const element of media) {
+      if (this._stop(signal)) return null;
+      if (this._playedMediaElements.has(element)) continue;
+      const group = element.closest('[data-ipublish-question-group-type]');
+      if (group) {
+        const key = this.v3Parser.groupKey(group);
+        if (
+          this._processedGroups.has(key) ||
+          this.v3Parser.groupSubmitted(group) ||
+          (scope &&
+            (scope.select(doc, [{ element: group }] as PublishGroupRef[]) ?? []).length === 0)
+        ) {
+          continue;
+        }
+      }
+      if (!(await this._playMediaElement(element, signal, options))) return null;
+      this._playedMediaElements.add(element);
+      played += 1;
+    }
+    return played;
+  }
+
+  /** 单个任务媒体元素：play → 轮询 ended → pause。 */
+  private async _playMediaElement(
+    element: HTMLMediaElement,
+    signal?: AbortSignal,
+    options: { mediaTimeoutMs?: number; mediaPollMs?: number } = {},
+  ): Promise<boolean> {
+    const pollMs = Math.max(20, Math.trunc(options.mediaPollMs ?? 500));
+    try {
+      element.scrollIntoView?.({ block: 'center' });
+    } catch {
+      // ignore
+    }
+    try {
+      element.muted = true;
+      element.playbackRate = Number(this.config.video_playback_rate) || 2;
+      // P2-4：首次 `play()` 被拒（自动播放策略 / `AbortError`）不上抛，
+      // 降级为 warning 后进入下方停滞重试循环（靠 `ended` / timeout 收口）。
+      const playing = element.play();
+      if (playing && typeof (playing as Promise<void>).then === 'function') {
+        (playing as Promise<void>).catch(() => {
+          this._log('   任务媒体播放启动被拒，进入停滞重试', 'warning');
+        });
+      }
+    } catch {
+      this._log('   任务媒体播放启动被拒，进入停滞重试', 'warning');
+    }
+    const duration = Number((element as unknown as { duration?: unknown }).duration);
+    const timeout = Math.max(
+      1000,
+      options.mediaTimeoutMs ??
+        (Number.isFinite(duration) && duration > 0 ? duration * 1000 + 60000 : 60000),
+    );
+    const start = this.now();
+    let attempts = 0;
+    let finished = false;
+    for (;;) {
+      attempts += 1;
+      if (this._stop(signal)) return false;
+      if ((element as unknown as { error?: unknown }).error) {
+        this._log('   任务媒体播放出错，停止当前任务', 'error');
+        return false;
+      }
+      if ((element as unknown as { ended?: unknown }).ended === true) {
+        finished = true;
+        break;
+      }
+      if (
+        attempts > 100000 ||
+        this.now() - start >= timeout ||
+        attempts * pollMs > timeout + pollMs
+      ) {
+        break;
+      }
+      try {
+        await this.sleepFn(pollMs);
+      } catch {
+        return false;
+      }
+    }
+    try {
+      element.pause();
+    } catch {
+      // ignore
+    }
+    if (!finished) {
+      this._log('   任务音视频未播完，停止当前任务', 'error');
+      return false;
+    }
+    return true;
+  }
+
+  /** 题组内（含任务级）的 `insert-audio` / `insert-video` 包装元素。 */
+  private _groupMediaWrappers(groupEl: Element): Element[] {
+    const wrappers = [
+      ...groupEl.querySelectorAll(
+        '[data-lexical-node-type="insert-audio"], [data-lexical-node-type="insert-video"]',
+      ),
+    ];
+    const seen = new Set(wrappers);
+    for (const wrapper of groupEl.ownerDocument.querySelectorAll(
+      '[data-lexical-node-type="insert-audio"], [data-lexical-node-type="insert-video"]',
+    )) {
+      if (seen.has(wrapper)) continue;
+      if (wrapper.closest('[data-ipublish-question-group-type]')) continue;
+      wrappers.push(wrapper);
+    }
+    return wrappers;
+  }
+
+  /** 媒体地址（视频优先 `[data-video-url]`，音频优先 `audio[src]`）。 */
+  private _mediaSrc(wrapper: Element, isVideo: boolean): string {
+    const explicitAttr = isVideo ? 'data-video-url' : 'data-audio-url';
+    const explicit = attrOf(wrapper, explicitAttr) ||
+      attrOf(wrapper.querySelector(`[${explicitAttr}]`), explicitAttr);
+    const media = wrapper.querySelector(isVideo ? 'video' : 'audio');
+    const direct = attrOf(media, 'src');
+    const source = attrOf(media?.querySelector('source'), 'src');
+    const candidates = isVideo
+      ? [explicit, direct, source]
+      : [direct, source, explicit];
+    return candidates.find((value) => Boolean(value)) ?? '';
+  }
+
+  /**
+   * C-01：`_publish_prepare_media` 移植 —— 播放题组内的音视频并转写注入 AI 上下文。
+   * 返回 `null` 表示成功，否则返回失败原因（调用方据此保留未完成）。
+   */
+  private async _prepareGroupMedia(
+    groupEl: Element,
+    options: {
+      skipTranscription?: boolean;
+      signal?: AbortSignal;
+      mediaTimeoutMs?: number;
+      mediaPollMs?: number;
+    } = {},
+  ): Promise<string | null> {
+    const signal = options.signal;
+    for (const wrapper of this._groupMediaWrappers(groupEl)) {
+      if (this._stop(signal)) return '已停止';
+      const isVideo = attrOf(wrapper, 'data-lexical-node-type') === 'insert-video';
+      const media = wrapper.querySelector(
+        isVideo ? 'video' : 'audio',
+      ) as HTMLMediaElement | null;
+      if (!media) {
+        this._log('   音视频播放器未加载，不提交', 'error');
+        return '音视频播放器未加载';
+      }
+      if (!this._playedMediaElements.has(media)) {
+        const played = await this._playMediaElement(media, signal, {
+          mediaTimeoutMs: options.mediaTimeoutMs,
+          mediaPollMs: options.mediaPollMs,
+        });
+        if (!played) return '音视频播放失败';
+        this._playedMediaElements.add(media);
+      }
+      if (options.skipTranscription) continue;
+      const url = this._mediaSrc(wrapper, isVideo);
+      if (!url) {
+        this._log('   未找到可下载的音视频材料，不提交', 'error');
+        return '未找到可下载的音视频材料';
+      }
+      const cleanUrl = url.split('#')[0];
+      if (!cleanUrl || this._transcribedMediaUrls.has(cleanUrl)) continue;
+      const transcriber = this.transcriber;
+      if (
+        !transcriber ||
+        transcriber.enabled === false ||
+        typeof transcriber.transcribe !== 'function'
+      ) {
+        this._log('   未配置音视频转写，跳过材料转写', 'warning');
+        continue;
+      }
+      const transcript = await transcriber.transcribe(cleanUrl, 'en');
+      if (!String(transcript ?? '').trim() || this._stop(signal)) {
+        this._log('   音视频转写失败，不提交', 'error');
+        return '音视频转写失败';
+      }
+      this._transcribedMediaUrls.add(cleanUrl);
+      const text = String(transcript).trim();
+      if (isVideo) this.aiClient?.addVideoTranscriptIfNew?.(text);
+      else this.aiClient?.addAudioTranscriptIfNew?.(text);
+    }
+    return null;
+  }
+
+  /**
+   * C-09：下拉候选按空位全局偏移分配（一个小题有多个空时不会错位）。
+   * 优先用小题自身范围的抓取结果，不足时回退到组级 `peeked[offset + i]`。
+   */
+  private async _peekDropdownInto(
+    questions: readonly PublishQuestion[],
+    groupEl: Element,
+  ): Promise<void> {
+    const peek = (
+      this.v3Executor as unknown as {
+        peekDropdownOptions?: (el: Element) => Promise<string[][]>;
+      }
+    ).peekDropdownOptions;
+    if (!peek) return;
+    const peeked = await peek.call(this.v3Executor, groupEl);
+    let offset = 0;
+    for (const question of questions) {
+      const blanks = question.banked_blanks ?? [];
+      const count = Math.max(blanks.length, this._questionAnswerCount(question) || 1);
+      const element = question.element as Element | null | undefined;
+      let scoped: string[][] = [];
+      if (element && element !== groupEl) {
+        try {
+          scoped = await peek.call(this.v3Executor, element);
+        } catch {
+          scoped = [];
+        }
+      }
+      const collected: string[] = [];
+      for (let index = 0; index < count; index += 1) {
+        const options = scoped[index]?.length ? scoped[index] : peeked[offset + index] ?? [];
+        if (blanks[index] && options.length) blanks[index].options = [...options];
+        for (const option of options) {
+          if (!collected.includes(option)) collected.push(option);
+        }
+      }
+      offset += count;
+      if (!question.banked_options?.length && collected.length) {
+        question.banked_options = collected;
+      }
+    }
+  }
+
+  async solveV3InDocument(options: SolveV3Options = {}): Promise<SolveV3Result> {
+    const doc = resolveDocument(options.doc ?? this._doc, options.win ?? this._win);
+    if (!doc) return { outcome: 'error', reason: '无法定位当前文档' };
+    const signal = options.signal ?? this._signal;
+    const retryHint = this._retryHintFor(options);
+    this._populateVocabulary(doc);
+
+    const quizLinks = [
+      ...doc.querySelectorAll('[data-lexical-node-type="quiz-paper-link"]'),
+    ];
+    const scope = this._scopeFor(doc, options);
+    const scopedQuizLinks = scope
+      ? scope.select(doc, quizLinks.map((element) => ({ element }))) ?? []
+      : [];
+    if (options.publishQuiz || (!scope && quizLinks.length) || scopedQuizLinks.length) {
+      const quiz = await this.solvePublishQuizInDocument({
+        doc,
+        win: options.win,
+        scope,
+        signal,
+        publishQuiz: options.publishQuiz,
+        retryHint,
+        onCrossOriginQuizFrame: options.onCrossOriginQuizFrame,
+        confirmInParent: options.confirmInParent,
+      });
+      if (!quiz) {
+        if (this.lastQuizOutcome === 'skipped_no_ai') {
+          return { outcome: 'skipped_no_ai', reason: '单元测试需要 AI' };
+        }
+        return { outcome: 'error', reason: '单元测试未完成' };
+      }
+      return { outcome: 'done', groups: 0 };
+    }
+    if (!scope) return { outcome: 'error', reason: '缺少任务范围' };
+    this._processedGroups.clear();
+    this._playedMediaElements.clear();
+    this._transcribedMediaUrls.clear();
+    const groupRenderTimeoutMs = Math.max(
+      0,
+      options.groupRenderTimeoutMs ?? (isLayoutAvailable(doc.defaultView) ? 3000 : 0),
+    );
+    let mediaCompleted = false;
+    if (options.playMedia) {
+      await options.playMedia();
+      mediaCompleted = true;
+    } else {
+      const played = await this._playTaskMedia(doc, scope, signal, {
+        mediaTimeoutMs: options.mediaTimeoutMs,
+        mediaPollMs: options.mediaPollMs,
+      });
+      if (played === null) return { outcome: 'error', reason: '任务音视频未播完' };
+      // 纯媒体任务：播放完（即使没有任何题组）也算完成
+      mediaCompleted = played > 0;
+    }
+
+    let groups = this.v3Parser.collectGroups(doc);
+    const scoped = scope.select<PublishGroupRef>(doc, groups);
+    if (scoped === null) return { outcome: 'error', reason: '任务范围越界' };
+    groups = scoped;
+    const passages = this.v3Parser.collectPassages(groups);
+    for (const passage of passages) this.aiClient?.addPassageIfNew?.(passage);
+
+    let groupsProcessed = 0;
+    let sawRejected = false;
+    let skippedGroups = 0;
+    let recordSkippedGroups = 0;
+    let unparsedGroups = 0;
+    let idleReveals = 0;
+    const maxGroups = Math.max(1, Math.min(80, options.maxGroups ?? 80));
+
+    while (groupsProcessed < maxGroups && idleReveals < 25) {
+      if (this._stop(signal)) return { outcome: 'error', reason: '已停止' };
+      const currentGroups = this.v3Parser.collectGroups(doc);
+      const selected = scope.select<PublishGroupRef>(doc, currentGroups);
+      if (selected === null) return { outcome: 'error', reason: '任务范围越界' };
+      let answerIndex = -1;
+      let pending = 0;
+      let madeProgress = false;
+
+      for (const group of selected) {
+        // C-25：按声明的 `data-ipublish-question-group-type` 计数（Python 13188-13190），
+        // 不在 `_kindFromQuestions` 反推结果上计数。
+        const declaredKind = GROUP_KINDS[group.type];
+        if (declaredKind && ANSWER_API_ITEM_KINDS.has(declaredKind)) answerIndex += 1;
+        if (group.kind === 'skip') continue;
+        const key = this.v3Parser.groupKey(group.element, group.type);
+        if (this._processedGroups.has(key) || this.v3Parser.groupSubmitted(group.element)) {
+          this._processedGroups.add(key);
+          continue;
+        }
+
+        if (group.kind === 'upload') {
+          this._log(`需要手动上传附件的题目组：${group.type}`, 'warning');
+          skippedGroups += 1;
+          this._processedGroups.add(key);
+          continue;
+        }
+        if (group.kind === 'ai_oral') {
+          this._log('AI 口语对话需要在平台内完成', 'warning');
+          skippedGroups += 1;
+          this._processedGroups.add(key);
+          continue;
+        }
+        if (
+          group.kind === 'record' &&
+          shouldSkipPublishGroupFast(group.type, this.config.skip_record_mode) === true
+        ) {
+          this._log('命中 skip_record_mode，跳过录音题组', 'warning');
+          recordSkippedGroups += 1;
+          this._processedGroups.add(key);
+          continue;
+        }
+        if (group.kind === 'unknown') {
+          this._log(`暂不支持自动作答的题型：${group.type}`, 'warning');
+          skippedGroups += 1;
+          this._processedGroups.add(key);
+          continue;
+        }
+
+        pending += 1;
+        await this._revealGroup(group.element);
+        let questions = this.v3Parser.parseGroup(group);
+        // C-24：滚动后题组仍未渲染（正文为空）时短轮询等待懒渲染，避免误判为未解析
+        if (
+          !questions.length &&
+          !String((group.element as HTMLElement).textContent ?? '').trim() &&
+          groupRenderTimeoutMs > 0
+        ) {
+          const renderStart = this.now();
+          while (!this._stop(signal) && this.now() - renderStart < groupRenderTimeoutMs) {
+            await this.sleepFn(50);
+            const relocated = this.v3Parser
+              .collectGroups(doc)
+              .find(
+                (candidate) =>
+                  this.v3Parser.groupKey(candidate.element, candidate.type) === key,
+              );
+            if (relocated) group.element = relocated.element;
+            if (!String((group.element as HTMLElement).textContent ?? '').trim()) continue;
+            questions = this.v3Parser.parseGroup(group);
+            if (questions.length) break;
+          }
+        }
+        if (!questions.length) {
+          this._log(`题组没有解析出题目：${group.type}`, 'warning');
+          unparsedGroups += 1;
+          this._processedGroups.add(key);
+          continue;
+        }
+        // C-10：小题数不符（半解析）绝不提交
+        if (group.kind !== 'link_match') {
+          const nodes = group.element.querySelectorAll('[data-question-id]');
+          if (nodes.length && questions.length !== nodes.length) {
+            this._log(
+              `小题数不符：${group.type}（${questions.length}/${nodes.length}），不提交`,
+              'error',
+            );
+            return {
+              outcome: 'error',
+              reason: '小题数不符',
+              groups: groupsProcessed,
+              rejected: sawRejected,
+            };
+          }
+        }
+        // C-12：全部小题都命中 skip_record_mode 的录音组直接跳过
+        if (
+          group.kind === 'record' &&
+          questions.every((question) =>
+            shouldSkipRecordQuestion(question, this.config.skip_record_mode),
+          )
+        ) {
+          this._log('命中 skip_record_mode，跳过录音题组', 'warning');
+          recordSkippedGroups += 1;
+          this._processedGroups.add(key);
+          continue;
+        }
+        const direction = this.v3Parser.groupDirection(group.element);
+        if (group.kind === 'link_match') {
+          const ready = await this.v3Parser.waitLinkNodes(
+            group.element,
+            options.linkNodeTimeoutMs ?? 12000,
+            options.linkNodePollMs ?? 300,
+            signal,
+          );
+          if (!ready) this._log('连线题节点文本未在超时内全部渲染，保留空节点占位继续', 'warning');
+        }
+        if (group.kind === 'dropdown') {
+          await this._peekDropdownInto(questions, group.element);
+        }
+
+        let answers: string[] = [];
+        let exactOfficialMode = false;
+        const provider =
+          group.kind === 'record'
+            ? null
+            : await this._prepareProvider(doc, undefined, options.urlCandidates, options.openId);
+        if (provider && !provider.abandoned) {
+          const aligned = answerApiAlign(provider, questions, answerIndex);
+          if (aligned) {
+            const [index, converted] = aligned;
+            answers = converted;
+            exactOfficialMode = true;
+            provider.consume?.(index);
+          } else {
+            provider.markFallback?.();
+          }
+        }
+
+        if (!answers.length && group.kind === 'record') {
+          // C-01：先播放题组内音视频（录音题一般无转写需要，但可能带材料）
+          const mediaError = await this._prepareGroupMedia(group.element, {
+            skipTranscription: false,
+            signal,
+            mediaTimeoutMs: options.mediaTimeoutMs,
+            mediaPollMs: options.mediaPollMs,
+          });
+          if (mediaError) {
+            return { outcome: 'error', reason: mediaError, rejected: sawRejected };
+          }
+          // v3 录音组使用样音 + 虚拟麦克风；只有完全无样音的自由口语才需要 AI 写稿。
+          // P2-3：词汇卡免录音（`vocab_record_enabled === false`）不需要任何音频稿，
+          // 不能因为无样音 / 未配 AI 就被拦成 `skipped_no_ai`。
+          const vocabNoRecord =
+            group.type === 'vocabulary_group' && this.config.vocab_record_enabled === false;
+          const needsScript =
+            !vocabNoRecord &&
+            questions.some((question) => question.needs_speech_script === true);
+          if (needsScript && !this._aiEnabled()) {
+            this._log('主观口语题需要 AI 写稿，但未配置 AI 接口，跳过该任务', 'warning');
+            return { outcome: 'skipped_no_ai', groups: groupsProcessed, rejected: sawRejected };
+          }
+          answers = [];
+          for (const question of questions) {
+            // 词汇卡免录音时 `_executeRecordGroup` 会丢弃朗读稿，不必为每个词调 AI。
+            if (vocabNoRecord || question.needs_speech_script !== true) {
+              answers.push('');
+              continue;
+            }
+            if (this._stop(signal)) return { outcome: 'error', reason: '已停止' };
+            const prompt =
+              group.type === 'oral_sentence_scoop_group'
+                ? this._buildOralScoopPrompt(question, direction)
+                : this.promptBuilder.buildSpeakingScript(question, direction);
+            const script = await this.aiClient?.ask(this._withRetryHint(prompt, retryHint), {
+              stopRequested: () => this._stop(signal),
+              screenshot: (question as unknown as { screenshot?: string }).screenshot,
+            });
+            if (!script || !String(script).trim()) {
+              this._log('口语题 AI 未返回可朗读稿件，保留未完成', 'error');
+              return { outcome: 'error', reason: 'AI 未返回口语稿', rejected: sawRejected };
+            }
+            answers.push(String(script).trim());
+          }
+        } else if (!answers.length) {
+          if (!this._aiEnabled()) {
+            this._log('未配置 AI 接口，跳过该任务', 'warning');
+            return { outcome: 'skipped_no_ai', groups: groupsProcessed, rejected: sawRejected };
+          }
+          // C-01：播放并转写题组内音视频，把转写注入 AI 上下文后再提问
+          const mediaError = await this._prepareGroupMedia(group.element, {
+            skipTranscription: options.skipTranscription === true,
+            signal,
+            mediaTimeoutMs: options.mediaTimeoutMs,
+            mediaPollMs: options.mediaPollMs,
+          });
+          if (mediaError) {
+            return { outcome: 'error', reason: mediaError, rejected: sawRejected };
+          }
+          const prompt = this._withRetryHint(
+            this.promptBuilder.buildGroupPrompt(
+              questions,
+              direction,
+              group.type,
+              group.kind,
+              { materialCount: this._materialCount(retryHint) },
+            ),
+            retryHint,
+          );
+          const answer = await this.aiClient?.ask(prompt, {
+            stopRequested: () => this._stop(signal),
+          });
+          if (!answer) return { outcome: 'error', reason: 'AI 未返回答案', rejected: sawRejected };
+          const prepared = preparePublishAnswers(questions, answer);
+          answers = prepared.map(([, value]) => value);
+        } else if (group.kind !== 'record') {
+          // 官方答案命中：只播放题组音视频，跳过转写
+          const mediaError = await this._prepareGroupMedia(group.element, {
+            skipTranscription: true,
+            signal,
+            mediaTimeoutMs: options.mediaTimeoutMs,
+            mediaPollMs: options.mediaPollMs,
+          });
+          if (mediaError) {
+            return { outcome: 'error', reason: mediaError, rejected: sawRejected };
+          }
+        }
+
+        if (this.accuracy.enabled && answers.length) {
+          const applied = this.accuracy.applyToItems(
+            questions.map((question, index) => [question, answers[index] ?? ''] as const),
+            { enforceSubmitFloor: true },
+          );
+          answers = applied[0];
+        }
+
+        const ok = await this.v3Executor.executeGroup(group, questions, answers, {
+          exactOfficialMode,
+          signal,
+        });
+        if (!ok) {
+          return { outcome: 'error', reason: '题组作答失败', rejected: sawRejected };
+        }
+
+        const autoSubmit = options.autoSubmit ?? this.config.auto_submit !== false;
+        if (autoSubmit) {
+          // C-23：提交前关闭已知弹窗，并按 key 重新定位可能被重渲染的题组
+          const dismissed = dismissKnownPopups(doc);
+          if (dismissed) this._log('提交前已关闭已知弹窗');
+          const relocated = this.v3Parser
+            .collectGroups(doc)
+            .find(
+              (candidate) =>
+                this.v3Parser.groupKey(candidate.element, candidate.type) === key,
+            );
+          if (relocated) group.element = relocated.element;
+          const findSubmit = (
+            this.v3Executor as unknown as {
+              findSubmitButton?: (el: Element) => Element | null;
+            }
+          ).findSubmitButton;
+          const waitGraded = (
+            this.v3Executor as unknown as {
+              submitAndWaitGraded?: (
+                el: Element,
+                doc?: Document | null,
+                opts?: Record<string, unknown>,
+              ) => Promise<SubmitStatus>;
+            }
+          ).submitAndWaitGraded;
+          const button = findSubmit ? findSubmit.call(this.v3Executor, group.element) : null;
+          // C-02：提交按钮缺失必须 fail closed，绝不静默地当已完成
+          if (!button) {
+            this._log('未找到题组提交按钮', 'error');
+            return {
+              outcome: 'error',
+              reason: '未找到提交按钮',
+              groups: groupsProcessed,
+              rejected: sawRejected,
+            };
+          }
+          if (waitGraded) {
+            const status: SubmitStatus = await waitGraded.call(
+              this.v3Executor,
+              group.element,
+              doc,
+              {
+                signal,
+                resolver: () => {
+                  const refreshed = this.v3Parser.collectGroups(doc);
+                  return (
+                    refreshed.find(
+                      (candidate) =>
+                        this.v3Parser.groupKey(candidate.element, candidate.type) === key,
+                    )?.element ?? null
+                  );
+                },
+              },
+            );
+            if (status === 'rejected') {
+              sawRejected = true;
+              this._processedGroups.add(key);
+              continue;
+            }
+            if (status === 'failed') {
+              return { outcome: 'error', reason: '提交未被确认', rejected: sawRejected };
+            }
+          }
+        }
+
+        this._processedGroups.add(key);
+        groupsProcessed += 1;
+        madeProgress = true;
+      }
+
+      if (pending === 0) {
+        const beforeCount = currentGroups.length;
+        const last = [...selected].at(-1);
+        try {
+          last?.element.scrollIntoView({ block: 'end' });
+        } catch {
+          // ignore
+        }
+        await this.sleepFn(1200);
+        const afterGroups = this.v3Parser.collectGroups(doc);
+        if (afterGroups.length <= beforeCount) break;
+        idleReveals = 0;
+        continue;
+      }
+      if (!madeProgress) break;
+      if (groupsProcessed >= maxGroups) break;
+    }
+
+    const uncompleted = skippedGroups + unparsedGroups;
+    if (sawRejected) {
+      return {
+        outcome: 'rejected',
+        groups: groupsProcessed,
+        rejected: true,
+        reason: uncompleted
+          ? `另有 ${uncompleted} 个题目组未自动完成，保留未完成`
+          : '部分题目组因正确率不足被平台拒绝提交',
+      };
+    }
+    // 仅命中 skip_record_mode 的录音题组：Python 归为 `skipped_record`
+    if (recordSkippedGroups > 0 && uncompleted === 0) {
+      return {
+        outcome: 'skipped_record',
+        groups: groupsProcessed,
+        rejected: false,
+        reason: '录音题组已跳过',
+      };
+    }
+    if (groupsProcessed === 0) {
+      // 纯媒体任务（视频/音频播放完毕）算完成；否则绝不返回 done
+      if (mediaCompleted && uncompleted === 0) return { outcome: 'done', groups: 0 };
+      return {
+        outcome: 'error',
+        groups: 0,
+        reason:
+          '当前任务未找到可处理的题目组' +
+          (uncompleted ? `（另有 ${uncompleted} 个题目组未自动完成）` : ''),
+      };
+    }
+    if (uncompleted > 0) {
+      return {
+        outcome: 'error',
+        groups: groupsProcessed,
+        rejected: false,
+        reason: `另有 ${uncompleted} 个题目组未自动完成，保留未完成`,
+      };
+    }
+    return { outcome: 'done', groups: groupsProcessed };
+  }
+
+  // ----------------------------------------------------------------------- //
+  // 单元测试
+  // ----------------------------------------------------------------------- //
+
+  private _quizIframe(doc: Document): HTMLIFrameElement | null {
+    return doc.querySelector('iframe[src*="/learner/testing/"]') as HTMLIFrameElement | null;
+  }
+
+  private _quizBodyText(doc: Document | null): string {
+    if (!doc?.body) return '';
+    return String(doc.body.innerText ?? doc.body.textContent ?? '');
+  }
+
+  /** 三阶段打开单元测试 iframe：acknowledge → iframe → 题组渲染（15s / 15s / 20s）。 */
+  private async _openQuizDocument(
+    doc: Document,
+    link: Element,
+    options: SolveQuizOptions,
+  ): Promise<Document | null> {
+    if (options.quizDocument) return options.quizDocument;
+    const signal = options.signal ?? this._signal;
+    const pollMs = Math.max(20, Math.trunc(options.quizPollMs ?? 100));
+    const ackTimeout = Math.max(0, options.ackTimeoutMs ?? 15000);
+    const iframeTimeout = Math.max(0, options.iframeTimeoutMs ?? 15000);
+    const groupsTimeout = Math.max(0, options.groupsTimeoutMs ?? 20000);
+    const cover = link.querySelector('[class*="coverContainer"]');
+    if (cover) safeClick(cover, this._win);
+
+    // 阶段 1：每轮尝试点击 acknowledge，直到消失或出现 iframe。
+    const ackStart = this.now();
+    const ackAttempts = Math.max(1, Math.ceil(ackTimeout / pollMs) + 1);
+    for (let attempt = 0; ; attempt += 1) {
+      if (this._stop(signal)) return null;
+      const acknowledge = doc.querySelector('[class*="acknowledge_btn__"]');
+      const iframe = this._quizIframe(doc);
+      if (!acknowledge || iframe) break;
+      safeClick(acknowledge, this._win);
+      if (attempt >= ackAttempts || this.now() - ackStart >= ackTimeout) break;
+      try {
+        await this.sleepFn(pollMs);
+      } catch {
+        return null;
+      }
+    }
+
+    // 阶段 2：等待 iframe 出现。
+    const iframeStart = this.now();
+    const iframeAttempts = Math.max(1, Math.ceil(iframeTimeout / pollMs) + 1);
+    let iframe: HTMLIFrameElement | null = null;
+    for (let attempt = 0; ; attempt += 1) {
+      if (this._stop(signal)) return null;
+      iframe = this._quizIframe(doc);
+      if (iframe) break;
+      if (attempt >= iframeAttempts || this.now() - iframeStart >= iframeTimeout) break;
+      try {
+        await this.sleepFn(pollMs);
+      } catch {
+        return null;
+      }
+    }
+    if (!iframe) {
+      this._log('单元测试 iframe 未在预期时间内出现，保留未完成', 'error');
+      return null;
+    }
+
+    let frameDoc: Document | null = null;
+    try {
+      frameDoc = iframe.contentDocument;
+    } catch {
+      frameDoc = null;
+    }
+    if (!frameDoc) {
+      // 阶段 2b：跨域 iframe → 通过 FrameBridgeHost 调子 iframe 的 solvePublishQuiz。
+      let frameWin: Window | null = null;
+      try {
+        frameWin = iframe.contentWindow;
+      } catch {
+        frameWin = null;
+      }
+      if (frameWin && options.onCrossOriginQuizFrame) {
+        this._log('单元测试 iframe 跨域，切换到 FrameBridge 通道');
+        try {
+          const ok = await options.onCrossOriginQuizFrame(frameWin);
+          if (ok) {
+            this._quizFrameHandled = true;
+            return null;
+          }
+        } catch (error) {
+          this._log(
+            `跨域单元测试桥接失败：${error instanceof Error ? error.message : String(error)}`,
+            'error',
+          );
+        }
+        return null;
+      }
+      this._log('单元测试 iframe 跨域且未提供桥接通路，保留未完成', 'error');
+      return null;
+    }
+
+    // 阶段 3：等待题组渲染或已有成绩。
+    const groupsStart = this.now();
+    const groupAttempts = Math.max(1, Math.ceil(groupsTimeout / pollMs) + 1);
+    for (let attempt = 0; ; attempt += 1) {
+      if (this._stop(signal)) return frameDoc;
+      if (
+        frameDoc.querySelector('[data-ipublish-question-group-type]') ||
+        /最终得分|再次作答/.test(this._quizBodyText(frameDoc))
+      ) {
+        return frameDoc;
+      }
+      if (attempt >= groupAttempts || this.now() - groupsStart >= groupsTimeout) {
+        this._log('单元测试题组未在预期时间内渲染，继续按当前内容处理', 'warning');
+        return frameDoc;
+      }
+      try {
+        await this.sleepFn(pollMs);
+      } catch {
+        return frameDoc;
+      }
+    }
+  }
+
+  private _quizConfirmButton(doc: Document | null): Element | null {
+    if (!doc) return null;
+    try {
+      return (
+        [...doc.querySelectorAll('button, span, [role="button"]')].find((element) =>
+          /^(?:确\s*定|确定)$/.test(cleanSubmitText(element)),
+        ) ?? null
+      );
+    } catch {
+      return null;
+    }
+  }
+
+  /** 提交后轮询确认弹窗：quizDoc → parent.document → 外壳文档 → 外部回调。 */
+  private async _confirmQuizSubmit(
+    quizDoc: Document,
+    options: SolveQuizOptions,
+  ): Promise<boolean> {
+    const timeout = Math.max(0, options.confirmTimeoutMs ?? 10000);
+    const pollMs = Math.max(20, Math.trunc(options.quizPollMs ?? 100));
+    const maxAttempts = Math.max(1, Math.ceil(timeout / pollMs) + 1);
+    const start = this.now();
+    let parentDoc: Document | null = null;
+    try {
+      parentDoc = quizDoc.defaultView?.parent?.document ?? null;
+    } catch {
+      parentDoc = null;
+    }
+    for (let attempt = 0; ; attempt += 1) {
+      // 提交后直接出分（无确认弹窗）也算成功。
+      if (/最终得分/.test(this._quizBodyText(quizDoc))) return true;
+      for (const candidate of [quizDoc, parentDoc, this._doc]) {
+        const button = this._quizConfirmButton(candidate);
+        if (!button) continue;
+        safeClick(button, this._win);
+        try {
+          await this.sleepFn(pollMs);
+        } catch {
+          return true;
+        }
+        return true;
+      }
+      if (options.confirmInParent) {
+        try {
+          if (await options.confirmInParent()) return true;
+        } catch {
+          // 父文档回调失败不阻断后续轮询
+        }
+      }
+      if (attempt >= maxAttempts || this.now() - start >= timeout) return false;
+      try {
+        await this.sleepFn(pollMs);
+      } catch {
+        return false;
+      }
+    }
+  }
+
+  private _quizGroups(doc: Document, scope?: PublishTaskScope | null): PublishGroupRef[] {
+    const groups = this.v3Parser.collectGroups(doc);
+    if (!scope) return groups;
+    return scope.select<PublishGroupRef>(doc, groups) ?? [];
+  }
+
+  /** 单元测试：预扫描 → 逐组作答 → `答题卡共计 N 题 N/N` 校验 → 提交。 */
+  async solvePublishQuizInDocument(options: SolveQuizOptions = {}): Promise<boolean> {
+    this.lastQuizOutcome = null;
+    this._quizFrameHandled = false;
+    this._playedMediaElements.clear();
+    this._transcribedMediaUrls.clear();
+    const retryHint = this._retryHintFor(options);
+    const doc = resolveDocument(options.doc ?? this._doc, options.win ?? this._win);
+    if (!doc) {
+      this.lastQuizOutcome = 'failed';
+      return false;
+    }
+    const signal = options.signal ?? this._signal;
+    const links = (() => {
+      const all = [...doc.querySelectorAll('[data-lexical-node-type="quiz-paper-link"]')];
+      if (!options.scope) return all;
+      const scoped = options.scope.select(doc, all.map((element) => ({ element })));
+      if (scoped === null) return [];
+      return scoped.map((item) => item.element);
+    })();
+    if (!links.length && !options.publishQuiz) {
+      this._log('当前任务没有单元测试链接');
+      return false;
+    }
+    if (links.length > 1) {
+      this._log('当前任务包含多个测试，请手动处理', 'warning');
+      return false;
+    }
+    // AI 不可用：不得点击任何链接。
+    if (!this._aiEnabled()) {
+      this._log('单元测试需要 AI 作答，但未配置 AI 接口，跳过该任务', 'warning');
+      this.lastQuizOutcome = 'skipped_no_ai';
+      return false;
+    }
+
+    const directQuizDocument = Boolean(options.quizDocument) || (options.publishQuiz && !links.length);
+    const quizDoc = directQuizDocument
+      ? (options.quizDocument ?? doc)
+      : await this._openQuizDocument(doc, links[0], options);
+    if (!quizDoc) {
+      if (this._quizFrameHandled) {
+        this._log('跨域单元测试已由子 iframe 完成', 'success');
+        this.lastQuizOutcome = 'done';
+        return true;
+      }
+      this._log('无法进入单元测试 iframe，保留未完成', 'error');
+      this.lastQuizOutcome = 'failed';
+      return false;
+    }
+    this._populateVocabulary(quizDoc);
+    const bodyText = this._quizBodyText(quizDoc);
+    if (/最终得分|再次作答/.test(bodyText)) {
+      this._log('单元测试已有成绩，保留现状');
+      return true;
+    }
+
+    const groups = directQuizDocument
+      ? this.v3Parser.collectGroups(quizDoc)
+      : this._quizGroups(quizDoc, options.scope);
+    // ---- 预扫描：任何不支持/空位数不符 → 零 AI、零执行 ----
+    for (const group of groups) {
+      if (group.kind === 'skip') continue;
+      if (!ALLOWED_QUIZ_KINDS.has(group.kind)) {
+        this._log(`单元测试暂不支持题型：${group.type}`, 'warning');
+        return false;
+      }
+      const questions = this.v3Parser.parseGroup(group);
+      if (group.kind !== 'link_match') {
+        const nodes = group.element.querySelectorAll('[data-question-id]').length;
+        if (nodes && questions.length !== nodes) {
+          this._log(`小题数不符：${group.type}（${questions.length}/${nodes}）`, 'warning');
+          return false;
+        }
+      }
+      if (group.kind === 'fill') {
+        for (const question of questions) {
+          const blanks = question.banked_blanks?.length ?? 0;
+          const inputs = question.actual_inputs ?? 0;
+          if (blanks && inputs && blanks !== inputs) {
+            this._log(`空位数不符：${group.type}（${blanks}/${inputs}）`, 'warning');
+            return false;
+          }
+        }
+      }
+      if (this.v3Parser.hasExistingAnswer(group.element, group.kind)) {
+        this._log(`单元测试题组已有作答，停止：${group.type}`, 'warning');
+        return false;
+      }
+    }
+
+    let activePassages: string[] = [];
+    const maxGroups = Math.max(1, Math.min(80, options.maxGroups ?? 80));
+    let processed = 0;
+    for (const group of groups) {
+      if (this._stop(signal)) return false;
+      if (group.kind === 'skip') {
+        if (group.type === 'translation_group') {
+          activePassages = [];
+        } else {
+          const collected = this.v3Parser.collectPassages([group]);
+          if (collected.length) activePassages = collected;
+        }
+        continue;
+      }
+      if (!ALLOWED_QUIZ_KINDS.has(group.kind)) return false;
+      if (group.type === 'translation_group') activePassages = [];
+      await this._revealGroup(group.element);
+      if (group.kind === 'link_match') {
+        const ready = await this.v3Parser.waitLinkNodes(
+          group.element,
+          options.linkNodeTimeoutMs ?? 12000,
+          options.linkNodePollMs ?? 300,
+          signal,
+        );
+        if (!ready) this._log('连线题节点文本未在超时内全部渲染，保留空节点占位继续', 'warning');
+      }
+      const questions = this.v3Parser.parseGroup(group);
+      if (!questions.length) continue;
+      if (processed >= maxGroups) break;
+      this.aiClient?.forceReset?.('单元测试题组');
+      for (const passage of activePassages) this.aiClient?.addPassageIfNew?.(passage);
+      const direction = this.v3Parser.groupDirection(group.element);
+      if (group.kind === 'dropdown') {
+        await this._peekDropdownInto(questions, group.element);
+      }
+      const mediaError = await this._prepareGroupMedia(group.element, {
+        skipTranscription: false,
+        signal,
+      });
+      if (mediaError) {
+        this._log(mediaError, 'error');
+        return false;
+      }
+      const prompt = this._withRetryHint(
+        this.promptBuilder.buildGroupPrompt(questions, direction, group.type, group.kind, {
+          materialCount: this._materialCount(retryHint),
+        }),
+        retryHint,
+      );
+      const answer = await this.aiClient?.ask(prompt, {
+        stopRequested: () => this._stop(signal),
+      });
+      if (!answer) return false;
+      const prepared = preparePublishAnswers(questions, answer);
+      let answers = prepared.map(([, value]) => value);
+      if (this.accuracy.enabled) {
+        const applied = this.accuracy.applyToItems(
+          questions.map((question, index) => [question, answers[index] ?? ''] as const),
+          { enforceSubmitFloor: true },
+        );
+        answers = applied[0];
+      }
+      const ok = await this.v3Executor.executeGroup(group, questions, answers, { signal });
+      if (!ok) return false;
+      processed += 1;
+    }
+
+    const cardText = String(quizDoc.body?.innerText ?? quizDoc.body?.textContent ?? '');
+    const card = /答题卡共计\s*(\d+)\s*题\s*(\d+)\s*\/\s*(\d+)/.exec(cardText);
+    if (!card) {
+      this._log('无法确认答题卡完成情况，不提交', 'error');
+      this.lastQuizOutcome = 'failed';
+      return false;
+    }
+    const total = Number(card[1]);
+    const done = Number(card[2]);
+    const expected = Number(card[3]);
+    if (!(total > 0 && total === done && done === expected)) {
+      this._log(`答题卡未完成（${done}/${total}），不提交`, 'error');
+      return false;
+    }
+
+    const submitCandidates = [...quizDoc.querySelectorAll('span, button, [role="button"]')].filter(
+      (element) => cleanSubmitText(element) === '提交',
+    );
+    const submit = submitCandidates.at(-1);
+    if (!submit) {
+      this._log('未找到单元测试提交按钮', 'error');
+      return false;
+    }
+    safeClick(submit, this._win);
+    const confirmed = await this._confirmQuizSubmit(quizDoc, options);
+    if (!confirmed && !/最终得分/.test(this._quizBodyText(quizDoc))) {
+      this._log('单元测试提交后未找到确认按钮，保留未完成', 'error');
+      this.lastQuizOutcome = 'failed';
+      return false;
+    }
+
+    const timeout = Math.max(100, options.quizTimeoutMs ?? 30000);
+    const pollMs = Math.max(20, Math.trunc(options.quizPollMs ?? 100));
+    const start = this.now();
+    for (;;) {
+      if (this._stop(signal)) return false;
+      const text = this._quizBodyText(quizDoc);
+      if (text.includes('最终得分')) {
+        this._log('单元测试提交完成', 'success');
+        this.lastQuizOutcome = 'done';
+        return true;
+      }
+      if (this.now() - start >= timeout) {
+        this._log('单元测试等待最终得分超时，保留未完成', 'error');
+        return false;
+      }
+      await this.sleepFn(pollMs);
+    }
+  }
+
+  private _buildOralScoopPrompt(question: PublishQuestion, direction = ''): string {
+    const text = String(question.text ?? '').trim().slice(0, 900);
+    return [
+      '【口语逐句口述】请根据题目中的中文括注/要求，写出一句可以直接朗读的英文。',
+      `【题目】${text}`,
+      direction ? `【题目指示】${String(direction).trim().slice(0, 400)}` : '',
+      '【输出要求】只输出英文句子，不要中文、不要引号、不要序号、不要 markdown。',
+      '句子要短、口语化，句首大写，结尾带标点。',
+    ]
+      .filter(Boolean)
+      .join('\n');
+  }
+}
+
+function cleanSubmitText(element: Element): string {
+  return String(element.textContent ?? '')
+    .replace(/\s+/g, '')
+    .trim();
+}
+
+// 让 `answerApiConvert` 对调用方可见（编排器外部也需要逐题型转换）。
+export { answerApiConvert };
+export type { OfficialAnswerProvider, PublishQuestion, PublishGroupRef };

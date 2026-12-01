@@ -1,0 +1,1177 @@
+/**
+ * `@run-at document-start` 页面上下文安装器。
+ *
+ * 与 Python 侧对应关系：
+ * - `installBackgroundGuard`  ← `BACKGROUND_GUARD_JS`（反后台节流）
+ * - `installVirtualMicHook`   ← `RECORD_MIC_BOOTSTRAP_JS`（虚拟麦克风）
+ * - `installSubmitNetworkHook`← `_install_submit_network_hook`（提交网络监控）
+ * - `dismissKnownPopups`      ← `PopupWatcher` / `dismiss_rules_popup`
+ *
+ * 所有安装器都是幂等的；重复调用不会重复包装 fetch / getUserMedia。
+ */
+
+import { getPageWindow } from '../core/gm';
+import { isReallyVisible, resolveWindow, type AnyWindow } from './domUtils';
+import { elementText } from './domUtils';
+
+// --------------------------------------------------------------------------- //
+// 类型声明
+// --------------------------------------------------------------------------- //
+
+export interface BackgroundGuard {
+  installed: boolean;
+  rafFallbackActive: boolean;
+  allowEvents: boolean;
+}
+
+export interface SubmitMonitor {
+  reqCount: number;
+  inFlight: number;
+  gradingPending: boolean;
+  submitSucceeded: boolean;
+  lastError: string;
+  reset(): void;
+}
+
+export interface VirtualMicState {
+  armed: boolean;
+  hasBuffer: boolean;
+  calls: number;
+  dur: number;
+  srcDur: number;
+  pad: number;
+  maxDur: number;
+  queued: number;
+}
+
+/**
+ * `window.open` 捕获器（目录任务点击专用）。
+ *
+ * 目录页的任务处理器通常在 `onClick` 里 `window.open(url)`，浏览器会把这种
+ * 「异步点击上下文」里的 `window.open` 当弹窗直接拦截 → 点击后页面毫无反应。
+ * 工作台在点击前后短暂开启本捕获器，把 URL 改成同标签页 `location.assign`。
+ */
+export interface OpenCaptureState {
+  /** 关闭时 100% 透传原生 `window.open`。 */
+  active: boolean;
+  /** 被拦截 `window.open` 的原始 URL（按调用顺序）。 */
+  urls: string[];
+  /** `true`（默认）= 直接同标签页跳转；`false` = 先试原生，弹窗被拦截时再兜底。 */
+  redirectSameTab: boolean;
+}
+
+export interface VirtualMicController {
+  armed: boolean;
+  buf: AudioBuffer | null;
+  ctx: AudioContext | null;
+  pad: number;
+  calls: number;
+  dur: number;
+  srcDur: number;
+  maxDur: number;
+  rolePlayQueue: AudioBuffer[];
+  ctxOf(): AudioContext;
+  stream(): MediaStream;
+  loadAudioBytes(
+    data: ArrayBuffer | Uint8Array,
+    pad?: number,
+    maxDur?: number,
+  ): Promise<{
+    ok: boolean;
+    dur?: number;
+    srcDur?: number;
+    sr?: number;
+    pad?: number;
+    maxDur?: number;
+    reused?: boolean;
+    error?: string;
+  }>;
+  arm(flag: boolean): VirtualMicState;
+  pushRolePlayBuffers(buffers: AudioBuffer[]): VirtualMicState;
+  clearRolePlayQueue(): VirtualMicState;
+  getState(): VirtualMicState;
+}
+
+interface PageWindowExtensions {
+  __ucRec?: VirtualMicController;
+  __ucBgGuard?: BackgroundGuard;
+  __unipusBgGuardInstalled?: boolean;
+  __unipusSubmitMonitor?: SubmitMonitor;
+  __unipusSubmitHookInstalled?: boolean;
+  __unipusOpenCapture?: OpenCaptureState;
+  __unipusOpenCaptureInstalled?: boolean;
+  __unipusPopupWatcherStop?: (() => void) | null;
+  __unipusBootstrapped?: boolean;
+  __unipusBootstrapStop?: () => void;
+}
+
+type ExtendedWindow = AnyWindow & PageWindowExtensions;
+
+const BG_GUARD_EVENT_TYPES = new Set(['visibilitychange', 'webkitvisibilitychange']);
+/**
+ * P1-3：`blur` 不能直接丢弃注册。U 校园自身（React 16 表单校验、失焦保存、
+ * 播放器失焦暂停）在 `document` / `window` 上做 blur 委托，从 document-start 起
+ * 一律丢掉会让这些功能永久失效。这里改成「注册但条件过滤」：仅在
+ * `allowEvents === false` + 真实用户事件（`isTrusted`）+ 目标是 window 时吞掉，
+ * 程序派发的 `blur` 与 `allowEvents === true` 时都能正常到达业务监听器。
+ */
+const BG_GUARD_GATED_EVENT_TYPES = new Set(['blur']);
+const SUBMIT_URL_RE = /(?:submit|grade\/content)(?:[/?#]|$)/i;
+
+/**
+ * P0-1：`@grant` 非空时脚本运行在 TM/ScriptCat 沙箱里，`window` 是沙箱代理对象，
+ * 页面侧（`unsafeWindow`）读不到沙箱上的 expando。因此：
+ * - 显式传入 `win` 时优先用它；
+ * - 未传入时**先取页面真实窗口**（`getPageWindow()` → `unsafeWindow`），再回退沙箱 `window`。
+ */
+function pageWindow(win?: Window | null): ExtendedWindow | null {
+  const resolved = win ?? getPageWindow() ?? resolveWindow(null);
+  return resolved as ExtendedWindow | null;
+}
+
+function defineGetter(target: object | null, prop: string, value: unknown): void {
+  if (!target) return;
+  try {
+    Object.defineProperty(target, prop, {
+      configurable: true,
+      get: () => value,
+    });
+  } catch {
+    // ignore
+  }
+}
+
+// --------------------------------------------------------------------------- //
+// 后台可见性守卫
+// --------------------------------------------------------------------------- //
+
+/**
+ * 覆写 `document.hidden/visibilityState/hasFocus`，拦截后台事件，并为
+ * `requestAnimationFrame` 增加 80ms 定时器兜底。
+ */
+/**
+ * 安装 `window.open` 可控拦截钩子（幂等）。
+ *
+ * - `active === false`：完全透传原生 `window.open`（返回值、异常都不改）；
+ * - `active === true`：记录 URL；`redirectSameTab` 为 `true` 或原生返回 `null`
+ *   （被 Chrome/Edge 弹窗拦截）时，改用 `location.assign(url)` 在当前标签页打开。
+ */
+export function installOpenCapture(win?: Window | null): OpenCaptureState | null {
+  const page = pageWindow(win);
+  if (!page) return null;
+  if (page.__unipusOpenCapture && page.__unipusOpenCaptureInstalled) {
+    return page.__unipusOpenCapture;
+  }
+  const state: OpenCaptureState = { active: false, urls: [], redirectSameTab: true };
+  type OpenFn = (
+    url?: string | URL,
+    target?: string,
+    features?: string,
+  ) => Window | null;
+  const record = page as unknown as { open?: OpenFn };
+  const nativeOpen =
+    typeof record.open === 'function' ? record.open.bind(page) : null;
+
+  const navigate = (url: string): void => {
+    let target = url;
+    try {
+      target = new URL(url, page.location?.href ?? '').href;
+    } catch {
+      target = url;
+    }
+    try {
+      page.location.assign(target);
+      return;
+    } catch {
+      // ignore
+    }
+    try {
+      page.location.href = target;
+    } catch {
+      // ignore
+    }
+  };
+
+  const patched: OpenFn = function openPatched(url, target, features) {
+    const raw = String(url ?? '').trim();
+    if (!state.active) {
+      return nativeOpen ? nativeOpen(url, target, features) : null;
+    }
+    // P1-4：空 URL / `about:blank` 是站点「先开窗再 document.write」的常见写法。
+    // 返回 `null` 会让业务脚本直接抛 `TypeError`，必须原样透传给原生实现。
+    if (!raw || raw === 'about:blank') {
+      return nativeOpen ? nativeOpen(url, target, features) : null;
+    }
+    state.urls.push(raw);
+    // 捕获到真实任务 URL 后立即失活，避免误吞后续非任务弹窗（音频上传、试卷预览）。
+    state.active = false;
+    if (!state.redirectSameTab && nativeOpen) {
+      let handle: Window | null = null;
+      try {
+        handle = nativeOpen(url, target, features);
+      } catch {
+        handle = null;
+      }
+      if (handle) return handle;
+    }
+    navigate(raw);
+    return null;
+  };
+
+  try {
+    record.open = patched;
+  } catch {
+    return null;
+  }
+  page.__unipusOpenCapture = state;
+  page.__unipusOpenCaptureInstalled = true;
+  return state;
+}
+
+/**
+ * 在 `fn` 执行期间短暂开启 `window.open` 捕获，结束后（含异常）一定关闭。
+ */
+export async function withOpenCapture<T>(
+  win: Window | null | undefined,
+  fn: (capture: OpenCaptureState | null) => Promise<T>,
+): Promise<T> {
+  const capture = installOpenCapture(win ?? null);
+  if (capture) {
+    capture.urls.length = 0;
+    capture.active = true;
+  }
+  try {
+    return await fn(capture);
+  } finally {
+    if (capture) capture.active = false;
+  }
+}
+
+export function installBackgroundGuard(win?: Window | null): BackgroundGuard | null {
+  const page = pageWindow(win);
+  if (!page) return null;
+  if (page.__unipusBgGuardInstalled && page.__ucBgGuard) return page.__ucBgGuard;
+
+  const guard: BackgroundGuard = {
+    installed: true,
+    rafFallbackActive: false,
+    allowEvents: false,
+  };
+  page.__ucBgGuard = guard;
+  page.__unipusBgGuardInstalled = true;
+
+  const doc = page.document;
+  defineGetter(doc, 'hidden', false);
+  defineGetter(doc, 'webkitHidden', false);
+  defineGetter(doc, 'visibilityState', 'visible');
+  defineGetter(doc, 'webkitVisibilityState', 'visible');
+  try {
+    Object.defineProperty(doc, 'hasFocus', {
+      configurable: true,
+      writable: true,
+      value: () => true,
+    });
+  } catch {
+    try {
+      (doc as Document & { hasFocus: () => boolean }).hasFocus = () => true;
+    } catch {
+      // ignore
+    }
+  }
+
+  const wrapAddEventListener = (target: EventTarget): void => {
+    if (typeof target.addEventListener !== 'function') return;
+    const original = target.addEventListener.bind(target);
+    const originalRemove =
+      typeof target.removeEventListener === 'function'
+        ? target.removeEventListener.bind(target)
+        : null;
+    /** 同一 (target, type, listener) 复用同一个包装函数，保证 remove 能对应上。 */
+    const gated = new Map<string, Map<EventListenerOrEventListenerObject, EventListener>>();
+    const gatedWrapper = (
+      type: string,
+      listener: EventListenerOrEventListenerObject,
+    ): EventListener => {
+      let byListener = gated.get(type);
+      if (!byListener) {
+        byListener = new Map();
+        gated.set(type, byListener);
+      }
+      const existing = byListener.get(listener);
+      if (existing) return existing;
+      const wrapper: EventListener = (event) => {
+        if (!guard.allowEvents && event.isTrusted && event.target === page) return;
+        if (typeof listener === 'function') {
+          (listener as EventListener).call(target, event);
+        } else if (listener && typeof listener.handleEvent === 'function') {
+          listener.handleEvent(event);
+        }
+      };
+      byListener.set(listener, wrapper);
+      return wrapper;
+    };
+    const wrapped = function addEventListener(
+      type: string,
+      listener: EventListenerOrEventListenerObject | null,
+      options?: boolean | AddEventListenerOptions,
+    ): void {
+      const name = String(type ?? '').toLowerCase();
+      if (BG_GUARD_EVENT_TYPES.has(name) && !guard.allowEvents) {
+        const internal =
+          typeof options === 'object' &&
+          options !== null &&
+          Boolean((options as AddEventListenerOptions & { unipusInternal?: boolean }).unipusInternal);
+        if (!internal) return;
+      }
+      if (
+        listener &&
+        BG_GUARD_GATED_EVENT_TYPES.has(name) &&
+        !guard.allowEvents
+      ) {
+        original(type, gatedWrapper(name, listener), options);
+        return;
+      }
+      original(type, listener, options);
+    };
+    try {
+      Object.defineProperty(target, 'addEventListener', {
+        configurable: true,
+        writable: true,
+        value: wrapped,
+      });
+      if (originalRemove) {
+        Object.defineProperty(target, 'removeEventListener', {
+          configurable: true,
+          writable: true,
+          value: function removeEventListener(
+            type: string,
+            listener: EventListenerOrEventListenerObject | null,
+            options?: boolean | EventListenerOptions,
+          ): void {
+            const name = String(type ?? '').toLowerCase();
+            const wrapper = listener ? gated.get(name)?.get(listener) : undefined;
+            originalRemove(type, wrapper ?? listener, options);
+          },
+        });
+      }
+    } catch {
+      try {
+        (target as unknown as { addEventListener: typeof wrapped }).addEventListener = wrapped;
+      } catch {
+        // ignore
+      }
+    }
+  };
+  wrapAddEventListener(page);
+  wrapAddEventListener(doc);
+
+  const origSetTimeout = page.setTimeout.bind(page);
+  const origClearTimeout = page.clearTimeout.bind(page);
+  const origRaf =
+    typeof page.requestAnimationFrame === 'function'
+      ? page.requestAnimationFrame.bind(page)
+      : null;
+  const origCancelRaf =
+    typeof page.cancelAnimationFrame === 'function'
+      ? page.cancelAnimationFrame.bind(page)
+      : null;
+  const now = (): number =>
+    typeof page.performance?.now === 'function' ? page.performance.now() : Date.now();
+
+  interface RafEntry {
+    rafId: number | null;
+    timerId: number | null;
+  }
+  const pending = new Map<number, RafEntry>();
+  let nextId = 1;
+  let probePending = false;
+  let lastProbe = 0;
+  let probeRafId: number | null = null;
+  let probeTimerId: number | null = null;
+
+  const runEntry = (id: number, callback: FrameRequestCallback, time: number): void => {
+    const entry = pending.get(id);
+    if (!entry) return;
+    pending.delete(id);
+    if (entry.rafId !== null && origCancelRaf) {
+      try {
+        origCancelRaf(entry.rafId);
+      } catch {
+        // ignore
+      }
+    }
+    if (entry.timerId !== null) {
+      try {
+        origClearTimeout(entry.timerId);
+      } catch {
+        // ignore
+      }
+    }
+    if (typeof callback === 'function') callback(time);
+  };
+
+  const maybeProbeNative = (): void => {
+    if (!origRaf || probePending) return;
+    const stamp = Date.now();
+    if (stamp - lastProbe < 2000) return;
+    lastProbe = stamp;
+    probePending = true;
+    let settled = false;
+    probeTimerId = origSetTimeout(() => {
+      if (settled) return;
+      settled = true;
+      probePending = false;
+      probeTimerId = null;
+      if (probeRafId !== null && origCancelRaf) {
+        try {
+          origCancelRaf(probeRafId);
+        } catch {
+          // ignore
+        }
+      }
+      probeRafId = null;
+    }, 50);
+    probeRafId = origRaf(() => {
+      if (settled) return;
+      settled = true;
+      if (probeTimerId !== null) {
+        try {
+          origClearTimeout(probeTimerId);
+        } catch {
+          // ignore
+        }
+        probeTimerId = null;
+      }
+      probePending = false;
+      probeRafId = null;
+      guard.rafFallbackActive = false;
+    });
+  };
+
+  const requestAnimationFrame = (callback: FrameRequestCallback): number => {
+    const id = nextId;
+    nextId += 1;
+    const entry: RafEntry = { rafId: null, timerId: null };
+    pending.set(id, entry);
+    if (guard.rafFallbackActive || !origRaf) {
+      if (origRaf) maybeProbeNative();
+      entry.timerId = origSetTimeout(() => runEntry(id, callback, now()), 16);
+      return id;
+    }
+    entry.timerId = origSetTimeout(() => {
+      guard.rafFallbackActive = true;
+      lastProbe = Date.now();
+      runEntry(id, callback, now());
+    }, 80);
+    entry.rafId = origRaf((timestamp) => runEntry(id, callback, timestamp));
+    return id;
+  };
+
+  const cancelAnimationFrame = (id: number): void => {
+    const entry = pending.get(id);
+    if (!entry) return;
+    pending.delete(id);
+    if (entry.rafId !== null && origCancelRaf) {
+      try {
+        origCancelRaf(entry.rafId);
+      } catch {
+        // ignore
+      }
+    }
+    if (entry.timerId !== null) {
+      try {
+        origClearTimeout(entry.timerId);
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  try {
+    Object.defineProperty(page, 'requestAnimationFrame', {
+      configurable: true,
+      writable: true,
+      value: requestAnimationFrame,
+    });
+    Object.defineProperty(page, 'cancelAnimationFrame', {
+      configurable: true,
+      writable: true,
+      value: cancelAnimationFrame,
+    });
+  } catch {
+    try {
+      page.requestAnimationFrame = requestAnimationFrame;
+      page.cancelAnimationFrame = cancelAnimationFrame;
+    } catch {
+      // ignore
+    }
+  }
+
+  // AudioContext 被浏览器挂起时自动 resume。
+  const wrapAudioContext = (name: 'AudioContext' | 'webkitAudioContext'): void => {
+    const holder = page as unknown as Record<string, unknown>;
+    const Original = holder[name];
+    if (typeof Original !== 'function') return;
+    if ((Original as { __ucBgWrapped?: boolean }).__ucBgWrapped) return;
+    const Wrapped = function AudioContextWrapper(this: unknown, ...args: unknown[]) {
+      const ctx = new (Original as new (...rest: unknown[]) => AudioContext)(...args);
+      try {
+        if (ctx && typeof ctx.addEventListener === 'function' && typeof ctx.resume === 'function') {
+          let lastResume = 0;
+          ctx.addEventListener('statechange', () => {
+            if (ctx.state === 'suspended') {
+              const stamp = Date.now();
+              if (stamp - lastResume >= 200) {
+                lastResume = stamp;
+                try {
+                  const result = ctx.resume();
+                  if (result && typeof result.catch === 'function') result.catch(() => {});
+                } catch {
+                  // ignore
+                }
+              }
+            }
+          });
+        }
+      } catch {
+        // ignore
+      }
+      return ctx;
+    } as unknown as typeof AudioContext & { __ucBgWrapped?: boolean };
+    (Wrapped as unknown as { prototype: object }).prototype = (
+      Original as { prototype: object }
+    ).prototype;
+    try {
+      Object.setPrototypeOf(Wrapped, Original);
+    } catch {
+      // ignore
+    }
+    Wrapped.__ucBgWrapped = true;
+    holder[name] = Wrapped;
+  };
+  wrapAudioContext('AudioContext');
+  wrapAudioContext('webkitAudioContext');
+
+  return guard;
+}
+
+/** 内部面板需要监听可见性事件时，临时打开白名单。 */
+export function setBackgroundGuardEventAllowance(
+  win: Window | null | undefined,
+  allowed: boolean,
+): void {
+  // 先查传入窗口，取不到再回退页面真实窗口（沙箱/页面窗口不一致时的兜底）
+  const page = pageWindow(win) ?? pageWindow(getPageWindow());
+  if (!page?.__ucBgGuard) return;
+  page.__ucBgGuard.allowEvents = Boolean(allowed);
+}
+
+// --------------------------------------------------------------------------- //
+// 虚拟麦克风
+// --------------------------------------------------------------------------- //
+
+function audioBufferOf(value: unknown): AudioBuffer | null {
+  if (!value || typeof value !== 'object') return null;
+  const candidate = value as AudioBuffer;
+  if (typeof candidate.duration !== 'number') return null;
+  if (typeof candidate.getChannelData !== 'function') return null;
+  return candidate;
+}
+
+/** 在页面上下文安装虚拟麦克风控制器（幂等）。 */
+export function installVirtualMicHook(win?: Window | null): VirtualMicController | null {
+  const page = pageWindow(win);
+  if (!page) return null;
+  if (page.__ucRec) return page.__ucRec;
+
+  const nav = page.navigator as Navigator & { mediaDevices?: MediaDevices };
+  let mediaDevices = nav.mediaDevices;
+  if (!mediaDevices) {
+    const stub = {} as MediaDevices;
+    try {
+      Object.defineProperty(nav, 'mediaDevices', { configurable: true, value: stub });
+    } catch {
+      try {
+        (nav as unknown as { mediaDevices: MediaDevices }).mediaDevices = stub;
+      } catch {
+        return null;
+      }
+    }
+    mediaDevices = nav.mediaDevices ?? stub;
+  }
+
+  const nativeGetUserMedia =
+    typeof mediaDevices.getUserMedia === 'function'
+      ? mediaDevices.getUserMedia.bind(mediaDevices)
+      : null;
+  const nativeGetDisplayMedia =
+    typeof mediaDevices.getDisplayMedia === 'function'
+      ? mediaDevices.getDisplayMedia.bind(mediaDevices)
+      : null;
+
+  const api: VirtualMicController = {
+    armed: false,
+    buf: null,
+    ctx: null,
+    pad: 0.8,
+    calls: 0,
+    dur: 0,
+    srcDur: 0,
+    maxDur: 0,
+    rolePlayQueue: [],
+    ctxOf(): AudioContext {
+      if (api.ctx) {
+        try {
+          void api.ctx.resume();
+        } catch {
+          // ignore
+        }
+        return api.ctx;
+      }
+      const holder = page as unknown as Record<string, unknown>;
+      const Ctor = holder.AudioContext ?? holder.webkitAudioContext;
+      if (typeof Ctor !== 'function') {
+        throw new Error('AudioContext 不可用');
+      }
+      const ctx = new (Ctor as new () => AudioContext)();
+      api.ctx = ctx;
+      try {
+        void ctx.resume();
+      } catch {
+        // ignore
+      }
+      return ctx;
+    },
+    stream(): MediaStream {
+      const ctx = api.ctxOf();
+      const selected =
+        api.rolePlayQueue.length > 0
+          ? (api.rolePlayQueue.shift() ?? null)
+          : api.buf;
+      if (!selected) {
+        return ctx.createMediaStreamDestination().stream;
+      }
+
+      const padSeconds = Number(api.pad) || 0;
+      const sampleRate = selected.sampleRate;
+      let sourceFrames = selected.length;
+      const maxFrames = api.maxDur > 0 ? Math.round(api.maxDur * sampleRate) : 0;
+      if (maxFrames > 0 && sourceFrames > maxFrames) sourceFrames = maxFrames;
+      const padFrames = Math.round(padSeconds * sampleRate);
+      const frames = sourceFrames + padFrames;
+      const channels = Math.max(1, selected.numberOfChannels || 1);
+      const buffer = ctx.createBuffer(channels, Math.max(1, frames), sampleRate);
+      const fade = Math.min(Math.round(0.25 * sampleRate), Math.floor(sourceFrames / 4));
+      for (let channel = 0; channel < channels; channel += 1) {
+        const source = selected.getChannelData(Math.min(channel, selected.numberOfChannels - 1));
+        const destination = buffer.getChannelData(channel);
+        destination.set(source.subarray(0, sourceFrames), padFrames);
+        for (let index = 0; index < fade; index += 1) {
+          destination[frames - 1 - index] *= index / fade;
+        }
+      }
+
+      const source = ctx.createBufferSource();
+      source.buffer = buffer;
+      const destination = ctx.createMediaStreamDestination();
+      source.connect(destination);
+      source.start();
+      api.calls += 1;
+      api.dur = buffer.duration;
+      return destination.stream;
+    },
+    async loadAudioBytes(
+      data: ArrayBuffer | Uint8Array,
+      pad = 0.8,
+      maxDur = 0,
+    ): Promise<{
+      ok: boolean;
+      dur?: number;
+      srcDur?: number;
+      sr?: number;
+      pad?: number;
+      maxDur?: number;
+      reused?: boolean;
+      error?: string;
+    }> {
+      const padSeconds = typeof pad === 'number' ? pad : 0.8;
+      const maxSeconds = typeof maxDur === 'number' ? maxDur : 0;
+      api.pad = padSeconds;
+      api.maxDur = maxSeconds;
+      const bytes =
+        data instanceof Uint8Array
+          ? data
+          : new Uint8Array(data as ArrayBuffer);
+      if (!bytes.byteLength) {
+        return {
+          ok: true,
+          dur: api.dur,
+          srcDur: api.srcDur,
+          pad: padSeconds,
+          maxDur: maxSeconds,
+          reused: true,
+        };
+      }
+      try {
+        const ctx = api.ctxOf();
+        const arrayBuffer = bytes.buffer.slice(
+          bytes.byteOffset,
+          bytes.byteOffset + bytes.byteLength,
+        ) as ArrayBuffer;
+        const decoded = await new Promise<AudioBuffer>((resolve, reject) => {
+          let settled = false;
+          const done = (buffer: AudioBuffer): void => {
+            if (settled) return;
+            settled = true;
+            resolve(buffer);
+          };
+          const fail = (error: unknown): void => {
+            if (settled) return;
+            settled = true;
+            reject(error);
+          };
+          try {
+            const maybe = ctx.decodeAudioData(arrayBuffer, done, fail);
+            if (maybe && typeof (maybe as Promise<AudioBuffer>).then === 'function') {
+              (maybe as Promise<AudioBuffer>).then(done, fail);
+            }
+          } catch (error) {
+            fail(error);
+          }
+        });
+        api.buf = decoded;
+        api.srcDur = decoded.duration;
+        const usable = maxSeconds > 0 ? Math.min(decoded.duration, maxSeconds) : decoded.duration;
+        api.dur = usable + padSeconds;
+        return {
+          ok: true,
+          dur: api.dur,
+          srcDur: api.srcDur,
+          sr: decoded.sampleRate,
+          pad: padSeconds,
+          maxDur: maxSeconds,
+        };
+      } catch (error) {
+        return {
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+    },
+    arm(flag: boolean): VirtualMicState {
+      api.armed = Boolean(flag);
+      return api.getState();
+    },
+    pushRolePlayBuffers(buffers: AudioBuffer[]): VirtualMicState {
+      for (const buffer of buffers ?? []) {
+        const audio = audioBufferOf(buffer);
+        if (audio) api.rolePlayQueue.push(audio);
+      }
+      return api.getState();
+    },
+    clearRolePlayQueue(): VirtualMicState {
+      api.rolePlayQueue.length = 0;
+      return api.getState();
+    },
+    getState(): VirtualMicState {
+      return {
+        armed: api.armed,
+        hasBuffer: Boolean(api.buf),
+        calls: api.calls,
+        dur: api.dur,
+        srcDur: api.srcDur,
+        pad: api.pad,
+        maxDur: api.maxDur,
+        queued: api.rolePlayQueue.length,
+      };
+    },
+  };
+
+  const getUserMedia = function getUserMedia(
+    this: MediaDevices,
+    ...args: unknown[]
+  ): Promise<MediaStream> {
+    if (api.armed && (api.buf || api.rolePlayQueue.length > 0)) {
+      try {
+        return Promise.resolve(api.stream());
+      } catch (error) {
+        return Promise.reject(error);
+      }
+    }
+    if (nativeGetUserMedia) {
+      return (nativeGetUserMedia as (...rest: unknown[]) => Promise<MediaStream>)(...args);
+    }
+    return Promise.reject(new Error('getUserMedia is not available'));
+  };
+  try {
+    mediaDevices.getUserMedia = getUserMedia as typeof navigator.mediaDevices.getUserMedia;
+  } catch {
+    // ignore
+  }
+
+  const getDisplayMedia = function getDisplayMedia(
+    this: MediaDevices,
+    ...args: unknown[]
+  ): Promise<MediaStream> {
+    if (api.armed) {
+      try {
+        return Promise.resolve(api.ctxOf().createMediaStreamDestination().stream);
+      } catch (error) {
+        return Promise.reject(error);
+      }
+    }
+    if (nativeGetDisplayMedia) {
+      return (nativeGetDisplayMedia as (...rest: unknown[]) => Promise<MediaStream>)(...args);
+    }
+    return Promise.reject(new Error('getDisplayMedia is not available'));
+  };
+  try {
+    mediaDevices.getDisplayMedia = getDisplayMedia as typeof navigator.mediaDevices.getDisplayMedia;
+  } catch {
+    // ignore
+  }
+
+  page.__ucRec = api;
+  return api;
+}
+
+// --------------------------------------------------------------------------- //
+// 提交网络监控
+// --------------------------------------------------------------------------- //
+
+interface InspectableXhr extends XMLHttpRequest {
+  __unipusHookUrl?: string;
+}
+
+function inspectSubmitResponse(
+  state: SubmitMonitor,
+  url: string,
+  status: number,
+  bodyText: string,
+): void {
+  const target = String(url ?? '');
+  const body = String(bodyText ?? '');
+  if (status >= 400) {
+    state.lastError = `HTTP ${status} ${target.slice(-60)}`;
+    state.gradingPending = false;
+    return;
+  }
+  if (/icorrectId/i.test(body) || /\\?"GradeStatus\\?"\s*:\s*0/.test(body)) {
+    state.gradingPending = true;
+    return;
+  }
+  if (/\\?"GradeStatus\\?"\s*:\s*1/.test(body)) {
+    state.gradingPending = false;
+    return;
+  }
+  if (/\/submit(?:[/?#]|$)/i.test(target) && /"code"\s*:\s*0/.test(body)) {
+    state.gradingPending = false;
+    state.submitSucceeded = true;
+    return;
+  }
+  if (/\/grade\/content/i.test(target) && /"code"\s*:\s*10/.test(body)) {
+    state.gradingPending = true;
+  }
+}
+
+/** 包装页面 `fetch` / `XMLHttpRequest` 监控提交与评测请求（幂等）。 */
+export function installSubmitNetworkHook(win?: Window | null): SubmitMonitor | null {
+  const page = pageWindow(win);
+  if (!page) return null;
+  if (page.__unipusSubmitMonitor) {
+    page.__unipusSubmitMonitor.reset();
+    return page.__unipusSubmitMonitor;
+  }
+
+  const state: SubmitMonitor = {
+    reqCount: 0,
+    inFlight: 0,
+    gradingPending: false,
+    submitSucceeded: false,
+    lastError: '',
+    reset(): void {
+      state.reqCount = 0;
+      state.inFlight = 0;
+      state.gradingPending = false;
+      state.submitSucceeded = false;
+      state.lastError = '';
+    },
+  };
+  page.__unipusSubmitMonitor = state;
+
+  const isTarget = (url: unknown): boolean => SUBMIT_URL_RE.test(String(url ?? ''));
+
+  if (typeof page.fetch === 'function') {
+    const originalFetch = page.fetch;
+    const wrappedFetch = function fetchHook(
+      this: unknown,
+      ...args: Parameters<typeof fetch>
+    ): ReturnType<typeof fetch> {
+      const raw = args[0];
+      const url = String(
+        raw && typeof raw === 'object' && 'url' in raw
+          ? (raw as Request).url
+          : raw ?? '',
+      );
+      if (!isTarget(url)) {
+        return originalFetch.apply(this, args) as ReturnType<typeof fetch>;
+      }
+      state.reqCount += 1;
+      state.inFlight += 1;
+      return originalFetch.apply(this, args).then(
+        (response) => {
+          try {
+            response
+              .clone()
+              .text()
+              .then((text) => inspectSubmitResponse(state, url, response.status, text))
+              .catch(() => {});
+          } catch {
+            // ignore
+          }
+          state.inFlight = Math.max(0, state.inFlight - 1);
+          return response;
+        },
+        (error: unknown) => {
+          state.inFlight = Math.max(0, state.inFlight - 1);
+          state.lastError = String(
+            (error as { message?: unknown } | null)?.message ?? error ?? 'fetch error',
+          ).slice(0, 80);
+          throw error;
+        },
+      ) as ReturnType<typeof fetch>;
+    };
+    try {
+      page.fetch = wrappedFetch as typeof fetch;
+    } catch {
+      // ignore
+    }
+  }
+
+  const XhrCtor = page.XMLHttpRequest as typeof XMLHttpRequest | undefined;
+  if (XhrCtor && XhrCtor.prototype) {
+    const proto = XhrCtor.prototype as InspectableXhr;
+    const originalOpen = proto.open;
+    const originalSend = proto.send;
+    proto.open = function openHook(
+      this: InspectableXhr,
+      method: string,
+      url: string | URL,
+      async?: boolean,
+      username?: string | null,
+      password?: string | null,
+    ): void {
+      this.__unipusHookUrl = String(url ?? '');
+      return originalOpen.call(this, method, url, async ?? true, username, password);
+    } as typeof proto.open;
+    proto.send = function sendHook(
+      this: InspectableXhr,
+      body?: Document | XMLHttpRequestBodyInit | null,
+    ): void {
+      const url = this.__unipusHookUrl ?? '';
+      if (isTarget(url)) {
+        state.reqCount += 1;
+        state.inFlight += 1;
+        this.addEventListener('loadend', () => {
+          state.inFlight = Math.max(0, state.inFlight - 1);
+          let responseText = '';
+          try {
+            responseText = typeof this.responseText === 'string' ? this.responseText : '';
+          } catch {
+            responseText = '';
+          }
+          inspectSubmitResponse(state, url, this.status, responseText);
+        });
+      }
+      return originalSend.call(this, body ?? null);
+    } as typeof proto.send;
+    page.__unipusSubmitHookInstalled = true;
+  }
+
+  state.reset();
+  return state;
+}
+
+// --------------------------------------------------------------------------- //
+// 弹窗清理
+// --------------------------------------------------------------------------- //
+
+const RULE_POPUP_LABELS = new Set(['我知道了', '知道了', '确定']);
+
+function compactText(el: Element): string {
+  return elementText(el).replace(/\s+/g, '');
+}
+
+function clickIfVisible(el: Element, win: Window | null): boolean {
+  if (!isReallyVisible(el, win)) return false;
+  try {
+    (el as HTMLElement).click();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function dismissRulesPopup(doc: Document, win: Window | null): number {
+  let clicked = 0;
+  const modals = doc.querySelectorAll(
+    '.ipublish-modal, [role="dialog"], [class*="modal"], [class*="dialog"]',
+  );
+  for (const modal of modals) {
+    if (!isReallyVisible(modal, win)) continue;
+    if (!compactText(modal).includes('单元学习规则')) continue;
+    const buttons = modal.querySelectorAll(
+      'button, [role="button"], [class*="btn"], a, span, div',
+    );
+    for (const button of buttons) {
+      if (!isReallyVisible(button, win)) continue;
+      if ((button as HTMLButtonElement).disabled) continue;
+      if (!RULE_POPUP_LABELS.has(compactText(button))) continue;
+      if (clickIfVisible(button, win)) clicked += 1;
+      break;
+    }
+    if (clicked) break;
+  }
+  return clicked;
+}
+
+/**
+ * 确认型主按钮的安全过滤（P1-2）：所在弹窗正文命中提交/交卷/放弃/字数不足时
+ * 绝不自动点击，即使它长得和其他提示框里的「确定」一模一样。
+ */
+const CONFIRM_PRIMARY_SELECTOR = '.ant-modal-confirm-btns .ant-btn-primary';
+const DANGEROUS_MODAL_TEXT_RE = /提交|交卷|放弃|离开|确定要|字数不足|未作答|没有作答/;
+const SAFE_MODAL_TEXT_RE = /提交成功|已提交/;
+
+function isDangerousConfirmPrimary(button: Element): boolean {
+  const modal = button.closest('.ant-modal-confirm, .ant-modal, [role="dialog"]');
+  if (!modal) return false;
+  const body = compactText(modal);
+  if (SAFE_MODAL_TEXT_RE.test(body)) return false;
+  return DANGEROUS_MODAL_TEXT_RE.test(body);
+}
+
+/**
+ * 点击已知弹窗按钮（v2 提示框 + v3「本单元学习规则」）。返回点击数量。
+ *
+ * 与 Python `_click_known_buttons` 对齐：每个 selector 只取第一个可见命中，
+ * 命中即 `return 1`（每 1.5s 最多点一个），绝不一口气点掉全部确认弹窗。
+ */
+export function dismissKnownPopups(doc?: Document | null): number {
+  const target = doc ?? (typeof document !== 'undefined' ? document : null);
+  if (!target) return 0;
+  const win = target.defaultView ?? null;
+  for (const selector of [
+    '.know-box .iKnow',
+    CONFIRM_PRIMARY_SELECTOR,
+    '.system-info-cloud-ok-button',
+  ]) {
+    for (const button of target.querySelectorAll(selector)) {
+      if (!isReallyVisible(button, win)) continue;
+      if (selector === CONFIRM_PRIMARY_SELECTOR && isDangerousConfirmPrimary(button)) {
+        continue;
+      }
+      if (clickIfVisible(button, win)) return 1;
+    }
+  }
+  return dismissRulesPopup(target, win) ? 1 : 0;
+}
+
+/**
+ * 周期性清理弹窗；返回停止函数。
+ *
+ * P1-2：幂等。`bootstrapDocumentStart()` 与 `index.ts` 都可能调用它，以前会挂
+ * 两份 `setInterval`（实际点击频率翻倍），现在共用同一个定时器 / 停止函数。
+ * P2-6：只遍历 `window` + 一级 `window.frames`（与 Python 一致），不递归。
+ */
+export function startPopupWatcher(win?: Window | null, intervalMs = 1500): () => void {
+  const page = pageWindow(win);
+  if (!page) return () => {};
+  const existing = page.__unipusPopupWatcherStop;
+  if (typeof existing === 'function') return existing;
+  const interval = Math.max(100, Math.trunc(intervalMs || 1500));
+  let stopped = false;
+
+  const collectDocuments = (): Document[] => {
+    const docs: Document[] = [];
+    const push = (current: Window | null | undefined): void => {
+      if (!current) return;
+      try {
+        const doc = current.document;
+        if (doc && !docs.includes(doc)) docs.push(doc);
+      } catch {
+        // 跳域 frame 不可读
+      }
+    };
+    push(page);
+    let frames: Window[] = [];
+    try {
+      frames = Array.from(page.frames ?? []);
+    } catch {
+      frames = [];
+    }
+    for (const frame of frames) push(frame);
+    return docs;
+  };
+
+  const tick = (): void => {
+    if (stopped) return;
+    for (const doc of collectDocuments()) {
+      try {
+        if (dismissKnownPopups(doc) > 0) break;
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  tick();
+  const timer = setInterval(tick, interval);
+  const stop = (): void => {
+    if (stopped) return;
+    stopped = true;
+    clearInterval(timer);
+    if (page.__unipusPopupWatcherStop === stop) page.__unipusPopupWatcherStop = null;
+  };
+  page.__unipusPopupWatcherStop = stop;
+  return stop;
+}
+
+// --------------------------------------------------------------------------- //
+// 汇总入口
+// --------------------------------------------------------------------------- //
+
+export interface BootstrapHandle {
+  installed: boolean;
+  win: ExtendedWindow | null;
+  stop(): void;
+}
+
+/** document-start 汇总入口（幂等）。 */
+export function bootstrapDocumentStart(win?: Window | null): BootstrapHandle {
+  // P0-1：默认落到页面真实窗口（`unsafeWindow`），页面侧才能读到这些钩子。
+  const page: ExtendedWindow | null = pageWindow(win);
+  if (!page) {
+    return { installed: false, win: null, stop: () => {} };
+  }
+  if (page.__unipusBootstrapped) {
+    return {
+      installed: false,
+      win: page,
+      stop: () => page?.__unipusBootstrapStop?.(),
+    };
+  }
+
+  installBackgroundGuard(page);
+  installVirtualMicHook(page);
+  installOpenCapture(page);
+  installSubmitNetworkHook(page);
+  const stopWatcher = startPopupWatcher(page);
+  const stop = (): void => {
+    stopWatcher();
+    if (page) page.__unipusBootstrapStop = undefined;
+  };
+  page.__unipusBootstrapStop = stop;
+  page.__unipusBootstrapped = true;
+  return { installed: true, win: page, stop };
+}

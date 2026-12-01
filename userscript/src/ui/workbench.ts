@@ -1,0 +1,2588 @@
+/**
+ * Apple HIG 风格 Shadow DOM 悬浮工作台（macOS / iOS 18 Frosted Vibrancy）。
+ *
+ * - 只在顶层窗口挂载（`win.self === win.top`），子 iframe 由 `attachIframeWorker`
+ *   执行、通过 FrameBridge 把日志回传给这里；
+ * - 所有文本都走 `textContent` / `createElement`，不拼 `innerHTML`；
+ * - 面板位置、折叠、隐藏、当前 Tab 持久化到 `GM_getValue('unipus.panel.v1')`；
+ * - 设置表单实时校验（目标正确率、分数阈值、答案接口 Host 等），保存后立即刷新
+ *   runner 内的 AI 客户端 / 官方答案 Provider / 控分控制器；
+ * - 任务页只有一枚英雄按钮（蓝色主行动 / 忙时红色停止），其余三枚是并排 Tinted 次级
+ *   动作；任务列表是 iOS「Inset Grouped List」，设置页是分组白卡 + 绿色开关 + 披露行。
+ */
+
+import { DEFAULT_CONFIG, validateConfig } from '../core/config';
+import { gmGetValue, gmRegisterMenuCommand, gmSetValue } from '../core/gm';
+import { parseTargetAccuracy } from '../core/accuracyControl';
+import { validateAnswerApiHost } from '../api/answerApi';
+import type { ApiTestResult } from '../api/aiClient';
+import type {
+  AppSnapshot,
+  RunnerActionResult,
+  SnapshotListener,
+} from '../engine/runner';
+import type { SelectTasksMode } from '../engine/sessionStore';
+import type { PageStructureSnapshot } from '../browser/domSnapshot';
+import type {
+  CatalogTask,
+  LogEntry,
+  LogLevel,
+  UserConfig,
+} from '../types/models';
+import { WORKBENCH_STYLES } from './styles';
+
+export type WorkbenchTab = 'tasks' | 'logs' | 'settings';
+
+export interface PanelLayoutState {
+  x: number;
+  y: number;
+  collapsed: boolean;
+  hidden: boolean;
+  activeTab: WorkbenchTab;
+}
+
+/** UI 只依赖 runner 的这些能力，测试可注入轻量假实现。 */
+export interface WorkbenchRunner {
+  snapshot(): AppSnapshot;
+  subscribe(listener: SnapshotListener): () => void;
+  scan(currentUnitOnly?: boolean): Promise<RunnerActionResult>;
+  quickSolve(): Promise<RunnerActionResult>;
+  startBatch(): Promise<RunnerActionResult>;
+  stop(): RunnerActionResult;
+  setSelection(ids: string[], selected: boolean): RunnerActionResult;
+  selectTasks(mode: SelectTasksMode, ids: string[]): RunnerActionResult;
+  setExcludeUngraded(enabled: boolean): RunnerActionResult;
+  updateConfig(partial: Partial<UserConfig>): RunnerActionResult;
+  testApiConnection(): Promise<ApiTestResult>;
+  clearAnswerCache(): boolean;
+  clearLogs(): void;
+  /** 导出当前页面结构快照（可选：旧版 runner / 测试假实现可能未提供）。 */
+  exportPageStructure?(): Promise<PageStructureSnapshot | null> | PageStructureSnapshot | null;
+}
+
+export interface WorkbenchUIOptions {
+  runner: WorkbenchRunner;
+  win?: Window | null;
+  doc?: Document | null;
+  storageKey?: string;
+}
+
+export const PANEL_STORAGE_KEY = 'unipus.panel.v1';
+export const PANEL_HOST_ID = 'unipus-ai-helper-host';
+/** 仓库地址（标题旁的 GitHub 图标指向这里）。 */
+export const REPO_URL = 'https://github.com/YSJohnson/UnipusAI-Helper';
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+/** GitHub Octocat 官方 mark（16×16 viewBox，`currentColor` 填充）。 */
+const GITHUB_ICON_PATH =
+  'M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.012 8.012 0 0 0 16 8c0-4.42-3.58-8-8-8Z';
+
+/** 展开 / 折叠态的面板最小尺寸（用于首次测量 `rect === 0` 时的位置钳制）。 */
+const PANEL_EXPANDED_WIDTH = 410;
+const PANEL_EXPANDED_HEIGHT = 320;
+const PANEL_COLLAPSED_WIDTH = 180;
+const PANEL_COLLAPSED_HEIGHT = 40;
+
+const TAB_LABELS: Record<WorkbenchTab, string> = {
+  tasks: '任务',
+  logs: '日志',
+  settings: '设置',
+};
+
+/** 头部实时页面类型胶囊文案（`data-role="page-kind"`）。 */
+const PAGE_KIND_LABELS: Record<string, string> = {
+  sso: '登录页',
+  ucloud_home: 'U 校园',
+  ucloud_directory: '课程目录',
+  player_v2: 'v2 播放器',
+  player_v3_shell: 'v3 播放器',
+  player_v3_frame: 'v3 播放器',
+  player_v3_quiz_frame: 'v3 测验',
+  other: 'U 校园',
+};
+
+/** 单页可直接作答的播放器页面类型。 */
+const PLAYER_PAGE_KINDS: ReadonlySet<string> = new Set([
+  'player_v2',
+  'player_v3_shell',
+  'player_v3_frame',
+  'player_v3_quiz_frame',
+]);
+
+function resolveWin(win?: Window | null): (Window & typeof globalThis) | null {
+  if (win) return win as Window & typeof globalThis;
+  return typeof window !== 'undefined' ? (window as Window & typeof globalThis) : null;
+}
+
+function resolveDoc(doc: Document | null | undefined, win: Window | null): Document | null {
+  if (doc) return doc;
+  try {
+    return win?.document ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function statusLabel(status: string): string {
+  switch (status) {
+    case 'doing':
+      return '进行中';
+    case 'todo':
+      return '未完成';
+    case 'done':
+      return '已完成';
+    default:
+      return '未知';
+  }
+}
+
+function scoringLabel(task: CatalogTask): { text: string; className: string } {
+  // 轴线 2：计分 / 不计分 —— 暖金实心要点 vs 灰色虚线框，与必修徽标（轴线 1）互不干扰
+  if (task.is_scored === true) return { text: '● 计分', className: 'is-scored' };
+  if (task.is_scored === false) return { text: '不计分', className: 'is-ungraded' };
+  return { text: '计分未知', className: 'is-unknown' };
+}
+
+/** 轴线 3 的状态字形前缀（已完成 ✓ / 进行中 ◐ / 未完成 ○ / 未知 ?）。 */
+const STATUS_GLYPHS: Record<string, string> = {
+  done: '✓',
+  doing: '◐',
+  todo: '○',
+  unknown: '?',
+};
+
+/** 状态胶囊文案：`status_text` 已带字形前缀时不重复添加。 */
+function statusPillText(task: CatalogTask, status: string): string {
+  const glyph = STATUS_GLYPHS[status] ?? '?';
+  const base = String(task.status_text || statusLabel(String(task.status ?? 'unknown'))).trim();
+  return base.startsWith(glyph) ? base : `${glyph} ${base}`;
+}
+
+function taskTitle(task: CatalogTask): string {
+  return String(task.l1_title || task.display || '未命名任务');
+}
+
+function taskSubtitle(task: CatalogTask, includeUnit = true): string {
+  const parts = [
+    includeUnit ? task.unit_label || task.unit_name || '' : '',
+    task.section || task.l2_title || '',
+  ]
+    .map((part) => String(part ?? '').trim())
+    .filter(Boolean);
+  return parts.join(' · ');
+}
+
+/** 单元分组键：优先 `_unit_id`，其次展示名，缺省归入未分组。 */
+function unitKeyOf(task: CatalogTask): string {
+  return String(
+    task._unit_id || task.unit_label || task.unit_name || '__ungrouped__',
+  ).trim();
+}
+
+/** 任务是否带有任何单元元信息（三项全空视为无单元）。 */
+function hasUnitInfo(task: CatalogTask): boolean {
+  return [task._unit_id, task.unit_label, task.unit_name].some(
+    (value) => String(value ?? '').trim() !== '',
+  );
+}
+
+/** 忽略空白差异的比较文本。 */
+function normalizeUnitText(value: unknown): string {
+  return String(value ?? '').replace(/\s+/g, ' ').trim();
+}
+
+/** 任务列表里的单元分组（按扫描顺序保留）。 */
+interface UnitGroup {
+  key: string;
+  title: string;
+  subtitle: string;
+  tasks: CatalogTask[];
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function validateFormConfig(config: UserConfig): string {
+  try {
+    parseTargetAccuracy(config.target_accuracy);
+  } catch (error) {
+    return errorText(error);
+  }
+  if (!Number.isFinite(config.max_tokens) || config.max_tokens <= 0) {
+    return 'max_tokens 必须是大于 0 的整数';
+  }
+  if (
+    !Number.isFinite(config.temperature) ||
+    config.temperature < 0 ||
+    config.temperature > 2
+  ) {
+    return 'temperature 必须在 0–2 之间';
+  }
+  if (
+    !Number.isFinite(config.score_threshold) ||
+    config.score_threshold < 0 ||
+    config.score_threshold > 100
+  ) {
+    return '目标分数阈值必须在 0–100 之间';
+  }
+  if (
+    !Number.isFinite(config.record_score_threshold) ||
+    config.record_score_threshold < 0 ||
+    config.record_score_threshold > 100
+  ) {
+    return '录音/口语阈值必须在 0–100 之间';
+  }
+  if (
+    !Number.isFinite(config.answer_api_timeout) ||
+    config.answer_api_timeout < 5 ||
+    config.answer_api_timeout > 120
+  ) {
+    return '答案接口超时必须在 5–120 秒之间';
+  }
+  if (
+    !Number.isFinite(config.video_playback_rate) ||
+    config.video_playback_rate < 0.25 ||
+    config.video_playback_rate > 4
+  ) {
+    return '视频倍速必须在 0.25–4 之间';
+  }
+  const host = String(config.answer_api_host ?? '').trim();
+  if (host) {
+    try {
+      validateAnswerApiHost(host);
+    } catch (error) {
+      return `官方答案接口地址无效：${errorText(error)}`;
+    }
+  }
+  for (const [key, label] of [
+    ['base_url', '大模型 base_url'],
+    ['stt_base_url', 'STT base_url'],
+    ['tts_base_url', 'TTS base_url'],
+    ['tts_custom_url', '自定义 TTS 地址'],
+  ] as const) {
+    const value = String(config[key] ?? '').trim();
+    if (!value) continue;
+    if (!/^https?:\/\//i.test(value)) {
+      return `${label} 必须以 http:// 或 https:// 开头`;
+    }
+    try {
+      void new URL(value);
+    } catch {
+      return `${label} 不是合法 URL`;
+    }
+  }
+  try {
+    validateConfig(config);
+  } catch (error) {
+    return errorText(error);
+  }
+  return '';
+}
+
+export class WorkbenchUI {
+  private readonly _runner: WorkbenchRunner;
+  private readonly _win: (Window & typeof globalThis) | null;
+  private readonly _doc: Document | null;
+  private readonly _storageKey: string;
+
+  private _host: HTMLDivElement | null = null;
+  private _shadow: ShadowRoot | null = null;
+  private _panel: HTMLElement | null = null;
+  private _layout: PanelLayoutState;
+  private _snapshot: AppSnapshot | null = null;
+  private _unsubscribe: (() => void) | null = null;
+  private _mounted = false;
+  private _menuRegistered = false;
+  private _settingsDirty = false;
+  private _settingsPopulated = false;
+  private _autoScroll = true;
+  private _logSignature = '';
+  private _taskSignature = '';
+  private _toastTimer: ReturnType<typeof setTimeout> | null = null;
+  private _dragCleanup: (() => void) | null = null;
+
+  /** 上一帧是否处于任务执行态（`run` / `quick`），用于自动切换 Tab。 */
+  private _wasExecutingTask = false;
+  /** 本次是否由自动跳转切到日志页（用户手动切 Tab 后立即失效）。 */
+  private _autoSwitchedToLogs = false;
+
+  private _query = '';
+  private _statusFilter = 'all';
+  /** 折叠的单元分组 key（跨重渲染保留）。 */
+  private readonly _collapsedUnits = new Set<string>();
+  private _logFilter: LogLevel | 'all' = 'all';
+
+  private _fields = new Map<
+    string,
+    HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement
+  >();
+
+  private _statusDot: HTMLElement | null = null;
+  private _statusText: HTMLElement | null = null;
+  /** 状态与页面类型之间的 `·` 分隔符（空闲时随状态一起隐藏）。 */
+  private _statusSep: HTMLElement | null = null;
+  private _progressText: HTMLElement | null = null;
+  private _pageKindPill: HTMLElement | null = null;
+  private _brandTitle: HTMLElement | null = null;
+  /** 标题旁的版本微标签（`v0.1`），收起时隐藏以保持胶囊紧凑。 */
+  private _versionBadge: HTMLElement | null = null;
+  private _tabTaskCount: HTMLElement | null = null;
+  private _stats = new Map<string, { tile: HTMLElement; value: HTMLElement }>();
+  private _dirtyHint: HTMLElement | null = null;
+  private _speechBadge: HTMLElement | null = null;
+  private _thresholdBadge: HTMLElement | null = null;
+  private _advancedDetails: HTMLDetailsElement | null = null;
+  private _collapseBtn: HTMLButtonElement | null = null;
+  private _hideBtn: HTMLButtonElement | null = null;
+  private _batchBtn: HTMLButtonElement | null = null;
+  private _stopRunningBtn: HTMLButtonElement | null = null;
+  private _activity: HTMLElement | null = null;
+  private _activityTitle: HTMLElement | null = null;
+  private _progressBar: HTMLElement | null = null;
+  private _taskList: HTMLElement | null = null;
+  private _countLabel: HTMLElement | null = null;
+  private _logView: HTMLElement | null = null;
+  private _apiStatus: HTMLElement | null = null;
+  private _formError: HTMLElement | null = null;
+  private _formNote: HTMLElement | null = null;
+  private _importBox: HTMLElement | null = null;
+  private _importArea: HTMLTextAreaElement | null = null;
+  private _toast: HTMLElement | null = null;
+  private _tabButtons = new Map<WorkbenchTab, HTMLButtonElement>();
+  private _tabPanels = new Map<WorkbenchTab, HTMLElement>();
+
+  constructor(options: WorkbenchUIOptions) {
+    this._runner = options.runner;
+    this._win = resolveWin(options.win);
+    this._doc = resolveDoc(options.doc, this._win);
+    this._storageKey = options.storageKey ?? PANEL_STORAGE_KEY;
+    this._layout = this._loadLayout();
+
+    const win = this._win;
+    if (!win || !this._doc) return;
+    // 严格只在顶层窗口挂载
+    try {
+      if (win.top !== win.self) return;
+    } catch {
+      return;
+    }
+    this._build();
+    this._mounted = true;
+    this._applyVisibility();
+    this._applyPosition();
+    this._collapseVisual();
+    this._setTab(this._layout.activeTab, false);
+    this._render(this._runner.snapshot());
+    this._unsubscribe = this._runner.subscribe((snapshot) => this._render(snapshot));
+    win.addEventListener('resize', this._onResize);
+    this._clampPosition();
+  }
+
+  get mounted(): boolean {
+    return this._mounted;
+  }
+
+  get host(): HTMLDivElement | null {
+    return this._host;
+  }
+
+  get shadowRoot(): ShadowRoot | null {
+    return this._shadow;
+  }
+
+  get layout(): PanelLayoutState {
+    return { ...this._layout };
+  }
+
+  // ----------------------------------------------------------------------- //
+  // 公开动作
+  // ----------------------------------------------------------------------- //
+
+  toggleVisible(): boolean {
+    if (!this._mounted) return false;
+    this._layout.hidden = !this._layout.hidden;
+    this._applyVisibility();
+    this._saveLayout();
+    return !this._layout.hidden;
+  }
+
+  resetPosition(): void {
+    if (!this._mounted) return;
+    const fallback = this._defaultPosition();
+    this._layout.x = fallback.x;
+    this._layout.y = fallback.y;
+    this._clampPosition();
+    this._applyPosition();
+    this._saveLayout();
+    this._toastMessage('面板位置已重置', 'success');
+  }
+
+  setCollapsed(collapsed: boolean): void {
+    if (!this._mounted) return;
+    this._layout.collapsed = Boolean(collapsed);
+    this._collapseVisual();
+    this._clampPosition();
+    this._saveLayout();
+  }
+
+  /** 注册油猴 / 脚本猫菜单命令（幂等；共 6 项高价值入口）。 */
+  registerMenuCommands(): void {
+    if (this._menuRegistered) return;
+    this._menuRegistered = true;
+    gmRegisterMenuCommand('显示 / 隐藏 U校园 AI 工作台', () => {
+      this.toggleVisible();
+    });
+    gmRegisterMenuCommand('折叠 / 展开 U校园 AI 工作台', () => {
+      this.setCollapsed(!this._layout.collapsed);
+    });
+    gmRegisterMenuCommand('重置工作台位置', () => {
+      this.resetPosition();
+    });
+    gmRegisterMenuCommand('快速处理当前页', () => {
+      void this._runner.quickSolve();
+    });
+    gmRegisterMenuCommand('清除官方答案缓存', () => {
+      const cleared = this._runner.clearAnswerCache();
+      this._toastMessage(cleared ? '官方答案缓存已清除' : '缓存清除失败', cleared ? 'success' : 'error');
+    });
+    gmRegisterMenuCommand('导出当前页面结构快照', () => {
+      void this._exportStructure();
+    });
+  }
+
+  exportConfigJson(): string {
+    if (!this._mounted) return '';
+    const config = this._collectSettings();
+    const error = validateFormConfig(config);
+    if (error) {
+      this._showFormError(error);
+      this._toastMessage(error, 'error');
+      return '';
+    }
+    const normalized = validateConfig(config);
+    const json = JSON.stringify(normalized, null, 2);
+    if (this._importBox && this._importArea) {
+      this._openAdvancedGroup();
+      this._importBox.hidden = false;
+      this._importArea.value = json;
+      this._importArea.focus();
+      try {
+        this._importArea.select();
+      } catch {
+        // ignore
+      }
+    }
+    this._downloadJson(json);
+    this._toastMessage('已生成配置 JSON', 'success');
+    return json;
+  }
+
+  importConfigFromJson(json: string): boolean {
+    if (!this._mounted) return false;
+    let imported: UserConfig;
+    try {
+      const parsed: unknown = JSON.parse(String(json ?? ''));
+      imported = validateConfig(parsed);
+    } catch (error) {
+      const message = `配置 JSON 无效：${errorText(error)}`;
+      this._showFormError(message);
+      this._toastMessage(message, 'error');
+      return false;
+    }
+    const message = validateFormConfig(imported);
+    if (message) {
+      this._showFormError(message);
+      this._toastMessage(message, 'error');
+      return false;
+    }
+    const result = this._runner.updateConfig(imported);
+    if (!result.ok) {
+      const error = result.error ?? '导入配置失败';
+      this._showFormError(error);
+      this._toastMessage(error, 'error');
+      return false;
+    }
+    this._settingsDirty = false;
+    this._syncDirtyHint();
+    this._populateSettings(this._runner.snapshot().config);
+    this._showFormError('');
+    this._showFormNote('配置已导入并保存');
+    if (this._importBox) this._importBox.hidden = true;
+    this._toastMessage('配置已导入', 'success');
+    return true;
+  }
+
+  destroy(): void {
+    if (this._dragCleanup) {
+      this._dragCleanup();
+      this._dragCleanup = null;
+    }
+    this._win?.removeEventListener('resize', this._onResize);
+    if (this._toastTimer !== null) {
+      clearTimeout(this._toastTimer);
+      this._toastTimer = null;
+    }
+    this._unsubscribe?.();
+    this._unsubscribe = null;
+    this._host?.remove();
+    this._host = null;
+    this._shadow = null;
+    this._panel = null;
+    this._mounted = false;
+  }
+
+  // ----------------------------------------------------------------------- //
+  // 构建 DOM
+  // ----------------------------------------------------------------------- //
+
+  private _el<K extends keyof HTMLElementTagNameMap>(
+    tag: K,
+    className?: string,
+    text?: string,
+  ): HTMLElementTagNameMap[K] {
+    const element = this._doc!.createElement(tag);
+    if (className) element.className = className;
+    if (text !== undefined) element.textContent = text;
+    return element;
+  }
+
+  private _button(
+    text: string,
+    action: string,
+    className = 'uph-btn',
+  ): HTMLButtonElement {
+    const button = this._el('button', className, text);
+    button.type = 'button';
+    button.dataset.action = action;
+    return button;
+  }
+
+  private _build(): void {
+    const doc = this._doc!;
+    const existing = doc.getElementById(PANEL_HOST_ID);
+    if (existing) existing.remove();
+
+    const host = doc.createElement('div');
+    host.id = PANEL_HOST_ID;
+    const shadow = host.attachShadow({ mode: 'open' });
+    const style = doc.createElement('style');
+    style.textContent = WORKBENCH_STYLES;
+    shadow.appendChild(style);
+
+    const panel = this._el('section', 'uph-panel');
+    panel.setAttribute('role', 'region');
+    panel.setAttribute('aria-label', 'UnipusAI-Helper 工作台');
+
+    panel.appendChild(this._buildHeader());
+    panel.appendChild(this._buildBody());
+
+    const toast = this._el('div', 'uph-toast');
+    toast.dataset.role = 'toast';
+    panel.appendChild(toast);
+
+    shadow.appendChild(panel);
+    doc.documentElement.appendChild(host);
+
+    this._host = host;
+    this._shadow = shadow;
+    this._panel = panel;
+    this._toast = toast;
+
+    panel.addEventListener('click', (event) => this._onClick(event));
+    panel.addEventListener('input', (event) => {
+      const target = event.target as HTMLElement | null;
+      if (target && target.closest('[data-panel="settings"]')) {
+        this._settingsDirty = true;
+        this._syncDirtyHint();
+      }
+      this._onPanelsChange(event);
+    });
+    panel.addEventListener('change', (event) => {
+      const target = event.target as HTMLElement | null;
+      if (target && target.closest('[data-panel="settings"]')) {
+        this._settingsDirty = true;
+        this._syncDirtyHint();
+      }
+      this._onPanelsChange(event);
+    });
+    this._attachDrag();
+  }
+
+  private _buildHeader(): HTMLElement {
+    const header = this._el('header', 'uph-header');
+    header.dataset.role = 'drag-handle';
+
+    // 单行头部：品牌标题 + GitHub 徽标 + 状态/页面类型/进度全部横向排布
+    const brand = this._el('div', 'uph-brand');
+    this._brandTitle = this._el('span', 'uph-brand-title', 'UnipusAI-Helper');
+    brand.appendChild(this._brandTitle);
+    this._versionBadge = this._el('span', 'uph-version-badge', '');
+    this._versionBadge.dataset.role = 'version-badge';
+    this._versionBadge.hidden = true;
+    brand.appendChild(this._versionBadge);
+    brand.appendChild(this._repoLink());
+
+    this._statusDot = this._el('span', 'uph-status-dot');
+    this._statusDot.hidden = true;
+    this._statusText = this._el('span', 'uph-status-text', '');
+    this._statusText.hidden = true;
+    this._statusSep = this._el('span', 'uph-brand-sep', '·');
+    this._statusSep.hidden = true;
+    this._pageKindPill = this._el('span', 'uph-page-kind', 'U 校园');
+    this._pageKindPill.dataset.role = 'page-kind';
+    this._progressText = this._el('span', 'uph-progress-text', '');
+    this._progressText.hidden = true;
+    brand.append(
+      this._statusDot,
+      this._statusText,
+      this._statusSep,
+      this._pageKindPill,
+      this._progressText,
+    );
+    header.appendChild(brand);
+
+    const meta = this._el('div', 'uph-header-meta');
+    const collapseBtn = this._button('−', 'collapse', 'uph-icon-btn is-collapse');
+    collapseBtn.title = '折叠';
+    collapseBtn.setAttribute('aria-label', '折叠工作台');
+    this._collapseBtn = collapseBtn;
+    const hideBtn = this._button('×', 'hide', 'uph-icon-btn is-hide');
+    hideBtn.title = '隐藏工作台';
+    hideBtn.setAttribute('aria-label', '隐藏工作台');
+    this._hideBtn = hideBtn;
+    meta.append(collapseBtn, hideBtn);
+    header.appendChild(meta);
+
+    return header;
+  }
+
+  /** 标题旁的 GitHub 徽标链接：图标 + 「Github仓库」（零 `innerHTML`）。 */
+  private _repoLink(): HTMLAnchorElement {
+    const link = this._el('a', 'uph-github-link');
+    link.href = REPO_URL;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.title = '访问 GitHub 仓库';
+    link.setAttribute('aria-label', 'GitHub 仓库');
+    link.dataset.role = 'repo-link';
+    link.appendChild(this._githubIcon());
+    link.appendChild(this._el('span', 'uph-github-text', 'Github仓库'));
+    return link;
+  }
+
+  private _githubIcon(): SVGSVGElement {
+    const doc = this._doc!;
+    const svg = doc.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 16 16');
+    svg.setAttribute('width', '12');
+    svg.setAttribute('height', '12');
+    svg.setAttribute('fill', 'currentColor');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('focusable', 'false');
+    const path = doc.createElementNS(SVG_NS, 'path');
+    path.setAttribute('d', GITHUB_ICON_PATH);
+    path.setAttribute('fill', 'currentColor');
+    svg.appendChild(path);
+    return svg;
+  }
+
+  private _buildBody(): HTMLElement {
+    const body = this._el('div', 'uph-body');
+    const tabs = this._el('nav', 'uph-tabs');
+    tabs.setAttribute('role', 'tablist');
+    for (const tab of ['tasks', 'logs', 'settings'] as WorkbenchTab[]) {
+      const button = this._el('button', 'uph-tab');
+      button.type = 'button';
+      button.dataset.tab = tab;
+      button.setAttribute('role', 'tab');
+      button.appendChild(this._el('span', 'uph-tab-label', TAB_LABELS[tab]));
+      if (tab === 'tasks') {
+        const count = this._el('span', 'uph-tab-count', '');
+        count.dataset.role = 'tab-tasks-count';
+        count.hidden = true;
+        this._tabTaskCount = count;
+        button.appendChild(count);
+      }
+      this._tabButtons.set(tab, button);
+      tabs.appendChild(button);
+    }
+    body.appendChild(tabs);
+    const tasksPanel = this._buildTasksPanel();
+    const logsPanel = this._buildLogsPanel();
+    const settingsPanel = this._buildSettingsPanel();
+    this._tabPanels.set('tasks', tasksPanel);
+    this._tabPanels.set('logs', logsPanel);
+    this._tabPanels.set('settings', settingsPanel);
+    body.append(tasksPanel, logsPanel, settingsPanel);
+    return body;
+  }
+
+  private _buildTasksPanel(): HTMLElement {
+    const panel = this._el('div', 'uph-tab-panel');
+    panel.dataset.panel = 'tasks';
+
+    // ---- 英雄卡：1 枚整行主按钮 + 3 枚并排次级按钮 + 细线三指标条 ---------- //
+    const hero = this._el('div', 'uph-hero-card');
+    const actions = this._el('div', 'uph-actions');
+    const batch = this._button('批量处理勾选', 'batch', 'uph-btn');
+    this._batchBtn = batch;
+    actions.append(
+      batch,
+      this._button('处理当前页', 'quick', 'uph-btn'),
+      this._button('扫描全部', 'scan', 'uph-btn'),
+      this._button('扫描本单元', 'scan-unit', 'uph-btn'),
+    );
+    hero.append(actions, this._buildStatsStrip());
+    panel.appendChild(hero);
+
+    // ---- 活动横幅 ---------------------------------------------------------- //
+    const activity = this._el('div', 'uph-activity');
+    activity.hidden = true;
+    const title = this._el('div', 'uph-activity-title');
+    title.appendChild(this._el('span', 'uph-activity-dot'));
+    this._activityTitle = this._el('span', 'uph-activity-text', '');
+    title.appendChild(this._activityTitle);
+    const progress = this._el('div', 'uph-progress');
+    this._progressBar = this._el('div', 'uph-progress-bar');
+    progress.appendChild(this._progressBar);
+    activity.append(title, progress);
+    this._activity = activity;
+    panel.appendChild(activity);
+
+    // ---- 筛选 / 快捷选择卡 -------------------------------------------------- //
+    const filterCard = this._el('div', 'uph-filter-card');
+    const filters = this._el('div', 'uph-filters');
+    const search = this._el('input', 'uph-input');
+    search.type = 'search';
+    search.placeholder = '搜索任务 / 单元 / 章节';
+    search.dataset.role = 'task-search';
+    search.value = this._query;
+    const statusSelect = this._el('select', 'uph-select');
+    statusSelect.dataset.role = 'task-status-filter';
+    for (const [value, label] of [
+      ['all', '全部状态'],
+      ['pending', '未完成'],
+      ['doing', '进行中'],
+      ['done', '已完成'],
+      ['unknown', '未知'],
+    ] as const) {
+      const option = this._el('option', undefined, label);
+      option.value = value;
+      statusSelect.appendChild(option);
+    }
+    statusSelect.value = this._statusFilter;
+    filters.append(search, statusSelect);
+    filterCard.appendChild(filters);
+
+    const quick = this._el('div', 'uph-quick-select');
+    for (const [mode, label] of [
+      ['pending', '未完成必修'],
+      ['required', '全部必修'],
+      ['all', '全选'],
+      ['none', '清空'],
+    ] as const) {
+      const button = this._button(label, 'select', 'uph-btn is-ghost is-small');
+      button.dataset.select = mode;
+      quick.appendChild(button);
+    }
+    const excludeLabel = this._el('label', 'uph-check');
+    const exclude = this._el('input');
+    exclude.type = 'checkbox';
+    exclude.dataset.role = 'exclude-ungraded';
+    excludeLabel.append(exclude, this._el('span', undefined, '排除不计分'));
+    quick.appendChild(excludeLabel);
+    this._countLabel = this._el('span', 'uph-count', '已选 0 / 共 0');
+    quick.appendChild(this._countLabel);
+    filterCard.appendChild(quick);
+    panel.appendChild(filterCard);
+
+    this._taskList = this._el('div', 'uph-task-list');
+    panel.appendChild(this._taskList);
+    return panel;
+  }
+
+  /** 3 个 KPI 指标（已选 / 待完成 / 已完成）。 */
+  private _buildStatsStrip(): HTMLElement {
+    const stats = this._el('div', 'uph-stats');
+    stats.dataset.role = 'task-stats';
+    for (const [role, label] of [
+      ['selected', '已选'],
+      ['pending', '待完成'],
+      ['done', '已完成'],
+    ] as const) {
+      const tile = this._el('div', `uph-stat is-${role}`);
+      tile.dataset.role = `stat-${role}`;
+      const value = this._el('span', 'uph-stat-value', '0');
+      const name = this._el('span', 'uph-stat-label', label);
+      tile.append(value, name);
+      this._stats.set(role, { tile, value });
+      stats.appendChild(tile);
+    }
+    return stats;
+  }
+
+  private _buildLogsPanel(): HTMLElement {
+    const panel = this._el('div', 'uph-tab-panel');
+    panel.dataset.panel = 'logs';
+    panel.hidden = true;
+
+    const toolbar = this._el('div', 'uph-log-toolbar');
+    const select = this._el('select', 'uph-select');
+    select.dataset.role = 'log-filter';
+    for (const [value, label] of [
+      ['all', '全部级别'],
+      ['success', '成功'],
+      ['warning', '警告'],
+      ['error', '错误'],
+    ] as const) {
+      const option = this._el('option', undefined, label);
+      option.value = value;
+      select.appendChild(option);
+    }
+    select.value = 'all';
+    // 自动跳到日志页后可以就地停止，不必再切回任务页
+    const stopRunning = this._button(
+      '停止处理',
+      'stop-running',
+      'uph-btn is-small is-danger',
+    );
+    stopRunning.hidden = true;
+    this._stopRunningBtn = stopRunning;
+    toolbar.append(
+      select,
+      stopRunning,
+      this._el('span', 'uph-spacer'),
+      this._button('复制', 'copy-logs', 'uph-btn is-small'),
+      this._button('导出', 'export-logs', 'uph-btn is-small'),
+      this._button('导出结构', 'export-structure', 'uph-btn is-small'),
+      this._button('清空', 'clear-logs', 'uph-btn is-small is-ghost'),
+    );
+    panel.appendChild(toolbar);
+
+    this._logView = this._el('div', 'uph-log-view');
+    this._logView.dataset.role = 'log-view';
+    this._logView.addEventListener('scroll', () => {
+      const view = this._logView;
+      if (!view) return;
+      this._autoScroll =
+        view.scrollHeight - view.scrollTop - view.clientHeight < 24;
+    });
+    panel.appendChild(this._logView);
+    return panel;
+  }
+
+  private _buildSettingsPanel(): HTMLElement {
+    const panel = this._el('div', 'uph-tab-panel');
+    panel.dataset.panel = 'settings';
+    panel.hidden = true;
+
+    const scroll = this._el('div', 'uph-settings');
+    this._formError = this._el('div', 'uph-form-error');
+    this._formError.dataset.role = 'form-error';
+    this._formError.hidden = true;
+    this._formNote = this._el('div', 'uph-form-note');
+    this._formNote.dataset.role = 'form-note';
+    this._formNote.hidden = true;
+    scroll.append(this._formError, this._formNote);
+
+    // 大模型 API（白卡 + 内部「更多模型参数」披露行）
+    scroll.appendChild(this._sectionCap('大模型 API'));
+    scroll.appendChild(this._buildApiGroup());
+
+    // 常用作答策略（白卡）
+    scroll.appendChild(this._sectionCap('常用作答策略'));
+    scroll.appendChild(this._buildCommonGroup());
+
+    // 进阶选项：4 个披露行共用一张白卡（0.5px 内缩细线分隔）
+    scroll.appendChild(this._sectionCap('进阶选项'));
+    const advanced = this._el('div', 'uph-group uph-group-stack');
+    advanced.append(
+      this._buildAnswerApiAdvancedGroup(),
+      this._buildThresholdsVideoGroup(),
+      this._buildSpeechGroup(),
+      this._buildAdvancedGroup(),
+    );
+    scroll.appendChild(advanced);
+
+    panel.appendChild(scroll);
+
+    // 粘性底部操作栏（在滚动的 `.uph-settings` 之外）
+    const footer = this._el('div', 'uph-settings-footer');
+    this._dirtyHint = this._el('span', 'uph-dirty-hint', '有未保存更改');
+    this._dirtyHint.dataset.role = 'dirty-hint';
+    this._dirtyHint.hidden = true;
+    const footerRow = this._el('div', 'uph-footer-row');
+    footerRow.appendChild(this._dirtyHint);
+    footer.append(
+      footerRow,
+      this._button('保存配置', 'save-config', 'uph-btn is-primary is-save'),
+    );
+    panel.appendChild(footer);
+    return panel;
+  }
+
+  /** iOS 分组设置里的小节标题（大模型 API / 常用作答策略 / 进阶选项）。 */
+  private _sectionCap(text: string): HTMLElement {
+    return this._el('div', 'uph-section-cap', text);
+  }
+
+  private _group(group: string): HTMLElement {
+    const container = this._el('div', 'uph-group');
+    container.dataset.group = group;
+    return container;
+  }
+
+  /** 原生 `<details>` 折叠卡（默认折叠，带标题 / 右侧徽标 / 旋转折角）。 */
+  private _foldGroup(
+    title: string,
+    group: string,
+    badgeText = '',
+    className = 'uph-group is-collapsible',
+  ): { details: HTMLDetailsElement; body: HTMLElement; badge: HTMLElement } {
+    const details = this._el('details', className);
+    details.dataset.group = group;
+    const summary = this._el('summary', 'uph-group-summary');
+    summary.appendChild(this._el('span', 'uph-group-title', title));
+    const badge = this._el('span', 'uph-group-badge', badgeText);
+    badge.hidden = !badgeText;
+    summary.append(badge, this._el('span', 'uph-chevron', '›'));
+    details.appendChild(summary);
+    const body = this._el('div', 'uph-group-body');
+    details.appendChild(body);
+    return { details, body, badge };
+  }
+
+  private _field(
+    group: HTMLElement,
+    label: string,
+    field: string,
+    control: HTMLElement,
+    options: { hint?: string; stacked?: boolean } = {},
+  ): void {
+    const row = this._el('div', `uph-field${options.stacked ? ' is-stacked' : ''}`);
+    const labelEl = this._el('label', 'uph-field-label', label);
+    labelEl.setAttribute('for', `uph-${field}`);
+    const wrapper = this._el('div', 'uph-field-control');
+    wrapper.appendChild(control);
+    row.append(labelEl, wrapper);
+    if (options.hint) {
+      row.appendChild(this._el('div', 'uph-field-hint', options.hint));
+    }
+    group.appendChild(row);
+  }
+
+  private _textInput(
+    field: string,
+    type: 'text' | 'password' | 'number' | 'search' = 'text',
+  ): HTMLInputElement {
+    const input = this._el('input', 'uph-input');
+    input.id = `uph-${field}`;
+    input.type = type;
+    input.dataset.field = field;
+    if (type === 'number') input.step = 'any';
+    this._fields.set(field, input);
+    return input;
+  }
+
+  private _checkboxInput(field: string): HTMLInputElement {
+    const input = this._el('input');
+    input.id = `uph-${field}`;
+    input.type = 'checkbox';
+    input.dataset.field = field;
+    this._fields.set(field, input);
+    return input;
+  }
+
+  private _selectInput(
+    field: string,
+    options: ReadonlyArray<readonly [string, string]>,
+  ): HTMLSelectElement {
+    const select = this._el('select', 'uph-select');
+    select.id = `uph-${field}`;
+    select.dataset.field = field;
+    for (const [value, label] of options) {
+      const option = this._el('option', undefined, label);
+      option.value = value;
+      select.appendChild(option);
+    }
+    this._fields.set(field, select);
+    return select;
+  }
+
+  private _secretRow(
+    group: HTMLElement,
+    label: string,
+    field: string,
+    hint?: string,
+  ): void {
+    const input = this._textInput(field, 'password');
+    const toggle = this._button('显示', 'toggle-secret', 'uph-btn is-small is-ghost');
+    toggle.dataset.target = field;
+    const wrapper = this._el('div', 'uph-secret-row');
+    wrapper.append(input, toggle);
+    this._field(group, label, field, wrapper, hint ? { hint } : {});
+  }
+
+  private _textWithPlaceholder(
+    field: string,
+    placeholder: string,
+    type: 'text' | 'number' = 'text',
+  ): HTMLInputElement {
+    const input = this._textInput(field, type);
+    input.placeholder = placeholder;
+    return input;
+  }
+
+  private _switchRow(
+    group: HTMLElement,
+    label: string,
+    field: string,
+    switchText: string,
+    hint?: string,
+  ): void {
+    const input = this._checkboxInput(field);
+    const wrapper = this._el('label', 'uph-switch');
+    wrapper.append(input, this._el('span', undefined, switchText));
+    this._field(group, label, field, wrapper, hint ? { hint } : {});
+  }
+
+  // ----------------------------------------------------------------------- //
+  // Tier 1：常驻展开的核心配置
+  // ----------------------------------------------------------------------- //
+
+  private _buildApiGroup(): HTMLElement {
+    const group = this._group('api');
+    this._field(
+      group,
+      '接口地址',
+      'base_url',
+      this._textWithPlaceholder('base_url', 'https://api.openai.com/v1'),
+    );
+    this._secretRow(group, 'API Key', 'api_key');
+    this._field(
+      group,
+      '模型名称',
+      'model',
+      this._textWithPlaceholder('model', 'gpt-4o-mini / deepseek-chat'),
+    );
+
+    const statusRow = this._el('div', 'uph-field');
+    statusRow.appendChild(this._el('label', 'uph-field-label', '接口状态'));
+    const controls = this._el('div', 'uph-field-control');
+    this._apiStatus = this._el('span', 'uph-api-status', '未检测');
+    this._apiStatus.dataset.role = 'api-status';
+    controls.append(
+      this._apiStatus,
+      this._button('测试接口', 'test-api', 'uph-btn is-small'),
+    );
+    statusRow.appendChild(controls);
+    group.appendChild(statusRow);
+
+    const more = this._foldGroup(
+      '更多模型参数',
+      'api-more',
+      'Token · 温度 · 截图',
+      'uph-sub-collapse',
+    );
+    this._field(
+      more.body,
+      '最大 Token',
+      'max_tokens',
+      this._textInput('max_tokens', 'number'),
+    );
+    this._field(
+      more.body,
+      '采样温度',
+      'temperature',
+      this._textInput('temperature', 'number'),
+      { hint: '0–2，越高越发散' },
+    );
+    this._switchRow(more.body, '题目截图答题', 'screenshot', '截图辅助作答');
+    group.appendChild(more.details);
+    return group;
+  }
+
+  private _buildCommonGroup(): HTMLElement {
+    const group = this._group('common');
+    this._switchRow(
+      group,
+      '官方答案接口',
+      'answer_api_enabled',
+      '启用官方答案接口',
+    );
+    this._switchRow(
+      group,
+      '自动提交',
+      'auto_submit',
+      '作答完成后自动提交',
+    );
+    this._switchRow(
+      group,
+      '排除不计分',
+      'exclude_ungraded',
+      '扫描 / 批量时排除不计分任务',
+    );
+    this._switchRow(
+      group,
+      '词汇题录音',
+      'vocab_record_enabled',
+      '逐词跟读录音',
+      '开启时逐词跟读录音；关闭时直接翻到最后一词（不录音）',
+    );
+    this._field(
+      group,
+      '跳过录音模式',
+      'skip_record_mode',
+      this._selectInput('skip_record_mode', [
+        ['off', '关闭'],
+        ['follow_aloud', '仅跟读'],
+        ['all', '全部录音'],
+      ]),
+    );
+    this._field(
+      group,
+      '目标正确率',
+      'target_accuracy',
+      this._textWithPlaceholder('target_accuracy', '100 或 80-90'),
+      { hint: '0–100：低于目标的题会重做' },
+    );
+    return group;
+  }
+
+  // ----------------------------------------------------------------------- //
+  // Tier 2：默认折叠的进阶配置
+  // ----------------------------------------------------------------------- //
+
+  private _buildAnswerApiAdvancedGroup(): HTMLElement {
+    const folded = this._foldGroup(
+      '官方答案进阶',
+      'answer-api-advanced',
+      '默认官方地址',
+    );
+    const body = folded.body;
+    this._switchRow(body, '答案缓存', 'answer_api_cache', '启用答案缓存');
+    this._field(
+      body,
+      '接口 Host',
+      'answer_api_host',
+      this._textWithPlaceholder('answer_api_host', '留空默认 https://ucontent.unipus.cn'),
+    );
+    this._secretRow(body, '签名 Secret', 'answer_api_secret');
+    this._field(
+      body,
+      '自定义 open_id',
+      'answer_api_open_id',
+      this._textWithPlaceholder('answer_api_open_id', '留空自动读取登录态'),
+    );
+    this._field(
+      body,
+      '请求超时 (秒)',
+      'answer_api_timeout',
+      this._textInput('answer_api_timeout', 'number'),
+    );
+    const actions = this._el('div', 'uph-group-actions');
+    actions.appendChild(
+      this._button('清除答案缓存', 'clear-cache', 'uph-btn is-small is-danger'),
+    );
+    body.appendChild(actions);
+    return folded.details;
+  }
+
+  private _buildThresholdsVideoGroup(): HTMLElement {
+    const folded = this._foldGroup(
+      '重做阈值与视频倍速',
+      'thresholds-video',
+      '',
+    );
+    this._thresholdBadge = folded.badge;
+    this._field(
+      folded.body,
+      '目标分数阈值',
+      'score_threshold',
+      this._textInput('score_threshold', 'number'),
+      { hint: '低于该分数会重做（0–100）' },
+    );
+    this._field(
+      folded.body,
+      '录音分数阈值',
+      'record_score_threshold',
+      this._textInput('record_score_threshold', 'number'),
+    );
+    this._field(
+      folded.body,
+      '视频播放倍速',
+      'video_playback_rate',
+      this._textInput('video_playback_rate', 'number'),
+      { hint: '0.25–4 倍速' },
+    );
+    return folded.details;
+  }
+
+  private _buildSpeechGroup(): HTMLElement {
+    const folded = this._foldGroup('语音识别与合成 (STT / TTS)', 'speech');
+    this._speechBadge = folded.badge;
+    const body = folded.body;
+    this._switchRow(body, '启用 STT', 'stt_enabled', '语音转写（STT）');
+    this._field(
+      body,
+      'STT 地址',
+      'stt_base_url',
+      this._textWithPlaceholder('stt_base_url', 'https://api.example.com/v1'),
+    );
+    this._secretRow(body, 'STT Key', 'stt_api_key');
+    this._field(
+      body,
+      'STT 模型',
+      'stt_model',
+      this._textWithPlaceholder('stt_model', 'whisper-1'),
+    );
+    this._field(
+      body,
+      'TTS 引擎',
+      'tts_engine',
+      this._selectInput('tts_engine', [
+        ['off', '关闭'],
+        ['openai', 'OpenAI 兼容'],
+        ['custom', '自定义 HTTP'],
+      ]),
+    );
+    this._field(
+      body,
+      'TTS 地址',
+      'tts_base_url',
+      this._textWithPlaceholder('tts_base_url', 'https://api.example.com/v1'),
+    );
+    this._secretRow(body, 'TTS Key', 'tts_api_key');
+    this._field(
+      body,
+      'TTS 模型',
+      'tts_model',
+      this._textWithPlaceholder('tts_model', 'tts-1'),
+    );
+    this._field(
+      body,
+      'TTS 音色',
+      'tts_voice',
+      this._textWithPlaceholder('tts_voice', 'alloy'),
+    );
+    this._field(
+      body,
+      '自定义 TTS 地址',
+      'tts_custom_url',
+      this._textWithPlaceholder('tts_custom_url', 'https://api.example.com/tts'),
+    );
+    return folded.details;
+  }
+
+  private _buildAdvancedGroup(): HTMLElement {
+    const folded = this._foldGroup(
+      '调试与配置导入导出',
+      'advanced',
+      '调试 · 导入导出',
+    );
+    this._advancedDetails = folded.details;
+    const body = folded.body;
+    this._switchRow(body, '调试日志', 'debug_mode', '显示调试日志');
+
+    const actions = this._el('div', 'uph-group-actions');
+    actions.append(
+      this._button('导出 JSON', 'export-config', 'uph-btn is-small'),
+      this._button('导入 JSON', 'import-config', 'uph-btn is-small'),
+      this._button('恢复默认', 'reset-config', 'uph-btn is-small is-danger'),
+    );
+    body.appendChild(actions);
+
+    const importBox = this._el('div', 'uph-import-box');
+    importBox.dataset.role = 'import-box';
+    importBox.hidden = true;
+    const area = this._el('textarea', 'uph-textarea');
+    area.dataset.role = 'import-json';
+    area.placeholder = '粘贴配置 JSON 后点击「应用导入」';
+    this._importArea = area;
+    const importActions = this._el('div', 'uph-group-actions');
+    importActions.append(
+      this._button('应用导入', 'apply-import', 'uph-btn is-primary is-small'),
+      this._button('取消', 'cancel-import', 'uph-btn is-small is-ghost'),
+    );
+    importBox.append(area, importActions);
+    this._importBox = importBox;
+    body.appendChild(importBox);
+    return folded.details;
+  }
+
+  // ----------------------------------------------------------------------- //
+  // 渲染
+  // ----------------------------------------------------------------------- //
+
+  /** 只有真正执行任务（run / quick）才自动跳日志；扫描要留在任务页看结果。 */
+  private _isExecutingTask(snapshot: AppSnapshot): boolean {
+    return Boolean(
+      snapshot.busy &&
+        (snapshot.operation === 'run' || snapshot.operation === 'quick'),
+    );
+  }
+
+  /**
+   * 任务开始 → 自动跳到日志页；任务结束 → 自动回到任务页。
+   * 两处跳转都不持久化，避免刷新 / 回课程目录后卡在日志页。
+   */
+  private _syncAutoTab(snapshot: AppSnapshot): void {
+    const executing = this._isExecutingTask(snapshot);
+    if (!this._wasExecutingTask && executing) {
+      if (this._layout.activeTab !== 'logs') {
+        this._setTab('logs', false);
+        this._autoSwitchedToLogs = true;
+      }
+    } else if (this._wasExecutingTask && !executing) {
+      if (this._autoSwitchedToLogs && this._layout.activeTab === 'logs') {
+        this._setTab('tasks', false);
+      }
+      this._autoSwitchedToLogs = false;
+    }
+    this._wasExecutingTask = executing;
+  }
+
+  private _render(snapshot: AppSnapshot): void {
+    if (!this._mounted) return;
+    this._snapshot = snapshot;
+    this._syncAutoTab(snapshot);
+    this._renderHeader(snapshot);
+    this._renderActions(snapshot);
+    this._renderTasks(snapshot);
+    this._renderLogs(snapshot);
+    if (!this._settingsPopulated) {
+      this._populateSettings(snapshot.config);
+      this._settingsPopulated = true;
+    } else if (!this._settingsDirty) {
+      // 仅在用户没有未保存输入时同步外部变化
+      this._populateSettings(snapshot.config);
+    }
+    this._renderApiStatus(snapshot);
+  }
+
+  private _renderHeader(snapshot: AppSnapshot): void {
+    const text = snapshot.error
+      ? `${snapshot.status} · ${snapshot.error}`
+      : snapshot.status;
+    // 空闲的「就绪」不占位：无错误且状态就是「就绪」时整行只留页面类型
+    const showStatus =
+      Boolean(snapshot.error) ||
+      (Boolean(snapshot.status) && snapshot.status !== '就绪');
+    if (this._statusText) {
+      this._statusText.textContent = showStatus ? text : '';
+      this._statusText.title = showStatus ? text : '';
+      this._statusText.hidden = !showStatus;
+    }
+    if (this._statusSep) {
+      this._statusSep.hidden = !showStatus;
+    }
+    if (this._statusDot) {
+      this._statusDot.className = 'uph-status-dot';
+      this._statusDot.hidden = !showStatus;
+      if (snapshot.status === '需要检查') {
+        this._statusDot.classList.add('is-error');
+      } else if (snapshot.status === '等待登录') {
+        this._statusDot.classList.add('is-warning');
+      } else if (snapshot.status === '已停止') {
+        this._statusDot.classList.add('is-idle');
+      } else if (snapshot.busy || snapshot.status.startsWith('正在')) {
+        this._statusDot.classList.add('is-busy');
+      }
+    }
+    if (this._progressText) {
+      const { completed, total } = snapshot.progress;
+      const text = total > 0 ? `${completed}/${total}` : snapshot.busy ? '处理中' : '';
+      this._progressText.textContent = text;
+      this._progressText.hidden = !text;
+    }
+    if (this._brandTitle) {
+      const version = String(snapshot.version ?? '').trim().replace(/^v/i, '');
+      if (this._versionBadge) {
+        this._versionBadge.textContent = version ? 'v' + version : '';
+        this._versionBadge.hidden = !version;
+      }
+      this._brandTitle.title = version
+        ? `UnipusAI-Helper v${version}`
+        : 'UnipusAI-Helper';
+    }
+    if (this._pageKindPill) {
+      const kind = String(snapshot.pageKind ?? '');
+      this._pageKindPill.textContent = PAGE_KIND_LABELS[kind] ?? 'U 校园';
+      this._pageKindPill.classList.toggle('is-player', PLAYER_PAGE_KINDS.has(kind));
+    }
+  }
+
+  private _renderActions(snapshot: AppSnapshot): void {
+    const panel = this._panel;
+    if (!panel) return;
+    const scanAll = panel.querySelector<HTMLButtonElement>('[data-action="scan"]');
+    const scanUnit = panel.querySelector<HTMLButtonElement>('[data-action="scan-unit"]');
+    const quick = panel.querySelector<HTMLButtonElement>('[data-action="quick"]');
+    for (const button of [scanAll, scanUnit, quick]) {
+      if (button) button.disabled = snapshot.busy;
+    }
+
+    // 英雄按钮只允许一个：忙时无主按钮（batch 变成红色停止），空闲时按页面 / 任务态选择
+    let primaryAction: string | null = null;
+    if (!snapshot.busy) {
+      if (PLAYER_PAGE_KINDS.has(String(snapshot.pageKind ?? ''))) {
+        primaryAction = 'quick';
+      } else if (snapshot.tasks.length === 0) {
+        primaryAction = 'scan';
+      } else {
+        primaryAction = 'batch';
+      }
+    }
+    const emphasize = (action: string, button: HTMLButtonElement | null): void => {
+      if (!button) return;
+      const hero = action === primaryAction;
+      button.classList.toggle('is-primary', hero);
+      button.classList.toggle('is-hero', hero);
+    };
+    emphasize('scan', scanAll);
+    emphasize('scan-unit', scanUnit);
+    emphasize('quick', quick);
+
+    if (this._batchBtn) {
+      // 后台 `stop()` 覆盖 run / scan / scan_unit / quick，UI 也不再把「可停止」绑死到 run
+      const stoppable = snapshot.busy;
+      this._batchBtn.textContent = stoppable ? '停止处理' : '批量处理勾选';
+      this._batchBtn.classList.toggle('is-danger', stoppable);
+      this._batchBtn.classList.toggle('is-primary', !stoppable && primaryAction === 'batch');
+      this._batchBtn.classList.toggle('is-hero', stoppable || primaryAction === 'batch');
+      this._batchBtn.disabled = false;
+    }
+
+    // 英雄按钮旁边那枚「陪伴动作」用 Apple 蓝淡染强调（同一时刻只有一个）
+    const tintedAction = snapshot.busy
+      ? null
+      : primaryAction === 'quick'
+        ? 'batch'
+        : 'quick';
+    for (const [action, button] of [
+      ['batch', this._batchBtn],
+      ['quick', quick],
+      ['scan', scanAll],
+      ['scan-unit', scanUnit],
+    ] as const) {
+      if (button) button.classList.toggle('is-tinted', action === tintedAction);
+    }
+
+    if (this._stopRunningBtn) this._stopRunningBtn.hidden = !snapshot.busy;
+
+    panel
+      .querySelectorAll<HTMLButtonElement>('[data-select]')
+      .forEach((button) => {
+        button.disabled = snapshot.busy;
+      });
+  }
+
+  private _visibleTasks(snapshot: AppSnapshot): CatalogTask[] {
+    const query = this._query.trim().toLowerCase();
+    return snapshot.tasks.filter((task) => {
+      if (snapshot.excludeUngraded && task.is_scored === false) return false;
+      const status = String(task.status ?? 'unknown');
+      if (this._statusFilter === 'pending' && status !== 'todo') return false;
+      if (this._statusFilter === 'doing' && status !== 'doing') return false;
+      if (this._statusFilter === 'done' && status !== 'done') return false;
+      if (this._statusFilter === 'unknown' && status !== 'unknown') return false;
+      if (!query) return true;
+      const haystack = [
+        task.l1_title,
+        task.l2_title,
+        task.display,
+        task.unit_label,
+        task.unit_name,
+        task.section,
+      ]
+        .map((part) => String(part ?? '').toLowerCase())
+        .join(' ');
+      return haystack.includes(query);
+    });
+  }
+
+  private _renderTasks(snapshot: AppSnapshot): void {
+    if (!this._taskList) return;
+    if (this._countLabel) {
+      this._countLabel.textContent = `已选 ${snapshot.selectedIds.length} / 共 ${snapshot.tasks.length}`;
+    }
+    if (this._tabTaskCount) {
+      const total = snapshot.tasks.length;
+      this._tabTaskCount.textContent = total > 0 ? String(total) : '';
+      this._tabTaskCount.hidden = total <= 0;
+    }
+    this._renderStats(snapshot);
+    const excludeInput = this._panel?.querySelector<HTMLInputElement>(
+      '[data-role="exclude-ungraded"]',
+    );
+    if (excludeInput) excludeInput.checked = snapshot.excludeUngraded;
+
+    if (this._activity && this._activityTitle && this._progressBar) {
+      const active = Boolean(snapshot.activeTaskTitle) || snapshot.busy;
+      this._activity.hidden = !active;
+      if (active) {
+        const text = snapshot.activeTaskTitle
+          ? `正在处理：${snapshot.activeTaskTitle}`
+          : `${snapshot.status}…`;
+        this._activityTitle.textContent = text;
+        this._activityTitle.title = text;
+        const { completed, total } = snapshot.progress;
+        const indeterminate = total <= 0 && snapshot.busy;
+        this._progressBar.parentElement?.classList.toggle(
+          'is-indeterminate',
+          indeterminate,
+        );
+        const percent = total > 0 ? Math.min(100, (completed / total) * 100) : 0;
+        this._progressBar.style.width = indeterminate ? '35%' : `${percent}%`;
+      }
+    }
+
+    const visible = this._visibleTasks(snapshot);
+    const selected = new Set(snapshot.selectedIds);
+    const sig = JSON.stringify({
+      ids: visible.map((task) => String(task.id)),
+      selected: [...snapshot.selectedIds],
+      statuses: visible.map((task) => task.status),
+      scores: visible.map((task) => `${task.session_score ?? task.score ?? ''}:${task.score_abnormal ?? false}`),
+      active: snapshot.activeTaskId,
+      exclude: snapshot.excludeUngraded,
+      busy: snapshot.busy,
+      q: this._query,
+      f: this._statusFilter,
+      units: visible.map((task) =>
+        [task._unit_id, task.unit_label, task.unit_name]
+          .map((value) => String(value ?? '').trim())
+          .join('|'),
+      ),
+      collapsed: [...this._collapsedUnits].sort(),
+    });
+    if (sig === this._taskSignature) return;
+    this._taskSignature = sig;
+
+    const groups = this._groupByUnit(visible);
+    const scrollTop = this._taskList.scrollTop;
+    const list = this._taskList;
+    list.textContent = '';
+    list.classList.toggle('is-grouped', Boolean(groups));
+    if (!visible.length) {
+      list.appendChild(this._emptyState(snapshot.tasks.length > 0));
+      return;
+    }
+
+    const frag = this._doc!.createDocumentFragment();
+    if (!groups) {
+      for (const task of visible) {
+        frag.appendChild(this._buildTaskRow(task, snapshot, selected, false));
+      }
+    } else {
+      for (const group of groups) {
+        frag.appendChild(this._buildUnitGroup(group, snapshot, selected));
+      }
+    }
+    list.appendChild(frag);
+    list.scrollTop = scrollTop;
+  }
+
+  /**
+   * 按单元分组（保留扫描顺序）。
+   * 全部可见任务都没有单元信息时返回 `null`，保持原有的扁平列表。
+   */
+  private _groupByUnit(visible: CatalogTask[]): UnitGroup[] | null {
+    if (!visible.some(hasUnitInfo)) return null;
+    const groups = new Map<string, UnitGroup>();
+    for (const task of visible) {
+      const key = unitKeyOf(task);
+      const label = normalizeUnitText(task.unit_label);
+      const name = normalizeUnitText(task.unit_name);
+      const subtitle = label && name && label !== name ? name : '';
+      const group = groups.get(key);
+      if (group) {
+        if (!group.subtitle && subtitle) group.subtitle = subtitle;
+        group.tasks.push(task);
+        continue;
+      }
+      groups.set(key, {
+        key,
+        title: label || name || '未分组',
+        subtitle,
+        tasks: [task],
+      });
+    }
+    return [...groups.values()];
+  }
+
+  /** 单元内可勾选任务（`excludeUngraded` 生效时剔除不计分任务）。 */
+  private _unitSelectable(
+    group: UnitGroup,
+    snapshot: AppSnapshot,
+  ): CatalogTask[] {
+    return group.tasks.filter(
+      (task) => !(snapshot.excludeUngraded && task.is_scored === false),
+    );
+  }
+
+  /** 单个单元折叠卡片：全选勾选框 + 折叠按钮 + 进度摘要 + 任务行。 */
+  private _buildUnitGroup(
+    group: UnitGroup,
+    snapshot: AppSnapshot,
+    selected: Set<string>,
+  ): HTMLElement {
+    const wrapper = this._el('div', 'uph-unit-group');
+    wrapper.dataset.unitGroup = group.key;
+
+    const selectable = this._unitSelectable(group, snapshot);
+    const selectedCount = selectable.filter((task) =>
+      selected.has(String(task.id)),
+    ).length;
+
+    const header = this._el('div', 'uph-unit-header');
+
+    // 左：整单元全选勾选框（Apple 圆形，半选显示白色横杠）
+    const checkbox = this._el('input', 'uph-unit-check');
+    checkbox.type = 'checkbox';
+    checkbox.dataset.unitCheck = group.key;
+    checkbox.checked = selectable.length > 0 && selectedCount === selectable.length;
+    checkbox.indeterminate =
+      selectedCount > 0 && selectedCount < selectable.length;
+    checkbox.disabled = snapshot.busy || selectable.length === 0;
+    checkbox.setAttribute('aria-label', `${group.title} 全选`);
+    // 勾选不应触发折叠 / 展开
+    checkbox.addEventListener('click', (event) => event.stopPropagation());
+    header.appendChild(checkbox);
+
+    // 中：折叠切换 + 单元标题 + 可选副标题
+    const toggle = this._el('button', 'uph-unit-toggle');
+    toggle.type = 'button';
+    toggle.dataset.action = 'toggle-unit';
+    toggle.dataset.unitKey = group.key;
+    const chevron = this._el('span', 'uph-unit-chevron', '›');
+    chevron.setAttribute('aria-hidden', 'true');
+    const titleEl = this._el('span', 'uph-unit-title', group.title);
+    titleEl.title = group.title;
+    toggle.append(chevron, titleEl);
+    if (group.subtitle) {
+      const subEl = this._el('span', 'uph-unit-subtitle', group.subtitle);
+      subEl.title = group.subtitle;
+      toggle.appendChild(subEl);
+    }
+    header.appendChild(toggle);
+
+    // 右：紧凑的进度 / 计数摘要
+    const meta = this._el('span', 'uph-unit-meta');
+    const total = group.tasks.length;
+    const doneCount = group.tasks.filter(
+      (task) => String(task.status ?? '') === 'done',
+    ).length;
+    if (selectedCount > 0) {
+      meta.textContent = `已选 ${selectedCount}/${total}`;
+      meta.classList.add('is-selected');
+    } else {
+      meta.textContent = `${doneCount}/${total}`;
+      meta.classList.add(doneCount === total ? 'is-done' : 'is-muted');
+    }
+    header.appendChild(meta);
+    wrapper.appendChild(header);
+
+    // 正文：折叠时隐藏；搜索 / 运行中自动展开
+    const activeId =
+      snapshot.operation === 'run' ? String(snapshot.activeTaskId ?? '') : '';
+    const autoExpand =
+      this._query.trim() !== '' ||
+      (activeId !== '' &&
+        group.tasks.some((task) => String(task.id) === activeId));
+    const collapsed = this._collapsedUnits.has(group.key) && !autoExpand;
+    toggle.setAttribute('aria-expanded', String(!collapsed));
+    wrapper.classList.toggle('is-collapsed', collapsed);
+
+    const items = this._el('div', 'uph-unit-items');
+    items.hidden = collapsed;
+    const frag = this._doc!.createDocumentFragment();
+    for (const task of group.tasks) {
+      frag.appendChild(this._buildTaskRow(task, snapshot, selected, true));
+    }
+    items.appendChild(frag);
+    wrapper.appendChild(items);
+    return wrapper;
+  }
+
+  /** 单条任务行（`inUnit` 时省略重复的单元名）。 */
+  private _buildTaskRow(
+    task: CatalogTask,
+    snapshot: AppSnapshot,
+    selected: Set<string>,
+    inUnit: boolean,
+  ): HTMLElement {
+    const id = String(task.id);
+    const isSelected = selected.has(id);
+    const isActive = snapshot.operation === 'run' && id === snapshot.activeTaskId;
+    const rawStatus = String(task.status ?? 'unknown');
+    const status =
+      rawStatus === 'todo' || rawStatus === 'doing' || rawStatus === 'done'
+        ? rawStatus
+        : 'unknown';
+    const row = this._el('label', `uph-task is-${status}`);
+    row.dataset.taskId = id;
+    if (isSelected) row.classList.add('is-selected');
+    if (isActive) row.classList.add('is-active');
+    // 选修 + 不计分：整行降权，让必修 / 计分任务更快跳出来
+    if (!task.is_compulsory && task.is_scored === false) {
+      row.classList.add('is-low-priority');
+    }
+
+    const checkbox = this._el('input');
+    checkbox.type = 'checkbox';
+    checkbox.checked = isSelected;
+    checkbox.dataset.taskCheck = id;
+    checkbox.disabled =
+      snapshot.busy || (snapshot.excludeUngraded && task.is_scored === false);
+    row.appendChild(checkbox);
+
+    // 主列：①②两条轴线各自占一行，位置 / 形状 / 色系完全不重叠
+    const main = this._el('div', 'uph-task-main');
+
+    // 轴线 1：必修（蓝底实心）/ 选修（灰色描边）紧贴标题左侧
+    const head = this._el('div', 'uph-task-head');
+    head.appendChild(
+      this._el(
+        'span',
+        `uph-req-badge ${task.is_compulsory ? 'is-required' : 'is-elective'}`,
+        task.is_compulsory ? '必修' : '选修',
+      ),
+    );
+    const titleText = taskTitle(task);
+    const title = this._el('div', 'uph-task-title', titleText);
+    title.title = titleText;
+    head.appendChild(title);
+    main.appendChild(head);
+
+    // 轴线 2：计分（暖金）/ 不计分（灰色虚线）作为副标题行的前导胶囊
+    const metaRow = this._el('div', 'uph-task-meta-row');
+    const scoring = scoringLabel(task);
+    metaRow.appendChild(
+      this._el('span', `uph-task-scoring ${scoring.className}`, scoring.text),
+    );
+    const subText = taskSubtitle(task, !inUnit);
+    if (subText) {
+      const subEl = this._el('div', 'uph-task-sub', subText);
+      subEl.title = subText;
+      metaRow.appendChild(subEl);
+    }
+    main.appendChild(metaRow);
+    row.appendChild(main);
+
+    // 轴线 3：右列只剩进度 / 得分，零竞争标签
+    row.appendChild(this._buildTaskSide(task, status));
+    return row;
+  }
+
+  /** 右列执行状态胶囊（得分优先，其次进度；字形前缀 + 专属色系）。 */
+  private _buildTaskSide(task: CatalogTask, status: string): HTMLElement {
+    const side = this._el('div', 'uph-task-side');
+    const score = task.session_score ?? task.score;
+    if (typeof score === 'number' && Number.isFinite(score)) {
+      const abnormal = Boolean(task.score_abnormal);
+      const scoreEl = this._el(
+        'span',
+        `uph-task-status ${abnormal ? 'is-abnormal' : 'is-score'}`,
+        `${abnormal ? '⚠' : '✓'} ${score} 分`,
+      );
+      scoreEl.title = abnormal ? '得分异常（低于目标正确率）' : '得分';
+      side.appendChild(scoreEl);
+      return side;
+    }
+    side.appendChild(
+      this._el(
+        'span',
+        `uph-task-status is-${status}`,
+        statusPillText(task, status),
+      ),
+    );
+    return side;
+  }
+
+  /** 3 个 KPI 指标的实时计数（全部任务，不受筛选影响）。 */
+  private _renderStats(snapshot: AppSnapshot): void {
+    let pending = 0;
+    let done = 0;
+    for (const task of snapshot.tasks) {
+      const status = String(task.status ?? 'unknown');
+      if (status === 'done') done += 1;
+      else if (status === 'todo' || status === 'doing') pending += 1;
+    }
+    const counts: Record<string, number> = {
+      selected: snapshot.selectedIds.length,
+      pending,
+      done,
+    };
+    for (const [role, count] of Object.entries(counts)) {
+      const entry = this._stats.get(role);
+      if (!entry) continue;
+      entry.value.textContent = String(count);
+      entry.tile.classList.toggle('is-empty', count <= 0);
+    }
+  }
+
+  /** 空状态：居中标题 + 一句话操作提示（就在纯白卡内部）。 */
+  private _emptyState(filtered: boolean): HTMLElement {
+    const empty = this._el('div', 'uph-empty');
+    empty.appendChild(
+      this._el('div', 'uph-empty-title', filtered ? '没有符合条件的任务' : '暂无任务'),
+    );
+    empty.appendChild(
+      this._el(
+        'div',
+        'uph-empty-hint',
+        '点击上方「扫描全部」获取课程目录，或在题目页直接点「处理当前页」',
+      ),
+    );
+    return empty;
+  }
+
+  private _renderLogs(snapshot: AppSnapshot): void {
+    if (!this._logView) return;
+    const logs = snapshot.logs.filter(
+      (entry) => this._logFilter === 'all' || entry.level === this._logFilter,
+    );
+    const first = logs.length ? logs[0].id : 0;
+    const last = logs.length ? logs[logs.length - 1].id : 0;
+    const sig = `${this._logFilter}:${snapshot.logs.length}:${first}:${last}`;
+    if (sig === this._logSignature) return;
+    this._logSignature = sig;
+
+    const wasAuto = this._autoScroll;
+    const view = this._logView;
+    const previousTop = view.scrollTop;
+    view.textContent = '';
+    if (!logs.length) {
+      const empty = this._el('div', 'uph-empty', '暂无日志');
+      view.appendChild(empty);
+      return;
+    }
+    const frag = this._doc!.createDocumentFragment();
+    for (const entry of logs) {
+      frag.appendChild(this._logLine(entry));
+    }
+    view.appendChild(frag);
+    if (wasAuto) {
+      view.scrollTop = view.scrollHeight;
+    } else {
+      view.scrollTop = previousTop;
+    }
+  }
+
+  private _logLine(entry: LogEntry): HTMLElement {
+    const line = this._el('div', 'uph-log-line');
+    line.dataset.level = entry.level;
+    line.appendChild(this._el('span', 'uph-log-time', entry.time || ''));
+    const message = this._el('span', 'uph-log-msg', entry.message);
+    line.appendChild(message);
+    return line;
+  }
+
+  private _renderApiStatus(snapshot: AppSnapshot): void {
+    if (!this._apiStatus) return;
+    this._apiStatus.textContent = snapshot.apiStatus || '未检测';
+    this._apiStatus.className = 'uph-api-status';
+    if (snapshot.apiTesting) this._apiStatus.classList.add('is-testing');
+    else if (snapshot.apiOk) this._apiStatus.classList.add('is-ok');
+    else if (snapshot.apiFail) this._apiStatus.classList.add('is-fail');
+    const testBtn = this._panel?.querySelector<HTMLButtonElement>('[data-action="test-api"]');
+    if (testBtn) testBtn.disabled = snapshot.apiTesting;
+  }
+
+  // ----------------------------------------------------------------------- //
+  // 设置表单
+  // ----------------------------------------------------------------------- //
+
+  private _fieldValue(field: string): string {
+    const input = this._fields.get(field);
+    return input ? String(input.value ?? '') : '';
+  }
+
+  private _populateSettings(config: UserConfig): void {
+    for (const [field, input] of this._fields) {
+      const raw = (config as unknown as Record<string, unknown>)[field];
+      const tag = input.tagName.toLowerCase();
+      if (tag === 'input') {
+        const element = input as HTMLInputElement;
+        if (element.type === 'checkbox') {
+          element.checked = Boolean(raw);
+        } else {
+          element.value = raw === null || raw === undefined ? '' : String(raw);
+        }
+      } else if (tag === 'select') {
+        const element = input as HTMLSelectElement;
+        element.value = raw === null || raw === undefined ? '' : String(raw);
+      } else {
+        (input as HTMLTextAreaElement).value =
+          raw === null || raw === undefined ? '' : String(raw);
+      }
+    }
+    this._renderGroupBadges(config);
+  }
+
+  /** 披露行右侧的实时摘要文案（闭合状态也能一眼看出当前配置）。 */
+  private _renderGroupBadges(config: UserConfig): void {
+    if (this._thresholdBadge) {
+      const score = Number(config.score_threshold);
+      const rate = Number(config.video_playback_rate);
+      const parts = [
+        Number.isFinite(score) ? `${score} 分` : '',
+        Number.isFinite(rate) ? `${rate}×` : '',
+      ].filter(Boolean);
+      this._thresholdBadge.textContent = parts.join(' · ');
+      this._thresholdBadge.hidden = !parts.length;
+    }
+    if (!this._speechBadge) return;
+    const stt = Boolean(config.stt_enabled);
+    const tts = String(config.tts_engine ?? 'off') !== 'off';
+    let text = 'STT 关 · TTS 关';
+    if (stt && tts) text = '已启用';
+    else if (stt) text = '仅 STT';
+    else if (tts) text = '仅 TTS';
+    this._speechBadge.textContent = text;
+    this._speechBadge.hidden = false;
+    this._speechBadge.classList.toggle('is-on', stt || tts);
+  }
+
+  /** 未保存更改提示（粘性底部操作栏）。 */
+  private _syncDirtyHint(): void {
+    if (!this._dirtyHint) return;
+    this._dirtyHint.hidden = !this._settingsDirty;
+    this._dirtyHint.classList.toggle('is-dirty', this._settingsDirty);
+  }
+
+  /** 展开进阶折叠卡（导出 / 导入配置时自动调用）。 */
+  private _openAdvancedGroup(): void {
+    if (this._advancedDetails) this._advancedDetails.open = true;
+  }
+
+  private _collectSettings(): UserConfig {
+    const base = this._snapshot?.config ?? DEFAULT_CONFIG;
+    const config = { ...base } as unknown as Record<string, unknown>;
+    for (const [field, input] of this._fields) {
+      const tag = input.tagName.toLowerCase();
+      const current = config[field];
+      if (tag === 'input') {
+        const element = input as HTMLInputElement;
+        if (element.type === 'checkbox') {
+          config[field] = element.checked;
+          continue;
+        }
+        const value = element.value.trim();
+        if (element.type === 'number') {
+          config[field] = value === '' ? current : Number(value);
+        } else {
+          config[field] = value;
+        }
+        continue;
+      }
+      config[field] = input.value;
+    }
+    return config as unknown as UserConfig;
+  }
+
+  private _saveSettings(): void {
+    const config = this._collectSettings();
+    const error = validateFormConfig(config);
+    if (error) {
+      this._showFormError(error);
+      this._toastMessage(error, 'error');
+      return;
+    }
+    const result = this._runner.updateConfig(config);
+    if (!result.ok) {
+      const message = result.error ?? '保存配置失败';
+      this._showFormError(message);
+      this._toastMessage(message, 'error');
+      return;
+    }
+    this._settingsDirty = false;
+    this._syncDirtyHint();
+    this._showFormError('');
+    this._showFormNote('配置已保存并即时生效');
+    this._populateSettings(this._runner.snapshot().config);
+    this._toastMessage('配置已保存', 'success');
+  }
+
+  private _resetSettings(): void {
+    const result = this._runner.updateConfig({ ...DEFAULT_CONFIG });
+    if (!result.ok) {
+      this._showFormError(result.error ?? '恢复默认配置失败');
+      this._toastMessage(result.error ?? '恢复默认配置失败', 'error');
+      return;
+    }
+    this._settingsDirty = false;
+    this._syncDirtyHint();
+    this._populateSettings(this._runner.snapshot().config);
+    this._showFormError('');
+    this._showFormNote('已恢复默认配置');
+    this._toastMessage('已恢复默认配置', 'success');
+  }
+
+  private _showFormError(message: string): void {
+    if (!this._formError) return;
+    this._formError.textContent = String(message ?? '');
+    this._formError.hidden = !message;
+    if (message && this._formNote) this._formNote.hidden = true;
+  }
+
+  private _showFormNote(message: string): void {
+    if (!this._formNote) return;
+    this._formNote.textContent = String(message ?? '');
+    this._formNote.hidden = !message;
+    if (message && this._formError) this._formError.hidden = true;
+  }
+
+  // ----------------------------------------------------------------------- //
+  // 事件
+  // ----------------------------------------------------------------------- //
+
+  private _onClick(event: Event): void {
+    const target = event.target as HTMLElement | null;
+    if (!target) return;
+
+    const tabButton = target.closest<HTMLElement>('[data-tab]');
+    if (tabButton) {
+      const tab = tabButton.dataset.tab as WorkbenchTab | undefined;
+      if (tab === 'tasks' || tab === 'logs' || tab === 'settings') {
+        // 用户手动切页后不再自动把页面拽回任务页
+        this._autoSwitchedToLogs = false;
+        this._setTab(tab);
+      }
+      return;
+    }
+
+    const selectButton = target.closest<HTMLElement>('[data-select]');
+    if (selectButton && this._snapshot) {
+      const mode = selectButton.dataset.select as SelectTasksMode | undefined;
+      if (mode === 'all' || mode === 'required' || mode === 'pending' || mode === 'none') {
+        const ids = this._visibleTasks(this._snapshot).map((task) => String(task.id));
+        this._runSync(() => this._runner.selectTasks(mode, ids));
+      }
+      return;
+    }
+
+    const actionEl = target.closest<HTMLElement>('[data-action]');
+    if (!actionEl) return;
+    const action = actionEl.dataset.action;
+    switch (action) {
+      case 'collapse':
+        this.setCollapsed(!this._layout.collapsed);
+        break;
+      case 'hide':
+        this.toggleVisible();
+        break;
+      case 'scan':
+        void this._runAsync(() => this._runner.scan(false));
+        break;
+      case 'scan-unit':
+        void this._runAsync(() => this._runner.scan(true));
+        break;
+      case 'toggle-unit': {
+        const key = (actionEl as HTMLElement).dataset.unitKey ?? '';
+        if (!key || !this._snapshot) break;
+        if (this._collapsedUnits.has(key)) this._collapsedUnits.delete(key);
+        else this._collapsedUnits.add(key);
+        this._renderTasks(this._snapshot);
+        break;
+      }
+      case 'quick':
+        void this._runAsync(() => this._runner.quickSolve());
+        break;
+      case 'batch':
+        if (this._snapshot?.busy) {
+          this._runSync(() => this._runner.stop());
+        } else {
+          void this._runAsync(() => this._runner.startBatch());
+        }
+        break;
+      case 'stop-running':
+        this._runSync(() => this._runner.stop());
+        break;
+      case 'copy-logs':
+        void this._copyLogs();
+        break;
+      case 'export-logs':
+        this._exportLogs();
+        break;
+      case 'export-structure':
+        void this._exportStructure();
+        break;
+      case 'clear-logs':
+        this._runner.clearLogs();
+        this._render(this._runner.snapshot());
+        this._toastMessage('日志已清空', 'success');
+        break;
+      case 'save-config':
+        this._saveSettings();
+        break;
+      case 'export-config':
+        this.exportConfigJson();
+        break;
+      case 'import-config':
+        if (this._importBox) {
+          this._importBox.hidden = !this._importBox.hidden;
+          if (!this._importBox.hidden) {
+            this._openAdvancedGroup();
+            this._importArea?.focus();
+          }
+        }
+        break;
+      case 'apply-import':
+        if (this._importArea) this.importConfigFromJson(this._importArea.value);
+        break;
+      case 'cancel-import':
+        if (this._importBox) this._importBox.hidden = true;
+        break;
+      case 'reset-config':
+        this._resetSettings();
+        break;
+      case 'test-api':
+        void this._testApi();
+        break;
+      case 'clear-cache': {
+        const cleared = this._runner.clearAnswerCache();
+        this._toastMessage(
+          cleared ? '答案缓存已清除' : '答案缓存未启用',
+          cleared ? 'success' : 'error',
+        );
+        break;
+      }
+      case 'toggle-secret': {
+        const field = (actionEl as HTMLElement).dataset.target;
+        const input = field ? this._fields.get(field) : null;
+        if (input && input.tagName.toLowerCase() === 'input') {
+          const element = input as HTMLInputElement;
+          element.type = element.type === 'password' ? 'text' : 'password';
+          actionEl.textContent = element.type === 'password' ? '显示' : '隐藏';
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  private _onPanelsChange(event: Event): void {
+    const target = event.target as HTMLInputElement | HTMLSelectElement | null;
+    if (!target || !this._snapshot) return;
+    const taskCheck = target.dataset.taskCheck;
+    if (taskCheck) {
+      const checked = Boolean((target as HTMLInputElement).checked);
+      this._runSync(() => this._runner.setSelection([taskCheck], checked));
+      return;
+    }
+    const unitCheck = target.dataset.unitCheck;
+    if (unitCheck) {
+      const checked = Boolean((target as HTMLInputElement).checked);
+      const ids = this._visibleTasks(this._snapshot)
+        .filter((task) => unitKeyOf(task) === unitCheck)
+        .filter(
+          (task) => !(this._snapshot!.excludeUngraded && task.is_scored === false),
+        )
+        .map((task) => String(task.id));
+      if (ids.length) {
+        this._runSync(() => this._runner.setSelection(ids, checked));
+      }
+      return;
+    }
+    const role = target.dataset.role;
+    if (role === 'task-search') {
+      this._query = target.value;
+      this._renderTasks(this._snapshot);
+      return;
+    }
+    if (role === 'task-status-filter') {
+      this._statusFilter = target.value;
+      this._renderTasks(this._snapshot);
+      return;
+    }
+    if (role === 'exclude-ungraded') {
+      const checked = Boolean((target as HTMLInputElement).checked);
+      this._runSync(() => this._runner.setExcludeUngraded(checked));
+      return;
+    }
+    if (role === 'log-filter') {
+      this._logFilter = (target.value as LogLevel | 'all') ?? 'all';
+      this._autoScroll = true;
+      this._logSignature = '';
+      this._renderLogs(this._snapshot);
+    }
+  }
+
+  private _setTab(tab: WorkbenchTab, persist = true): void {
+    this._layout.activeTab = tab;
+    for (const [key, button] of this._tabButtons) {
+      const active = key === tab;
+      button.classList.toggle('is-active', active);
+      button.setAttribute('aria-selected', String(active));
+    }
+    for (const [key, panel] of this._tabPanels) {
+      panel.hidden = key !== tab;
+    }
+    if (tab === 'settings' && !this._settingsDirty && this._snapshot) {
+      this._populateSettings(this._snapshot.config);
+    }
+    if (persist) this._saveLayout();
+  }
+
+  private async _runAsync(
+    action: () => Promise<RunnerActionResult>,
+  ): Promise<void> {
+    try {
+      const result = await action();
+      if (result && !result.ok && result.error) {
+        this._toastMessage(result.error, 'error');
+      }
+    } catch (error) {
+      this._toastMessage(errorText(error), 'error');
+    }
+    this._render(this._runner.snapshot());
+  }
+
+  private _runSync(action: () => RunnerActionResult): void {
+    try {
+      const result = action();
+      if (result && !result.ok && result.error) {
+        this._toastMessage(result.error, 'error');
+      }
+    } catch (error) {
+      this._toastMessage(errorText(error), 'error');
+    }
+    this._render(this._runner.snapshot());
+  }
+
+  private async _testApi(): Promise<void> {
+    if (this._apiStatus) {
+      this._apiStatus.textContent = '检测中…';
+      this._apiStatus.className = 'uph-api-status is-testing';
+    }
+    const button = this._panel?.querySelector<HTMLButtonElement>('[data-action="test-api"]');
+    if (button) button.disabled = true;
+    try {
+      const result = await this._runner.testApiConnection();
+      this._renderApiStatus(this._runner.snapshot());
+      if (result.apiOk) this._toastMessage(result.apiStatus || '接口正常', 'success');
+      else if (result.apiFail) this._toastMessage(result.apiStatus || '接口异常', 'error');
+      else this._toastMessage(result.apiStatus || '未配置 API', 'error');
+    } catch (error) {
+      this._toastMessage(errorText(error), 'error');
+    } finally {
+      if (button) button.disabled = false;
+      this._renderApiStatus(this._runner.snapshot());
+    }
+  }
+
+  private async _copyLogs(): Promise<void> {
+    if (!this._snapshot) return;
+    const logs = this._snapshot.logs.filter(
+      (entry) => this._logFilter === 'all' || entry.level === this._logFilter,
+    );
+    const text = logs
+      .map((entry) => `${entry.time} ${entry.message}`)
+      .join('\n');
+    try {
+      const clipboard = this._win?.navigator?.clipboard;
+      if (!clipboard || typeof clipboard.writeText !== 'function') {
+        throw new Error('当前环境不支持剪贴板');
+      }
+      await clipboard.writeText(text);
+      this._toastMessage(`已复制 ${logs.length} 条日志`, 'success');
+    } catch {
+      this._toastMessage('复制失败，请手动选择日志文本', 'error');
+    }
+  }
+
+  /** 导出当前保留的全部脱敏日志（UTF-8 文本）。 */
+  private _exportLogs(): void {
+    if (!this._snapshot) return;
+    const logs = this._snapshot.logs;
+    if (!logs.length) {
+      this._toastMessage('暂无可导出的日志', 'error');
+      return;
+    }
+    const fallbackDate = this._stampDate();
+    const text = logs
+      .map(
+        (entry) =>
+          `[${entry.date || fallbackDate} ${entry.time}] [${String(entry.level).toUpperCase()}] ${entry.message}`,
+      )
+      .join('\n');
+    const ok = this._downloadFile(
+      `${text}\n`,
+      `unipus-logs-${this._stampCompact()}.txt`,
+      'text/plain;charset=utf-8',
+    );
+    if (!ok) {
+      this._toastMessage('导出失败，请手动选择日志文本', 'error');
+      return;
+    }
+    this._toastMessage(`已导出 ${logs.length} 条日志`, 'success');
+  }
+
+  /** 导出当前页面结构快照（诊断 JSON）。 */
+  private async _exportStructure(): Promise<void> {
+    const exporter = this._runner.exportPageStructure;
+    if (typeof exporter !== 'function') {
+      this._toastMessage('当前运行器不支持导出页面结构', 'error');
+      return;
+    }
+    try {
+      const snapshot = await exporter.call(this._runner);
+      if (!snapshot) {
+        this._toastMessage('页面结构快照为空', 'error');
+        return;
+      }
+      const json = JSON.stringify(snapshot, null, 2);
+      const ok = this._downloadFile(
+        json,
+        `unipus-page-structure-${this._stampCompact()}.json`,
+        'application/json;charset=utf-8',
+      );
+      if (!ok) {
+        this._toastMessage('导出失败：当前环境不支持文件下载', 'error');
+        return;
+      }
+      this._toastMessage('已导出页面结构快照', 'success');
+    } catch (error) {
+      this._toastMessage(`导出页面结构失败：${errorText(error)}`, 'error');
+    }
+  }
+
+  private _stampDate(now = new Date()): string {
+    const pad = (value: number) => String(value).padStart(2, '0');
+    return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+  }
+
+  /** `YYYYMMDD-HHMMSS`（用于文件名）。 */
+  private _stampCompact(now = new Date()): string {
+    const pad = (value: number) => String(value).padStart(2, '0');
+    const date = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}`;
+    const time = `${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+    return `${date}-${time}`;
+  }
+
+  private _downloadFile(text: string, filename: string, mime: string): boolean {
+    try {
+      const urlApi = this._win?.URL ?? (typeof URL !== 'undefined' ? URL : null);
+      const BlobCtor = this._win?.Blob ?? (typeof Blob !== 'undefined' ? Blob : null);
+      if (!urlApi || typeof urlApi.createObjectURL !== 'function' || !BlobCtor) {
+        return false;
+      }
+      const doc = this._doc;
+      if (!doc) return false;
+      const blob = new BlobCtor([text], { type: mime });
+      const url = urlApi.createObjectURL(blob);
+      const anchor = doc.createElement('a');
+      anchor.href = url;
+      anchor.download = filename;
+      doc.body?.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      urlApi.revokeObjectURL(url);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  // ----------------------------------------------------------------------- //
+  // 拖拽 / 布局持久化
+  // ----------------------------------------------------------------------- //
+
+  private _loadLayout(): PanelLayoutState {
+    const fallback = this._defaultPosition();
+    const raw = gmGetValue<unknown>(this._storageKey, null);
+    let record: Record<string, unknown> | null = null;
+    if (isRecord(raw)) record = raw;
+    else if (typeof raw === 'string') {
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        record = isRecord(parsed) ? parsed : null;
+      } catch {
+        record = null;
+      }
+    }
+    const number = (value: unknown, fallbackValue: number): number =>
+      typeof value === 'number' && Number.isFinite(value) ? value : fallbackValue;
+    const tab = record?.activeTab;
+    const activeTab: WorkbenchTab =
+      tab === 'logs' || tab === 'settings' || tab === 'tasks' ? tab : 'tasks';
+    return {
+      x: number(record?.x, fallback.x),
+      y: number(record?.y, fallback.y),
+      collapsed: record?.collapsed === true,
+      hidden: record?.hidden === true,
+      activeTab,
+    };
+  }
+
+  private _saveLayout(): void {
+    gmSetValue(this._storageKey, {
+      x: Math.round(this._layout.x),
+      y: Math.round(this._layout.y),
+      collapsed: this._layout.collapsed,
+      hidden: this._layout.hidden,
+      activeTab: this._layout.activeTab,
+    });
+  }
+
+  private _defaultPosition(): { x: number; y: number } {
+    const viewportWidth = this._win?.innerWidth || 1024;
+    const viewportHeight = this._win?.innerHeight || 768;
+    // 展开态固定 400px / 折叠态 180px：估算右边缘，避免初始位置就超出视口。
+    const panelWidth = Math.max(PANEL_EXPANDED_WIDTH, PANEL_COLLAPSED_WIDTH);
+    const panelHeight = PANEL_EXPANDED_HEIGHT;
+    return {
+      x: Math.max(8, viewportWidth - panelWidth - 12),
+      y: Math.max(8, Math.min(72, viewportHeight - panelHeight - 12)),
+    };
+  }
+
+  private _applyVisibility(): void {
+    if (!this._host) return;
+    this._host.style.display = this._layout.hidden ? 'none' : '';
+  }
+
+  private _applyPosition(): void {
+    if (!this._host) return;
+    this._host.style.left = `${Math.round(this._layout.x)}px`;
+    this._host.style.top = `${Math.round(this._layout.y)}px`;
+  }
+
+  private _collapseVisual(): void {
+    if (!this._panel) return;
+    this._panel.classList.toggle('is-collapsed', this._layout.collapsed);
+    if (this._collapseBtn) {
+      this._collapseBtn.textContent = this._layout.collapsed ? '+' : '−';
+      this._collapseBtn.title = this._layout.collapsed ? '展开' : '折叠';
+      this._collapseBtn.setAttribute(
+        'aria-label',
+        this._layout.collapsed ? '展开工作台' : '折叠工作台',
+      );
+    }
+    if (this._hideBtn) {
+      this._hideBtn.hidden = this._layout.collapsed;
+    }
+    // 展开 / 折叠会改变面板宽度：立刻重新钳制，保证面板完整留在可视窗口内。
+    this._clampPosition();
+    this._applyPosition();
+  }
+
+  private _measure(): { width: number; height: number } {
+    const collapsed = Boolean(this._layout?.collapsed);
+    const rect = this._host?.getBoundingClientRect();
+    // 首次挂载 / `DOMContentLoaded` 时 `rect` 可能是 0：按展开 / 折叠的最小宽度
+    // 估算，否则靠右保存的坐标会把面板右半边顶出视口。
+    const width = Math.max(
+      Number(rect?.width) || 0,
+      collapsed ? PANEL_COLLAPSED_WIDTH : PANEL_EXPANDED_WIDTH,
+    );
+    const height = Math.max(
+      Number(rect?.height) || 0,
+      collapsed ? PANEL_COLLAPSED_HEIGHT : PANEL_EXPANDED_HEIGHT,
+    );
+    return {
+      width: Math.max(1, Math.round(width)),
+      height: Math.max(1, Math.round(height)),
+    };
+  }
+
+  private _clampPosition(): void {
+    const { width, height } = this._measure();
+    const viewportWidth =
+      this._win?.innerWidth || this._doc?.documentElement?.clientWidth || 1024;
+    const viewportHeight =
+      this._win?.innerHeight || this._doc?.documentElement?.clientHeight || 768;
+    const maxX = Math.max(8, viewportWidth - width - 12);
+    const maxY = Math.max(8, viewportHeight - height - 12);
+    this._layout.x = Math.min(Math.max(8, this._layout.x), maxX);
+    this._layout.y = Math.min(Math.max(8, this._layout.y), maxY);
+    this._applyPosition();
+  }
+
+  private _onResize = (): void => {
+    this._clampPosition();
+    this._saveLayout();
+  };
+
+  private async _attachDrag(): Promise<void> {
+    const panel = this._panel;
+    const header = panel?.querySelector<HTMLElement>('[data-role="drag-handle"]');
+    const win = this._win;
+    if (!panel || !header || !win) return;
+
+    const onPointerDown = (event: Event): void => {
+      const target = event.target as HTMLElement | null;
+      if (target?.closest('button, input, select, textarea, a')) return;
+      const pointer = event as MouseEvent;
+      const startX = Number(pointer.clientX) || 0;
+      const startY = Number(pointer.clientY) || 0;
+      const originX = this._layout.x;
+      const originY = this._layout.y;
+      let moved = false;
+
+      const onMove = (moveEvent: Event): void => {
+        const move = moveEvent as MouseEvent;
+        const dx = (Number(move.clientX) || 0) - startX;
+        const dy = (Number(move.clientY) || 0) - startY;
+        if (!moved && Math.abs(dx) + Math.abs(dy) < 3) return;
+        moved = true;
+        this._layout.x = originX + dx;
+        this._layout.y = originY + dy;
+        this._clampPosition();
+        move.preventDefault?.();
+      };
+
+      const cleanup = (): void => {
+        win.removeEventListener('pointermove', onMove);
+        win.removeEventListener('pointerup', onUp);
+        this._dragCleanup = null;
+        if (moved) this._saveLayout();
+      };
+      const onUp = (): void => {
+        cleanup();
+      };
+
+      win.addEventListener('pointermove', onMove);
+      win.addEventListener('pointerup', onUp);
+      this._dragCleanup = cleanup;
+      pointer.preventDefault?.();
+    };
+
+    header.addEventListener('pointerdown', onPointerDown);
+  }
+
+  // ----------------------------------------------------------------------- //
+  // 面板内表单 / 日志筛选的即时联动
+  // ----------------------------------------------------------------------- //
+
+  private _toastMessage(
+    message: string,
+    variant: 'success' | 'error' = 'success',
+  ): void {
+    if (!this._toast) return;
+    this._toast.textContent = String(message ?? '');
+    this._toast.className = `uph-toast is-visible${variant === 'error' ? ' is-error' : ' is-success'}`;
+    if (this._toastTimer !== null) clearTimeout(this._toastTimer);
+    this._toastTimer = setTimeout(() => {
+      if (this._toast) this._toast.className = 'uph-toast';
+      this._toastTimer = null;
+    }, 2400);
+  }
+
+  private _downloadJson(json: string): void {
+    this._downloadFile(json, 'unipus-ai-helper-config.json', 'application/json;charset=utf-8');
+  }
+
+  /** 供调试 / 单测直接触发内部渲染（不改变状态）。 */
+  refresh(): void {
+    if (this._mounted) this._render(this._runner.snapshot());
+  }
+}

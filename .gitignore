@@ -29,3 +29,6 @@ unipus-workbench-*/
 .cache/
 # 本地分析文档，不进版本库
 docs/answer-api.md
+# 油猴脚本依赖与测试缓存目录
+userscript/node_modules/
+.vite/

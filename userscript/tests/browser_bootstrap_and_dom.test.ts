@@ -1,0 +1,1014 @@
+// @ts-expect-error jsdom 不附带 TypeScript 声明（项目约束：零新增依赖）
+import { JSDOM } from 'jsdom';
+import { runInNewContext } from 'node:vm';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import {
+  bootstrapDocumentStart,
+  dismissKnownPopups,
+  installBackgroundGuard,
+  installOpenCapture,
+  installSubmitNetworkHook,
+  installVirtualMicHook,
+  setBackgroundGuardEventAllowance,
+  startPopupWatcher,
+  type SubmitMonitor,
+  type VirtualMicController,
+} from '../src/browser/bootstrap';
+import {
+  attachPdfToFileInput,
+  buildMinimalPdfBytes,
+  extractImagesAsDataUrls,
+  fillTextInputVerified,
+  isReallyVisible,
+  readAnswerAnalysis,
+  readPageScore,
+  setReactInputValue,
+  waitForCondition,
+} from '../src/browser/domUtils';
+import {
+  BRIDGE_CHANNEL,
+  FrameBridgeChild,
+  FrameBridgeHost,
+  isUnipusOrigin,
+} from '../src/browser/frameBridge';
+import { resetGmMemoryForTest, setGmAdapterForTest, type GmAdapter } from '../src/core/gm';
+
+// --------------------------------------------------------------------------- //
+// helpers
+// --------------------------------------------------------------------------- //
+
+interface TestWindow {
+  win: Window & typeof globalThis;
+  doc: Document;
+}
+
+function createWindow(html = '<!doctype html><html><body></body></html>', url = 'https://ucontent.unipus.cn/pc.html'): TestWindow {
+  const dom = new JSDOM(html, { url });
+  const win = dom.window as unknown as Window & typeof globalThis;
+  return { win, doc: win.document };
+}
+
+function installFakeAudioContext(win: Window & typeof globalThis): {
+  createdBuffers: FakeAudioBuffer[];
+  streams: Array<{ id: string }>;
+} {
+  const createdBuffers: FakeAudioBuffer[] = [];
+  const streams: Array<{ id: string }> = [];
+
+  class FakeAudioBuffer {
+    readonly channels: Float32Array[];
+    readonly sampleRate: number;
+    readonly length: number;
+    readonly numberOfChannels: number;
+    readonly duration: number;
+
+    constructor(channels: Float32Array[], sampleRate: number) {
+      this.channels = channels;
+      this.sampleRate = sampleRate;
+      this.length = channels[0]?.length ?? 0;
+      this.numberOfChannels = channels.length;
+      this.duration = this.length / sampleRate;
+    }
+
+    getChannelData(channel: number): Float32Array {
+      return this.channels[channel] ?? this.channels[0];
+    }
+  }
+
+  class FakeAudioContext {
+    readonly sampleRate = 4;
+    state = 'running';
+
+    createBuffer(channels: number, length: number, sampleRate: number): FakeAudioBuffer {
+      const buffer = new FakeAudioBuffer(
+        Array.from({ length: channels }, () => new Float32Array(length)),
+        sampleRate,
+      );
+      createdBuffers.push(buffer);
+      return buffer;
+    }
+
+    createBufferSource(): {
+      buffer: FakeAudioBuffer | null;
+      connect(): void;
+      start(): void;
+    } {
+      return { buffer: null, connect: () => {}, start: () => {} };
+    }
+
+    createMediaStreamDestination(): { stream: { id: string } } {
+      const stream = { id: `stream-${streams.length + 1}` };
+      streams.push(stream);
+      return { stream };
+    }
+
+    resume(): Promise<void> {
+      return Promise.resolve();
+    }
+
+    decodeAudioData(
+      _data: ArrayBuffer,
+      success?: (buffer: FakeAudioBuffer) => void,
+    ): Promise<FakeAudioBuffer> | undefined {
+      const buffer = new FakeAudioBuffer(
+        [Float32Array.from([0.5, 0.6, 0.7, 0.8])],
+        4,
+      );
+      if (success) {
+        success(buffer);
+        return undefined;
+      }
+      return Promise.resolve(buffer);
+    }
+  }
+
+  (win as unknown as { AudioContext: unknown }).AudioContext = FakeAudioContext;
+  // 让测试能构造独立 buffer
+  (win as unknown as { FakeAudioBuffer: unknown }).FakeAudioBuffer = FakeAudioBuffer;
+  return { createdBuffers, streams };
+}
+
+function makeFakeBuffer(win: Window & typeof globalThis, values: number[], sampleRate = 4): AudioBuffer {
+  const Ctor = (win as unknown as { FakeAudioBuffer: new (channels: Float32Array[], sampleRate: number) => FakeAudioBuffer }).FakeAudioBuffer;
+  return new Ctor([Float32Array.from(values)], sampleRate) as unknown as AudioBuffer;
+}
+
+interface FakeAudioBuffer {
+  getChannelData(channel: number): Float32Array;
+  duration: number;
+  sampleRate: number;
+  length: number;
+  numberOfChannels: number;
+}
+
+function flushMicrotasks(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+function linkWindows(host: TestWindow, child: TestWindow): void {
+  const dispatch = (
+    target: TestWindow,
+    data: unknown,
+    origin: string,
+    source: Window,
+  ) => {
+    const event = new target.win.MessageEvent('message', { data, origin });
+    Object.defineProperty(event, 'source', { value: source });
+    target.win.dispatchEvent(event);
+  };
+  const hostOrigin = host.win.location.origin;
+  const childOrigin = child.win.location.origin;
+  // 调用 `targetWindow.postMessage` 会把消息投递到 targetWindow 自己。
+  child.win.postMessage = ((data: unknown) => {
+    dispatch(child, data, hostOrigin, host.win);
+  }) as typeof child.win.postMessage;
+  host.win.postMessage = ((data: unknown) => {
+    dispatch(host, data, childOrigin, child.win);
+  }) as typeof host.win.postMessage;
+}
+
+// --------------------------------------------------------------------------- //
+// background guard
+// --------------------------------------------------------------------------- //
+
+describe('installBackgroundGuard', () => {
+  it('overrides visibility APIs and filters background events', () => {
+    const { win, doc } = createWindow();
+    installBackgroundGuard(win);
+    installBackgroundGuard(win); // 幂等
+
+    expect(doc.hidden).toBe(false);
+    expect((doc as Document & { webkitHidden?: boolean }).webkitHidden).toBe(false);
+    expect(doc.visibilityState).toBe('visible');
+    expect((doc as Document & { webkitVisibilityState?: string }).webkitVisibilityState).toBe(
+      'visible',
+    );
+    expect(doc.hasFocus()).toBe(true);
+
+    const blocked = vi.fn();
+    doc.addEventListener('visibilitychange', blocked);
+    // 直接派发也应被内部 addEventListener 包装拦截
+    doc.dispatchEvent(new win.Event('visibilitychange'));
+    expect(blocked).not.toHaveBeenCalled();
+
+    setBackgroundGuardEventAllowance(win, true);
+    const allowed = vi.fn();
+    doc.addEventListener('visibilitychange', allowed);
+    doc.dispatchEvent(new win.Event('visibilitychange'));
+    expect(allowed).toHaveBeenCalledTimes(1);
+    setBackgroundGuardEventAllowance(win, false);
+
+    expect(typeof win.requestAnimationFrame).toBe('function');
+    expect(typeof win.cancelAnimationFrame).toBe('function');
+  });
+
+  it('keeps blur listeners alive for page validation (P1-3)', () => {
+    const { win, doc } = createWindow();
+    installBackgroundGuard(win);
+
+    const onDocumentBlur = vi.fn();
+    const onWindowBlur = vi.fn();
+    // document / window 上的 blur 注册不能被丢弃（React 16 表单校验依赖它）
+    doc.addEventListener('blur', onDocumentBlur);
+    win.addEventListener('blur', onWindowBlur);
+
+    // 程序派发的 blur（isTrusted=false）必须原样到达业务监听器
+    doc.dispatchEvent(new win.Event('blur'));
+    win.dispatchEvent(new win.Event('blur'));
+    expect(onDocumentBlur).toHaveBeenCalledTimes(1);
+    expect(onWindowBlur).toHaveBeenCalledTimes(1);
+
+    // allowEvents=true 时同样正常送达
+    setBackgroundGuardEventAllowance(win, true);
+    win.dispatchEvent(new win.Event('blur'));
+    expect(onWindowBlur).toHaveBeenCalledTimes(2);
+    setBackgroundGuardEventAllowance(win, false);
+
+    // removeEventListener 能真正摘掉包装过的 blur 监听
+    doc.removeEventListener('blur', onDocumentBlur);
+    doc.dispatchEvent(new win.Event('blur'));
+    expect(onDocumentBlur).toHaveBeenCalledTimes(1);
+  });
+});
+
+// --------------------------------------------------------------------------- //
+// virtual microphone
+// --------------------------------------------------------------------------- //
+
+describe('installVirtualMicHook', () => {
+  it('passes through native getUserMedia when not armed', async () => {
+    const { win } = createWindow();
+    installFakeAudioContext(win);
+    const nativeStream = { id: 'native' };
+    Object.defineProperty(win.navigator, 'mediaDevices', {
+      configurable: true,
+      value: { getUserMedia: async () => nativeStream },
+    });
+
+    const rec = installVirtualMicHook(win) as VirtualMicController;
+    expect(rec.armed).toBe(false);
+    await expect(
+      win.navigator.mediaDevices.getUserMedia({ audio: true }),
+    ).resolves.toBe(nativeStream);
+  });
+
+  it('returns a padded & faded stream when armed, and counts calls', async () => {
+    const { win } = createWindow();
+    const { createdBuffers } = installFakeAudioContext(win);
+    const rec = installVirtualMicHook(win) as VirtualMicController;
+
+    const loaded = await rec.loadAudioBytes(new ArrayBuffer(8), 0.5, 2);
+    expect(loaded.ok).toBe(true);
+    expect(loaded.srcDur).toBe(1); // 4 frames @ 4Hz
+    expect(loaded.dur).toBe(1.5);
+    expect(rec.pad).toBe(0.5);
+    expect(rec.maxDur).toBe(2);
+
+    rec.arm(true);
+    const stream = rec.stream();
+    expect(stream).toBeTruthy();
+    expect(rec.calls).toBe(1);
+    expect(rec.dur).toBe(1.5);
+
+    const rendered = createdBuffers[createdBuffers.length - 1];
+    const data = rendered.getChannelData(0);
+    // 0.5s 前置静音 = 2 帧
+    expect(Array.from(data.slice(0, 2))).toEqual([0, 0]);
+    // 尾部 0.25s 线性淡出（4 帧源 → fade = floor(4/4) = 1）
+    expect(data[2]).toBeCloseTo(0.5);
+    expect(data[5]).toBe(0);
+
+    await expect(
+      win.navigator.mediaDevices.getUserMedia({ audio: true }),
+    ).resolves.toBeTruthy();
+    expect(rec.getState().calls).toBe(2);
+    await expect(win.navigator.mediaDevices.getDisplayMedia({ video: true })).resolves.toBeTruthy();
+  });
+
+  it('truncates the source audio to maxDur', async () => {
+    const { win } = createWindow();
+    const { createdBuffers } = installFakeAudioContext(win);
+    const rec = installVirtualMicHook(win) as VirtualMicController;
+    await rec.loadAudioBytes(new ArrayBuffer(8), 0, 0.5);
+    rec.arm(true);
+    rec.stream();
+    const rendered = createdBuffers[createdBuffers.length - 1];
+    const data = rendered.getChannelData(0);
+    expect(data).toHaveLength(2);
+    expect(data[0]).toBeCloseTo(0.5);
+    expect(data[1]).toBeCloseTo(0.6);
+    expect(rec.dur).toBe(0.5);
+  });
+
+  it('consumes rolePlayQueue one by one and clears the queue', async () => {
+    const { win } = createWindow();
+    const { createdBuffers } = installFakeAudioContext(win);
+    const rec = installVirtualMicHook(win) as VirtualMicController;
+    rec.pad = 0;
+    rec.maxDur = 0;
+    rec.arm(true);
+
+    rec.pushRolePlayBuffers([
+      makeFakeBuffer(win, [0.1, 0.1]),
+      makeFakeBuffer(win, [0.2, 0.2]),
+    ]);
+    expect(rec.getState().queued).toBe(2);
+
+    rec.stream();
+    expect(createdBuffers[createdBuffers.length - 1].getChannelData(0)[0]).toBeCloseTo(0.1);
+    expect(rec.getState().queued).toBe(1);
+
+    rec.stream();
+    expect(createdBuffers[createdBuffers.length - 1].getChannelData(0)[0]).toBeCloseTo(0.2);
+    expect(rec.getState().queued).toBe(0);
+
+    rec.clearRolePlayQueue();
+    expect(rec.getState().queued).toBe(0);
+  });
+});
+
+// --------------------------------------------------------------------------- //
+// submit network hook
+// --------------------------------------------------------------------------- //
+
+describe('installSubmitNetworkHook', () => {
+  function fetchWindow(body: () => string): {
+    win: Window & typeof globalThis;
+    doc: Document;
+    monitor: SubmitMonitor;
+  } {
+    const { win, doc } = createWindow();
+    win.fetch = (async () => ({
+      status: 200,
+      clone() {
+        return {
+          text: async () => body(),
+        };
+      },
+    })) as unknown as typeof fetch;
+    const monitor = installSubmitNetworkHook(win) as SubmitMonitor;
+    return { win, doc, monitor };
+  }
+
+  it('tracks /submit network response (code 0 = success)', async () => {
+    const { win, monitor } = fetchWindow(() => '{"code":0,"success":true}');
+    await win.fetch('/api/exam/submit?x=1', { method: 'POST' });
+    await flushMicrotasks();
+    expect(monitor.reqCount).toBe(1);
+    expect(monitor.inFlight).toBe(0);
+    expect(monitor.submitSucceeded).toBe(true);
+    expect(monitor.gradingPending).toBe(false);
+  });
+
+  it('tracks GradeStatus / icorrectId / HTTP 500', async () => {
+    const { win, doc } = createWindow();
+    let status = 200;
+    let body = '{"GradeStatus":0}';
+    win.fetch = (async () => ({
+      status,
+      clone() {
+        return { text: async () => body };
+      },
+    })) as unknown as typeof fetch;
+    const monitor = installSubmitNetworkHook(win) as SubmitMonitor;
+
+    await win.fetch('/api/grade/content', { method: 'POST' });
+    await flushMicrotasks();
+    expect(monitor.gradingPending).toBe(true);
+
+    monitor.reset();
+    body = '{"GradeStatus":1}';
+    await win.fetch('/api/grade/content');
+    await flushMicrotasks();
+    expect(monitor.gradingPending).toBe(false);
+
+    monitor.reset();
+    body = '{"data":{"icorrectId":123}}';
+    await win.fetch('/api/grade/content');
+    await flushMicrotasks();
+    expect(monitor.gradingPending).toBe(true);
+
+    monitor.reset();
+    status = 500;
+    body = 'boom';
+    await win.fetch('/api/exam/submit');
+    await flushMicrotasks();
+    expect(monitor.lastError).toContain('HTTP 500');
+    expect(monitor.gradingPending).toBe(false);
+  });
+
+  it('tracks XMLHttpRequest /grade/content code 10', () => {
+    const { win } = createWindow();
+    const listeners = new Map<object, Record<string, Array<() => void>>>();
+    class FakeXhr {
+      status = 200;
+      responseText = '';
+      open(_method: string, _url: string): void {}
+      send(): void {}
+      addEventListener(this: object, type: string, callback: () => void): void {
+        const target = listeners.get(this) ?? {};
+        (target[type] ??= []).push(callback);
+        listeners.set(this, target);
+      }
+      emit(this: object, type: string): void {
+        for (const callback of listeners.get(this)?.[type] ?? []) callback();
+      }
+    }
+    win.XMLHttpRequest = FakeXhr as unknown as typeof XMLHttpRequest;
+    const monitor = installSubmitNetworkHook(win) as SubmitMonitor;
+
+    const xhr = new win.XMLHttpRequest() as unknown as FakeXhr;
+    xhr.open('POST', '/api/grade/content');
+    xhr.responseText = '{"code":10}';
+    xhr.send();
+    xhr.emit('loadend');
+
+    expect(monitor.reqCount).toBe(1);
+    expect(monitor.inFlight).toBe(0);
+    expect(monitor.gradingPending).toBe(true);
+  });
+});
+
+// --------------------------------------------------------------------------- //
+// popups
+// --------------------------------------------------------------------------- //
+
+describe('popup cleanup', () => {
+  it('clicks known buttons one at a time and stops at the v3 rules popup', () => {
+    const { doc } = createWindow(`
+      <div class="know-box"><button class="iKnow">ok</button></div>
+      <div class="ant-modal-confirm-btns"><button class="ant-btn-primary">ok</button></div>
+      <button class="system-info-cloud-ok-button">知道了</button>
+      <div role="dialog">
+        <div>本单元学习规则</div>
+        <button>取消</button>
+        <button>我知道了</button>
+      </div>
+    `);
+    const clicked: string[] = [];
+    for (const button of doc.querySelectorAll('button')) {
+      button.addEventListener('click', () => {
+        clicked.push(button.textContent ?? '');
+        // 真实弹窗点击后会关闭，这里同步移除避免重复点击同一个按钮
+        button.remove();
+      });
+    }
+    // P1-2：每轮最多点 1 个（与 Python `_click_known_buttons` 一致）
+    expect(dismissKnownPopups(doc)).toBe(1);
+    expect(clicked).toEqual(['ok']);
+    expect(dismissKnownPopups(doc)).toBe(1);
+    expect(clicked).toEqual(['ok', 'ok']);
+    expect(dismissKnownPopups(doc)).toBe(1);
+    expect(clicked).toEqual(['ok', 'ok', '知道了']);
+    expect(dismissKnownPopups(doc)).toBe(1);
+    expect(clicked).toEqual(['ok', 'ok', '知道了', '我知道了']);
+    expect(dismissKnownPopups(doc)).toBe(0);
+  });
+
+  it('never auto-clicks a submit / abandon confirmation modal', () => {
+    const { doc } = createWindow(`
+      <div class="ant-modal-confirm" role="dialog">
+        <div class="ant-modal-body">确定要提交本次作业吗？还有 2 题未作答</div>
+        <div class="ant-modal-confirm-btns">
+          <button class="ant-btn-primary" id="submit">确定</button>
+        </div>
+      </div>
+      <div class="ant-modal-confirm" role="dialog">
+        <div class="ant-modal-body">系统提示</div>
+        <div class="ant-modal-confirm-btns">
+          <button class="ant-btn-primary" id="safe">我知道了</button>
+        </div>
+      </div>
+    `);
+    const clicked: string[] = [];
+    for (const button of doc.querySelectorAll('button')) {
+      button.addEventListener('click', () => {
+        clicked.push(button.id);
+        button.remove();
+      });
+    }
+    // 单次最多点 1 个，且只能点到安全的那个
+    expect(dismissKnownPopups(doc)).toBe(1);
+    expect(clicked).toEqual(['safe']);
+    // 安全弹窗关闭后只剩提交确认弹窗 → 一个也不能点
+    expect(dismissKnownPopups(doc)).toBe(0);
+    expect(dismissKnownPopups(doc)).toBe(0);
+    expect(clicked).toEqual(['safe']);
+    expect(doc.getElementById('submit')).toBeTruthy();
+  });
+
+  it('starts and stops the watcher', async () => {
+    vi.useFakeTimers();
+    try {
+      const { win, doc } = createWindow(
+        '<button class="system-info-cloud-ok-button">ok</button>',
+      );
+      const clicked = vi.fn();
+      doc.querySelector('button')?.addEventListener('click', clicked);
+      const stop = startPopupWatcher(win, 1000);
+      expect(clicked).toHaveBeenCalledTimes(1);
+      stop();
+      vi.advanceTimersByTime(3000);
+      expect(clicked).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('installs a single popup watcher per window (P1-2)', () => {
+    vi.useFakeTimers();
+    try {
+      const buttons = Array.from(
+        { length: 4 },
+        (_, index) => `<button class="system-info-cloud-ok-button">ok${index}</button>`,
+      ).join('');
+      const { win, doc } = createWindow(buttons);
+      const clicked: string[] = [];
+      for (const button of doc.querySelectorAll('button')) {
+        button.addEventListener('click', () => {
+          clicked.push(button.textContent ?? '');
+          button.remove();
+        });
+      }
+      const first = startPopupWatcher(win, 1000);
+      const second = startPopupWatcher(win, 1000);
+      // 重复调用复用同一个停止函数 / 同一个定时器
+      expect(second).toBe(first);
+      expect(clicked).toEqual(['ok0']);
+      vi.advanceTimersByTime(1000);
+      expect(clicked).toEqual(['ok0', 'ok1']);
+      vi.advanceTimersByTime(1000);
+      expect(clicked).toEqual(['ok0', 'ok1', 'ok2']);
+      first();
+      vi.advanceTimersByTime(5000);
+      expect(clicked).toEqual(['ok0', 'ok1', 'ok2']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+// --------------------------------------------------------------------------- //
+// React input / PDF / score / analysis
+// --------------------------------------------------------------------------- //
+
+describe('dom utilities', () => {
+  it('setReactInputValue writes value and fires React-compatible events', () => {
+    const { win, doc } = createWindow('<input id="answer" />');
+    const input = doc.getElementById('answer') as HTMLInputElement;
+    input.value = 'old';
+    const tracked: string[] = [];
+    (input as unknown as { _valueTracker: { setValue(value: string): void } })._valueTracker = {
+      setValue(value: string) {
+        tracked.push(value);
+      },
+    };
+    const events: Array<{ type: string; data?: string | null }> = [];
+    for (const type of ['input', 'compositionend', 'change', 'blur']) {
+      input.addEventListener(type, (event) => {
+        events.push({
+          type,
+          data: (event as InputEvent).data ?? null,
+        });
+      });
+    }
+
+    const value = setReactInputValue(input, 'hello world', win);
+    expect(value).toBe('hello world');
+    expect(input.value).toBe('hello world');
+    expect(tracked).toEqual(['old']);
+    expect(events.map((item) => item.type)).toEqual([
+      'input',
+      'compositionend',
+      'change',
+      'blur',
+    ]);
+    expect(events[0].data).toBe('hello world');
+    expect(fillTextInputVerified(input, '  verified  ', win)).toBe(true);
+    expect(input.value).toBe('  verified  ');
+  });
+
+  it('setReactInputValue uses the element realm prototype setter', () => {
+    const { win, doc } = createWindow('<input id="answer" />');
+    const input = doc.getElementById('answer') as HTMLInputElement;
+    const proto = Object.getPrototypeOf(input) as object;
+    const original = Object.getOwnPropertyDescriptor(proto, 'value');
+    expect(original?.set).toBeTypeOf('function');
+    let setterCalls = 0;
+    Object.defineProperty(proto, 'value', {
+      configurable: true,
+      get: original!.get,
+      set(this: HTMLInputElement, value: string) {
+        setterCalls += 1;
+        original!.set!.call(this, value);
+      },
+    });
+    try {
+      expect(setReactInputValue(input, 'realm-value', win)).toBe('realm-value');
+      expect(setterCalls).toBe(1);
+      expect(input.value).toBe('realm-value');
+    } finally {
+      Object.defineProperty(proto, 'value', original!);
+    }
+  });
+
+  it('isReallyVisible tolerates JSDOM (no layout) but respects styles', () => {
+    const { win, doc } = createWindow(
+      '<div id="ok">ok</div><div id="hidden" style="display:none">x</div><div id="parent" style="visibility:hidden"><span id="child">x</span></div>',
+    );
+    expect(isReallyVisible(doc.getElementById('ok'), win)).toBe(true);
+    expect(isReallyVisible(doc.getElementById('hidden'), win)).toBe(false);
+    expect(isReallyVisible(doc.getElementById('child'), win)).toBe(false);
+  });
+
+  it('buildMinimalPdfBytes produces a valid minimal PDF', () => {
+    const bytes = buildMinimalPdfBytes('Hello PDF (test) answer');
+    const text = new TextDecoder('latin1').decode(bytes);
+    expect(text.startsWith('%PDF-1.4')).toBe(true);
+    expect(text).toContain('/BaseFont /Helvetica');
+    expect(text).toContain('(Hello PDF \\(test\\) answer) Tj');
+    expect(text).toContain('xref');
+    expect(text).toContain('%%EOF');
+    const startxref = /startxref\n(\d+)/.exec(text);
+    expect(startxref).not.toBeNull();
+    const offset = Number(startxref?.[1] ?? 0);
+    expect(text.slice(offset, offset + 4)).toBe('xref');
+  });
+
+  it('attachPdfToFileInput writes files and dispatches events', () => {
+    const { win, doc } = createWindow('<input id="file" type="file" />');
+    const input = doc.getElementById('file') as HTMLInputElement;
+    const events: string[] = [];
+    input.addEventListener('input', () => events.push('input'));
+    input.addEventListener('change', () => events.push('change'));
+    expect(attachPdfToFileInput(input, 'my voice', 'answer.pdf')).toBe(true);
+    const files = input.files as unknown as File[];
+    expect(files.length).toBe(1);
+    expect(files[0].name).toBe('answer.pdf');
+    expect(files[0].type).toBe('application/pdf');
+    expect(events).toEqual(['input', 'change']);
+  });
+
+  it('readPageScore prefers summary text and ignores navigation', () => {
+    const { doc } = createWindow(`
+      <nav>得分 99</nav>
+      <div>最终得分：85.5</div>
+    `);
+    expect(readPageScore(doc)).toBe(85.5);
+
+    const second = createWindow(
+      '<div class="score_layout">80</div><div class="score_layout">90</div>',
+    );
+    expect(readPageScore(second.doc)).toBe(85);
+  });
+
+  it('readAnswerAnalysis returns visible analysis text only', () => {
+    const { doc } = createWindow(`
+      <div class="analysis" style="display:none">正确答案：A</div>
+      <div class="answer-content">正确答案：B，因为上下文提示。</div>
+    `);
+    const text = readAnswerAnalysis(doc);
+    expect(text).toContain('正确答案：B');
+    expect(text).not.toContain('正确答案：A');
+  });
+
+  it('extractImagesAsDataUrls uses fetcher and caps at 4', async () => {
+    const { doc } = createWindow(`
+      <div id="box">
+        <img src="https://cdn.example/a.png" />
+        <img data-src="https://cdn.example/b.jpg" />
+        <img src="data:image/gif;base64,AAAA" />
+        <img src="https://cdn.example/c.png" />
+        <img src="https://cdn.example/d.png" />
+        <img src="https://cdn.example/e.png" />
+      </div>
+    `);
+    const fetcher = vi.fn(async () => ({
+      bytes: Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      contentType: 'image/png',
+    }));
+    const urls = await extractImagesAsDataUrls(
+      [doc.getElementById('box') as Element],
+      fetcher,
+    );
+    expect(urls).toHaveLength(4);
+    expect(urls[0].startsWith('data:image/png;base64,')).toBe(true);
+    expect(urls[2]).toBe('data:image/gif;base64,AAAA');
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    const headers = (fetcher.mock.calls[0] as unknown[])[1];
+    expect(headers).toEqual({ Referer: 'https://ucontent.unipus.cn/' });
+  });
+
+  it('default image fetcher accepts cross-realm ArrayBuffers', async () => {
+    const { doc } = createWindow('<div id="box"><img src="https://cdn.example/a.png" /></div>');
+    const foreign = runInNewContext('new ArrayBuffer(8)') as ArrayBuffer;
+    expect(foreign instanceof ArrayBuffer).toBe(false);
+    const adapter: GmAdapter = {
+      getValue<T>(_key: string, fallback: T): T {
+        return fallback;
+      },
+      setValue(): void {
+        // ignore
+      },
+      deleteValue(): void {
+        // ignore
+      },
+      listValues(): string[] {
+        return [];
+      },
+      registerMenuCommand(): unknown {
+        return 1;
+      },
+      request(details) {
+        queueMicrotask(() => {
+          details.onload?.({
+            status: 200,
+            statusText: 'OK',
+            readyState: 4,
+            response: foreign,
+            responseHeaders: 'content-type: image/png',
+          });
+        });
+        return { abort: (): void => undefined };
+      },
+      pageWindow() {
+        return null;
+      },
+    };
+    setGmAdapterForTest(adapter);
+    try {
+      const urls = await extractImagesAsDataUrls([doc.getElementById('box') as Element]);
+      expect(urls).toHaveLength(1);
+      expect(urls[0]).toMatch(/^data:image\/png;base64,/);
+    } finally {
+      setGmAdapterForTest(null);
+      resetGmMemoryForTest();
+    }
+  });
+
+  it('waitForCondition resolves on truthy and rejects on timeout', async () => {
+    let value = 0;
+    const pending = waitForCondition(() => (value > 0 ? value : null), 1000, 10);
+    setTimeout(() => {
+      value = 7;
+    }, 10);
+    await expect(pending).resolves.toBe(7);
+    await expect(waitForCondition(() => null, 20, 5)).rejects.toThrow(/等待条件超时/);
+  });
+});
+
+// --------------------------------------------------------------------------- //
+// bootstrapDocumentStart
+// --------------------------------------------------------------------------- //
+
+describe('bootstrapDocumentStart', () => {
+  it('is idempotent and installs all hooks', () => {
+    const { win, doc } = createWindow(
+      '<button class="system-info-cloud-ok-button">ok</button>',
+    );
+    const first = bootstrapDocumentStart(win);
+    expect(first.installed).toBe(true);
+    const second = bootstrapDocumentStart(win);
+    expect(second.installed).toBe(false);
+    expect((win as unknown as { __ucRec?: unknown }).__ucRec).toBeTruthy();
+    expect(
+      (win as unknown as { __unipusSubmitMonitor?: unknown }).__unipusSubmitMonitor,
+    ).toBeTruthy();
+    expect(doc.hidden).toBe(false);
+    expect(
+      (win as unknown as { __unipusOpenCapture?: { active: boolean } })
+        .__unipusOpenCapture,
+    ).toBeTruthy();
+    first.stop();
+  });
+
+  it('passes window.open through untouched while capture is idle', () => {
+    const { win } = createWindow();
+    const calls: unknown[] = [];
+    (win as unknown as { open: (...args: unknown[]) => null }).open = (
+      url: unknown,
+    ) => {
+      calls.push(url);
+      return null;
+    };
+    const capture = installOpenCapture(win);
+    expect(capture).toBeTruthy();
+    expect(capture?.active).toBe(false);
+    expect(capture?.redirectSameTab).toBe(true);
+    expect(installOpenCapture(win)).toBe(capture);
+
+    win.open('https://evil.example/whatever');
+    expect(calls).toEqual(['https://evil.example/whatever']);
+    expect(capture?.urls).toEqual([]);
+  });
+
+  it('records and follows captured window.open URLs in the same tab', () => {
+    const { win } = createWindow(
+      '<!doctype html><html><body></body></html>',
+      'https://ucloud.unipus.cn/app/cmgt/resource-detail/1',
+    );
+    const nativeCalls: unknown[] = [];
+    (win as unknown as { open: (...args: unknown[]) => null }).open = (
+      url: unknown,
+    ) => {
+      nativeCalls.push(url);
+      return null;
+    };
+    const capture = installOpenCapture(win)!;
+    capture.active = true;
+    win.open('https://ucloud.unipus.cn/app/cmgt/resource-detail/1#opened');
+    expect(capture.urls).toEqual([
+      'https://ucloud.unipus.cn/app/cmgt/resource-detail/1#opened',
+    ]);
+    expect(win.location.href).toContain('#opened');
+    expect(nativeCalls).toHaveLength(0);
+
+    capture.active = false;
+    const before = win.location.href;
+    win.open('https://ucloud.unipus.cn/app/cmgt/resource-detail/1#ignored');
+    expect(capture.urls).toHaveLength(1);
+    expect(win.location.href).toBe(before);
+    expect(nativeCalls).toHaveLength(1);
+  });
+
+  it('passes empty / about:blank window.open through untouched (P1-4)', () => {
+    const { win } = createWindow(undefined, 'https://ucloud.unipus.cn/app/cmgt/resource-detail/1');
+    const calls: Array<{ url: unknown; target?: string }> = [];
+    const fakeWindow = { id: 'native-window' } as unknown as Window;
+    (win as unknown as { open: (...args: unknown[]) => Window | null }).open = (
+      url?: unknown,
+      target?: unknown,
+    ) => {
+      calls.push({ url, target: target as string | undefined });
+      return fakeWindow;
+    };
+    const capture = installOpenCapture(win)!;
+    capture.active = true;
+
+    // 站点「先开窗再 document.write」的写法：绝不能返回 null
+    expect(win.open('')).toBe(fakeWindow);
+    expect(win.open('about:blank')).toBe(fakeWindow);
+    expect(calls.map((call) => call.url)).toEqual(['', 'about:blank']);
+    expect(capture.urls).toEqual([]);
+
+    // 真实任务 URL（相对路径）：解析后同标签页跳转 + 立即失活
+    win.open('#task-2');
+    expect(capture.urls).toEqual(['#task-2']);
+    // `new URL('#task-2', pageUrl)` 已把相对路径解析为当前页面的绝对地址
+    expect(win.location.href).toBe(
+      'https://ucloud.unipus.cn/app/cmgt/resource-detail/1#task-2',
+    );
+    expect(capture.active).toBe(false);
+
+    // 失活后透传原生，不再误吞后续弹窗
+    win.open('https://example.com/other');
+    expect(calls.map((call) => call.url)).toEqual([
+      '',
+      'about:blank',
+      'https://example.com/other',
+    ]);
+    expect(capture.urls).toHaveLength(1);
+  });
+});
+
+// --------------------------------------------------------------------------- //
+// frame bridge
+// --------------------------------------------------------------------------- //
+
+describe('FrameBridge', () => {
+  it('validates unipus origins', () => {
+    expect(isUnipusOrigin('https://ucontent.unipus.cn')).toBe(true);
+    expect(isUnipusOrigin('https://ipub.unipus.cn')).toBe(true);
+    expect(isUnipusOrigin('https://unipus.cn')).toBe(true);
+    expect(isUnipusOrigin('http://ipub.unipus.cn')).toBe(false);
+    expect(isUnipusOrigin('https://evil.example')).toBe(false);
+    expect(isUnipusOrigin('https://unipus.cn.evil.com')).toBe(false);
+  });
+
+  it('performs RPC success / error / notification', async () => {
+    const host = createWindow(undefined, 'https://ucontent.unipus.cn/publishpc_default/pc.html');
+    const child = createWindow(undefined, 'https://ipub.unipus.cn/learner/index.html');
+    linkWindows(host, child);
+
+    const bridgeHost = new FrameBridgeHost({ win: host.win });
+    const bridgeChild = new FrameBridgeChild({ win: child.win, parent: host.win });
+    bridgeChild.registerHandler('ping', (payload) => ({
+      pong: true,
+      payload,
+    }));
+    bridgeChild.registerHandler('boom', () => {
+      throw new Error('kaboom');
+    });
+
+    await expect(
+      bridgeHost.call<{ pong: boolean; payload: number }>(
+        child.win,
+        'ping',
+        { n: 1 },
+        1000,
+      ),
+    ).resolves.toEqual({ pong: true, payload: { n: 1 } });
+    await expect(bridgeHost.call(child.win, 'boom', null, 1000)).rejects.toThrow(
+      'kaboom',
+    );
+
+    const notifications: unknown[] = [];
+    bridgeHost.onNotification('progress', (payload) => notifications.push(payload));
+    bridgeChild.notifyParent('progress', { percent: 50 });
+    expect(notifications).toEqual([{ percent: 50 }]);
+
+    bridgeChild.dispose();
+    bridgeHost.dispose();
+    await expect(bridgeHost.call(child.win, 'ping', null, 50)).rejects.toThrow(
+      /Bridge disposed/,
+    );
+  });
+
+  it('rejects wrong origins and times out', async () => {
+    const host = createWindow(undefined, 'https://ucontent.unipus.cn/pc.html');
+    const child = createWindow(undefined, 'https://ipub.unipus.cn/learner/index.html');
+    linkWindows(host, child);
+
+    const hostileHost = new FrameBridgeHost({
+      win: host.win,
+      allowOrigin: 'https://evil.example',
+    });
+    const bridgeChild = new FrameBridgeChild({ win: child.win, parent: host.win });
+    bridgeChild.registerHandler('ping', () => 'pong');
+    await expect(hostileHost.call(child.win, 'ping', null, 30)).rejects.toThrow(
+      /timeout/,
+    );
+    hostileHost.dispose();
+    bridgeChild.dispose();
+
+    const bridgeHost = new FrameBridgeHost({ win: host.win });
+    await expect(bridgeHost.call(child.win, 'missing', null, 30)).rejects.toThrow(
+      /timeout/,
+    );
+    bridgeHost.dispose();
+  });
+
+  it('supports AbortSignal', async () => {
+    const host = createWindow(undefined, 'https://ucontent.unipus.cn/pc.html');
+    const child = createWindow(undefined, 'https://ipub.unipus.cn/learner/index.html');
+    linkWindows(host, child);
+    const bridgeHost = new FrameBridgeHost({ win: host.win });
+    const controller = new AbortController();
+    const promise = bridgeHost.call(
+      child.win,
+      'ping',
+      null,
+      { timeoutMs: 5000, signal: controller.signal },
+    );
+    controller.abort();
+    await expect(promise).rejects.toThrow(/aborted/);
+    bridgeHost.dispose();
+  });
+
+  it('ignores messages from a disallowed child origin', async () => {
+    const host = createWindow(undefined, 'https://ucontent.unipus.cn/pc.html');
+    const child = createWindow(undefined, 'https://evil.example/learner/index.html');
+    linkWindows(host, child);
+    const bridgeHost = new FrameBridgeHost({ win: host.win, allowOrigin: 'https://ipub.unipus.cn' });
+    const bridgeChild = new FrameBridgeChild({ win: child.win, parent: host.win });
+    bridgeChild.registerHandler('ping', () => 'pong');
+    await expect(bridgeHost.call(child.win, 'ping', null, 30)).rejects.toThrow(/timeout/);
+    bridgeHost.dispose();
+    bridgeChild.dispose();
+    expect(BRIDGE_CHANNEL).toBe('UNIPUS_AI_HELPER_BRIDGE_V1');
+  });
+});
+
+// --------------------------------------------------------------------------- //
+// 页面级钩子的安装目标（round-5 P0-1）
+// --------------------------------------------------------------------------- //
+
+describe('page hook target', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('defaults to the page window (unsafeWindow) instead of the sandbox window (P0-1)', () => {
+    // @grant 非空时脚本跑在沙箱 window 里，页面真实窗口（unsafeWindow）是另一个对象。
+    // 显式不传 `win` 时，所有页面级钩子都必须落到 unsafeWindow，否则页面侧读不到。
+    const page: Record<string, any> = { navigator: {} };
+    vi.stubGlobal('unsafeWindow', page);
+
+    const monitor = installSubmitNetworkHook();
+    expect(monitor).toBeTruthy();
+    expect(page.__unipusSubmitMonitor).toBe(monitor);
+    expect((globalThis as Record<string, any>).__unipusSubmitMonitor).toBeUndefined();
+
+    const capture = installOpenCapture();
+    expect(capture).toBeTruthy();
+    expect(page.__unipusOpenCapture).toBe(capture);
+
+    const mic = installVirtualMicHook();
+    expect(mic).toBeTruthy();
+    expect(page.__ucRec).toBe(mic);
+
+    // `setBackgroundGuardEventAllowance` 的兜底读取不得抛错
+    expect(() => setBackgroundGuardEventAllowance(null, true)).not.toThrow();
+  });
+});

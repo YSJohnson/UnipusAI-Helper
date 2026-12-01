@@ -1,0 +1,1367 @@
+/**
+ * v2 老播放器作答执行器（`AnswerExecutor` 的非媒体部分）。
+ *
+ * 安全不变量：
+ * - 所有填空必须逐空写入并校验 `value`，任一失败即整体 false；
+ * - 下拉必须通过真实弹层点击或 React `onChange` 才算成功，绝不「只改 DOM 文本」；
+ * - 排序必须最终校验 DOM 顺序；
+ * - My Voice 附件上传必须看到 `.media-status-done` / 成功 toast 才算完成。
+ */
+
+import type { BlankItem, Question } from '../types/models';
+import { questionAnswerCount, questionTypeName } from '../types/models';
+import {
+  cleanDirectTextAnswer,
+  extractAnswerByNumber,
+  extractSingleAnswer,
+  isExpressionBankQuestion,
+  matchToOption,
+  normalizeListeningBlankAnswer,
+  parseBankedAnswer,
+  parseChoiceLetters,
+  parseLinkAnswer,
+  parseMatchingLetters,
+  parseParagraphLetters,
+  parseSortingOrder,
+  lettersFromOptionText,
+  limitTextAnswer,
+  stripGivenPrefix,
+} from '../core/answerParser';
+import { cleanText, elementText, fillTextInputVerified, isReallyVisible, resolveDocument, safeClick, simulateDrag, attachPdfToFileInput, jsMouseClick, setReactInputValue } from '../browser/domUtils';
+import { normalizeTrueFalse } from '../core/accuracyControl';
+import { clamp, sleep } from '../core/py';
+import { isPhraseMode } from '../types/models';
+import { PublishAnswerExecutor } from './v3Executor';
+import { optionSelected } from './v2Parser';
+
+export const RECORD_LEAD_PAD = 0.8;
+export const RECORD_RETRY_PAD = 1.3;
+/** P2-5：My Voice 上传附件列表的真实作用域（与 Python 一致）。 */
+const UPLOAD_MEDIA_LIST_SELECTOR =
+  '.question-multi-file-upload .media-list, .unipus-upload .media-list';
+
+export type SolverLogLike =
+  | ((message: string) => void)
+  | { log(message: string): unknown };
+
+function loggerOf(
+  log?: (message: string) => void,
+  logger?: SolverLogLike | null,
+): (message: string) => void {
+  if (log) return log;
+  if (typeof logger === 'function') return logger;
+  if (logger && typeof logger.log === 'function') return (message) => logger.log(message);
+  return () => undefined;
+}
+
+export interface V2ExecutorOptions {
+  doc?: Document | null;
+  logger?: SolverLogLike | null;
+  win?: Window | null;
+  log?: (message: string) => void;
+  sleepFn?: (ms: number) => Promise<void>;
+  now?: () => number;
+  signal?: AbortSignal;
+  /** 下拉弹层 / 上传等待上限（测试可缩短）。 */
+  dropdownTimeoutMs?: number;
+  uploadTimeoutMs?: number;
+  discussionTimeoutMs?: number;
+  flashcardMaxClicks?: number;
+  /** 闪卡首张开始前的等待（Python `wait(2)` 起手；单测可传 0）。 */
+  flashcardStartDelayMs?: number;
+  /** 闪卡每次点击后的等待（Python `wait(0.5)`；单测可传 0）。 */
+  flashcardStepDelayMs?: number;
+  pdfFilename?: string;
+}
+
+export interface ExecuteOptions {
+  exactOfficialMode?: boolean;
+  signal?: AbortSignal;
+  /** 默认 true；`_fillDropdownSelect` 等可单独关闭动画等待。 */
+  waitForUi?: boolean;
+}
+
+type AnyInput = HTMLInputElement | HTMLTextAreaElement;
+
+function isElement(value: unknown): value is Element {
+  return Boolean(value) && typeof value === 'object' && (value as Node).nodeType === 1;
+}
+
+function asElement(value: unknown): Element | null {
+  return isElement(value) ? value : null;
+}
+
+function inputValue(element: Element): string {
+  const value = (element as AnyInput).value;
+  return typeof value === 'string' ? value : '';
+}
+
+function isTextInput(element: Element): element is AnyInput {
+  return element.tagName === 'INPUT' || element.tagName === 'TEXTAREA';
+}
+
+function classOf(element: Element | null | undefined): string {
+  return element?.getAttribute('class') ?? '';
+}
+
+function textOf(element: Element | null | undefined): string {
+  return element ? cleanText(elementText(element) || element.textContent || '') : '';
+}
+
+function queryAll(root: ParentNode, selector: string, win?: Window | null): Element[] {
+  try {
+    return [...root.querySelectorAll(selector)].filter((element) => isReallyVisible(element, win));
+  } catch {
+    return [];
+  }
+}
+
+function attr(element: Element | null | undefined, name: string): string {
+  return String(element?.getAttribute(name) ?? '').trim();
+}
+
+function normalizeComparable(text: unknown): string {
+  return String(text ?? '')
+    .replace(/\s+/g, '')
+    .toLowerCase();
+}
+
+/** 读取元素上的 React fiber（`__reactFiber$`）。 */
+function reactFiberOf(element: Element): Record<string, unknown> | null {
+  const record = element as unknown as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (key.startsWith('__reactFiber$') || key.startsWith('__reactInternalInstance$')) {
+      const fiber = record[key];
+      if (fiber && typeof fiber === 'object') return fiber as Record<string, unknown>;
+    }
+  }
+  return null;
+}
+
+interface FiberWalkOptions {
+  maxDepth?: number;
+  includeSelf?: boolean;
+  includeChildren?: boolean;
+}
+
+function* walkFibers(element: Element, options: FiberWalkOptions = {}): Generator<Record<string, unknown>> {
+  const maxDepth = options.maxDepth ?? 12;
+  let fiber = reactFiberOf(element);
+  let depth = 0;
+  while (fiber && depth <= maxDepth) {
+    yield fiber;
+    fiber = (fiber.return as Record<string, unknown> | undefined) ?? null;
+    depth += 1;
+  }
+  if (options.includeChildren) {
+    for (const child of element.querySelectorAll('*')) {
+      let childFiber = reactFiberOf(child);
+      let childDepth = 0;
+      while (childFiber && childDepth <= maxDepth) {
+        yield childFiber;
+        childFiber = (childFiber.return as Record<string, unknown> | undefined) ?? null;
+        childDepth += 1;
+      }
+    }
+  }
+}
+
+function functionProp(
+  element: Element,
+  propName: string,
+  options: FiberWalkOptions = {},
+): ((...args: unknown[]) => unknown) | null {
+  for (const fiber of walkFibers(element, options)) {
+    const props = fiber.memoizedProps as Record<string, unknown> | undefined;
+    const candidate = props?.[propName];
+    if (typeof candidate === 'function') {
+      return candidate as (...args: unknown[]) => unknown;
+    }
+  }
+  return null;
+}
+
+/** 在 React fiber 上调用 `onChange`；调用成功即代表受控状态已被同步。 */
+function triggerReactChange(element: Element, value: string): boolean {
+  const handler = functionProp(element, 'onChange', { includeChildren: true });
+  if (!handler) return false;
+  try {
+    handler({
+      target: { value },
+      currentTarget: { value },
+    });
+    return true;
+  } catch {
+    try {
+      handler(value);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+const CHOICE_OPTION_SELECTOR =
+  '.option.isNotReview, div.option, .option-wrap .option, .question-common-abs-choice .option, ' +
+  '.answer_option, .MultipleChoice--checkbox-item-34A_-, ul[class*="single-choice"] li label, ' +
+  '[data-option-value]';
+
+function optionElementsOf(question: Question, win?: Window | null): Element[] {
+  const listed = (question.options ?? [])
+    .map((option) => asElement(option.element))
+    .filter((element): element is Element => Boolean(element));
+  if (listed.length) return listed;
+  const root = asElement(question.element);
+  if (!root) return [];
+  const raw = queryAll(root, CHOICE_OPTION_SELECTOR, win);
+  return raw.filter(
+    (element) => !raw.some((other) => other !== element && element.contains(other)),
+  );
+}
+
+function optionLetter(option: Element, index: number): string {
+  const listed = String(
+    (option as unknown as { __letter?: unknown }).__letter ?? '',
+  ).trim();
+  if (/^[A-Za-z]$/.test(listed)) return listed.toUpperCase();
+  const label = option.querySelector(
+    '.caption, .option-label, .choice-label, span[class*="index"], [class*="optionIndex"], ' +
+      '.MultipleChoice--checkbox-opt-2F4xY, span',
+  );
+  const raw = textOf(label).replace(/[.、)\]]/g, '').trim();
+  if (/^[A-Za-z]$/.test(raw)) return raw.toUpperCase();
+  const explicit = attr(option, 'data-option-value') || attr(option, 'data-letter');
+  if (/^[A-Za-z]$/.test(explicit)) return explicit.toUpperCase();
+  return String.fromCharCode(65 + index);
+}
+
+function optionText(option: Element, letter: string): string {
+  const body = option.querySelector(
+    '.component-htmlview.content, .html-view, .content, .option-content, .choice-text, p',
+  );
+  const text = textOf(body ?? option);
+  if (!text) return '';
+  // P2-7：只有「字母 + 标点」才算选项前缀，`"A big house"` 必须保留 `A`。
+  const prefix = body
+    ? new RegExp(`^${letter}\\s*[.、)\\]:：]\\s*`, 'i')
+    : new RegExp(`^${letter}\\s*[.、)\\]:：]?\\s*`, 'i');
+  return cleanText(text.replace(prefix, ''));
+}
+
+function inputList(question: Question, win?: Window | null): AnyInput[] {
+  const listed = (question.inputs ?? [])
+    .map((item) => asElement(item))
+    .filter((element): element is AnyInput => element !== null && isTextInput(element));
+  if (listed.length) return listed;
+  const root = asElement(question.element);
+  if (!root) return [];
+  return queryAll(root, 'input:not([type="hidden"]), textarea', win).filter(
+    (element): element is AnyInput => isTextInput(element),
+  );
+}
+
+function blankOf(question: Question, index: number): BlankItem {
+  return (question.banked_blanks ?? [])[index] ?? {};
+}
+
+function answerValues(answer: string, count: number): string[] {
+  const expected = Math.max(0, Math.trunc(count));
+  if (!expected) return [];
+  const values = parseBankedAnswer(answer, expected);
+  return values.slice(0, expected).map((value) => String(value ?? ''));
+}
+
+function blankIds(question: Question): string[] {
+  return (question.banked_blanks ?? []).map((blank) => String(blank?.id ?? ''));
+}
+
+function uniqueElements(elements: Iterable<Element>): Element[] {
+  const seen = new Set<Element>();
+  const out: Element[] = [];
+  for (const element of elements) {
+    if (!isElement(element) || seen.has(element)) continue;
+    seen.add(element);
+    out.push(element);
+  }
+  return out;
+}
+
+/** 文档顺序比较（排序题的 DOM 校验 / 拖动修正共用）。 */
+function compareDocumentOrder(left: Element, right: Element): number {
+  if (left === right) return 0;
+  const position = left.compareDocumentPosition(right);
+  if (position & Node.DOCUMENT_POSITION_FOLLOWING) return -1;
+  if (position & Node.DOCUMENT_POSITION_PRECEDING) return 1;
+  return 0;
+}
+
+function ownText(element: Element): string {
+  return cleanText(
+    [...element.childNodes]
+      .filter((node) => node.nodeType === 3)
+      .map((node) => node.nodeValue ?? '')
+      .join(' '),
+  );
+}
+
+export class V2AnswerExecutor {
+  readonly log: (message: string) => void;
+  readonly win: Window | null;
+  readonly signal?: AbortSignal;
+  private readonly _doc: Document | null;
+  private readonly _sleep: (ms: number) => Promise<void>;
+  private readonly _now: () => number;
+  private readonly _dropdownTimeout: number;
+  private readonly _uploadTimeout: number;
+  private readonly _discussionTimeout: number;
+  private readonly _flashcardMaxClicks: number;
+  private readonly _flashcardStartDelayMs: number;
+  private readonly _flashcardStepDelayMs: number;
+  private readonly _pdfFilename?: string;
+  /** B-15：同一文档只发一次讨论区，防止重复题目 / 重试造成重复发帖。 */
+  private readonly _postedDiscussionDocs = new WeakSet<Document>();
+
+  constructor(options: V2ExecutorOptions = {}) {
+    this.log = loggerOf(options.log, options.logger);
+    this.win = options.win ?? null;
+    this.signal = options.signal;
+    this._doc = resolveDocument(options.doc, options.win);
+    this._sleep = options.sleepFn ?? ((ms: number) => (ms > 0 ? sleep(ms) : Promise.resolve()));
+    this._now = options.now ?? (() => Date.now());
+    this._dropdownTimeout = Math.max(1, options.dropdownTimeoutMs ?? 5000);
+    this._uploadTimeout = Math.max(1, options.uploadTimeoutMs ?? 20000);
+    this._discussionTimeout = Math.max(1, options.discussionTimeoutMs ?? 3000);
+    this._flashcardMaxClicks = Math.max(1, options.flashcardMaxClicks ?? 100);
+    this._flashcardStartDelayMs = Math.max(0, options.flashcardStartDelayMs ?? 1500);
+    this._flashcardStepDelayMs = Math.max(0, options.flashcardStepDelayMs ?? 450);
+    this._pdfFilename = options.pdfFilename;
+  }
+
+  private _sleepMs(ms: number, signal?: AbortSignal): Promise<void> {
+    const active = signal ?? this.signal;
+    if (active?.aborted) return Promise.reject(new Error('已停止'));
+    return this._sleep(ms);
+  }
+
+  private async _waitUntil(
+    check: () => boolean,
+    timeoutMs: number,
+    intervalMs = 100,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    const start = this._now();
+    let attempts = 0;
+    for (;;) {
+      attempts += 1;
+      if ((signal ?? this.signal)?.aborted) return false;
+      if (check()) return true;
+      if (attempts > 10000 || this._now() - start >= timeoutMs) return false;
+      try {
+        await this._sleepMs(intervalMs, signal);
+      } catch {
+        return false;
+      }
+    }
+  }
+
+  /** 统一分发器。 */
+  async execute(
+    question: Question,
+    answer: string,
+    options: ExecuteOptions = {},
+  ): Promise<boolean> {
+    const signal = options.signal ?? this.signal;
+    if (signal?.aborted) return false;
+    const name = questionTypeName(question);
+    const exact = Boolean(options.exactOfficialMode);
+    switch (name) {
+      case 'SINGLE_CHOICE':
+      case 'LISTENING_CHOICE':
+      case 'VIDEO_CHOICE':
+      case 'VOCABULARY_TEST':
+        return this._fillSingleChoice(question, answer, signal);
+      case 'MULTIPLE_CHOICE':
+        return this._fillMultipleChoice(question, answer, signal);
+      case 'TRUE_FALSE':
+        return this._fillTrueFalse(question, answer, signal);
+      case 'FILL_IN':
+        return this._fillFillIn(question, answer, signal);
+      case 'BANKED_CLOZE':
+        return this._fillBankedCloze(question, answer, { exactOfficialMode: exact, signal });
+      case 'LISTENING_FILL_IN':
+        return this._fillListeningFillIn(question, answer, signal, exact);
+      case 'DROPDOWN_SELECT':
+        return this._fillDropdownSelect(question, answer, { exactOfficialMode: exact, signal });
+      case 'MATCHING':
+        return this._fillMatching(question, answer, signal);
+      case 'PARAGRAPH_MATCH':
+        return this._fillParagraphMatch(question, answer, signal);
+      case 'SORTING':
+        return this._fillSorting(question, answer, signal);
+      case 'LINK_MATCH':
+        return this._fillLinkMatch(question, answer, signal);
+      case 'TEXT':
+        return this._fillText(question, answer, signal);
+      case 'MY_VOICE_TEXT':
+        return this._fillMyVoiceText(question, answer, signal);
+      case 'DISCUSSION_BOARD':
+        return this._fillDiscussionBoard(question, answer, signal);
+      case 'SELF_CHECK':
+      case 'CHECKLIST':
+        return this._fillSelfCheckOrChecklist(question, signal);
+      case 'VOCABULARY_FLASHCARD':
+        return this._fillVocabularyFlashcard(question, signal);
+      default:
+        this.log(`  暂不支持执行题型：${name}`);
+        return false;
+    }
+  }
+
+  // ----------------------------------------------------------------------- //
+  // 选择题
+  // ----------------------------------------------------------------------- //
+
+  _fillSingleChoice(question: Question, answer: string, signal?: AbortSignal): boolean {
+    const options = optionElementsOf(question, this.win);
+    if (!options.length) return false;
+    const letters = options.map((option, index) => optionLetter(option, index));
+    let target = parseChoiceLetters(answer, letters);
+    if (!target.length) {
+      target = lettersFromOptionText(answer, {
+        ...question,
+        options: options.map((option, index) => ({
+          letter: letters[index],
+          text: optionText(option, letters[index]),
+        })),
+      });
+    }
+    if (!target.length) return false;
+    const letter = target[0];
+    let index = letters.indexOf(letter);
+    if (index < 0) index = letter.charCodeAt(0) - 65;
+    if (index < 0 || index >= options.length) return false;
+    const targetElement = options[index];
+    if (optionSelected(targetElement)) return true;
+    if (safeClick(targetElement, this.win)) return true;
+    return jsMouseClick(targetElement, this.win);
+  }
+
+  _fillMultipleChoice(question: Question, answer: string, signal?: AbortSignal): boolean {
+    const options = optionElementsOf(question, this.win);
+    if (!options.length) return false;
+    const letters = options.map((option, index) => optionLetter(option, index));
+    const selected = parseChoiceLetters(answer, letters);
+    if (!selected.length) return false;
+    const desired = new Set(selected);
+    const matches = (): boolean =>
+      options.every((option, index) => optionSelected(option) === desired.has(letters[index]));
+    if (matches()) return true;
+
+    // P1-2：逐项点击、失败补 jsMouseClick，最后必须校验全部选项的真实选中态。
+    let clicked = 0;
+    let needed = 0;
+    let stateChanged = false;
+    for (let index = 0; index < options.length; index += 1) {
+      if (signal?.aborted) return false;
+      const option = options[index];
+      const letter = letters[index];
+      const shouldSelect = desired.has(letter);
+      if (optionSelected(option) === shouldSelect) continue;
+      needed += 1;
+      const before = options.map((item) => optionSelected(item));
+      const ok = safeClick(option, this.win) || jsMouseClick(option, this.win);
+      if (!ok) continue;
+      clicked += 1;
+      if (
+        options.some((item, position) => optionSelected(item) !== before[position])
+      ) {
+        stateChanged = true;
+      }
+    }
+    if (matches()) return true;
+    // 静态 DOM（点击不切换选中态、也没有 React 状态变化）：点击全部发出即按旧契约成功；
+    // 真实切换过却仍与目标不一致 → 必须失败，防止漏选 / 误取消。
+    if (!stateChanged) return needed === 0 || clicked === needed;
+    return false;
+  }
+
+  _fillTrueFalse(question: Question, answer: string, signal?: AbortSignal): boolean {
+    const normalized = normalizeTrueFalse(answer);
+    if (!normalized) return false;
+    const root = asElement(question.element) ?? this._doc;
+    if (!root) return false;
+
+    // P2-12：先按 `question.options[].letter` 定位（Python `_fill_true_false` 同序），
+    // 再看 `data-option-value`，最后才回退到可见文本正则（含 YES / NO）。
+    for (const option of question.options ?? []) {
+      const letter = String(option.letter ?? '').toUpperCase();
+      if (letter !== normalized) continue;
+      const element = asElement(option.element);
+      if (!element) continue;
+      return safeClick(element, this.win) || jsMouseClick(element, this.win);
+    }
+
+    const candidates = uniqueElements([
+      ...optionElementsOf(question, this.win),
+      ...queryAll(
+        root,
+        'div[class*="answer_option"], .option, .ant-radio-wrapper, input[type="radio"]',
+        this.win,
+      ),
+    ]);
+    const wantTrue = normalized === 'T';
+    const valueMatches = (value: string): boolean =>
+      wantTrue
+        ? /^(?:TRUE|T|YES|Y|正确|对|是|√)$/.test(value)
+        : /^(?:FALSE|F|NO|N|错误|错|否|×)$/.test(value);
+    for (const candidate of candidates) {
+      const value = attr(candidate, 'data-option-value').toUpperCase();
+      if (value && valueMatches(value)) {
+        if (safeClick(candidate, this.win)) return true;
+        return jsMouseClick(candidate, this.win);
+      }
+    }
+    for (const candidate of candidates) {
+      const label = textOf(candidate).toUpperCase();
+      const value = attr(candidate, 'data-option-value').toUpperCase();
+      const combined = `${label} ${value}`;
+      const isTrue =
+        /\b(?:TRUE|T|YES|Y|正确|对)\b/.test(combined) || /^(?:TRUE|T|YES|Y|正确|对)$/.test(value);
+      const isFalse =
+        /\b(?:FALSE|F|NO|N|错误|错)\b/.test(combined) ||
+        /^(?:FALSE|F|NO|N|错误|错)$/.test(value);
+      if (wantTrue ? isTrue : isFalse) {
+        if (safeClick(candidate, this.win)) return true;
+        return jsMouseClick(candidate, this.win);
+      }
+    }
+    return false;
+  }
+
+  // ----------------------------------------------------------------------- //
+  // 填空族
+  // ----------------------------------------------------------------------- //
+
+  private _fillInputs(
+    inputs: AnyInput[],
+    values: readonly string[],
+    signal?: AbortSignal,
+  ): boolean {
+    if (!inputs.length || values.length !== inputs.length) return false;
+    let success = 0;
+    for (let index = 0; index < inputs.length; index += 1) {
+      if (signal?.aborted) return false;
+      if (fillTextInputVerified(inputs[index], values[index], this.win)) success += 1;
+    }
+    if (success !== inputs.length) {
+      this.log(`  填空写入成功 ${success}/${inputs.length}，保留未完成`);
+      return false;
+    }
+    return true;
+  }
+
+  _fillFillIn(question: Question, answer: string, signal?: AbortSignal): boolean {
+    const inputs = inputList(question, this.win);
+    if (!inputs.length) return false;
+    const expected = Math.max(inputs.length, questionAnswerCount(question));
+    if (expected !== inputs.length) return false;
+    const values = answerValues(answer, expected);
+    if (values.length !== expected || values.some((value) => !value.trim())) return false;
+    const stripped = values.map((value, index) => {
+      const hint = String(blankOf(question, index).hint ?? '');
+      return stripGivenPrefix(hint, value);
+    });
+    return this._fillInputs(inputs, stripped, signal);
+  }
+
+  _fillBankedCloze(
+    question: Question,
+    answer: string,
+    options: { exactOfficialMode?: boolean; signal?: AbortSignal } = {},
+  ): boolean {
+    const inputs = inputList(question, this.win);
+    if (!inputs.length) return false;
+    const expected = Math.max(inputs.length, questionAnswerCount(question));
+    if (expected !== inputs.length) return false;
+    const values = answerValues(answer, expected);
+    if (values.length !== expected || values.some((value) => !value.trim())) return false;
+    const banked = (question.banked_options ?? []).map((option) => String(option));
+    const expression = isExpressionBankQuestion(question);
+    const phrase = isPhraseMode(question);
+    const rewritten = values.map((value, index) => {
+      let next = value;
+      if (!options.exactOfficialMode) {
+        const matched = expression
+          ? matchToOption(value, banked, phrase, false)
+          : matchToOption(value, banked, phrase, true);
+        if (matched) next = matched;
+      }
+      return stripGivenPrefix(String(blankOf(question, index).hint ?? ''), next);
+    });
+    return this._fillInputs(inputs, rewritten, options.signal);
+  }
+
+  _fillListeningFillIn(
+    question: Question,
+    answer: string,
+    signal?: AbortSignal,
+    exactOfficialMode = false,
+  ): boolean {
+    const inputs = inputList(question, this.win);
+    if (!inputs.length) return false;
+    const expected = Math.max(inputs.length, questionAnswerCount(question));
+    if (expected !== inputs.length) return false;
+    const values = answerValues(answer, expected);
+    if (values.length !== expected || values.some((value) => !value.trim())) return false;
+    const rewritten = values.map((value, index) => {
+      const blank = blankOf(question, index);
+      // 官方答案精确模式：只压缩空白 + 去除已给前缀，绝不二次裁剪原答案
+      const normalized = exactOfficialMode
+        ? String(value ?? '').replace(/\s+/g, ' ').trim()
+        : normalizeListeningBlankAnswer(blank, value);
+      return stripGivenPrefix(String(blank.hint ?? ''), normalized);
+    });
+    return this._fillInputs(inputs, rewritten, signal);
+  }
+
+  private _fillLetterInputs(
+    question: Question,
+    letters: readonly string[],
+    signal?: AbortSignal,
+  ): boolean {
+    const inputs = inputList(question, this.win);
+    // P0-2：半空的 PARAGRAPH_MATCH / MATCHING 绝不写入空串后静默提交
+    if (
+      !inputs.length ||
+      letters.length !== inputs.length ||
+      letters.some((letter) => !String(letter ?? '').trim())
+    ) {
+      return false;
+    }
+    return this._fillInputs(inputs, letters, signal);
+  }
+
+  _fillMatching(question: Question, answer: string, signal?: AbortSignal): boolean {
+    const inputs = inputList(question, this.win);
+    if (!inputs.length) return false;
+    const expected = Math.max(inputs.length, questionAnswerCount(question));
+    if (expected !== inputs.length) return false;
+    const valid =
+      question.banked_options?.length
+        ? question.banked_options.map((letter) => String(letter).toUpperCase())
+        : 'ABCDEFGH'.split('');
+    const letters = parseMatchingLetters(answer, expected, valid);
+    if (!letters.length) return false;
+    return this._fillLetterInputs(question, letters, signal);
+  }
+
+  _fillParagraphMatch(question: Question, answer: string, signal?: AbortSignal): boolean {
+    const inputs = inputList(question, this.win);
+    if (!inputs.length) return false;
+    const expected = Math.max(inputs.length, questionAnswerCount(question));
+    if (expected !== inputs.length) return false;
+    const valid =
+      question.banked_options?.length
+        ? question.banked_options.map((letter) => String(letter).toUpperCase())
+        : 'ABCDEFGHIJKLMNO'.split('');
+    const letters = parseParagraphLetters(answer, expected, valid);
+    if (!letters.length) return false;
+    return this._fillLetterInputs(question, letters, signal);
+  }
+
+  async _fillLinkMatch(
+    question: Question,
+    answer: string,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    const prompts = (question.link_items ?? []).filter((item) => item.side === 'right');
+    const options = (question.link_items ?? []).filter((item) => item.side === 'left');
+    if (!prompts.length || !options.length) return false;
+    const pairs = parseLinkAnswer(answer, prompts.length, options.length);
+    if (!pairs.length) return false;
+    const root = asElement(question.element);
+    if (!root) return false;
+    if (!root.querySelector('.react-flow__node')) {
+      this.log('  v2 连线题没有 React Flow 节点，无法连线');
+      return false;
+    }
+    // P2-5：v2 若出现 React Flow 连线，复用 v3 的真实拖拽实现，不再写死 false。
+    const executor = new PublishAnswerExecutor({
+      win: this.win,
+      log: this.log,
+      signal: signal ?? this.signal,
+      sleepFn: (ms: number) => this._sleep(ms),
+    });
+    return executor.answerLinkMatch({ element: root }, answer, signal);
+  }
+
+  // ----------------------------------------------------------------------- //
+  // 下拉
+  // ----------------------------------------------------------------------- //
+
+  private _dropdownTriggers(question: Question): Element[] {
+    const listed = uniqueElements(
+      (question.inputs ?? [])
+        .map((item) => asElement(item))
+        .filter((element): element is Element => Boolean(element)),
+    );
+    if (listed.length) return listed;
+    const root = asElement(question.element);
+    if (!root) return [];
+    return uniqueElements(
+      queryAll(
+        root,
+        '.scoop-select-wrapper, .ant-select, .ant-select-selector, .ant-dropdown-trigger, [role="combobox"], select',
+        this.win,
+      ),
+    ).filter((element) => element.closest('.ant-select') === element || !element.closest('.ant-select'));
+  }
+
+  private _selectedText(trigger: Element): string {
+    const selection = trigger.querySelector('.user-answer-text, .ant-select-selection-item');
+    if (selection) return textOf(selection);
+    if (trigger.tagName === 'SELECT') {
+      const select = trigger as unknown as HTMLSelectElement;
+      const option = select.options?.[select.selectedIndex] ?? null;
+      return cleanText(option?.textContent ?? '');
+    }
+    return cleanText(trigger.textContent ?? '');
+  }
+
+  private _isDropdownPlaceholder(text: string): boolean {
+    const normalized = normalizeComparable(text);
+    return (
+      !normalized ||
+      /^(?:请选择|请作答|点击选择|pleaseselect|selectone|choose|---choose---|---|\.{3}|-+|--)$/.test(
+        normalized,
+      )
+    );
+  }
+
+  private _resolveDropdownChoice(question: Question, blankIndex: number, value: string): string {
+    const target = String(value ?? '').trim();
+    const choices = (blankOf(question, blankIndex).options ?? []).map((choice) => String(choice));
+    if (!choices.length) return target;
+    // 对齐 Python `_resolve_dropdown_choice`（6859-6884）：先精确文本，再字母换算。
+    // 选项文本本身就是字母（如 `['A','B']`）时，把答案当字母序号取下标会取到错误项。
+    const exact = choices.find((choice) => choice === target);
+    if (exact) return exact;
+    const normalized = normalizeComparable(target);
+    const byText = choices.find((choice) => normalizeComparable(choice) === normalized);
+    if (byText) return byText;
+    const letter = /^([A-Za-z])(?:[.、:：)）]\s*(.*))?$/.exec(target);
+    if (letter) {
+      // `B. /s/` 这类「字母 + 正文」优先按正文文本定位
+      const body = String(letter[2] ?? '').trim();
+      if (body) {
+        const bodyNormalized = normalizeComparable(body);
+        const byBody = choices.find(
+          (choice) => normalizeComparable(choice) === bodyNormalized,
+        );
+        if (byBody) return byBody;
+      }
+      const index = letter[1].toUpperCase().charCodeAt(0) - 65;
+      if (index >= 0 && index < choices.length) {
+        return choices[index];
+      }
+    }
+    return target;
+  }
+
+  private _findDropdownPopup(trigger: Element): Element | null {
+    const doc = trigger.ownerDocument;
+    const candidates = queryAll(
+      doc,
+      '.ant-dropdown:not(.ant-dropdown-hidden) .ant-dropdown-menu, ' +
+        '.ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item, ' +
+        '[role="listbox"], [class*="dropdown"] li, [class*="dropdownContent"], ' +
+        '[class*="dropdown"]',
+      this.win,
+    );
+    for (const candidate of candidates) {
+      if (candidate.closest('.ant-select-dropdown, .ant-dropdown')) {
+        const wrapper = candidate.closest('.ant-select-dropdown, .ant-dropdown') ?? candidate;
+        if (isReallyVisible(wrapper, this.win)) {
+          if (wrapper.querySelector('.ant-select-item-option, .ant-dropdown-menu-item, [role="option"], li')) {
+            return wrapper;
+          }
+        }
+        continue;
+      }
+      if (candidate.querySelector('.ant-select-item-option, .ant-dropdown-menu-item, [role="option"], li')) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  private _dropdownOptionNodes(popup: Element): Element[] {
+    return queryAll(
+      popup,
+      '.ant-select-item-option, .ant-dropdown-menu-item, [role="option"], li[class*="option"], li',
+      this.win,
+    );
+  }
+
+  async _fillDropdownSelect(
+    question: Question,
+    answer: string,
+    options: { exactOfficialMode?: boolean; signal?: AbortSignal } = {},
+  ): Promise<boolean> {
+    const triggers = this._dropdownTriggers(question);
+    if (!triggers.length) return false;
+    const expected = questionAnswerCount(question) || triggers.length;
+    if (expected !== triggers.length) return false;
+    const values = answerValues(answer, expected);
+    if (values.length !== expected || values.some((value) => !value.trim())) return false;
+    return this._fillDropdownAsync(question, triggers, values, options.signal);
+  }
+
+  private async _fillDropdownAsync(
+    question: Question,
+    triggers: Element[],
+    values: readonly string[],
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    for (let index = 0; index < triggers.length; index += 1) {
+      if (signal?.aborted) return false;
+      const trigger = triggers[index];
+      const choice = this._resolveDropdownChoice(question, index, values[index]);
+      if (!choice) return false;
+      const initial = this._selectedText(trigger);
+      if (!this._isDropdownPlaceholder(initial) && normalizeComparable(initial) === normalizeComparable(choice)) {
+        continue;
+      }
+
+      if (trigger.tagName === 'SELECT') {
+        if (this._selectNativeOption(trigger, choice)) continue;
+        return false;
+      }
+
+      safeClick(trigger, this.win);
+      const popup = await this._pollPopup(trigger, signal);
+      if (popup) {
+        let option = this._findDropdownOption(popup, choice);
+        if (!option && /^[A-Z]$/.test(choice)) {
+          option = this._dropdownOptionNodes(popup)[choice.charCodeAt(0) - 65] ?? null;
+        }
+        if (option) {
+          safeClick(option, this.win);
+          if (await this._pollSelected(trigger, choice, signal)) continue;
+        }
+      }
+
+      // 真实点击失败 → React `onChange` 回落（只认 onChange，不认 DOM 改写）。
+      if (triggerReactChange(trigger, choice)) {
+        this.log(`  下拉空 ${index + 1} 通过 React onChange 同步`);
+        continue;
+      }
+      this.log(`  下拉空 ${index + 1} 未能确认选中，保留未完成`);
+      return false;
+    }
+    return true;
+  }
+
+  private async _pollPopup(trigger: Element, signal?: AbortSignal): Promise<Element | null> {
+    const start = this._now();
+    let attempts = 0;
+    for (;;) {
+      attempts += 1;
+      const popup = this._findDropdownPopup(trigger);
+      if (popup) return popup;
+      if (signal?.aborted) return null;
+      if (attempts > 2000 || this._now() - start >= this._dropdownTimeout) return null;
+      try {
+        await this._sleepMs(50, signal);
+      } catch {
+        return null;
+      }
+    }
+  }
+
+  private async _pollSelected(
+    trigger: Element,
+    choice: string,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    const start = this._now();
+    let attempts = 0;
+    for (;;) {
+      attempts += 1;
+      if (signal?.aborted) return false;
+      const text = this._selectedText(trigger);
+      if (text && normalizeComparable(text) === normalizeComparable(choice)) return true;
+      if (
+        text &&
+        !this._isDropdownPlaceholder(text) &&
+        normalizeComparable(text).includes(normalizeComparable(choice))
+      ) {
+        return true;
+      }
+      if (attempts > 2000 || this._now() - start >= 1000) return false;
+      try {
+        await this._sleepMs(50, signal);
+      } catch {
+        return false;
+      }
+    }
+  }
+
+  private _selectNativeOption(trigger: Element, choice: string): boolean {
+    const select = trigger as unknown as HTMLSelectElement;
+    const options = [...select.options];
+    const target = options.find(
+      (option) => normalizeComparable(option.textContent ?? '') === normalizeComparable(choice),
+    );
+    if (!target) return false;
+    select.value = target.value;
+    trigger.dispatchEvent(new Event('input', { bubbles: true }));
+    trigger.dispatchEvent(new Event('change', { bubbles: true }));
+    return !this._isDropdownPlaceholder(this._selectedText(trigger));
+  }
+
+  private _findDropdownOption(popup: Element, choice: string): Element | null {
+    const nodes = this._dropdownOptionNodes(popup);
+    const normalized = normalizeComparable(choice);
+    for (const node of nodes) {
+      if (normalizeComparable(textOf(node)) === normalized) return node;
+    }
+    for (const node of nodes) {
+      const text = normalizeComparable(textOf(node));
+      if (text && (text.includes(normalized) || normalized.includes(text))) return node;
+    }
+    return null;
+  }
+
+  // ----------------------------------------------------------------------- //
+  // 排序
+  // ----------------------------------------------------------------------- //
+
+  private _sortingWrapper(question: Question): Element | null {
+    const root = asElement(question.element);
+    return (
+      asElement(question.group) ??
+      root?.querySelector('.sortable-list-wrapper, .sequence-view') ??
+      root ??
+      null
+    );
+  }
+
+  private _domSortingOrder(question: Question, wrapper: Element): string[] {
+    const options = optionElementsOf(question, this.win);
+    const listed = question.options ?? [];
+    const letterFor = (element: Element, index: number): string => {
+      // 字母真源永远是解析阶段写下的 `question.options[].letter`，DOM 顺序不参与字母推导
+      const option = listed.find((item) => asElement(item.element) === element);
+      const explicit = String(option?.letter ?? '').trim();
+      if (/^[A-Za-z]$/.test(explicit)) return explicit.toUpperCase();
+      return optionLetter(element, index);
+    };
+    const byPosition = compareDocumentOrder;
+    const target = options.length
+      ? [...options].sort(byPosition).map((element, index) => letterFor(element, index))
+      : [...wrapper.querySelectorAll<Element>('.sequence-reply-view-item-text, .sortable-list-option')]
+          .sort(byPosition)
+          .map((element, index) => optionLetter(element, index));
+    return target;
+  }
+
+  private _sortingPairs(
+    question: Question,
+    wrapper: Element,
+  ): Array<{ letter: string; item: Element; number: Element | null }> {
+    const options = optionElementsOf(question, this.win);
+    const listed = question.options ?? [];
+    const elements = options.length
+      ? options
+      : [...wrapper.querySelectorAll<Element>('.sequence-reply-view-item-text, .sortable-list-option')];
+    return elements.map((element, index) => {
+      const option = listed.find((item) => asElement(item.element) === element);
+      const explicit = String(option?.letter ?? '').trim();
+      const letter = /^[A-Za-z]$/.test(explicit)
+        ? explicit.toUpperCase()
+        : optionLetter(element, index);
+      const previous = element.previousElementSibling;
+      const number =
+        previous && previous.classList.contains('sortable-list-question-no') ? previous : null;
+      return { letter, item: element, number };
+    });
+  }
+
+  private _sortingTarget(question: Question, answer: string): string[] {
+    const valid = (question.options ?? []).map((option, index) =>
+      String(option.letter || String.fromCharCode(65 + index)).toUpperCase(),
+    );
+    return parseSortingOrder(answer, valid);
+  }
+
+  private _trySortingViaReact(question: Question, target: readonly string[]): boolean {
+    const wrapper = this._sortingWrapper(question);
+    if (!wrapper) return false;
+    for (const fiber of walkFibers(wrapper, { maxDepth: 12, includeChildren: true })) {
+      const props = fiber.memoizedProps as Record<string, unknown> | undefined;
+      const state = fiber.memoizedState as Record<string, unknown> | undefined;
+      const onSortEnd = props?.onSortEnd;
+      const options = state?.options;
+      if (typeof onSortEnd !== 'function' || !Array.isArray(options)) continue;
+      const values = options.map((item) =>
+        typeof item === 'string'
+          ? item
+          : String((item as { value?: unknown })?.value ?? '').toUpperCase(),
+      );
+      if (!target.every((letter) => values.includes(letter))) continue;
+      const current = [...values];
+      try {
+        for (let index = 0; index < target.length; index += 1) {
+          if (current[index] === target[index]) continue;
+          const from = current.indexOf(target[index]);
+          if (from < 0) continue;
+          (onSortEnd as (event: unknown) => void)({ oldIndex: from, newIndex: index });
+          [current[index], current[from]] = [current[from], current[index]];
+        }
+      } catch {
+        continue;
+      }
+      if (this._domSortingOrder(question, wrapper).join('') === target.join('')) return true;
+    }
+    return false;
+  }
+
+  private async _fillSortingAsync(
+    question: Question,
+    answer: string,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    const wrapper = this._sortingWrapper(question);
+    if (!wrapper) return false;
+    const target = this._sortingTarget(question, answer);
+    if (!target.length) return false;
+    if (this._domSortingOrder(question, wrapper).join('') === target.join('')) return true;
+
+    // 1) React fiber onSortEnd
+    if (this._trySortingViaReact(question, target)) return true;
+
+    // 2) 拖拽（逐位修正）
+    for (let index = 0; index < target.length; index += 1) {
+      if (signal?.aborted) return false;
+      const ordered = this._sortingPairs(question, wrapper).sort((left, right) =>
+        compareDocumentOrder(left.item, right.item),
+      );
+      if (ordered.map((pair) => pair.letter).join('') === target.join('')) return true;
+      const sourcePair = ordered.find((pair) => pair.letter === target[index]);
+      const targetPair = ordered[index];
+      if (!sourcePair || !targetPair) return false;
+      try {
+        await simulateDrag(sourcePair.item, targetPair.item, {
+          win: this.win,
+          steps: 8,
+          usePointer: true,
+        });
+      } catch {
+        // ignore
+      }
+      if (this._domSortingOrder(question, wrapper).join('') === target.join('')) return true;
+    }
+
+    // 3) DOM 重排 + 事件 + React onChange 同步
+    const pairs = this._sortingPairs(question, wrapper);
+    const byLetter = new Map(pairs.map((pair) => [pair.letter, pair]));
+    if (!target.every((letter) => byLetter.has(letter))) return false;
+    // `.sortable-list-wrapper` 的序号节点（`.sortable-list-question-no`）必须与选项成对移动
+    target.forEach((letter, index) => {
+      const pair = byLetter.get(letter);
+      if (!pair) return;
+      if (pair.number) {
+        const strong = pair.number.querySelector('strong');
+        if (strong) strong.textContent = String(index + 1);
+        wrapper.appendChild(pair.number);
+      }
+      wrapper.appendChild(pair.item);
+    });
+    const order = target.join('');
+    for (const option of pairs.map((pair) => pair.item)) {
+      for (const type of ['input', 'change', 'mouseup', 'drop', 'dragend', 'sortupdate']) {
+        try {
+          option.dispatchEvent(new Event(type, { bubbles: true }));
+        } catch {
+          // ignore
+        }
+      }
+    }
+    try {
+      wrapper.dispatchEvent(new Event('input', { bubbles: true }));
+      wrapper.dispatchEvent(new Event('change', { bubbles: true }));
+      wrapper.dispatchEvent(new Event('sortupdate', { bubbles: true }));
+    } catch {
+      // ignore
+    }
+    const onChange = functionProp(wrapper, 'onChange', { includeChildren: true });
+    if (onChange) {
+      try {
+        onChange(order);
+      } catch {
+        try {
+          onChange(target);
+        } catch {
+          // ignore
+        }
+      }
+    }
+    const verified = this._domSortingOrder(question, wrapper).join('') === target.join('');
+    if (!verified) this.log('  排序题未能确认最终顺序，保留未完成');
+    return verified;
+  }
+
+  _fillSorting(question: Question, answer: string, signal?: AbortSignal): Promise<boolean> {
+    return this._fillSortingAsync(question, answer, signal);
+  }
+
+  // ----------------------------------------------------------------------- //
+  // 文本
+  // ----------------------------------------------------------------------- //
+
+  _fillText(question: Question, answer: string, signal?: AbortSignal): boolean {
+    const inputs = inputList(question, this.win);
+    if (!inputs.length) return false;
+    let values: string[];
+    if (inputs.length === 1) {
+      const numbered = extractAnswerByNumber(answer, question.number);
+      values = [cleanDirectTextAnswer(numbered || answer)];
+    } else {
+      values = answerValues(answer, inputs.length);
+      if (values.every((value) => !value.trim())) {
+        const numbered = extractSingleAnswer(answer, question.number);
+        if (numbered) values = [cleanDirectTextAnswer(numbered)];
+      }
+    }
+    if (values.length !== inputs.length || values.some((value) => !value.trim())) return false;
+    return this._fillInputs(inputs, values, signal);
+  }
+
+  async _fillMyVoiceText(question: Question, answer: string, signal?: AbortSignal): Promise<boolean> {
+    const inputs = inputList(question, this.win);
+    if (!inputs.length) return false;
+    const value = limitTextAnswer(cleanDirectTextAnswer(answer), 500);
+    if (!value.trim()) return false;
+    if (!fillTextInputVerified(inputs[0], value, this.win)) return false;
+    return this._waitMyVoiceUpload(question, value, signal);
+  }
+
+  private async _waitMyVoiceUpload(
+    question: Question,
+    answerText: string,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    // P2-5：已有附件检测限定在上传容器内（与 Python `_my_voice_has_uploaded_file` 一致），
+    // 不回退 `document.body`，避免页面上任意无关 `.media-list` 导致误跳上传。
+    const root = asElement(question.element);
+    if (!root) return true;
+    const uploadedMedia = (): boolean =>
+      Boolean(
+        root.querySelector(UPLOAD_MEDIA_LIST_SELECTOR)?.children.length,
+      );
+    if (uploadedMedia()) return true;
+    const fileInput = root.querySelector<HTMLInputElement>('input[type="file"]');
+    if (!fileInput) {
+      // B-13：needs_upload 的 My Voice 必须真的找到上传控件，否则 fail closed
+      if (question.needs_upload === true) {
+        this.log('  My Voice 需要上传附件，但未找到 input[type=file]，保留未完成');
+        return false;
+      }
+      return true;
+    }
+    if (!attachPdfToFileInput(fileInput, answerText, this._pdfFilename)) {
+      this.log('  My Voice 附件写入失败，保留未完成');
+      return false;
+    }
+
+    const start = this._now();
+    let sawUploading = false;
+    let attempts = 0;
+    for (;;) {
+      attempts += 1;
+      if (signal?.aborted) return false;
+      if (root.querySelector('.media-status-done')) return true;
+      if (uploadedMedia()) return true;
+      const notices = [...(root.ownerDocument?.querySelectorAll('.ant-message-notice') ?? [])].map((node) =>
+        textOf(node),
+      );
+      if (notices.some((notice) => /上传失败/.test(notice))) return false;
+      if (notices.some((notice) => /上传成功/.test(notice))) return true;
+      if (
+        root.querySelector(
+          '.media-status-uploading, .ant-progress, .ant-spin-spinning, [class*="progress"]',
+        )
+      ) {
+        sawUploading = true;
+      }
+      if (attempts > 10000 || this._now() - start >= this._uploadTimeout) {
+        this.log(
+          `  My Voice 附件上传${sawUploading ? '超时' : '未开始'}（${Math.round(
+            (this._now() - start) / 1000,
+          )}s），保留未完成`,
+        );
+        return false;
+      }
+      try {
+        await this._sleepMs(100, signal);
+      } catch {
+        return false;
+      }
+    }
+  }
+
+  // ----------------------------------------------------------------------- //
+  // 讨论区 / 自评 / 闪卡
+  // ----------------------------------------------------------------------- //
+
+  async _fillDiscussionBoard(
+    question: Question,
+    answer: string,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    const root = asElement(question.element) ?? this._doc;
+    if (!root) return false;
+    const textarea =
+      (asElement(question.inputs?.[0]) as HTMLTextAreaElement | null) ??
+      root.querySelector<HTMLTextAreaElement>(
+        '.ds-discussion-bottom textarea, textarea[placeholder*="评论"], .ds-discussion-reply textarea',
+      );
+    if (!textarea) return false;
+    const text = cleanDirectTextAnswer(answer).slice(0, 900);
+    if (!text.trim()) return false;
+
+    const doc = textarea.ownerDocument;
+    if (this._postedDiscussionDocs.has(doc)) {
+      this.log('  讨论区本页已发布过，跳过重复发帖');
+      return true;
+    }
+    const countRe = /全部评论[（(]\s*(\d+)\s*[）)]/g;
+    const countBefore = this._commentCount(doc, countRe);
+    if (!fillTextInputVerified(textarea, text, this.win)) return false;
+
+    const buttons = queryAll(
+      root,
+      'button.submit-btn, .btns-submit button, .ds-discussion-bottom-btns button, ' +
+        '.ds-discussion-bottom button, button.ant-btn-default, button',
+      this.win,
+    );
+    const publish = buttons.find((button) => {
+      const label = textOf(button).toLowerCase();
+      return label.includes('发布') || label.includes('submit');
+    });
+    if (!publish) {
+      this.log('  未找到讨论区发布按钮，保留未完成');
+      return false;
+    }
+    this._postedDiscussionDocs.add(doc);
+    if (!safeClick(publish, this.win) && !jsMouseClick(publish, this.win)) {
+      this._postedDiscussionDocs.delete(doc);
+      return false;
+    }
+
+    const start = this._now();
+    let attempts = 0;
+    for (;;) {
+      attempts += 1;
+      if (signal?.aborted) return false;
+      const countAfter = this._commentCount(doc, countRe);
+      if (countBefore !== null && countAfter !== null && countAfter > countBefore) return true;
+      if (!String(textarea.value ?? '').trim()) return true;
+      if (attempts > 10000 || this._now() - start >= this._discussionTimeout) break;
+      try {
+        await this._sleepMs(100, signal);
+      } catch {
+        return false;
+      }
+    }
+    this.log('  讨论区发布后未检测到评论数增加或输入框清空，保留未完成');
+    return false;
+  }
+
+  private _commentCount(doc: Document, re: RegExp): number | null {
+    const text = `${doc.body?.innerText ?? doc.body?.textContent ?? ''}`;
+    re.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    let last: number | null = null;
+    while ((match = re.exec(text)) !== null) {
+      last = Number(match[1]);
+    }
+    return last;
+  }
+
+  _fillSelfCheckOrChecklist(question: Question, signal?: AbortSignal): boolean {
+    const root = asElement(question.element) ?? this._doc;
+    if (!root) return false;
+    const rows = queryAll(root, 'tbody tr.ant-table-row, tr.ant-table-row', this.win).filter(
+      (row) => !classOf(row).includes('category-name'),
+    );
+    if (!rows.length) return false;
+    for (const row of rows) {
+      if (signal?.aborted) return false;
+      const border = row.querySelector('.anticon-border, [aria-label="border"]');
+      if (border) {
+        const clicked = safeClick(border, this.win) || jsMouseClick(border, this.win);
+        if (!clicked) return false;
+        continue;
+      }
+      if (row.querySelector('.anticon-check, [aria-label="check"]')) continue;
+      // 没有勾选图标的行（分节标题等）允许跳过。
+    }
+    return true;
+  }
+
+  async _fillVocabularyFlashcard(
+    question: Question,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    const root = asElement(question.element) ?? this._doc?.body ?? null;
+    if (!root) return false;
+    let clicked = 0;
+    // P1-9：首张卡片先等 React 渲染（Python `wait(2)`），之后每张 450ms，且校验卡片文本变化。
+    if (this._flashcardStartDelayMs > 0) {
+      try {
+        await this._sleepMs(this._flashcardStartDelayMs, signal);
+      } catch {
+        return false;
+      }
+    }
+    const readCardText = (): string =>
+      textOf(
+        root.querySelector(
+          '#question-vocabulary-base-id, [id*="question-vocabulary"], .voc-card, .vocabulary-card, .vocCard',
+        ) ?? root,
+      ).slice(0, 120);
+    let previousText = readCardText();
+    for (let attempt = 0; attempt < this._flashcardMaxClicks; attempt += 1) {
+      if (signal?.aborted) return false;
+      if (root.querySelector('.action.next.disabled')) return true;
+      const next = queryAll(
+        root,
+        '.vocActions .next, .action.next, .next-btn, .vocabulary-actions .next, ' +
+          'button.next, .flashcard-next, [class*="next"]:not([class*="disabled"])',
+        this.win,
+      ).find((element) => !classOf(element).includes('disabled'));
+      if (!next) {
+        if (clicked > 0 || root.querySelector('.action.next.disabled')) return true;
+        // B-14：单张闪卡没有 next 按钮时，Python `FlashcardHandler.handle` 视为已完成
+        this.log('  单词闪卡只有一张（未找到 next 按钮），视为已完成');
+        return true;
+      }
+      if (!safeClick(next, this.win)) return false;
+      clicked += 1;
+      try {
+        await this._sleepMs(this._flashcardStepDelayMs, signal);
+      } catch {
+        return false;
+      }
+      const currentText = readCardText();
+      if (currentText && previousText && currentText !== previousText) {
+        this.log(`  单词闪卡第 ${clicked} 张：${currentText.slice(0, 40)}`);
+      }
+      previousText = currentText || previousText;
+    }
+    this.log(`  单词闪卡点击 ${clicked} 次后仍未结束`);
+    return false;
+  }
+}
