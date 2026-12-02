@@ -1,4 +1,4 @@
-import hashlib, json, logging, os, sys, random, re, tempfile, threading, time, base64
+﻿import hashlib, json, logging, os, sys, random, re, tempfile, threading, time, base64
 try:
     import winsound
 except ImportError:
@@ -5125,7 +5125,10 @@ class PromptBuilder:
 class AnswerExecutor:
 
     ANSWER_LABEL_PATTERN = r'(?:My voice文字作答|简答题|选词/选择填空|填空题|答案|选词填空|翻译|Answer)'
-    NUMBER_PREFIX_PATTERN = r'(?:空\s*)?\d+\s*[.、:：\)\]]|Blank\s*\d+\s*[.、:：\)\]]'
+    NUMBER_PREFIX_PATTERN = (
+        r'(?:空\s*)?\d+\s*(?:\.(?!\d)|[、:：\)\]])'
+        r'|Blank\s*\d+\s*(?:\.(?!\d)|[、:：\)\]])'
+    )
 
     def __init__(self, driver, tts: Optional["TTSEngine"] = None, stop_requested=None):
         self.driver = driver
@@ -5585,7 +5588,8 @@ class AnswerExecutor:
 
     @staticmethod
     def _number_prefix_pattern(number: int) -> str:
-        return rf'(?:(?:空\s*)?{number}\s*[.、:：\)\]]|Blank\s*{number}\s*[.、:：\)\]])'
+        return (rf'(?:(?:空\s*)?{number}\s*(?:\.(?!\d)|[、:：\)\]])'
+                rf'|Blank\s*{number}\s*(?:\.(?!\d)|[、:：\)\]]))')
 
     RECORD_LEAD_PAD = 0.8
     RECORD_RETRY_PAD = 1.3
@@ -7794,12 +7798,25 @@ class PublishQuestionParser:
             blocks = self.driver.execute_script("""
                 const block = arguments[0].closest('[data-lexical-node-type="question-block"]');
                 const parts = [];
+                let skipped = 0;
                 for (let el = block && block.previousElementSibling; el && parts.length < 12;
                      el = el.previousElementSibling) {
                     const type = el.getAttribute('data-lexical-node-type') || '';
-                    if (!/^(base-paragraph|paragraph|highlight-block|table|list)$/.test(type) &&
-                        !/^(P|TABLE|UL|OL|BLOCKQUOTE)$/.test(el.tagName)) break;
+                    // 跳过不可见的 anchor 占位节点（Lexical 用它做定位，没有任何文本）
+                    if (type === 'anchor') {
+                        if (++skipped > 8) break;
+                        continue;
+                    }
+                    const isBodyBlock =
+                        /^(base-paragraph|paragraph|highlight-block|table|list)$/.test(type) ||
+                        /^(P|TABLE|UL|OL|BLOCKQUOTE)$/.test(el.tagName);
+                    if (!isBodyBlock) break;
                     if (el.querySelector('[data-ipublish-question-group-type]')) break;
+                    // 跳过只含空白/anchor 的空段落，继续向前找真正的题干
+                    if (!(el.innerText || '').trim()) {
+                        if (++skipped > 8) break;
+                        continue;
+                    }
                     parts.unshift(el);
                 }
                 return parts;
@@ -12084,7 +12101,7 @@ class AISolver:
             value = (value or '').strip()
             if not value:
                 return ''
-            parts.append(f'{index + 1}.{value}')
+            parts.append(f'{index + 1}. {value}')
         return '\n'.join(parts)
 
     def _answer_api_link_answer(self, values: List[str]) -> str:
@@ -13721,10 +13738,10 @@ class AISolver:
     def _normalize_fill_answer_capitalization(self, question: Question, answer: str) -> str:
         count = question.answer_count or 1
         values = AnswerExecutor._parse_banked_answer(answer, count)
-        if not values or not any(values):
+        if not values or not all((value or '').strip() for value in values):
             return answer
         values = self._capitalize_sentence_initial_answers(question.text, values)
-        return ' '.join(f'{index + 1}.{value}'
+        return ' '.join(f'{index + 1}. {value}'
                         for index, value in enumerate(values) if value)
 
     @staticmethod
@@ -13757,7 +13774,7 @@ class AISolver:
         parse_count = max(offset + count, total_blanks)
         parsed = AnswerExecutor._parse_banked_answer(answer, parse_count)
         values = parsed[offset:offset + count]
-        return ' '.join(f'{index + 1}.{value}'
+        return ' '.join(f'{index + 1}. {value}'
                         for index, value in enumerate(values) if value)
 
     def _publish_advance_page(self) -> bool:
