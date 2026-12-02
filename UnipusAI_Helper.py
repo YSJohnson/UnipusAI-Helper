@@ -12879,9 +12879,12 @@ class AISolver:
 
     def _process_publish_content(self, task_name: str = '') -> bool:
         print("    检测到新版 ipublish 播放器（course-v3），启用专用适配流程")
+        self._publish_diag_reset()
         self.publish_executor.dismiss_rules_popup()
         if not self._publish_prepare_scope(task_name):
             return False
+        # 阅读器正文加载后「本单元学习规则」弹窗才出现，这里再关一次
+        self.publish_executor.dismiss_rules_popup()
         # 新版播放器：优先请求官方答案接口；仅当本任务需要且已配置 AI 时才读取隔壁原文
         api_ready = self._answer_api_prepare(task_name)
         if getattr(self, '_pending_reading_context', None):
@@ -12963,6 +12966,7 @@ class AISolver:
             print(f"    另有 {rejected} 个题目组因正确率不足 60% 被平台拒绝提交")
         if skipped:
             print(f"    另有 {skipped} 个题目组题型暂不支持或未渲染，已跳过")
+            self._publish_print_skip_diagnostics()
         self._answer_api_report()
         if ai_skipped and not skipped and not rejected:
             self._last_tab_outcome = 'skipped_no_ai'
@@ -12972,9 +12976,16 @@ class AISolver:
             return False
         if not handled and not skipped and not rejected and not record_skipped and not ai_skipped:
             if not videos and not reading:
-                print("    当前任务没有可处理的题目或视频，请检查课程目录中的实际进度")
+                if getattr(self, '_publish_media_failed', False):
+                    print("    检测到音视频节点但无法播放，保留未确认")
+                    return False
+                print(f"    {self._publish_no_content_reason()}")
+                self._publish_print_skip_diagnostics()
                 return False
             print("    本任务正文已浏览，请以课程目录显示的进度为准")
+        if getattr(self, '_publish_media_failed', False):
+            print("    有音视频节点未能播放，本任务保留未完成")
+            return False
         return not self._should_stop() and not skipped and not rejected and not record_skipped and not ai_skipped
 
     def _publish_read_task(self):
@@ -12999,6 +13010,13 @@ class AISolver:
             return count
 
     def _publish_play_task_media(self):
+        # 视频页的「单元学习规则」弹窗常在正文渲染后才出现，会挡住页面；
+        # 进入播放前连续尝试关闭，避免用户看到页面一直停在弹窗上。
+        for _ in range(3):
+            if self.publish_executor.dismiss_rules_popup():
+                break
+            if self.stop_requested.wait(0.4):
+                return None
         with PublishFrameContext(self.driver) as context:
             if not context.entered:
                 return None
@@ -13006,6 +13024,7 @@ class AISolver:
                 '[data-lexical-node-type="insert-video"], [data-lexical-node-type="insert-audio"]')
             scoped = self._publish_scoped_groups([{'element': wrapper} for wrapper in wrappers])
             played = 0
+            self._publish_media_failed = False
             for state in scoped:
                 wrapper = state['element']
                 if self.driver.execute_script('return !!arguments[0].closest("[data-ipublish-question-group-type]")', wrapper):
@@ -13016,27 +13035,88 @@ class AISolver:
                 try:
                     self.driver.execute_script('arguments[0].scrollIntoView({block:"center"});', wrapper)
                     tag = 'audio' if wrapper.get_attribute('data-lexical-node-type') == 'insert-audio' else 'video'
-                    video = WebDriverWait(self.driver, 15).until(
-                        lambda d: wrapper.find_elements(By.TAG_NAME, tag) or False)[0]
-                    self.driver.execute_script('arguments[0].muted=true; arguments[0].playbackRate=2; arguments[0].play();', video)
+                    try:
+                        video = WebDriverWait(self.driver, 10).until(
+                            lambda d: wrapper.find_elements(By.TAG_NAME, tag) or False)[0]
+                    except TimeoutException:
+                        # 有些视频节点只渲染封面图，点击后才在弹层里生成 <video>
+                        try:
+                            self.driver.execute_script('arguments[0].click();', wrapper)
+                        except Exception:
+                            pass
+                        try:
+                            video = WebDriverWait(self.driver, 5).until(
+                                lambda d: (wrapper.find_elements(By.TAG_NAME, tag)
+                                           or d.find_elements(By.TAG_NAME, tag)) or False)[0]
+                        except TimeoutException:
+                            print(f'    跳过无法播放的音视频节点（页面内未找到 <{tag}>）')
+                            self._publish_media_failed = True
+                            continue
+                    play_state = self.driver.execute_async_script(
+                        'const v=arguments[0], done=arguments[arguments.length-1];'
+                        'v.muted=true; v.playbackRate=2;'
+                        'v.play().then(function(){done("ok");})'
+                        '.catch(function(e){done("rejected:"+((e&&e.name)||"unknown"));});',
+                        video)
+                    if str(play_state).startswith('rejected'):
+                        print(f'    视频自动播放被拒绝（{play_state}），1 秒后重试')
+                        if self.stop_requested.wait(1.0):
+                            return None
+                        self.driver.execute_script(
+                            'arguments[0].muted=true; arguments[0].play();', video)
                     duration = WebDriverWait(self.driver, 15).until(
                         lambda d: d.execute_script('return Number.isFinite(arguments[0].duration) && arguments[0].duration || 0', video))
                     print(f'    播放当前任务音视频（{int(duration)} 秒）')
                     deadline = time.monotonic() + duration + 60
+                    last_time = -1.0
+                    last_move = time.monotonic()
+                    stalled = 0
+                    media_failed = False
                     while not self._should_stop() and time.monotonic() < deadline:
                         progress = self.driver.execute_script(
-                            'return {ended:arguments[0].ended, error:!!arguments[0].error}', video)
+                            'const v=arguments[0]; return {ended:v.ended, error:!!v.error, '
+                            'code:(v.error&&v.error.code)||0, t:v.currentTime, '
+                            'paused:v.paused, ready:v.readyState};', video)
                         if progress['ended']:
                             break
-                        if progress['error'] or self.stop_requested.wait(0.5):
+                        if progress['error']:
+                            print(f"    视频解码失败（错误码 {progress['code']}）")
+                            media_failed = True
+                            break
+                        current_time = progress['t'] or 0
+                        if current_time > last_time + 0.2:
+                            last_time = current_time
+                            last_move = time.monotonic()
+                        elif time.monotonic() - last_move > 8.0:
+                            stalled += 1
+                            if stalled <= 2:
+                                print(f"    视频没有播放进度（paused={progress['paused']}，"
+                                      f"ready={progress['ready']}），尝试恢复播放（第 {stalled} 次）")
+                                self.driver.execute_script(
+                                    'arguments[0].muted=true; arguments[0].play();', video)
+                                last_move = time.monotonic()
+                            else:
+                                print('    视频持续无进度，停止等待')
+                                media_failed = True
+                                break
+                        if self.stop_requested.wait(0.5):
                             return None
                     else:
                         print('    视频未播放完成')
-                        return None
+                        media_failed = True
+                    if media_failed:
+                        self._publish_media_failed = True
+                        continue
                     played += 1
                 except Exception as exc:
-                    print(f'    视频播放失败: {str(exc)[:100]}')
-                    return None
+                    if (self._is_window_closed_error(exc) or self._is_fatal_driver_error(exc)):
+                        raise
+                    detail = ' '.join(str(exc).split())
+                    if detail in ('', 'Message:'):
+                        detail = f'未找到 {locals().get("tag", "video")} 元素或读取时长超时'
+                    print(f'    视频播放失败（{type(exc).__name__}）: {detail[:120]}')
+                    self._publish_media_failed = True
+                    continue
                 finally:
                     try:
                         if video is not None:
@@ -13287,17 +13367,85 @@ class AISolver:
                 return True
             return False
 
+    def _publish_diag_reset(self) -> None:
+        self._publish_diag = {
+            'iframe_failed': False,
+            'no_groups': False,
+            'body_not_rendered': False,
+            'parse_empty': [],
+            'unknown_type': [],
+            'render_failed': [],
+        }
+
+    def _publish_diag_add(self, bucket: str, group_type: str, key: str) -> None:
+        if getattr(self, '_publish_diag', None) is None:
+            self._publish_diag_reset()
+        item = {'type': group_type or '(无类型)', 'key': self._publish_diag_key(key)}
+        target = self._publish_diag.setdefault(bucket, [])
+        if item not in target:
+            target.append(item)
+
+    @staticmethod
+    def _publish_diag_key(key: str) -> str:
+        return re.sub(r'\s+', ' ', key or '').strip()[:120] or '未知'
+
+    @staticmethod
+    def _publish_diag_item_text(item: Dict[str, str]) -> str:
+        return f"{item.get('type') or '(无类型)'}（容器 {item.get('key') or '未知'}）"
+
+    def _publish_frame_body_rendered(self) -> bool:
+        try:
+            return bool(self.driver.execute_script("""
+                const root = document.querySelector('.editor-content') || document.body;
+                if (!root) return false;
+                const text = (root.innerText || root.textContent || '').trim();
+                return !!text || !!root.querySelector('[data-lexical-node-type], [data-question-id]');
+            """))
+        except Exception:
+            return False
+
+    def _publish_print_skip_diagnostics(self) -> None:
+        diag = getattr(self, '_publish_diag', None) or {}
+        for item in diag.get('unknown_type', []):
+            print(f"      题组类型不认识：{self._publish_diag_item_text(item)}")
+        for item in diag.get('parse_empty', []):
+            print(f"      有题组但解析出 0 道题：{self._publish_diag_item_text(item)}")
+        for item in diag.get('render_failed', []):
+            print(f"      题组正文未渲染出来：{self._publish_diag_item_text(item)}")
+
+    def _publish_no_content_reason(self) -> str:
+        diag = getattr(self, '_publish_diag', None) or {}
+        if diag.get('iframe_failed'):
+            return "当前任务没有可处理内容：未能进入 ipublish 内容 iframe（iframe 未渲染）"
+        if diag.get('body_not_rendered'):
+            return "当前任务没有可处理内容：iframe 已进入但正文内容没渲染出来"
+        if diag.get('no_groups'):
+            return "当前任务没有可处理内容：正文已渲染，但页面里没有任何题组"
+        if diag.get('parse_empty'):
+            return "当前任务没有可处理内容：有题组但解析出 0 道题"
+        if diag.get('unknown_type'):
+            return "当前任务没有可处理内容：题组类型不认识"
+        if diag.get('render_failed'):
+            return "当前任务没有可处理内容：有题组但正文内容没渲染出来"
+        return "当前任务没有可处理的题目或视频，请检查课程目录中的实际进度"
+
     def _publish_process_next_group(self) -> str:
         self.publish_executor.dismiss_rules_popup()
         with PublishFrameContext(self.driver) as context:
             if not context.entered:
-                print("    未能进入 ipublish 内容 iframe")
+                self._publish_diag['iframe_failed'] = True
+                print("    未能进入 ipublish 内容 iframe（iframe 未渲染或未加载）")
                 return 'error'
 
             parser = self.publish_parser
             groups = parser.collect_groups()
             if not groups:
-                print("    内容层没有找到题目组（可能仍在加载）")
+                if self._publish_frame_body_rendered():
+                    self._publish_diag['no_groups'] = True
+                    print("    正文已渲染，但页面里没有任何题组")
+                else:
+                    self._publish_diag['body_not_rendered'] = True
+                    print("    ipublish 内容 iframe 已进入，但正文内容没渲染出来，未检测到题组")
                 return 'done'
 
             try:
@@ -13373,7 +13521,8 @@ class AISolver:
         time.sleep(0.4)
 
         if not self._publish_wait_group_rendered(group):
-            print("    题目组滚动后仍未渲染，跳过该组（下次再处理）")
+            self._publish_diag_add('render_failed', group_type, key)
+            print(f"    题目组 {group_type}（容器 {self._publish_diag_key(key)}）滚动后仍未渲染，跳过该组（下次再处理）")
             self._publish_processed_groups.add(key)
             return 'skipped'
 
@@ -13385,7 +13534,13 @@ class AISolver:
 
         print(f"\n    题目组 {group_type}：{len(questions)} 道题")
         if not questions:
-            print("    该题目组没有可解析的题目，跳过")
+            group_kind = parser.classify_group(group_type)
+            if group_kind == 'unknown' and parser._kind_from_questions(group) == 'unknown':
+                self._publish_diag_add('unknown_type', group_type, key)
+                print(f"    题目组 {group_type}（容器 {self._publish_diag_key(key)}）类型不认识，跳过")
+            else:
+                self._publish_diag_add('parse_empty', group_type, key)
+                print(f"    题目组 {group_type}（容器 {self._publish_diag_key(key)}）解析出 0 道题，跳过")
             self._publish_processed_groups.add(key)
             return 'skipped'
         self._last_question_types = set(getattr(self, '_last_question_types', None) or ()) | {q.q_type for q in questions}
