@@ -1,4 +1,4 @@
-import hashlib, json, logging, os, sys, random, re, tempfile, threading, time, base64
+﻿import hashlib, json, logging, os, sys, random, re, tempfile, threading, time, base64
 try:
     import winsound
 except ImportError:
@@ -7896,12 +7896,25 @@ class PublishQuestionParser:
             blocks = self.driver.execute_script("""
                 const block = arguments[0].closest('[data-lexical-node-type="question-block"]');
                 const parts = [];
+                let skipped = 0;
                 for (let el = block && block.previousElementSibling; el && parts.length < 12;
                      el = el.previousElementSibling) {
                     const type = el.getAttribute('data-lexical-node-type') || '';
-                    if (!/^(base-paragraph|paragraph|highlight-block|table|list)$/.test(type) &&
-                        !/^(P|TABLE|UL|OL|BLOCKQUOTE)$/.test(el.tagName)) break;
+                    // 跳过不可见的 anchor 占位节点（Lexical 用它做定位，没有任何文本）
+                    if (type === 'anchor') {
+                        if (++skipped > 8) break;
+                        continue;
+                    }
+                    const isBodyBlock =
+                        /^(base-paragraph|paragraph|highlight-block|table|list)$/.test(type) ||
+                        /^(P|TABLE|UL|OL|BLOCKQUOTE)$/.test(el.tagName);
+                    if (!isBodyBlock) break;
                     if (el.querySelector('[data-ipublish-question-group-type]')) break;
+                    // 跳过只含空白/anchor 的空段落，继续向前找真正的题干
+                    if (!(el.innerText || '').trim()) {
+                        if (++skipped > 8) break;
+                        continue;
+                    }
                     parts.unshift(el);
                 }
                 return parts;
