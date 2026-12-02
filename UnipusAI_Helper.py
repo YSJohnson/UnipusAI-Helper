@@ -13380,6 +13380,8 @@ class AISolver:
         self.publish_executor.dismiss_rules_popup()
         if not self._publish_prepare_scope(task_name):
             return False
+        # 阅读器正文加载后「本单元学习规则」弹窗才出现，这里再关一次
+        self.publish_executor.dismiss_rules_popup()
         # 新版播放器：优先请求官方答案接口；仅当本任务需要且已配置 AI 时才读取隔壁原文
         api_ready = self._answer_api_prepare(task_name)
         if getattr(self, '_pending_reading_context', None):
@@ -13493,6 +13495,7 @@ class AISolver:
             self._last_tab_upload_notes = other
         if skipped:
             print(f"    另有 {skipped} 个题目组题型暂不支持或未渲染，已跳过")
+            self._publish_print_skip_diagnostics()
         self._answer_api_report()
         if ai_skipped and not skipped and not upload_skipped and not rejected:
             self._last_tab_outcome = 'skipped_no_ai'
