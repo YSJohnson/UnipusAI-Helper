@@ -10539,7 +10539,7 @@ def _format_webdriver_error(exc: Exception, driver=None) -> str:
 
 
 def _wait_for_unit_container(driver, course_home_url: str, stop_requested=None,
-                             max_attempts: int = 3, per_attempt_timeout: int = 18):
+                             max_attempts: int = 4, per_attempt_timeout: int = 15):
     last_summary = ''
     for attempt in range(1, max_attempts + 1):
         if stop_requested is not None and stop_requested.is_set():
@@ -11524,8 +11524,79 @@ class AISolver:
             return round(float(value), 1)
         return None
 
+    def _wait_task_page_opened(self, course_home_url: str, timeout: float = 12.0) -> bool:
+        """等待任务页真正打开；目录页原地不动说明点击没有生效。"""
+        home = (course_home_url or '').split('#')[0].rstrip('/')
+        deadline = time.monotonic() + timeout
+        while not self._should_stop() and time.monotonic() < deadline:
+            try:
+                url = (self.driver.current_url or '').split('#')[0].rstrip('/')
+            except Exception:
+                url = ''
+            if url and home and url != home:
+                return True
+            if PublishPlayer.find_frame(self.driver) is not None:
+                return True
+            if self.stop_requested.wait(0.25):
+                return False
+        return False
+
+    def _click_publish_task_by_name(self, tab_name: str, matching_indices: set,
+                                    home_url: str, timeout: float = 3.0,
+                                    name_occurrence: int = 0) -> bool:
+        """在课程目录里点击任务行。
+
+        同名任务在每个 Unit 都会出现，必须按扫描时的分节索引确认目标行；
+        索引对不上就跳过，绝不回退去点其他同名任务（避免误进别的 Unit）。
+        """
+        for _round in range(2):
+            if self._should_stop():
+                return False
+            try:
+                rows = self.driver.find_elements(
+                    By.CSS_SELECTOR,
+                    '[class*="taskItemInnerLayout"], [class*="nodeItemInnerLayout"]')
+            except Exception:
+                return False
+            seen_same_name = 0
+            target = None
+            for dom_index, row in enumerate(rows):
+                try:
+                    if not row.is_displayed():
+                        continue
+                    name_elem = row.find_element(
+                        By.CSS_SELECTOR, '[class*="taskTypeName"], [class*="nodeTypeName"]')
+                    if name_elem.text.strip() != tab_name:
+                        continue
+                except Exception:
+                    continue
+                if seen_same_name != name_occurrence:
+                    seen_same_name += 1
+                    continue
+                target = (dom_index, row, name_elem)
+                break
+            if target is None:
+                if self.stop_requested.wait(0.8):
+                    return False
+                continue
+            dom_index, row, name_elem = target
+            if dom_index not in matching_indices:
+                print("    任务所在章节与扫描结果不一致，跳过")
+                return False
+            for element in (name_elem, row):
+                try:
+                    self.driver.execute_script("arguments[0].click();", element)
+                except Exception:
+                    continue
+                if self._wait_task_page_opened(home_url, timeout=timeout):
+                    return True
+            if self.stop_requested.wait(0.8):
+                return False
+        return False
+
     def _process_selected_tab(self, tab: Dict, task_idx: int, total: int,
-                              chapter_name: str, course_home_url: str) -> str:
+                              chapter_name: str, course_home_url: str,
+                              _retry: bool = True) -> str:
         tab_name = tab.get('l1_title', 'unknown')
         self._current_task_section = str(tab.get('section') or tab.get('l2_title') or '')
 
@@ -11579,7 +11650,7 @@ class AISolver:
                         return 'skipped'
                     if self._should_stop():
                         return 'stopped'
-                    select_course_unit(self.driver, unit_tabs[unit_index], self.stop_requested, settle_timeout=0)
+                    select_course_unit(self.driver, unit_tabs[unit_index], self.stop_requested, settle_timeout=0.8)
                 except Exception as e:
                     if (AISolver._is_window_closed_error(e)
                             or AISolver._is_fatal_driver_error(e)
@@ -11598,29 +11669,9 @@ class AISolver:
                 matching_indices = {row['index'] for row in task_rows
                                     if (row.get('name') or '').strip() == tab_name
                                     and (row.get('section') or '').strip() == expected_section}
-                chapters = self.driver.find_elements(
-                    By.CSS_SELECTOR, '[class*="taskItemInnerLayout"], [class*="nodeItemInnerLayout"]'
-                )
-                name_occurrence = 0
-                for dom_index, ch in enumerate(chapters):
-                    if self._should_stop():
-                        return 'stopped'
-                    try:
-                        if not ch.is_displayed():
-                            continue
-                        name_elem = ch.find_element(
-                            By.CSS_SELECTOR, '[class*="taskTypeName"], [class*="nodeTypeName"]')
-                        if name_elem.text.strip() == tab_name:
-                            if name_occurrence == tab.get('_name_occurrence', 0):
-                                if dom_index not in matching_indices:
-                                    print("    任务所在章节与扫描结果不一致，跳过")
-                                    return 'skipped'
-                                self.driver.execute_script("arguments[0].click();", name_elem)
-                                chapter_clicked = True
-                                break
-                            name_occurrence += 1
-                    except Exception:
-                        continue
+                chapter_clicked = self._click_publish_task_by_name(
+                    tab_name, matching_indices, course_home_url,
+                    name_occurrence=tab.get('_name_occurrence', 0))
             except Exception as e:
                 print(f"    重新定位章节失败: {_format_webdriver_error(e, self.driver)}")
 
@@ -11629,7 +11680,21 @@ class AISolver:
             if not chapter_clicked:
                 print("  点击章节失败，跳过")
                 return 'skipped'
-            if self.stop_requested.wait(3):
+            if not self._wait_task_page_opened(course_home_url, timeout=12.0 if _retry else 8.0):
+                if _retry:
+                    print("    任务页未打开，重新定位后重试...")
+                    try:
+                        self.driver.get(course_home_url)
+                    except Exception as exc:
+                        print(f"    返回目录失败：{str(exc)[:80]}")
+                        return 'skipped'
+                    if self.stop_requested.wait(1.0):
+                        return 'stopped'
+                    return self._process_selected_tab(tab, task_idx, total, chapter_name,
+                                                      course_home_url, _retry=False)
+                print("    任务页仍未打开，跳过")
+                return 'skipped'
+            if self.stop_requested.wait(1.0):
                 return 'stopped'
             success = self._process_tab_with_accumulation(tab_name, task_idx, 0)
             if self._should_stop():
