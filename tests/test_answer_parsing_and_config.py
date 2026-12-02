@@ -119,6 +119,81 @@ class AnswerExecutorParsingTests(unittest.TestCase):
             ["first", "second"],
         )
 
+    def test_strip_trailing_ai_notes_in_fill_parsers(self):
+        # 实跑复现：Viewing and synthesizing（10 空）末尾附带「注：……」说明行
+        raw_10 = (
+            "1. depleted\n"
+            "2. available when and where it's needed\n"
+            "3. solar, wind\n"
+            "4. transport electricity\n"
+            "5. grid\n"
+            "6. infrastructure\n"
+            "7. rechargeable\n"
+            "8. adding weight\n"
+            "9. chemical energy\n"
+            "10. optimistic\n\n"
+            "注：题目未提供完整原文或音视频转写，以上为根据上下文推测，无法逐空核对原词。"
+        )
+        parsed = m.AnswerExecutor._split_numbered_answers(raw_10, 10)
+        self.assertEqual(len(parsed), 10)
+        self.assertEqual(parsed[-1], "optimistic")
+        self.assertEqual(m.AnswerExecutor._parse_banked_answer(raw_10, 10)[-1], "optimistic")
+
+        # 常见中英文尾注形式（含分隔线、Markdown 加粗/引用/列表、括号内联注、多行编号尾注）
+        for raw, expected in (
+            ("1. a\n2. optimistic\n注：同上", ["a", "optimistic"]),
+            ("1. a\n2. optimistic\r\n\r\nNote: guessed from context.", ["a", "optimistic"]),
+            ("1. a\n2. optimistic\n---\n说明：以上仅供参考", ["a", "optimistic"]),
+            ("1. a\n2. optimistic\n\n**注：**根据上下文推测", ["a", "optimistic"]),
+            ("1. a\n2. optimistic\n> **Note**: inferred", ["a", "optimistic"]),
+            ("1. a\n2. optimistic\n* 备注：无法核对原词", ["a", "optimistic"]),
+            ("1. a\n2. optimistic\n\nP.S. inferred from context", ["a", "optimistic"]),
+            ("1. a\n2. optimistic\n\n注：\n1. 第1空推测\n2. 第2空推测", ["a", "optimistic"]),
+            ("1. a\n2. optimistic（注：仅供参考）", ["a", "optimistic"]),
+            ("1. a\n2. optimistic (Note: guessed)", ["a", "optimistic"]),
+            ("first\nsecond\n\n备注：第2空不确定", ["first", "second"]),
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(m.AnswerExecutor._parse_banked_answer(raw, 2), expected)
+
+        # 前置说明行不得误删后续编号答案；正常包含 note / ps 的答案也不得误删
+        prefaced = "选词填空\n说明：以下为各空答案\n1. alpha\n2. beta\n\n注：第2空推测"
+        self.assertEqual(m.AnswerExecutor._parse_banked_answer(prefaced, 2), ["alpha", "beta"])
+        self.assertEqual(
+            m.AnswerExecutor._parse_banked_answer("1. take a note\n2. Note: important", 2),
+            ["take a note", "Note: important"],
+        )
+        self.assertEqual(
+            m.AnswerExecutor._parse_banked_answer("first\nps value", 2),
+            ["first", "ps value"],
+        )
+
+        # 单空与 _sanitize_fill_answer / _normalize_fill_answer_capitalization 端到端链路同样剥离尾注
+        self.assertEqual(
+            m.AISolver._sanitize_fill_answer("optimistic\n\n注：根据上下文推测"),
+            "optimistic",
+        )
+        self.assertEqual(
+            m.AISolver._sanitize_fill_answer("1. (1) optimistic\n\nNote: inferred"),
+            "1. optimistic",
+        )
+        solver = object.__new__(m.AISolver)
+        q_fill = m.Question(
+            number=1,
+            text="Focus on (1) and stay (2) about it.",
+            q_type=m.QuestionType.FILL_IN,
+            element=None,
+            blank_count=2,
+        )
+        sanitized = solver._publish_answer_text(
+            q_fill, "1. clean energy\n2. optimistic\n\n注：根据上下文推测", blank_offset=0, total_blanks=2
+        )
+        normalized = solver._normalize_fill_answer_capitalization(q_fill, sanitized)
+        self.assertEqual(
+            m.AnswerExecutor._parse_banked_answer(normalized, 2),
+            ["clean energy", "optimistic"],
+        )
+
     def test_resolve_dropdown_choice(self):
         blank = {"options": ["/s/", "/z/", "/ɪz/"]}
         self.assertEqual(m.AnswerExecutor._resolve_dropdown_choice("/z/", blank), ("/z/", 1))
@@ -216,6 +291,49 @@ class PublishParsingTests(unittest.TestCase):
         self.assertEqual(ex._parse_sorting_order("1. D B A C", list("ABCD")), ["D", "B", "A", "C"])
         self.assertEqual(ex._parse_sorting_order("CBAD", list("ABCD")), ["C", "B", "A", "D"])
         self.assertEqual(ex._parse_sorting_order("A B", list("ABCD")), [])
+
+    def test_capitalize_sentence_initial_answers_excludes_colons_semicolons_and_abbrevs(self):
+        # 实跑复现：Unit 3 Banked cloze 空 3 位于英文冒号后，原词 harnessing 不应被强行改大写
+        passage = (
+            "Nuclear fusion is the power source of the stars. "
+            "Not only is fusion much more powerful than (1) energy sources such as fossil fuels, "
+            "it produces (2) waste. For more than 60 years, scientists have pursued one of the "
+            "toughest scientific challenges ever conceived: (3) nuclear fusion to generate "
+            "abundant clean energy here on the earth."
+        )
+        self.assertEqual(
+            m.AISolver._capitalize_sentence_initial_answers(
+                passage, ["conventional", "minimal", "harnessing"]
+            ),
+            ["conventional", "minimal", "harnessing"],
+        )
+
+        # 中英文冒号、分号与常见非句末缩写后均不强制大写；若 AI 自身已大写则保持原样
+        for text, vals, expected in (
+            ("Focus on this: (1) energy.", ["harnessing"], ["harnessing"]),
+            ("Focus on this: (1) energy.", ["Harnessing"], ["Harnessing"]),
+            ("It is clean; (1) it is safe.", ["however"], ["however"]),
+            ("注意：(1) 方向；(2) 目标", ["clean", "fast"], ["clean", "fast"]),
+            ("Clean sources, e.g. (1) fusion.", ["harnessing"], ["harnessing"]),
+            ("A new method, i.e. (1) plasma.", ["heating"], ["heating"]),
+            ("Fission vs. (1) energy.", ["fusion"], ["fusion"]),
+            ("Take approx. (1) liters.", ["ten"], ["ten"]),
+        ):
+            with self.subTest(text=text, vals=vals):
+                self.assertEqual(m.AISolver._capitalize_sentence_initial_answers(text, vals), expected)
+
+        # 真正的段首、句末终止标点（.!?。！？）后以及像 no. / fig. / etc. 这类可能结句的词后仍正常大写
+        for text, vals, expected in (
+            ("(1) is important.", ["fusion"], ["Fusion"]),
+            ("   (1) is important.", ["fusion"], ["Fusion"]),
+            ("It failed. (1) we tried again.", ["however"], ["However"]),
+            ("Really? (1) is true! (2) matters.", ["that", "it"], ["That", "It"]),
+            ("结束了。(1) 开始！ (2) 呢？(3) 好了。", ["new", "next", "all"], ["New", "Next", "All"]),
+            ("The answer is no. (1) is required.", ["action"], ["Action"]),
+            ("Coal, oil, etc. (1) caused pollution.", ["they"], ["They"]),
+        ):
+            with self.subTest(text=text, vals=vals):
+                self.assertEqual(m.AISolver._capitalize_sentence_initial_answers(text, vals), expected)
 
 
 class AnswerApiAlignmentTests(unittest.TestCase):
