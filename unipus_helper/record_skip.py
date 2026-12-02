@@ -52,15 +52,18 @@ def is_follow_aloud_question(question: Any) -> bool:
     if group_type == "vocabulary_group":
         return True
     if group_type == "oral_personal_state_group":
-        return any(bool(str((item or {}).get("url") or "").strip()) for item in items)
+        return any(
+            bool(str((item if isinstance(item, dict) else {}).get("url") or "").strip())
+            for item in items
+        )
 
     needs_script = getattr(question, "needs_speech_script", None)
     if isinstance(needs_script, bool):
         return not needs_script
 
     return not any(
-        not str((item or {}).get("url") or "").strip()
-        and not str((item or {}).get("text") or "").strip()
+        not str((item if isinstance(item, dict) else {}).get("url") or "").strip()
+        and not str((item if isinstance(item, dict) else {}).get("text") or "").strip()
         for item in items
     )
 

@@ -4,6 +4,44 @@
 
 ---
 
+## Userscript v0.1（2026-12-01 · 早期测试）
+
+全新推出 **浏览器油猴 / 脚本猫版（JavaScript Userscript）**，无需 Python、Selenium 与浏览器驱动，零外部 CDN 依赖打包为单文件 `dist/unipus-ai-helper.user.js`。当前阶段与 Python 桌面版同步更新，后期项目将全面转向 JS 脚本版。
+
+- **原生风格 Shadow DOM 悬浮工作台**：
+  - 采用磨砂玻璃与内嵌分组视觉风格，样式与宿主页面完全隔离；单行顶栏展示项目名、版本号、GitHub 仓库链接与当前页面身份，支持拖动、折叠、隐藏与位置持久化。
+  - 任务列表按单元分组折叠并支持单元级一键勾选，采用三维度正交标签清晰区分「必修 / 选修」「计分 / 不计分」与「已完成 / 进行中 / 未开始」。
+  - 执行「批量处理勾选」或「处理当前页」时自动跳转日志页（日志页提供一键「停止处理」），完成后自动返回任务页；设置页常用项常驻展开、进阶项默认折叠并固定底部保存栏。
+- **双代播放器与全题型适配**：
+  - 完整对齐旧版 `course-v2`（`ucontent.unipus.cn`）与新版 ipublish `course-v3`（`ipub.unipus.cn` 跨域 iframe `postMessage` 桥接），覆盖选择、判断、普通/选词/下拉/听力填空、拖拽排序、人物与段落匹配、React Flow 连线、阅读问答、翻译、写作、讨论区、自评/闪卡、音视频与口语录音题型。
+  - 支持官方答案接口优先（含按天缓存）与 OpenAI 兼容大模型兜底、目标正确率控分（`target_accuracy`）、三档录音跳过策略（`skip_record_mode`）与词汇跟读开关（`vocab_record_enabled`）。
+- **纯浏览器虚拟麦克风与诊断导出**：
+  - 通过 Web Audio API 劫持 `getUserMedia` 直接向网页录音器注入样音或在线 TTS 音频流；支持在线 STT 音频转写与跨页断点续跑（`GM_setValue` + 标签页心跳）。
+  - 日志跨页持久化，内置一键「导出」日志与「导出结构」脱敏页面快照（JSON），便于快速定位与反馈未适配页面。
+
+---
+
+## v3.9.20（2026-11-30）
+
+解决浏览器切后台/最小化导致的节流与断联异常（issue #79、PR #81），并修复多教材扫描识别、页面分数误匹配、后台词汇跟读翻页与内嵌下拉多空作答问题（PR #76、#77、#80）。
+
+- **浏览器后台/最小化防节流、自愈与弹窗兜底（issue #79、PR #81）**：
+  - 增加防后台冻结与 Edge Sleeping Tabs 关闭启动参数（`KEEPALIVE_BROWSER_ARGS`、`edge.sleeping_tabs.enabled=False`），显式设置 `page_load_timeout(45)` 与 `script_timeout(60)`。
+  - 新增 CDP 焦点与生命周期保活（`Emulation.setFocusEmulationEnabled`、`Page.setWebLifecycleState`）及新文档可见性守卫（`BACKGROUND_GUARD_JS`）：伪装 `document.hidden` / `visibilityState` / `hasFocus()`、捕获阶段阻断 `visibilitychange` 与窗口级 `blur`（放行元素级 `blur`）、提供最小化 `requestAnimationFrame` 看门狗定时器垫片与 `AudioContext` 自动 `resume()`；切换存活标签页后自动重新应用保活。
+  - 增强 `_handle_confirm_dialog` 对打开状态零矩形 `.ant-modal-wrap` 弹窗的识别（排除已关闭弹窗），并在 `_wait_for_submit_complete` 超时前增加 1 次 8 秒弹窗宽限；合并视频轮询 JS 状态读取并增加非弹窗作答期间连续停滞 90 秒兜底；支持任务执行中途断窗时切换存活标签页自愈、连续 2 次驱动超时熔断批量处理，以及 `PopupWatcher` 退避轮询与断联自动退出。
+- **多教材任务状态与计分扫描识别（PR #76）**：
+  - 扫描切换或读取单元前等待瞬态 `已锁定` / `加载中` 状态回填稳定后再读取（支持停止信号透传），解决《新四级核心基础突破 词汇与语法（新版）》等课程异步回填竞态；支持占位符/重复单元 Tab 名自动读取正文真实标题及接口补全。
+  - 支持从带 `courseResourceId` 的 `course-v2` / `course-v3` 播放器返回课程目录扫描；补全 `course-v3` 容器节点（`role == 'node'`）的 `scoreTaskFlag`、加权分数与进度聚合，并在状态未知时结合接口进度兜底；同步优化英文否定状态匹配与主动停止扫描时的控制器状态处理。
+- **页面分数误匹配与后台词汇跟读卡死修复（PR #77）**：
+  - `PAGE_SCORE_JS` 改用 `TreeWalker` 过滤导航/面包屑/隐藏区域可见文本并收紧分数正则，避免 `3.3 分词` 等章节名误触发重做；非计分或仅含纯媒体/互动控件的任务跳过查分与低分重做，并按任务重置与累加题型记录以隔离跨任务污染。
+  - `VOCAB_NEXT_JS` 改为零动画同步切卡（`slideNext(0)` / `slideTo(0, 0)`），为单张词汇跟读卡片补充残留录音态清理与 1 次瞬态重试，并在完成末卡后推进至尾页。
+- **内嵌下拉填空多空官方答案与选项映射（PR #80）**：
+  - `DropdownSelectStrategy.parse` 补写 `blank_count=len(blanks)`，解决官方答案接口对多空内嵌下拉题只保留首空答案的问题。
+  - 新增 `_resolve_dropdown_choice`，在先区分大小写精确匹配选项文本的前提下，将官方答案字母（`A/B/C` 等）按选项顺序换算为实际展示文本与序号；填充时优先精确文本点击再子串/序号兜底，并按实际选项文本校验与同步状态。
+- **致谢**：感谢 [@Irris251](https://github.com/Irris251)（PR #76、#77、#81）、[@wocwang](https://github.com/wocwang)（PR #80）与 [@xmzzmark](https://github.com/xmzzmark)（issue #79 详尽根因分析与补丁验证参考）。
+
+---
+
 ## v3.9.19（2026-11-27）
 
 修复长文本框不自动聚焦输入与视频任务重复播放两遍问题（issue #75），并包含新版单元测试题型扩展与修复（issue #74）。

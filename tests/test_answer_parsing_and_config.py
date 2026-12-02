@@ -1,0 +1,423 @@
+"""UnipusAI_Helper 配置解析、答案解析/匹配与官方答案对齐的离线单元测试。"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import UnipusAI_Helper as m
+from unipus_helper import accuracy_control as ac
+from unipus_helper.answer_api import AnswerCache, OfficialAnswerProvider
+
+
+class ConfigAndTokenTests(unittest.TestCase):
+    def setUp(self):
+        self._orig_debug = m.DEBUG_MODE
+        self.addCleanup(self._restore_debug)
+
+    def _restore_debug(self):
+        m.DEBUG_MODE = self._orig_debug
+
+    def test_config_from_json_defaults_clamping_and_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "username": " alice ",
+                        "password": "pw",
+                        "api_key": "",
+                        "base_url": "https://api.example/v1",
+                        "model": "gpt-4o",
+                        "answer_api_timeout": 999,
+                        "answer_api_enabled": "false",
+                        "debug_mode": False,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg = m.Config.from_json(str(path))
+            self.assertEqual(cfg.username, "alice")
+            self.assertEqual(cfg.answer_api_timeout, 120.0)
+            self.assertFalse(cfg.answer_api_enabled)
+            self.assertFalse(cfg.ai_configured)
+
+            path.write_text(
+                json.dumps(
+                    {
+                        "username": "alice",
+                        "password": "pw",
+                        "api_key": "sk-1",
+                        "base_url": "https://api.example/v1",
+                        "model": "gpt-4o",
+                        "answer_api_timeout": 1,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg2 = m.Config.from_json(str(path))
+            self.assertEqual(cfg2.answer_api_timeout, 5.0)
+            self.assertTrue(cfg2.ai_configured)
+
+            path.write_text(json.dumps({"score_threshold": 150}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                m.Config.from_json(str(path))
+
+    def test_parse_auth_token_variants(self):
+        jwt = "hdr.pay.sig"
+        self.assertEqual(m._parse_auth_token(jwt), (None, jwt))
+        self.assertEqual(m._parse_auth_token(f'"Bearer {jwt}"'), (None, jwt))
+        self.assertEqual(
+            m._parse_auth_token(json.dumps({"Authorization": f"Bearer {jwt}"})),
+            (None, jwt),
+        )
+        self.assertEqual(
+            m._parse_auth_token(json.dumps({"tokenInfo": {"jwt": jwt}})),
+            (None, jwt),
+        )
+        legacy_obj = {"rt": "r", "jwt": jwt, "rtExpire": 1, "jwtExpire": 2}
+        legacy_str, extracted = m._parse_auth_token(legacy_obj)
+        self.assertEqual(extracted, jwt)
+        self.assertEqual(json.loads(legacy_str), legacy_obj)
+        self.assertEqual(m._parse_auth_token("not-a-jwt"), (None, None))
+
+
+class AnswerExecutorParsingTests(unittest.TestCase):
+    def setUp(self):
+        self._stdout = io.StringIO()
+        ctx = contextlib.redirect_stdout(self._stdout)
+        ctx.__enter__()
+        self.addCleanup(ctx.__exit__, None, None, None)
+
+    def test_parse_choice_letters(self):
+        self.assertEqual(m.AnswerExecutor._parse_choice_letters("单选题: B.", list("ABCD")), ["B"])
+        self.assertEqual(m.AnswerExecutor._parse_choice_letters("多选题：A, C、D", list("ABCD")), ["A", "C", "D"])
+        self.assertEqual(m.AnswerExecutor._parse_choice_letters("E", list("ABCD")), [])
+        self.assertEqual(m.AnswerExecutor._parse_choice_letters("Option A is right", list("ABCD")), [])
+
+    def test_parse_banked_answer_and_split_numbered_answers(self):
+        self.assertEqual(
+            m.AnswerExecutor._parse_banked_answer("1. alpha 2. beta 3. gamma", 3),
+            ["alpha", "beta", "gamma"],
+        )
+        self.assertEqual(
+            m.AnswerExecutor._parse_banked_answer("选词填空：空1：3.14\n空2：2.5", 2),
+            ["3.14", "2.5"],
+        )
+        self.assertEqual(
+            m.AnswerExecutor._parse_banked_answer("Blank 1: look up Blank 2: carry on", 2),
+            ["look up", "carry on"],
+        )
+        self.assertEqual(
+            m.AnswerExecutor._parse_banked_answer("first\nsecond", 2),
+            ["first", "second"],
+        )
+
+    def test_strip_trailing_ai_notes_in_fill_parsers(self):
+        # 实跑复现：Viewing and synthesizing（10 空）末尾附带「注：……」说明行
+        raw_10 = (
+            "1. depleted\n"
+            "2. available when and where it's needed\n"
+            "3. solar, wind\n"
+            "4. transport electricity\n"
+            "5. grid\n"
+            "6. infrastructure\n"
+            "7. rechargeable\n"
+            "8. adding weight\n"
+            "9. chemical energy\n"
+            "10. optimistic\n\n"
+            "注：题目未提供完整原文或音视频转写，以上为根据上下文推测，无法逐空核对原词。"
+        )
+        parsed = m.AnswerExecutor._split_numbered_answers(raw_10, 10)
+        self.assertEqual(len(parsed), 10)
+        self.assertEqual(parsed[-1], "optimistic")
+        self.assertEqual(m.AnswerExecutor._parse_banked_answer(raw_10, 10)[-1], "optimistic")
+
+        # 常见中英文尾注形式（含分隔线、Markdown 加粗/引用/列表、括号内联注、多行编号尾注）
+        for raw, expected in (
+            ("1. a\n2. optimistic\n注：同上", ["a", "optimistic"]),
+            ("1. a\n2. optimistic\r\n\r\nNote: guessed from context.", ["a", "optimistic"]),
+            ("1. a\n2. optimistic\n---\n说明：以上仅供参考", ["a", "optimistic"]),
+            ("1. a\n2. optimistic\n\n**注：**根据上下文推测", ["a", "optimistic"]),
+            ("1. a\n2. optimistic\n> **Note**: inferred", ["a", "optimistic"]),
+            ("1. a\n2. optimistic\n* 备注：无法核对原词", ["a", "optimistic"]),
+            ("1. a\n2. optimistic\n\nP.S. inferred from context", ["a", "optimistic"]),
+            ("1. a\n2. optimistic\n\n注：\n1. 第1空推测\n2. 第2空推测", ["a", "optimistic"]),
+            ("1. a\n2. optimistic（注：仅供参考）", ["a", "optimistic"]),
+            ("1. a\n2. optimistic (Note: guessed)", ["a", "optimistic"]),
+            ("first\nsecond\n\n备注：第2空不确定", ["first", "second"]),
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(m.AnswerExecutor._parse_banked_answer(raw, 2), expected)
+
+        # 前置说明行不得误删后续编号答案；正常包含 note / ps 的答案也不得误删
+        prefaced = "选词填空\n说明：以下为各空答案\n1. alpha\n2. beta\n\n注：第2空推测"
+        self.assertEqual(m.AnswerExecutor._parse_banked_answer(prefaced, 2), ["alpha", "beta"])
+        self.assertEqual(
+            m.AnswerExecutor._parse_banked_answer("1. take a note\n2. Note: important", 2),
+            ["take a note", "Note: important"],
+        )
+        self.assertEqual(
+            m.AnswerExecutor._parse_banked_answer("first\nps value", 2),
+            ["first", "ps value"],
+        )
+
+        # 单空与 _sanitize_fill_answer / _normalize_fill_answer_capitalization 端到端链路同样剥离尾注
+        self.assertEqual(
+            m.AISolver._sanitize_fill_answer("optimistic\n\n注：根据上下文推测"),
+            "optimistic",
+        )
+        self.assertEqual(
+            m.AISolver._sanitize_fill_answer("1. (1) optimistic\n\nNote: inferred"),
+            "1. optimistic",
+        )
+        solver = object.__new__(m.AISolver)
+        q_fill = m.Question(
+            number=1,
+            text="Focus on (1) and stay (2) about it.",
+            q_type=m.QuestionType.FILL_IN,
+            element=None,
+            blank_count=2,
+        )
+        sanitized = solver._publish_answer_text(
+            q_fill, "1. clean energy\n2. optimistic\n\n注：根据上下文推测", blank_offset=0, total_blanks=2
+        )
+        normalized = solver._normalize_fill_answer_capitalization(q_fill, sanitized)
+        self.assertEqual(
+            m.AnswerExecutor._parse_banked_answer(normalized, 2),
+            ["clean energy", "optimistic"],
+        )
+
+    def test_resolve_dropdown_choice(self):
+        blank = {"options": ["/s/", "/z/", "/ɪz/"]}
+        self.assertEqual(m.AnswerExecutor._resolve_dropdown_choice("/z/", blank), ("/z/", 1))
+        self.assertEqual(m.AnswerExecutor._resolve_dropdown_choice("A", blank), ("/s/", 0))
+        self.assertEqual(m.AnswerExecutor._resolve_dropdown_choice("C. /ɪz/", blank), ("/ɪz/", 2))
+        self.assertEqual(m.AnswerExecutor._resolve_dropdown_choice("Z", blank), ("", 25))
+        self.assertEqual(m.AnswerExecutor._resolve_dropdown_choice("custom", {"options": []}), ("custom", -1))
+
+    def test_parse_matching_letters(self):
+        self.assertEqual(
+            m.AnswerExecutor._parse_matching_letters("1.A 2.C 3.B", 3, list("ABCD")),
+            ["A", "C", "B"],
+        )
+        self.assertEqual(
+            m.AnswerExecutor._parse_matching_letters("1A 2B 3D", 3, list("ABCD")),
+            ["A", "B", "D"],
+        )
+        self.assertEqual(
+            m.AnswerExecutor._parse_matching_letters("ABCD", 3, list("ABCDEF")),
+            ["A", "B", "C"],
+        )
+
+    def test_match_to_option_inflections_and_phrases(self):
+        ex = object.__new__(m.AnswerExecutor)
+        self.assertEqual(ex._match_to_option("Apple", ["apple", "banana"], False), "apple")
+        self.assertEqual(
+            ex._match_to_option("Apple", ["apple", "banana"], False, allow_rewrite=False),
+            "Apple",
+        )
+        self.assertEqual(ex._match_to_option("studies", ["study", "work"], False), "studies")
+        self.assertEqual(ex._match_to_option("stopped", ["stop", "go"], False), "stopped")
+        self.assertEqual(ex._match_to_option("taking", ["take", "give"], False), "taking")
+        self.assertEqual(ex._match_to_option("advantage of", ["take advantage of"], True), "take advantage of")
+        self.assertEqual(
+            ex._match_to_option("take advantage of it", ["take advantage of"], True),
+            "take advantage of it",
+        )
+        self.assertEqual(
+            ex._match_to_option("having something to do with", ["have ... to do with"], True),
+            "having something to do with",
+        )
+
+
+class VocabularyStoreTests(unittest.TestCase):
+    def test_add_lookup_and_clear(self):
+        store = m.VocabularyStore()
+        self.assertTrue(store.add("abandon", "放弃；抛弃"))
+        self.assertFalse(store.add("abandon", "放弃；抛弃"))
+        self.assertEqual(store.lookup("放弃；抛弃"), "abandon")
+        self.assertEqual(store.lookup("放弃"), "abandon")
+
+        added = store.add_rows([
+            {"en": "resilient.mp3", "zh": "有弹性的"},
+            ["vivid", "生动的"],
+            ["invalid", "no_cjk"],
+        ])
+        self.assertEqual(added, 2)
+        self.assertEqual(store.lookup("有弹性的"), "resilient")
+        self.assertEqual(store.lookup("生动的"), "vivid")
+        self.assertEqual(len(store.prompt_lines()), 3)
+
+        store.clear()
+        self.assertEqual(len(store), 0)
+        self.assertIsNone(store.lookup("放弃"))
+
+
+class PublishParsingTests(unittest.TestCase):
+    def test_normalize_true_false_standard_inputs(self):
+        for raw, expected in (
+            ("T", "T"),
+            ("True", "T"),
+            ("1. True", "T"),
+            ("正确", "T"),
+            ("对", "T"),
+            ("√", "T"),
+            ("F", "F"),
+            ("False", "F"),
+            ("2. FALSE", "F"),
+            ("错误", "F"),
+            ("错", "F"),
+            ("×", "F"),
+            ("不对", "F"),
+            ("unclear", ""),
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(m.PublishAnswerExecutor.normalize_true_false(raw), expected)
+                self.assertEqual(ac._normalize_tf(raw), expected)
+
+    def test_parse_link_and_sorting_orders(self):
+        self.assertEqual(
+            m.PublishAnswerExecutor._parse_link_answer("1. B 2-A 3: C 9. A 1. C", 3, 3),
+            [(0, "B"), (1, "A"), (2, "C")],
+        )
+        ex = m.PublishAnswerExecutor(MagicMock(), stop_requested=threading.Event())
+        self.assertEqual(ex._parse_sorting_order("1. D B A C", list("ABCD")), ["D", "B", "A", "C"])
+        self.assertEqual(ex._parse_sorting_order("CBAD", list("ABCD")), ["C", "B", "A", "D"])
+        self.assertEqual(ex._parse_sorting_order("A B", list("ABCD")), [])
+
+    def test_capitalize_sentence_initial_answers_excludes_colons_semicolons_and_abbrevs(self):
+        # 实跑复现：Unit 3 Banked cloze 空 3 位于英文冒号后，原词 harnessing 不应被强行改大写
+        passage = (
+            "Nuclear fusion is the power source of the stars. "
+            "Not only is fusion much more powerful than (1) energy sources such as fossil fuels, "
+            "it produces (2) waste. For more than 60 years, scientists have pursued one of the "
+            "toughest scientific challenges ever conceived: (3) nuclear fusion to generate "
+            "abundant clean energy here on the earth."
+        )
+        self.assertEqual(
+            m.AISolver._capitalize_sentence_initial_answers(
+                passage, ["conventional", "minimal", "harnessing"]
+            ),
+            ["conventional", "minimal", "harnessing"],
+        )
+
+        # 中英文冒号、分号与常见非句末缩写后均不强制大写；若 AI 自身已大写则保持原样
+        for text, vals, expected in (
+            ("Focus on this: (1) energy.", ["harnessing"], ["harnessing"]),
+            ("Focus on this: (1) energy.", ["Harnessing"], ["Harnessing"]),
+            ("It is clean; (1) it is safe.", ["however"], ["however"]),
+            ("注意：(1) 方向；(2) 目标", ["clean", "fast"], ["clean", "fast"]),
+            ("Clean sources, e.g. (1) fusion.", ["harnessing"], ["harnessing"]),
+            ("A new method, i.e. (1) plasma.", ["heating"], ["heating"]),
+            ("Fission vs. (1) energy.", ["fusion"], ["fusion"]),
+            ("Take approx. (1) liters.", ["ten"], ["ten"]),
+        ):
+            with self.subTest(text=text, vals=vals):
+                self.assertEqual(m.AISolver._capitalize_sentence_initial_answers(text, vals), expected)
+
+        # 真正的段首、句末终止标点（.!?。！？）后以及像 no. / fig. / etc. 这类可能结句的词后仍正常大写
+        for text, vals, expected in (
+            ("(1) is important.", ["fusion"], ["Fusion"]),
+            ("   (1) is important.", ["fusion"], ["Fusion"]),
+            ("It failed. (1) we tried again.", ["however"], ["However"]),
+            ("Really? (1) is true! (2) matters.", ["that", "it"], ["That", "It"]),
+            ("结束了。(1) 开始！ (2) 呢？(3) 好了。", ["new", "next", "all"], ["New", "Next", "All"]),
+            ("The answer is no. (1) is required.", ["action"], ["Action"]),
+            ("Coal, oil, etc. (1) caused pollution.", ["they"], ["They"]),
+        ):
+            with self.subTest(text=text, vals=vals):
+                self.assertEqual(m.AISolver._capitalize_sentence_initial_answers(text, vals), expected)
+
+
+class AnswerApiAlignmentTests(unittest.TestCase):
+    def make_provider(self, items):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = AnswerCache(Path(tmp) / "cache.json", enabled=False)
+            provider = OfficialAnswerProvider(cache=cache, log=lambda _msg: None)
+        provider.items = items
+        provider.active = True
+        return provider
+
+    def test_align_multi_blank_fill_and_dropdown(self):
+        solver = object.__new__(m.AISolver)
+        items = [
+            {"answer": json.dumps({"children": [{"answers": ["alpha"]}, {"answers": ["beta"]}]})},
+            {"answer": json.dumps({"children": [{"answers": ["B"]}, {"answers": ["A"]}]})},
+        ]
+        provider = self.make_provider(items)
+
+        q_fill = m.Question(
+            number=1,
+            text="Fill",
+            q_type=m.QuestionType.FILL_IN,
+            element=None,
+            inputs=[object(), object()],
+            banked_blanks=[{"hint": ""}, {"hint": ""}],
+        )
+        matched = solver._answer_api_align(provider, [q_fill], group_index=0)
+        self.assertEqual(matched, (0, ["1.alpha\n2.beta"]))
+
+        q_dd = m.Question(
+            number=1,
+            text="Dropdown",
+            q_type=m.QuestionType.DROPDOWN_SELECT,
+            element=None,
+            blank_count=2,
+        )
+        matched_dd = solver._answer_api_align(provider, [q_dd], group_index=1)
+        self.assertEqual(matched_dd, (1, ["1.B\n2.A"]))
+
+    def test_align_choice_sorting_and_link_match(self):
+        solver = object.__new__(m.AISolver)
+        items = [
+            {"answer": json.dumps({"children": [{"answers": ["C"]}]})},
+            {"answer": json.dumps({"children": [{"answers": ["A", "C"]}]})},
+            {"answer": json.dumps({"children": [{"answers": ["B"]}, {"answers": ["A"]}, {"answers": ["C"]}]})},
+            {"answer": json.dumps({"children": [{"answers": ["B"]}, {"answers": ["A"]}]})},
+        ]
+        provider = self.make_provider(items)
+
+        q_single = m.Question(
+            number=1, text="S", q_type=m.QuestionType.SINGLE_CHOICE, element=None,
+            options=[m.Option("A", "x", None), m.Option("B", "y", None), m.Option("C", "z", None)],
+        )
+        self.assertEqual(solver._answer_api_align(provider, [q_single], group_index=0), (0, ["C"]))
+
+        q_multi = m.Question(
+            number=1, text="M", q_type=m.QuestionType.MULTIPLE_CHOICE, element=None,
+            options=[m.Option("A", "x", None), m.Option("B", "y", None), m.Option("C", "z", None)],
+        )
+        self.assertEqual(solver._answer_api_align(provider, [q_multi], group_index=1), (1, ["A C"]))
+
+        q_sort = m.Question(
+            number=1, text="Sort", q_type=m.QuestionType.SORTING, element=None,
+            options=[m.Option("A", "1", None), m.Option("B", "2", None), m.Option("C", "3", None)],
+        )
+        self.assertEqual(solver._answer_api_align(provider, [q_sort], group_index=2), (2, ["B A C"]))
+
+        q_link = m.Question(
+            number=1, text="Link", q_type=m.QuestionType.LINK_MATCH, element=None,
+            link_items=[{"side": "right"}, {"side": "right"}, {"side": "left"}, {"side": "left"}],
+        )
+        self.assertEqual(solver._answer_api_align(provider, [q_link], group_index=3), (3, ["1.B 2.A"]))
+
+    def test_align_rejects_subjective_group_and_mismatched_counts(self):
+        solver = object.__new__(m.AISolver)
+        items = [{"answer": json.dumps({"children": [{"answers": None}]})}]
+        provider = self.make_provider(items)
+        q_text = m.Question(
+            number=1, text="Write", q_type=m.QuestionType.TEXT, element=None, inputs=[object()]
+        )
+        self.assertIsNone(solver._answer_api_align(provider, [q_text], group_index=0))
+        self.assertIsNone(solver._answer_api_convert([q_text], [["a"], ["b"]]))
+
+
+if __name__ == "__main__":  # pragma: no cover
+    unittest.main()

@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import urllib.request
 import queue
+import weakref
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -71,8 +72,8 @@ def ensure_writable_temp_dir() -> str:
 # 系统 temp 不可写时 torch 的 DLL 初始化会直接抛出 WinError 1114。
 ensure_writable_temp_dir()
 
-from unipus_helper.accuracy_control import (AccuracyController, effective_score_threshold,
-                                            parse_target_accuracy)
+from unipus_helper.accuracy_control import (AccuracyController, _normalize_tf as _normalize_tf_answer,
+                                            effective_score_threshold, parse_target_accuracy)
 from unipus_helper.answer_api import OfficialAnswerProvider
 from unipus_helper.audio_recognizer import AudioTranscriber
 from unipus_helper.browser import DEFAULT_BROWSER, driver_api, get_spec, normalize_browser, quit_driver
@@ -96,7 +97,7 @@ gui_log_queue = queue.Queue()
 
 DEBUG_MODE = False
 
-APP_VERSION = "3.9.19"
+APP_VERSION = "3.9.20"
 
 DEFAULT_LOGIN_URL = "https://uai.unipus.cn/sso/index.html?service=https%3A%2F%2Fucloud.unipus.cn%2Fhome"
 UCLOUD_HOME_URL = "https://ucloud.unipus.cn/home"
@@ -591,7 +592,7 @@ class VocabularyStore:
             return self.pairs[key]
 
         for candidate, en in self.pairs.items():
-            if not candidate:
+            if not candidate or len(candidate) < 2:
                 continue
             if len(key) >= 2 and (key in candidate or candidate in key):
                 return en
@@ -1743,6 +1744,80 @@ class SortingStrategy(QuestionParserStrategy):
         )
 
 
+_SELECTED_NEGATED_CLASS_RE = re.compile(
+    r'(?:^|[\s_-])(?:unselected|deselected|unselect|not[\s_-]?selected|non[\s_-]?selected|'
+    r'inactive|unchecked|selectable|noselect)(?:$|[\s_-])',
+    re.I,
+)
+_SELECTED_STRICT_CLASS_RE = re.compile(
+    r'(?:^|[\s_-])(?:selected|is[\s_-]?selected|checked|is[\s_-]?checked)(?:$|[\s_-])',
+    re.I,
+)
+_SELECTED_ACTIVE_CLASS_RE = re.compile(
+    r'(?:^|[\s_-])(?:active|is[\s_-]?active)(?:$|[\s_-])',
+    re.I,
+)
+_SELECTED_SELE_TOKEN_RE = re.compile(r'(?:^|[\s_-])sele(?:$|[\s_-])', re.I)
+_SELECTED_SELECT_TOKEN_RE = re.compile(r'(?:^|[\s_-])select(?:$|[\s_-])', re.I)
+_SELECT_WIDGET_CLASS_RE = re.compile(
+    r'(?:^|[\s_-])(?:ant|el|mui|rc|scoop|dropdown|wrapper|selector|menu|trigger|box|input|control|container|list)(?:$|[\s_-])',
+    re.I,
+)
+
+
+def _is_selected_css_classes(classes: str, *, include_active: bool = False,
+                             include_sele_token: bool = False,
+                             include_select_token: bool = False) -> bool:
+    """按 CSS 类名边界判断选项是否选中，避免把 unselected / selectable / not_selected 误判为已选。"""
+    raw = str(classes or '').strip()
+    if not raw:
+        return False
+    for token in raw.split():
+        # 将 camelCase / CSS Module 哈希后缀拆分（如 strongItem_seleActive__abc -> strong item_sele active abc）
+        parts = re.sub(r'([a-z0-9])([A-Z])', r'\1 \2', token).replace('__', ' ').lower()
+        if _SELECTED_NEGATED_CLASS_RE.search(parts):
+            continue
+        if _SELECTED_STRICT_CLASS_RE.search(parts):
+            return True
+        if include_active and _SELECTED_ACTIVE_CLASS_RE.search(parts):
+            return True
+        if include_sele_token and _SELECTED_SELE_TOKEN_RE.search(parts):
+            return True
+        if (include_select_token or include_sele_token) \
+                and _SELECTED_SELECT_TOKEN_RE.search(parts) \
+                and not _SELECT_WIDGET_CLASS_RE.search(parts):
+            semantic = token.split('__', 1)[0]
+            semantic_parts = [
+                p for p in re.split(r'[-_\s]+', re.sub(r'([a-z0-9])([A-Z])', r'\1 \2', semantic).lower()) if p
+            ]
+            if semantic_parts and semantic_parts[-1] == 'select':
+                return True
+    return False
+
+
+def _is_element_visible(driver, elem) -> bool:
+    """跨 Python WebElement 与浏览器布局判断元素是否可见，避免直接调 JS 专属 getClientRects。"""
+    try:
+        if not elem.is_displayed():
+            return False
+    except Exception:
+        return False
+    if driver is None:
+        return True
+    try:
+        has_box = driver.execute_script(
+            "const el = arguments[0];"
+            "if (!el || !el.getClientRects) return true;"
+            "if (!el.getClientRects().length) return false;"
+            "const r = el.getBoundingClientRect();"
+            "return (r.width > 0 || r.height > 0);",
+            elem,
+        )
+        return True if has_box is None else bool(has_box)
+    except Exception:
+        return True
+
+
 class VocabularyTestStrategy(QuestionParserStrategy):
 
     def can_parse(self, container, driver) -> bool:
@@ -1800,9 +1875,9 @@ class VocabularyTestStrategy(QuestionParserStrategy):
                 text = content_elem.text.strip()
             else:
                 full_text = opt_elem.text.strip()
-                text = re.sub(rf"^{re.escape(letter)}[.)、\\s]*", "", full_text)
+                text = re.sub(rf"^{re.escape(letter)}[.)、\s]*", "", full_text)
 
-            is_selected = 'selected' in (opt_elem.get_attribute('class') or '').lower()
+            is_selected = _is_selected_css_classes(opt_elem.get_attribute('class') or '')
 
             if letter or text:
                 options.append(Option(letter=letter, text=text, element=opt_elem, is_selected=is_selected))
@@ -1954,7 +2029,10 @@ class StandardChoiceStrategy(QuestionParserStrategy):
             choices = container.find_elements(By.CSS_SELECTOR, '.question-common-abs-choice')
             choice_container = choices[0] if choices else container
 
-        title_elem = choice_container.find_element(By.CSS_SELECTOR, '.ques-title')
+        try:
+            title_elem = choice_container.find_element(By.CSS_SELECTOR, '.ques-title')
+        except NoSuchElementException:
+            title_elem = WebDriverHelper.safe_find_element(driver, Selectors.QUESTION_TITLE, choice_container)
         text = title_elem.text.strip() if title_elem else ""
 
         vocab_strategy = VocabularyTestStrategy()
@@ -2034,13 +2112,25 @@ class MyVoiceTextStrategy(QuestionParserStrategy):
 
     def _collect_page_text(self, container, driver) -> str:
         parts = []
-        for source in [container, driver]:
+        try:
+            c_text = (container.text or '').strip()
+            if c_text:
+                parts.append(c_text)
+        except Exception:
+            pass
+        body_text = ''
+        if driver is not None:
             try:
-                text = source.text.strip()
-                if text:
-                    parts.append(text)
-            except:
-                pass
+                body_text = (driver.find_element(By.TAG_NAME, 'body').text or '').strip()
+            except Exception:
+                try:
+                    body_text = (driver.execute_script(
+                        "return (document.body && document.body.innerText) || '';"
+                    ) or '').strip()
+                except Exception:
+                    body_text = ''
+        if body_text and body_text not in parts:
+            parts.append(body_text)
         return "\n".join(parts)
 
     def _extract_material_text(self, container, driver) -> str:
@@ -2322,6 +2412,184 @@ RECORD_MIC_BOOTSTRAP_JS = r"""
   md.getUserMedia = function () { return Promise.resolve(api.stream()); };
   md.getDisplayMedia = md.getDisplayMedia || function () { return Promise.resolve(api.silent()); };
   window.__ucRec = api;
+})();
+"""
+
+BACKGROUND_GUARD_JS = r"""
+(function () {
+  if (typeof window === 'undefined' || window.__ucBgGuard) { return; }
+  const guard = { installed: true, rafFallbackActive: false };
+  window.__ucBgGuard = guard;
+
+  const docProto = (typeof Document !== 'undefined' && Document.prototype) || null;
+  const docTarget = docProto || (typeof document !== 'undefined' ? document : null);
+  const defineGetter = function (target, prop, value) {
+    if (!target) { return; }
+    try {
+      Object.defineProperty(target, prop, { configurable: true, get: function () { return value; } });
+    } catch (_) {}
+  };
+  defineGetter(docTarget, 'hidden', false);
+  defineGetter(docTarget, 'webkitHidden', false);
+  defineGetter(docTarget, 'visibilityState', 'visible');
+  defineGetter(docTarget, 'webkitVisibilityState', 'visible');
+  if (docTarget) {
+    try {
+      Object.defineProperty(docTarget, 'hasFocus', {
+        configurable: true,
+        writable: true,
+        value: function hasFocus() { return true; }
+      });
+    } catch (_) {}
+  }
+
+  const stopVisibility = function (e) {
+    if (e && typeof e.stopImmediatePropagation === 'function') {
+      e.stopImmediatePropagation();
+    }
+  };
+  const stopWindowBlur = function (e) {
+    if (e && e.target === window && typeof e.stopImmediatePropagation === 'function') {
+      e.stopImmediatePropagation();
+    }
+  };
+  if (typeof window.addEventListener === 'function') {
+    window.addEventListener('visibilitychange', stopVisibility, true);
+    window.addEventListener('webkitvisibilitychange', stopVisibility, true);
+    window.addEventListener('blur', stopWindowBlur, true);
+  }
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', stopVisibility, true);
+    document.addEventListener('webkitvisibilitychange', stopVisibility, true);
+  }
+
+  const origSetTimeout = typeof window.setTimeout === 'function' ? window.setTimeout.bind(window) : setTimeout;
+  const origClearTimeout = typeof window.clearTimeout === 'function' ? window.clearTimeout.bind(window) : clearTimeout;
+  const origRaf = typeof window.requestAnimationFrame === 'function' ? window.requestAnimationFrame.bind(window) : null;
+  const origCancelRaf = typeof window.cancelAnimationFrame === 'function' ? window.cancelAnimationFrame.bind(window) : null;
+  const now = function () {
+    return (typeof performance !== 'undefined' && typeof performance.now === 'function')
+      ? performance.now()
+      : Date.now();
+  };
+
+  if (origRaf || typeof origSetTimeout === 'function') {
+    const pending = new Map();
+    let nextId = 1;
+    let probePending = false;
+    let lastProbe = 0;
+    let probeRafId = null;
+    let probeTimerId = null;
+
+    const runEntry = function (id, cb, ts) {
+      const entry = pending.get(id);
+      if (!entry) { return; }
+      pending.delete(id);
+      if (entry.rafId !== null && origCancelRaf) {
+        try { origCancelRaf(entry.rafId); } catch (_) {}
+      }
+      if (entry.timerId !== null) {
+        try { origClearTimeout(entry.timerId); } catch (_) {}
+      }
+      if (typeof cb === 'function') {
+        cb(typeof ts === 'number' ? ts : now());
+      }
+    };
+
+    const maybeProbeNative = function () {
+      if (!origRaf || probePending) { return; }
+      const t = Date.now();
+      if (t - lastProbe < 2000) { return; }
+      lastProbe = t;
+      probePending = true;
+      let settled = false;
+      probeTimerId = origSetTimeout(function () {
+        if (settled) { return; }
+        settled = true;
+        probePending = false;
+        probeTimerId = null;
+        if (probeRafId !== null && origCancelRaf) {
+          try { origCancelRaf(probeRafId); } catch (_) {}
+        }
+        probeRafId = null;
+      }, 50);
+      probeRafId = origRaf(function () {
+        if (settled) { return; }
+        settled = true;
+        if (probeTimerId !== null) {
+          try { origClearTimeout(probeTimerId); } catch (_) {}
+          probeTimerId = null;
+        }
+        probePending = false;
+        probeRafId = null;
+        guard.rafFallbackActive = false;
+      });
+    };
+
+    window.requestAnimationFrame = function requestAnimationFrame(cb) {
+      const id = nextId++;
+      const entry = { rafId: null, timerId: null };
+      pending.set(id, entry);
+      if (guard.rafFallbackActive || !origRaf) {
+        if (origRaf) { maybeProbeNative(); }
+        entry.timerId = origSetTimeout(function () { runEntry(id, cb, now()); }, 16);
+        return id;
+      }
+      entry.timerId = origSetTimeout(function () {
+        guard.rafFallbackActive = true;
+        lastProbe = Date.now();
+        runEntry(id, cb, now());
+      }, 80);
+      entry.rafId = origRaf(function (ts) {
+        runEntry(id, cb, ts);
+      });
+      return id;
+    };
+
+    window.cancelAnimationFrame = function cancelAnimationFrame(id) {
+      const entry = pending.get(id);
+      if (!entry) { return; }
+      pending.delete(id);
+      if (entry.rafId !== null && origCancelRaf) {
+        try { origCancelRaf(entry.rafId); } catch (_) {}
+      }
+      if (entry.timerId !== null) {
+        try { origClearTimeout(entry.timerId); } catch (_) {}
+      }
+    };
+  }
+
+  const wrapAudioContext = function (name) {
+    const Orig = window[name];
+    if (typeof Orig !== 'function' || Orig.__ucBgWrapped) { return; }
+    const Wrapped = function () {
+      const ctx = new Orig(...arguments);
+      try {
+        if (ctx && typeof ctx.addEventListener === 'function' && typeof ctx.resume === 'function') {
+          let lastResume = 0;
+          ctx.addEventListener('statechange', function () {
+            if (ctx.state === 'suspended') {
+              const t = Date.now();
+              if (t - lastResume >= 200) {
+                lastResume = t;
+                try {
+                  const res = ctx.resume();
+                  if (res && typeof res.catch === 'function') { res.catch(function () {}); }
+                } catch (_) {}
+              }
+            }
+          });
+        }
+      } catch (_) {}
+      return ctx;
+    };
+    Wrapped.prototype = Orig.prototype;
+    try { Object.setPrototypeOf(Wrapped, Orig); } catch (_) {}
+    Wrapped.__ucBgWrapped = true;
+    window[name] = Wrapped;
+  };
+  wrapAudioContext('AudioContext');
+  wrapAudioContext('webkitAudioContext');
 })();
 """
 
@@ -3121,9 +3389,13 @@ class TextInputStrategy(QuestionParserStrategy):
                 return True
 
         if len(textareas) == 1:
-            rows = textareas[0].get_attribute('rows')
+            rows_raw = textareas[0].get_attribute('rows')
+            try:
+                rows_num = int(rows_raw) if rows_raw is not None else 0
+            except (TypeError, ValueError):
+                rows_num = 0
             is_scoop = container.find_elements(By.CSS_SELECTOR, '.fe-scoop, .question-common-abs-scoop')
-            if rows and int(rows) >= 5 and is_scoop:
+            if rows_num >= 5 and is_scoop:
                 return True
 
         return False
@@ -3438,15 +3710,10 @@ class FillInStrategy(QuestionParserStrategy):
             inputs = MatchingStrategy._sort_inputs(scoops)
         else:
             inputs = WebDriverHelper.safe_find_elements(driver, self.FILL_INPUTS, container)
-        visible_inputs = []
-        for inp in inputs:
-            try:
-                if inp.getClientRects():
-                    visible_inputs.append(inp)
-            except Exception:
-                continue
-        if visible_inputs:
-            inputs = visible_inputs
+        visible_inputs = [inp for inp in inputs if _is_element_visible(driver, inp)]
+        if not visible_inputs:
+            return None
+        inputs = visible_inputs
 
         blanks = []
         segments = MatchingStrategy._container_segments(driver, container)
@@ -3605,12 +3872,13 @@ class VocabularyFlashcardStrategy(QuestionParserStrategy):
 
         return False
 
-    def parse(self, container, driver, question_number: int, direction: str = "") -> Optional[Question]:
+    def parse(self, container, driver, question_number: int, directions: str = "") -> Optional[Question]:
         return Question(
             number=question_number,
             text="单词闪卡",
             q_type=QuestionType.VOCABULARY_FLASHCARD,
-            element=container
+            element=container,
+            directions=directions,
         )
 
 
@@ -5180,14 +5448,19 @@ class AnswerExecutor:
             return None
 
         answer_lower = answer.lower().strip()
+        if not answer_lower:
+            return None
+        valid_options = [opt for opt in options if isinstance(opt, str) and opt.strip()]
+        if not valid_options:
+            return None
 
-        for opt in options:
-            if opt.lower() == answer_lower:
+        for opt in valid_options:
+            if opt.lower().strip() == answer_lower:
                 return answer if not allow_rewrite else opt
 
         if is_phrase_mode:
-            for opt in options:
-                opt_lower = opt.lower()
+            for opt in valid_options:
+                opt_lower = opt.lower().strip()
                 if '...' in opt_lower or '…' in opt_lower or '_' in opt_lower:
                     parts = [p.strip() for p in re.split(r'\.\.\.|…|_', opt_lower) if p.strip()]
                     for part in parts:
@@ -5199,11 +5472,13 @@ class AnswerExecutor:
                     if not allow_rewrite:
                         continue
                     return opt
-                if opt_lower in answer_lower:
+                if opt_lower and opt_lower in answer_lower:
                     return answer
         else:
-            for opt in options:
-                opt_lower = opt.lower()
+            for opt in valid_options:
+                opt_lower = opt.lower().strip()
+                if len(opt_lower) < 2:
+                    continue
                 if answer_lower.startswith(opt_lower[:3]):
                     if (answer_lower == opt_lower + 's' or
                             answer_lower == opt_lower + 'es' or
@@ -5217,7 +5492,7 @@ class AnswerExecutor:
                             answer_lower == opt_lower + opt_lower[-1] + 'ing'):
                         return answer
 
-                if opt_lower.startswith(answer_lower[:3]):
+                if len(answer_lower) >= 2 and opt_lower.startswith(answer_lower[:3]):
                     if (opt_lower == answer_lower + 's' or
                             opt_lower == answer_lower + 'es' or
                             opt_lower == answer_lower + 'd' or
@@ -6351,18 +6626,51 @@ class AnswerExecutor:
 
     @staticmethod
     def _parse_matching_letters(answer: str, total: int, pool: List[str]) -> List[str]:
-        text = (answer or "").upper()
-        valid = set(pool) if pool else set("ABCDEFGH")
+        raw = str(answer or "")
+        valid = {str(ch).upper() for ch in pool if str(ch).strip()} if pool else set("ABCDEFGH")
 
         numbered = {}
-        for num, letter in re.findall(r'(?:^|[\s,;，；])(\d{1,2})\s*[.、:：)）=\-]?\s*([A-H])(?![A-Z])', text):
-            idx = int(num) - 1
-            if 0 <= idx < total and letter in valid:
-                numbered.setdefault(idx, letter)
+        # 要求编号后带显式分隔符且仅匹配单字母选项，兼容 "1. A：说明"、"1.A、2.B"，同时避免误抓英文正文冠词 "a"
+        for match in re.finditer(
+            r'(?:^|[\s,;，；、])(\d{1,2})\s*[.、:：)）=\-]\s*([A-Za-z])(?=$|[\s,.;:：，；、)）\]\n（(])',
+            raw,
+        ):
+            idx = int(match.group(1)) - 1
+            letter = match.group(2)
+            up = letter.upper()
+            if 0 <= idx < total and up in valid:
+                # 排除紧跟英文正文词的小写冠词（如 "1. a big house"），但保留纯字母答案 "1. a"
+                tail = raw[match.end():match.end() + 24]
+                if letter == 'a' and re.match(r'[ \t]+[a-z]{2,}', tail):
+                    continue
+                numbered.setdefault(idx, up)
         if numbered:
             return [numbered.get(i, "") for i in range(total)]
 
-        seq = [ch for ch in re.findall(r'[A-H]', text) if ch in valid]
+        # 无编号兜底：先剥离 "Answer:" / "答案：" 前缀，兼容紧凑字母序列（如 "ABCD"）与分隔字母行，忽略英文正文行
+        seq = []
+        for line in raw.splitlines():
+            cleaned = re.sub(
+                r'^(?:答案|参考答案|Answer|Answers|Result)\s*[：:]\s*',
+                '',
+                line.strip(),
+                flags=re.I,
+            ).strip()
+            if not cleaned:
+                continue
+            if re.fullmatch(r'[A-Z]{2,}', cleaned) and all(ch in valid for ch in cleaned):
+                seq.extend(cleaned)
+                continue
+            if re.fullmatch(r'[a-z]{2,}', cleaned) and len(cleaned) == total \
+                    and all(ch.upper() in valid for ch in cleaned):
+                seq.extend(cleaned.upper())
+                continue
+            if re.search(r'[A-Za-z]{2,}', cleaned):
+                continue
+            for ch in re.findall(r'(?<![A-Za-z])([A-Za-z])(?![A-Za-z])', cleaned):
+                up = ch.upper()
+                if up in valid:
+                    seq.append(up)
         if len(seq) >= total:
             seq = seq[:total]
         return seq or []
@@ -6467,10 +6775,53 @@ class AnswerExecutor:
                 hits.append(opt.letter.upper())
         return list(dict.fromkeys(hits))
 
+    _TRAILING_NOTE_LINE_RE = re.compile(
+        r'\r?\n(?:[ \t]*\r?\n)*(?:[ \t]*[-—_*]{3,}[ \t]*\r?\n(?:[ \t]*\r?\n)*)?'
+        r'[ \t]*(?:>[ \t]*)?(?:[-*•][ \t]+)?'
+        r'(?:[\(\[（【][ \t]*)?'
+        r'(?:\*{1,2}|_{1,2})?'
+        r'(?:(?:注|注意|说明|备注|附注|提示|补充说明|补充|温馨提示|notes?|ps)(?:\*{1,2}|_{1,2})?[ \t]*[:：]'
+        r'|p\.s\.(?:\*{1,2}|_{1,2})?(?:[ \t]*[:：]|[ \t]+))',
+        re.IGNORECASE,
+    )
+    _TRAILING_INLINE_NOTE_RE = re.compile(
+        r'[ \t]*(?:（(?:注|注意|说明|备注|附注|提示)\s*[：:][^）]*）'
+        r'|\((?:注|注意|说明|备注|附注|提示|notes?)\s*[：:][^)]*\))\s*$',
+        re.IGNORECASE,
+    )
+    _HAS_NUMBERED_ANSWER_RE = re.compile(
+        r'(?:^|[\s：:])(?:(?:空|Blank)\s*)?\d{1,2}\s*[.、:：\)\]]',
+        re.IGNORECASE,
+    )
+    _NEXT_NUMBERED_LINE_RE = re.compile(
+        r'\r?\n[ \t]*(?:(?:空|Blank)\s*)?\d{1,2}\s*[.、:：\)\]]',
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _strip_trailing_ai_notes(cls, answer: str) -> str:
+        """剥离 AI 在填空答案末尾追加的「注：…… / Note: ...」等说明行，避免污染最后一个空。"""
+        text = (answer or '').strip()
+        if not text:
+            return ''
+        for match in cls._TRAILING_NOTE_LINE_RE.finditer(text):
+            before = text[:match.start()]
+            if not before.strip():
+                continue
+            # 若说明行出现在编号答案之前（如「选词填空\n说明：以下是答案\n1. a」），则跳过
+            after = text[match.end():]
+            if not cls._HAS_NUMBERED_ANSWER_RE.search(before) and cls._NEXT_NUMBERED_LINE_RE.search(after):
+                continue
+            text = before.rstrip()
+            break
+        inline_stripped = cls._TRAILING_INLINE_NOTE_RE.sub('', text).rstrip()
+        return inline_stripped if inline_stripped else text
+
     @staticmethod
     def _split_numbered_answers(answer: str, expected_count: int) -> List[str]:
+        text = AnswerExecutor._strip_trailing_ai_notes(answer or '')
         text = re.sub(
-            rf'^{AnswerExecutor.ANSWER_LABEL_PATTERN}\s*[：:]\s*', '', answer.strip(), flags=re.I
+            rf'^{AnswerExecutor.ANSWER_LABEL_PATTERN}\s*[：:]\s*', '', text.strip(), flags=re.I
         )
         token_re = re.compile(
             r'(?<![\d.])(?:(?:空|Blank)\s*)?(\d{1,2})\s*(?:\.(?!\d)|\.(?=\d+\.\d)|[、:：\)\]])', re.I
@@ -6501,6 +6852,7 @@ class AnswerExecutor:
     @staticmethod
     def _parse_banked_answer(answer: str, expected_count: int) -> List[str]:
         result = [''] * expected_count
+        answer = AnswerExecutor._strip_trailing_ai_notes(answer or '')
         answer = AnswerExecutor._normalize_answer_labels(answer)
         answer = re.sub(rf'^{AnswerExecutor.ANSWER_LABEL_PATTERN}\s*[：:]\s*', '', answer.strip(), flags=re.I)
         numbered = AnswerExecutor._split_numbered_answers(answer, expected_count)
@@ -6649,13 +7001,12 @@ class AnswerExecutor:
                 option_clicked = False
 
                 if target_text:
-                    option_selectors = [
-                        f'.ant-dropdown-menu-item:contains("{target_text}")',
-                        f'.ant-select-item-option:contains("{target_text}")',
-                        f'.ant-dropdown-menu-item[title="{target_text}"]',
-                        '//li[contains(@class,"ant-dropdown-menu-item") and contains(text(),"{}")]'.format(target_text),
-                        '//div[contains(@class,"ant-select-item-option-content") and contains(text(),"{}")]'.format(target_text)
-                    ]
+                    # 统一使用静态 CSS 选择器获取候选项并在 Python 侧比对，避免引号/方括号破坏 XPath/CSS 选择器
+                    option_item_selectors = (
+                        '.ant-dropdown-menu-item',
+                        '.ant-select-item-option',
+                        '[role="option"], .ant-select-item-option, .ant-dropdown-menu-item, li[class*="option"]',
+                    )
 
                     def _pick_matching_option(candidates):
                         target_lower = target_text.lower()
@@ -6663,54 +7014,42 @@ class AnswerExecutor:
                         for exact in (True, False):
                             for opt in visible:
                                 label = (opt.text or '').strip()
-                                if not label:
+                                title_attr = (opt.get_attribute('title') or '').strip()
+                                candidate_texts = [t for t in (label, title_attr) if t]
+                                if not candidate_texts:
                                     continue
-                                label_lower = label.lower()
-                                if (label_lower == target_lower) if exact else (target_lower in label_lower):
-                                    return opt, label
+                                for cand in candidate_texts:
+                                    cand_lower = cand.lower()
+                                    if (cand_lower == target_lower) if exact else (target_lower in cand_lower):
+                                        return opt, (label or title_attr)
                         return None, ""
 
-                    for selector in option_selectors[:3]:
+                    def _click_option_element(opt_el) -> bool:
                         try:
-                            options = self.driver.find_elements(
-                                By.CSS_SELECTOR,
-                                selector.replace(f':contains("{target_text}")', ''))
+                            ActionChains(self.driver).move_to_element(opt_el).click().perform()
+                            return True
+                        except Exception:
+                            try:
+                                opt_el.click()
+                                return True
+                            except Exception:
+                                try:
+                                    self.driver.execute_script("arguments[0].click();", opt_el)
+                                    return True
+                                except Exception:
+                                    return False
+
+                    for selector in option_item_selectors:
+                        try:
+                            options = self.driver.find_elements(By.CSS_SELECTOR, selector)
                             opt, label = _pick_matching_option(options)
-                            if opt is not None:
-                                ActionChains(self.driver).move_to_element(opt).click().perform()
+                            if opt is not None and _click_option_element(opt):
                                 print(f"         点击选项: {label[:20]}")
                                 clicked_label = label
                                 option_clicked = True
                                 break
                         except Exception:
                             continue
-
-                    if not option_clicked:
-                        try:
-                            opt, label = _pick_matching_option(self.driver.find_elements(
-                                By.CSS_SELECTOR,
-                                '[role="option"], .ant-select-item-option, '
-                                '.ant-dropdown-menu-item, li[class*="option"]'))
-                            if opt is not None:
-                                ActionChains(self.driver).move_to_element(opt).click().perform()
-                                print(f"         通用候选项点击: {label[:20]}")
-                                clicked_label = label
-                                option_clicked = True
-                        except Exception:
-                            pass
-
-                    if not option_clicked:
-                        for xpath in option_selectors[3:]:
-                            try:
-                                option = self.driver.find_element(By.XPATH, xpath)
-                                if option.is_displayed():
-                                    ActionChains(self.driver).move_to_element(option).click().perform()
-                                    print(f"         XPath点击选项")
-                                    clicked_label = (option.text or '').strip()
-                                    option_clicked = True
-                                    break
-                            except Exception:
-                                continue
 
                 if not option_clicked and option_index >= 0:
                     try:
@@ -6962,6 +7301,7 @@ class PublishPlayer:
 
     @staticmethod
     def reset(driver) -> None:
+        _set_publish_iframe_depth(driver, 0)
         try:
             driver.switch_to.default_content()
         except Exception:
@@ -7026,21 +7366,82 @@ class PublishPlayer:
         return re.sub(r'\s+', '', text)
 
 
+_PUBLISH_IFRAME_DEPTHS: "weakref.WeakKeyDictionary[Any, int]" = weakref.WeakKeyDictionary()
+_PUBLISH_IFRAME_DEPTH_FALLBACK: Dict[int, int] = {}
+
+
+def _get_publish_iframe_depth(driver: Any) -> int:
+    if driver is None:
+        return 0
+    try:
+        return int(_PUBLISH_IFRAME_DEPTHS.get(driver, 0))
+    except TypeError:
+        return int(_PUBLISH_IFRAME_DEPTH_FALLBACK.get(id(driver), 0))
+
+
+def _set_publish_iframe_depth(driver: Any, value: int) -> None:
+    if driver is None:
+        return
+    depth = max(0, int(value))
+    try:
+        if depth == 0:
+            _PUBLISH_IFRAME_DEPTHS.pop(driver, None)
+        else:
+            _PUBLISH_IFRAME_DEPTHS[driver] = depth
+    except TypeError:
+        if depth == 0:
+            _PUBLISH_IFRAME_DEPTH_FALLBACK.pop(id(driver), None)
+        else:
+            _PUBLISH_IFRAME_DEPTH_FALLBACK[id(driver)] = depth
+
+
 class PublishFrameContext:
+    """新版播放器 iframe 上下文（按 driver 隔离嵌套深度，避免内层退出把外层切回顶层文档）。"""
 
     def __init__(self, driver):
         self.driver = driver
         self.entered = False
+        self._nested = False
+
+    @staticmethod
+    def _currently_in_iframe(driver) -> bool:
+        if driver is None:
+            return False
+        try:
+            return driver.execute_script("return window !== window.top;") is True
+        except Exception:
+            return False
 
     def __enter__(self):
+        depth = _get_publish_iframe_depth(self.driver)
+        if depth > 0 and self._currently_in_iframe(self.driver):
+            _set_publish_iframe_depth(self.driver, depth + 1)
+            self._nested = True
+            self.entered = True
+            return self
+        _set_publish_iframe_depth(self.driver, 0)
         self.entered = self.enter()
         return self
 
     def __exit__(self, *_exc):
-        PublishPlayer.reset(self.driver)
+        depth = _get_publish_iframe_depth(self.driver)
+        if self._nested:
+            _set_publish_iframe_depth(self.driver, max(0, depth - 1))
+            return False
+        if self.entered:
+            new_depth = max(0, depth - 1)
+            _set_publish_iframe_depth(self.driver, new_depth)
+            if new_depth == 0:
+                PublishPlayer.reset(self.driver)
+        elif depth == 0:
+            PublishPlayer.reset(self.driver)
         return False
 
     def enter(self) -> bool:
+        if self._currently_in_iframe(self.driver):
+            self.entered = True
+            _set_publish_iframe_depth(self.driver, max(1, _get_publish_iframe_depth(self.driver)))
+            return True
         for _ in range(3):
             frame = PublishPlayer.find_frame(self.driver)
             if frame is None:
@@ -7048,6 +7449,7 @@ class PublishFrameContext:
             try:
                 self.driver.switch_to.frame(frame)
                 self.entered = True
+                _set_publish_iframe_depth(self.driver, max(1, _get_publish_iframe_depth(self.driver)))
                 return True
             except Exception:
                 time.sleep(0.5)
@@ -7528,7 +7930,9 @@ class PublishQuestionParser:
                 number=start_number + len(questions), text=text,
                 q_type=QuestionType.RECORD, element=node, group=group,
                 record_items=[{'url': url or '', 'element': buttons[0],
-                               'text': '' if group_type == 'oral_sentence_scoop_group' and not url else text,
+                               'text': '' if group_type in (
+                                   'oral_sentence_scoop_group', 'oral_personal_state_group'
+                               ) and not url else text,
                                'sample': samples[0] if samples else None,
                                'group_type': group_type}],
             ))
@@ -7579,14 +7983,14 @@ class PublishQuestionParser:
                 letter = chr(65 + len(options))
             try:
                 classes = ((letter_element.get_attribute('class') or '') + ' ' +
-                           (row.get_attribute('class') or '')).lower()
+                           (row.get_attribute('class') or ''))
             except Exception:
                 classes = ''
             options.append(Option(
                 letter=letter.upper(),
                 text=option_text,
                 element=letter_element,
-                is_selected='selected' in classes or 'sele' in classes,
+                is_selected=_is_selected_css_classes(classes, include_sele_token=True),
             ))
         return options
 
@@ -7625,14 +8029,14 @@ class PublishQuestionParser:
             if any(option.letter == letter for option in options):
                 continue
             try:
-                classes = (row.get_attribute('class') or '').lower()
+                classes = row.get_attribute('class') or ''
             except Exception:
                 classes = ''
             options.append(Option(
                 letter=letter,
                 text='True' if letter == 'T' else 'False',
                 element=row,
-                is_selected='select' in classes or 'active' in classes,
+                is_selected=_is_selected_css_classes(classes, include_active=True, include_select_token=True),
             ))
         return options
 
@@ -8205,16 +8609,7 @@ class PublishAnswerExecutor(AnswerExecutor):
 
     @staticmethod
     def normalize_true_false(answer: str) -> str:
-        raw = (answer or '').strip()
-        if '正确' in raw or raw in ('对', '是', '√'):
-            return 'T'
-        if '错误' in raw or raw in ('错', '否', '×', '不对'):
-            return 'F'
-        text = re.sub(r'^[\d\s.、):：\]]+', '', raw.upper())
-        match = re.search(r'(?<![A-Z])(TRUE|FALSE|T|F)(?![A-Z])', text)
-        if not match:
-            return ''
-        return 'T' if match.group(1) in ('TRUE', 'T') else 'F'
+        return _normalize_tf_answer(answer)
 
     def _fill_true_false(self, question: Question, answer: str) -> bool:
         letter = self.normalize_true_false(answer)
@@ -8443,6 +8838,13 @@ class PublishAnswerExecutor(AnswerExecutor):
             print(" [dd] 所有打开方式都没能打开弹层")
         return False
 
+    _DROPDOWN_PLACEHOLDER_CHROME = frozenset({
+        '请选择', '请选择...', '请选择…', '请作答', '点击选择',
+        'please select', 'please choose', 'select one', 'choose one',
+        'select an option', 'choose an option', 'click to select',
+        '...', '…', '-', '--',
+    })
+
     def _dropdown_options_from_popup(self) -> List[str]:
         popup = self._visible_dropdown_popup()
         if popup is None:
@@ -8459,7 +8861,9 @@ class PublishAnswerExecutor(AnswerExecutor):
                 text = re.sub(r'\s+', ' ', item.text or '').strip()
             except Exception:
                 continue
-            if text and 2 < len(text) <= 160 and text not in options:
+            if (text and 0 < len(text) <= 160
+                    and text.lower() not in self._DROPDOWN_PLACEHOLDER_CHROME
+                    and text not in options):
                 options.append(text)
         return options
 
@@ -8641,6 +9045,7 @@ class PublishAnswerExecutor(AnswerExecutor):
             messages = []
         if not messages:
             in_content = False
+            prev_depth = _get_publish_iframe_depth(self.driver)
             try:
                 in_content = self.driver.execute_script('return window !== window.top;') is True
                 PublishPlayer.reset(self.driver)
@@ -8648,8 +9053,8 @@ class PublishAnswerExecutor(AnswerExecutor):
             except Exception:
                 messages = []
             finally:
-                if in_content:
-                    PublishFrameContext(self.driver).enter()
+                if in_content and PublishFrameContext(self.driver).enter() and prev_depth > 1:
+                    _set_publish_iframe_depth(self.driver, prev_depth)
         return ' | '.join(messages)
 
     def submit(self, group=None, timeout: float = 20.0, resolver=None) -> bool:
@@ -8772,16 +9177,18 @@ class DiscussionBoardHandler(ContentHandler):
     def handle(self, question: Question) -> bool:
         textarea = self._find_textarea()
         if not textarea:
-            print("     讨论板未找到输入框，跳过")
-            return True
+            print("     讨论板未找到输入框")
+            return False
 
         topic = self._topic_text()
         print(f"     讨论板发帖：{topic[:60]}")
 
         body = self._compose(topic)
         if not body:
-            print("     讨论板内容生成失败，跳过")
-            return True
+            print("     讨论板内容生成失败")
+            return False
+
+        before_count = self._comment_count()
 
         try:
             textarea.click()
@@ -8834,19 +9241,37 @@ class DiscussionBoardHandler(ContentHandler):
             return False
 
         self.stop_requested.wait(2.5)
-        if self._posted_successfully():
+        if self._posted_successfully(before_count=before_count, textarea=textarea):
             print("     讨论板已发布")
             return True
         print("     讨论板发布后未检测到评论，可能被限流或需要人机验证")
         return False
 
-    def _posted_successfully(self) -> bool:
+    def _comment_count(self) -> Optional[int]:
         try:
+            text = self.driver.execute_script("return (document.body && document.body.innerText) || '';") or ''
+            match = re.search(r'全部评论[（(]\s*(\d+)\s*[）)]', text)
+            return int(match.group(1)) if match else None
+        except Exception:
+            return None
+
+    def _posted_successfully(self, before_count: Optional[int] = None, textarea=None) -> bool:
+        try:
+            after_count = self._comment_count()
+            if before_count is not None and after_count is not None:
+                if after_count > before_count:
+                    return True
+            if textarea is not None:
+                try:
+                    val = self.driver.execute_script("return (arguments[0].value || '').trim();", textarea)
+                    if isinstance(val, str) and not val:
+                        return True
+                except Exception:
+                    pass
             return bool(self.driver.execute_script("""
                 const area = document.querySelector('.ds-discussion-bottom textarea, textarea[placeholder*="评论"]');
                 if (area && (area.value || '').trim().length === 0) return true;
-                const text = document.body.innerText || '';
-                return /全部评论（[1-9]/.test(text);
+                return false;
             """))
         except Exception:
             return False
@@ -9028,10 +9453,7 @@ class SelfCheckHandler(ContentHandler):
                     clicked += 1
                     print(f"      勾选: {word or clicked}")
                 else:
-                    self.driver.execute_script("""
-                        arguments[0].click();
-                        arguments[0].dispatchEvent(new MouseEvent('click', { bubbles: true }));
-                    """, icon)
+                    self.driver.execute_script("arguments[0].click();", icon)
                     clicked += 1
                     print(f"      JS勾选: {word or clicked}")
 
@@ -10333,6 +10755,7 @@ class AISolver:
             try:
                 self.driver.switch_to.window(handle)
                 _ = self.driver.current_url
+                UCampusBot._apply_background_keepalive(self.driver)
                 print("  检测到当前标签页已关闭，已自动切换到存活标签页继续")
                 return True
             except Exception:
@@ -13312,9 +13735,16 @@ class AISolver:
                 return self._shift_blank_answer(answer, blank_offset, count, total_blanks)
         return answer
 
+    _SENTENCE_END_PUNCT = '.!?。！？'
+    _NON_SENTENCE_END_ABBREV_RE = re.compile(
+        r'(?:^|[\s(\["\'“‘（,/、])(?:e\.g|i\.e|vs|cf|approx|vol|pp)\.$',
+        re.IGNORECASE,
+    )
+
     @staticmethod
     def _sanitize_fill_answer(answer: str) -> str:
-        cleaned = re.sub(r'(?<=\d\.)\s*\(\s*\d+\s*\)', ' ', answer or '')
+        cleaned = AnswerExecutor._strip_trailing_ai_notes(answer or '')
+        cleaned = re.sub(r'(?<=\d\.)\s*\(\s*\d+\s*\)', ' ', cleaned)
         return re.sub(r'[ \t]+', ' ', cleaned).strip()
 
     def _normalize_fill_answer_capitalization(self, question: Question, answer: str) -> str:
@@ -13338,7 +13768,13 @@ class AISolver:
                 continue
             if not needs_capital:
                 prefix = text[:position].rstrip()
-                needs_capital = (not prefix) or prefix[-1] in '.!?;:。！？；：'
+                needs_capital = (
+                    (not prefix)
+                    or (
+                        prefix[-1] in AISolver._SENTENCE_END_PUNCT
+                        and not AISolver._NON_SENTENCE_END_ABBREV_RE.search(prefix)
+                    )
+                )
             if needs_capital and value and value[0].isalpha():
                 value = value[0].upper() + value[1:]
             result.append(value)
@@ -13755,7 +14191,17 @@ class AISolver:
         try:
             res = self.driver.execute_script("""
                 const clean = t => (t || '').replace(/\\s+/g, ' ').trim();
-                const vis = el => !!el && !!el.getClientRects().length;
+                const styleVisible = el => {
+                    if (!el) return false;
+                    const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
+                    return !style || (style.display !== 'none' && style.visibility !== 'hidden');
+                };
+                const vis = el => {
+                    if (!el) return false;
+                    if (el.getClientRects && el.getClientRects().length) return true;
+                    const wrap = typeof el.closest === 'function' ? el.closest('.ant-modal-wrap') : null;
+                    return !!(wrap && styleVisible(wrap) && styleVisible(el));
+                };
                 const containers = [...document.querySelectorAll(
                     '[role="dialog"], .ant-modal, .ant-modal-confirm, [class*="modal"], [class*="dialog"]'
                 )].filter(el => vis(el) && !el.classList.contains('ant-modal-mask'));
@@ -14172,10 +14618,34 @@ class AISolver:
         resubmit_count = 0
         last_click_elapsed = 0.0
         grading_notified = False
+        grace_used = False
 
         while not self._should_stop():
             elapsed = time.time() - start
             if elapsed >= effective_timeout:
+                if not grace_used and not self._should_stop():
+                    try:
+                        if self._handle_confirm_dialog():
+                            dialog_kind = getattr(self, '_last_dialog_kind', None)
+                            if dialog_kind == 'validation_error':
+                                dialog_text = str(getattr(self, '_last_dialog_text', '') or '')[:80]
+                                print(f"   提交被页面拦截（{dialog_text}），保留任务为未完成")
+                                return False
+                            grace_used = True
+                            effective_timeout = elapsed + 8
+                            if dialog_kind == 'info_overlay':
+                                net_state = _read_submit_network_state(self.driver)
+                                no_req = net_state is None or (
+                                    net_state.get('reqCount', 0) == 0 and net_state.get('inFlight', 0) == 0
+                                )
+                                if no_req and resubmit_count < 2:
+                                    print("   已关闭提示遮罩，重新点击提交")
+                                    if self.executor.submit():
+                                        resubmit_count += 1
+                                        last_click_elapsed = elapsed
+                            continue
+                    except Exception:
+                        pass
                 break
             try:
                 self._last_dialog_kind = None
@@ -14407,7 +14877,7 @@ class UCampusBot:
         options.add_argument('--disable-blink-features=AutomationControlled')
         options.add_argument('--window-size=1600,1000')
         options.add_experimental_option("excludeSwitches", ["enable-automation"])
-        if self.browser.key == 'edge':
+        if getattr(self.browser, 'key', '') == 'edge':
             try:
                 options.add_experimental_option('prefs', {'edge.sleeping_tabs.enabled': False})
             except Exception:
@@ -14466,7 +14936,20 @@ class UCampusBot:
             })
         except Exception as exc:
             logger.warning(f"录音注入脚本安装失败: {str(exc)[:100]}")
+        self._apply_background_keepalive(driver)
         return driver
+
+    @staticmethod
+    def _apply_background_keepalive(driver) -> None:
+        for cmd, params, label in (
+            ("Emulation.setFocusEmulationEnabled", {"enabled": True}, "焦点保活"),
+            ("Page.setWebLifecycleState", {"state": "active"}, "活跃生命周期"),
+            ("Page.addScriptToEvaluateOnNewDocument", {"source": BACKGROUND_GUARD_JS}, "后台可见性守卫"),
+        ):
+            try:
+                driver.execute_cdp_cmd(cmd, params)
+            except Exception as exc:
+                logger.debug(f"{label}设置跳过: {str(exc)[:100]}")
 
     def _create_driver(self):
         temp_dir = ensure_writable_temp_dir()

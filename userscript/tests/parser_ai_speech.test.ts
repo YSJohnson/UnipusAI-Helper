@@ -1,0 +1,987 @@
+import { describe, expect, it } from 'vitest';
+
+import {
+  blankCjkHints,
+  capitalizeSentenceStartIfNeeded,
+  cleanDirectTextAnswer,
+  cleanSpeechScript,
+  detectTranslationDirection,
+  extractAnswerByNumber,
+  extractSingleAnswer,
+  isExpressionBankQuestion,
+  lettersFromOptionText,
+  limitTextAnswer,
+  looksLikeGivenPrefix,
+  matchToOption,
+  normalizeListeningBlankAnswer,
+  parseBankedAnswer,
+  parseChoiceLetters,
+  parseLinkAnswer,
+  parseMatchingLetters,
+  parseNumberedMap,
+  parseParagraphLetters,
+  parseSortingOrder,
+  splitNumberedAnswers,
+  stripGivenPrefix,
+} from '../src/core/answerParser';
+import { VocabularyStore, PromptBuilder, OpenAICompatibleClient, type AiTransport } from '../src/api/aiClient';
+import { AudioTranscriber, SpeechSynthesizer, type SpeechTransport } from '../src/api/speechApi';
+import { QuestionType, type Question } from '../src/types/models';
+
+// --------------------------------------------------------------------------- //
+// helpers
+// --------------------------------------------------------------------------- //
+
+function question(partial: Partial<Question> & { q_type: QuestionType | string }): Question {
+  return { number: 1, text: '', ...partial };
+}
+
+function makeAiTransport(
+  handler: (body: Record<string, unknown>, callIndex: number, request: Parameters<AiTransport>[0]) => {
+    status: number;
+    text: string;
+  },
+): { transport: AiTransport; calls: Array<Parameters<AiTransport>[0]> } {
+  const calls: Array<Parameters<AiTransport>[0]> = [];
+  const transport: AiTransport = async (request) => {
+    calls.push(request);
+    const body = JSON.parse(request.body) as Record<string, unknown>;
+    return handler(body, calls.length - 1, request);
+  };
+  return { transport, calls };
+}
+
+const aiConfig = {
+  api_key: 'k',
+  base_url: 'https://api.test/v1',
+  model: 'm',
+  max_tokens: 4096,
+  temperature: 0.3,
+};
+
+function successAnswer(content: string, finishReason = 'stop'): { status: number; text: string } {
+  return {
+    status: 200,
+    text: JSON.stringify({
+      choices: [{ finish_reason: finishReason, message: { content } }],
+    }),
+  };
+}
+
+// --------------------------------------------------------------------------- //
+// answer parsers
+// --------------------------------------------------------------------------- //
+
+describe('answer parsing helpers', () => {
+  it('extractAnswerByNumber handles labels, numbering and line fallback', () => {
+    expect(extractAnswerByNumber('1.A 2.B', 1)).toBe('A');
+    expect(extractAnswerByNumber('1.A 2.B', 2)).toBe('B');
+    expect(extractAnswerByNumber('答案：1.B', 1)).toBe('B');
+    expect(extractAnswerByNumber('1. first\n2. second', 2)).toBe('second');
+    expect(extractAnswerByNumber('1. foo\n2. bar', 3)).toBe('');
+    expect(extractAnswerByNumber('nothing', 1)).toBe('');
+  });
+
+  it('does not treat Question/Part numbering as a reference boundary anymore', () => {
+    // C-26：`question` / `part` 不再属于参考文献词，带编号的答案仍能正常抽取……
+    expect(extractAnswerByNumber('Question 2: hello there', 2)).toBe('hello there');
+    expect(extractAnswerByNumber('Part 2. hello there', 2)).toBe('hello there');
+    // ……而 Para. / Section. 仍然受到保护，不能被当成新题号截断
+    expect(
+      extractAnswerByNumber('1. first\n2. According to Para. 3. we are influenced.', 2),
+    ).toContain('Para. 3. we are influenced.');
+    expect(extractAnswerByNumber('1. first\n2. See Section 2. for details.', 2)).toContain(
+      'Section 2. for details.',
+    );
+  });
+
+  it('splitNumberedAnswers requires a complete monotonic 1..N sequence', () => {
+    expect(splitNumberedAnswers('1.apple 2.banana', 2)).toEqual(['apple', 'banana']);
+    expect(splitNumberedAnswers('答案：1.apple 2.banana', 2)).toEqual(['apple', 'banana']);
+    expect(splitNumberedAnswers('1.apple 3.banana', 2)).toEqual([]);
+    expect(splitNumberedAnswers('1.apple', 2)).toEqual([]);
+    expect(splitNumberedAnswers('1. 2. b', 2)).toEqual([]);
+    expect(splitNumberedAnswers('plain', 2)).toEqual([]);
+  });
+
+  it('parseBankedAnswer falls back to cleaned lines', () => {
+    expect(parseBankedAnswer('1.apple\n2.banana', 2)).toEqual(['apple', 'banana']);
+    expect(parseBankedAnswer('apple\nbanana', 2)).toEqual(['apple', 'banana']);
+    expect(parseBankedAnswer('1\napple\nbanana', 2)).toEqual(['apple', 'banana']);
+    expect(parseBankedAnswer('答案：apple\nbanana', 2)).toEqual(['apple', 'banana']);
+    expect(parseBankedAnswer('only', 2)).toEqual(['only', '']);
+    expect(parseBankedAnswer('', 2)).toEqual(['', '']);
+  });
+
+  it('parseNumberedMap keeps first occurrence and numbers bare lines', () => {
+    const map = parseNumberedMap('1.alpha 2.beta 2.gamma');
+    expect([...map.entries()]).toEqual([
+      [1, 'alpha'],
+      [2, 'beta'],
+    ]);
+    const bare = parseNumberedMap('first line\nsecond line');
+    expect([...bare.entries()]).toEqual([
+      [1, 'first line'],
+      [2, 'second line'],
+    ]);
+    expect(parseNumberedMap('   ').size).toBe(0);
+  });
+
+  it('parseChoiceLetters validates against option letters', () => {
+    expect(parseChoiceLetters('1. A', ['A', 'B'])).toEqual(['A']);
+    expect(parseChoiceLetters('AB', ['A', 'B'])).toEqual(['A', 'B']);
+    expect(parseChoiceLetters('A, C', ['A', 'B', 'C'])).toEqual(['A', 'C']);
+    expect(parseChoiceLetters('D', ['A', 'B', 'C'])).toEqual([]);
+    expect(parseChoiceLetters('A1', ['A'])).toEqual([]);
+    expect(parseChoiceLetters('', ['A'])).toEqual([]);
+  });
+
+  it('lettersFromOptionText maps option bodies back to letters', () => {
+    const q = question({
+      q_type: QuestionType.SINGLE_CHOICE,
+      options: [
+        { letter: 'a', text: 'The quick brown fox jumps' },
+        { letter: 'b', text: 'short' },
+      ],
+    });
+    expect(lettersFromOptionText('I pick the quick   brown fox jumps over', q)).toEqual(['A']);
+    expect(lettersFromOptionText('nothing', q)).toEqual([]);
+    expect(lettersFromOptionText('', q)).toEqual([]);
+  });
+
+  it('parseSortingOrder accepts numbered, plain and compact forms', () => {
+    const valid = ['A', 'B', 'C', 'D', 'E', 'F'];
+    expect(parseSortingOrder('1. B E A D C F', valid)).toEqual(['B', 'E', 'A', 'D', 'C', 'F']);
+    expect(parseSortingOrder('B E A D C F', valid)).toEqual(['B', 'E', 'A', 'D', 'C', 'F']);
+    expect(parseSortingOrder('BEADCF', valid)).toEqual(['B', 'E', 'A', 'D', 'C', 'F']);
+    expect(parseSortingOrder('A B', valid)).toEqual([]);
+    expect(parseSortingOrder('A A B C D E', valid)).toEqual([]);
+    expect(parseSortingOrder('', valid)).toEqual([]);
+  });
+
+  it('parseMatchingLetters handles numbered/compact/letters and skips prose', () => {
+    expect(parseMatchingLetters('1.A 2.B', 2, ['A', 'B'])).toEqual(['A', 'B']);
+    expect(parseMatchingLetters('ABCD', 2, ['A', 'B', 'C', 'D'])).toEqual(['A', 'B']);
+    expect(parseMatchingLetters('答案:\n1.A 2.B', 2, ['A', 'B'])).toEqual(['A', 'B']);
+    expect(parseMatchingLetters('1. a big house', 1, ['A'])).toEqual([]);
+    expect(parseMatchingLetters('1. a', 1, ['A'])).toEqual(['A']);
+    expect(parseMatchingLetters('A\nB', 2, ['A', 'B'])).toEqual(['A', 'B']);
+    expect(parseMatchingLetters('bad prose here', 2, ['A', 'B'])).toEqual([]);
+  });
+
+  it('parseParagraphLetters allows repeats and pads missing slots', () => {
+    expect(parseParagraphLetters('1.H 2.N', 2, ['H', 'N'])).toEqual(['H', 'N']);
+    expect(parseParagraphLetters('1.H 2.H', 2, ['H', 'N'])).toEqual(['H', 'H']);
+    expect(parseParagraphLetters('H N', 2, ['H', 'N'])).toEqual(['H', 'N']);
+    expect(parseParagraphLetters('H', 2, ['H', 'N'])).toEqual(['H', '']);
+    expect(parseParagraphLetters('3.H', 2, ['H', 'N'])).toEqual(['H', '']);
+  });
+
+  it('parseLinkAnswer drops out-of-range and duplicate pairs', () => {
+    expect(parseLinkAnswer('1.C 2.B 3.A', 3, 3)).toEqual([
+      [0, 'C'],
+      [1, 'B'],
+      [2, 'A'],
+    ]);
+    expect(parseLinkAnswer('9.Z 1.B 1.C', 3, 3)).toEqual([[0, 'B']]);
+    expect(parseLinkAnswer('', 3, 3)).toEqual([]);
+  });
+
+  it('extractSingleAnswer never steals a different numbered answer', () => {
+    expect(extractSingleAnswer('1.A 2.B', 2)).toBe('B');
+    expect(extractSingleAnswer('1.A', 3)).toBe('');
+    expect(extractSingleAnswer('just one line', 1)).toBe('just one line');
+    expect(extractSingleAnswer('a\nb', 2)).toBe('b');
+    expect(extractSingleAnswer('a', 2)).toBe('');
+  });
+
+  it('cleans and limits free text answers', () => {
+    expect(cleanDirectTextAnswer('答案：hello')).toBe('hello');
+    expect(cleanDirectTextAnswer('1. hello')).toBe('hello');
+    expect(cleanDirectTextAnswer('  ')).toBe('');
+    expect(limitTextAnswer('One sentence. Another sentence that is long', 20)).toBe('One sentence.');
+    expect(limitTextAnswer('abcdefghijklmnopqrstuvwxyz', 10)).toBe('abcdefghij');
+    expect(limitTextAnswer('short', 10)).toBe('short');
+  });
+
+  it('handles given prefixes and CJK hints', () => {
+    expect(stripGivenPrefix('im', 'import')).toBe('port');
+    expect(stripGivenPrefix('Im', 'import')).toBe('port');
+    expect(stripGivenPrefix('im', 'im')).toBe('im');
+    expect(stripGivenPrefix('', 'import')).toBe('import');
+    expect(stripGivenPrefix('xx', 'import')).toBe('import');
+    expect(looksLikeGivenPrefix('im')).toBe(true);
+    expect(looksLikeGivenPrefix('the')).toBe(false);
+    expect(looksLikeGivenPrefix('toolong')).toBe(false);
+    expect(looksLikeGivenPrefix('a1')).toBe(false);
+    expect(looksLikeGivenPrefix('')).toBe(false);
+
+    const misaligned = question({
+      q_type: QuestionType.FILL_IN,
+      inputs: [null, null],
+      text: '提示：（中文）',
+    });
+    expect(blankCjkHints(misaligned)).toEqual([]);
+    const aligned = question({
+      q_type: QuestionType.FILL_IN,
+      inputs: [null, null],
+      text: '（中文）和（英文）',
+    });
+    expect(blankCjkHints(aligned)).toEqual(['中文', '英文']);
+    const fromBlanks = question({
+      q_type: QuestionType.FILL_IN,
+      inputs: [null, null],
+      text: '（无关）',
+      banked_blanks: [{ right_context: '（甲）' }, { context: '（乙）' }],
+    });
+    expect(blankCjkHints(fromBlanks)).toEqual(['甲', '乙']);
+    expect(blankCjkHints(question({ q_type: QuestionType.FILL_IN, inputs: [] }))).toEqual([]);
+  });
+
+  it('detects expression-bank questions', () => {
+    expect(
+      isExpressionBankQuestion(
+        question({ q_type: QuestionType.BANKED_CLOZE, text: 'Fill in the blanks with the expressions given below.' }),
+      ),
+    ).toBe(true);
+    expect(
+      isExpressionBankQuestion(
+        question({
+          q_type: QuestionType.BANKED_CLOZE,
+          directions: 'Change the form where necessary.',
+          text: 'Each expression can be used once.',
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      isExpressionBankQuestion(question({ q_type: QuestionType.BANKED_CLOZE, text: 'Choose a word.' })),
+    ).toBe(false);
+  });
+
+  it('matchToOption handles exact, inflected and phrase-bank forms', () => {
+    expect(matchToOption('study', ['study'], false)).toBe('study');
+    expect(matchToOption('studies', ['study'], false)).toBe('studies');
+    expect(matchToOption('studied', ['study'], false)).toBe('studied');
+    expect(matchToOption('unrelated', ['apple'], false)).toBeNull();
+    expect(matchToOption('take it for granted', ['take ... for granted'], true)).toBe(
+      'take it for granted',
+    );
+    expect(matchToOption('take it for granted', ['take ... for granted'], true, false)).toBe(
+      'take it for granted',
+    );
+    expect(matchToOption('', ['study'], false)).toBeNull();
+    expect(matchToOption('study', [], false)).toBeNull();
+  });
+
+  it('normalizes listening blanks', () => {
+    expect(normalizeListeningBlankAnswer({ left_context: 'I am ' }, 'go home')).toBe('going home');
+    expect(normalizeListeningBlankAnswer({ left_context: 'We are ' }, 'watch TV')).toBe('watching TV');
+    expect(normalizeListeningBlankAnswer({ left_context: 'to ' }, 'to school')).toBe('school');
+    expect(normalizeListeningBlankAnswer({ right_context: 'in the park' }, 'meet in the park')).toBe('meet');
+    expect(normalizeListeningBlankAnswer({ right_context: 'at home' }, 'stay at home')).toBe('stay');
+    const long = normalizeListeningBlankAnswer(
+      {},
+      'one two three four five and six seven eight nine',
+    );
+    expect(long).toBe('one two three four five');
+    expect(normalizeListeningBlankAnswer({ left_context: 'is ' }, 'visit')).toBe('visiting');
+  });
+
+  it('cleans speech scripts', () => {
+    expect(cleanSpeechScript('```text\n参考答案: Hello   world!\n```')).toBe('Hello world!');
+    expect(cleanSpeechScript('*Hi* **there**')).toBe('Hi there');
+    expect(cleanSpeechScript('')).toBe('');
+  });
+
+  it('detects translation direction', () => {
+    expect(detectTranslationDirection('原文', 'Translate into English')).toBe('en');
+    expect(detectTranslationDirection('原文', 'Translate into Chinese')).toBe('zh');
+    expect(detectTranslationDirection('翻译成英文', '')).toBe('en');
+    expect(detectTranslationDirection('翻译成中文', '')).toBe('zh');
+    expect(detectTranslationDirection('Hello', 'Translate the passage')).toBe('zh');
+    expect(detectTranslationDirection('你好', 'Translate the passage')).toBe('generic');
+    expect(detectTranslationDirection('Hello', 'Write an essay')).toBe('');
+  });
+
+  it('capitalizes only sentence-initial blank answers', () => {
+    expect(capitalizeSentenceStartIfNeeded('(1) apple (2) banana', ['apple', 'banana'])).toEqual([
+      'Apple',
+      'banana',
+    ]);
+    expect(capitalizeSentenceStartIfNeeded('(1) Apple. (2) banana', ['Apple', 'banana'])).toEqual([
+      'Apple',
+      'Banana',
+    ]);
+    expect(capitalizeSentenceStartIfNeeded('no markers', ['apple'])).toEqual(['apple']);
+  });
+});
+
+// --------------------------------------------------------------------------- //
+// VocabularyStore
+// --------------------------------------------------------------------------- //
+
+describe('VocabularyStore', () => {
+  it('adds, normalizes and deduplicates pairs', () => {
+    const store = new VocabularyStore();
+    expect(store.addPair('beautiful', '美丽的')).toBe(true);
+    expect(store.addPair('beautiful', '美丽的')).toBe(false);
+    expect(store.addPair('beautiful', '美丽的。')).toBe(false);
+    expect(store.addPair('x'.repeat(81), '美丽')).toBe(false);
+    expect(store.addPair('beautiful', '')).toBe(false);
+    expect(store.addPair('中文', '美丽的')).toBe(false);
+    expect(store.size).toBe(1);
+    expect(store.lookup('美丽（的）')).toBe('beautiful');
+    expect(store.lookup('美丽')).toBe('beautiful');
+    expect(store.lookup('')).toBeNull();
+    expect(store.toPromptBlock()).toContain('美丽的 = beautiful');
+
+    store.addRows([
+      { en: 'study', zh: '学习' },
+      ['learn', '学会'],
+      { en: '', zh: 'x' },
+    ]);
+    expect(store.size).toBe(3);
+  });
+
+  it('finds by exact/substring/similarity and caps at 80 pairs', () => {
+    const store = new VocabularyStore();
+    store.add('ecosystem', '生态系统');
+    expect(store.lookup('生态')).toBe('ecosystem'); // substring
+    store.add('study', '学习');
+    expect(store.lookup('习学')).toBe('study'); // similarity 0.9
+
+    for (let index = 0; index < 100; index += 1) {
+      store.add(`word${index}`, `汉字${index}`);
+    }
+    expect(store.size).toBe(VocabularyStore.MAX_PAIRS);
+    expect(VocabularyStore.MAX_PAIRS).toBe(80);
+    expect(store.add('extra', '额外')).toBe(false);
+  });
+});
+
+// --------------------------------------------------------------------------- //
+// PromptBuilder
+// --------------------------------------------------------------------------- //
+
+describe('PromptBuilder', () => {
+  const single = question({
+    number: 1,
+    q_type: QuestionType.SINGLE_CHOICE,
+    text: 'Pick one',
+    options: [
+      { letter: 'A', text: 'alpha' },
+      { letter: 'B', text: 'beta' },
+    ],
+  });
+  const multi = question({
+    number: 2,
+    q_type: QuestionType.MULTIPLE_CHOICE,
+    text: 'Pick many',
+    options: [
+      { letter: 'A', text: 'alpha' },
+      { letter: 'B', text: 'beta' },
+    ],
+  });
+  const tf = question({ number: 3, q_type: QuestionType.TRUE_FALSE, text: 'Is it true?' });
+
+  it('renders mixed choice prompts and format instructions', () => {
+    const prompt = new PromptBuilder().build([single, multi, tf], 'Choose the best answer.');
+    expect(prompt).toContain('【题目指示】Choose the best answer.');
+    expect(prompt).toContain('1. 【单选】Pick one');
+    expect(prompt).toContain('2. 【多选】Pick many');
+    expect(prompt).toContain('（注意：本题有多个正确答案）');
+    expect(prompt).toContain('3. 【判断】Is it true?');
+    expect(prompt).toContain('混合题型：');
+    expect(prompt).toContain('判断题: 每题回答 T 或 F');
+    expect(prompt).toContain('【核对要求】');
+  });
+
+  it('renders fill-in hints, banked options and expression-bank rules', () => {
+    const fill = question({
+      number: 4,
+      q_type: QuestionType.FILL_IN,
+      text: 'I want to (1) ______ the project.',
+      inputs: [null],
+      banked_options: ['improve', 'finish'],
+      banked_blanks: [{ index: 0, hint: 'im', context: 'I want to ___ the project.' }],
+    });
+    const prompt = new PromptBuilder().build([fill]);
+    expect(prompt).toContain('4. 【填空】');
+    expect(prompt).toContain('可选词: improve, finish');
+    expect(prompt).toContain('已给出的字母');
+    expect(prompt).toContain('空1: 已给出 im');
+    expect(prompt).toContain('上下文');
+    expect(prompt).toContain('填空题: 每空一行');
+
+    const banked = question({
+      number: 5,
+      q_type: QuestionType.BANKED_CLOZE,
+      text: 'Fill in the blanks with the expressions given below.',
+      banked_options: ['take ... for granted', 'put one\'s feet up'],
+      banked_blanks: [{ context: 'We ___ it.' }],
+      directions: 'Change the form where necessary.',
+    });
+    const bankedPrompt = new PromptBuilder().build([banked]);
+    expect(bankedPrompt).toContain('【短语变形填空】');
+    expect(bankedPrompt).toContain('注意：这是短语填空');
+    expect(bankedPrompt).toContain('Directions: Change the form where necessary.');
+  });
+
+  it('renders sorting/matching/paragraph/link prompts', () => {
+    const sorting = question({
+      number: 6,
+      q_type: QuestionType.SORTING,
+      text: 'Order these',
+      options: ['A', 'B', 'C'].map((letter) => ({ letter, text: `item ${letter}` })),
+    });
+    const matching = question({
+      number: 7,
+      q_type: QuestionType.MATCHING,
+      text: 'Match',
+      options: [
+        { letter: 'A', text: 'speaker a' },
+        { letter: 'B', text: 'speaker b' },
+      ],
+      banked_blanks: [{ index: 0, statement: 'statement 1' }],
+    });
+    const paragraph = question({
+      number: 8,
+      q_type: QuestionType.PARAGRAPH_MATCH,
+      text: 'Paragraph material',
+      banked_options: ['H', 'N'],
+      banked_blanks: [{ index: 0, statement: 'statement' }],
+    });
+    const link = question({
+      number: 9,
+      q_type: QuestionType.LINK_MATCH,
+      link_items: [
+        { side: 'right', text: '1. first prompt' },
+        { side: 'right', text: '2. second prompt' },
+        { side: 'left', text: 'A. option a' },
+        { side: 'left', text: 'B. option b' },
+      ],
+      options: [
+        { letter: 'A', text: 'option a' },
+        { letter: 'B', text: 'option b' },
+      ],
+    });
+    const prompt = new PromptBuilder().build([sorting, matching, paragraph, link]);
+    expect(prompt).toContain('【排序题】');
+    expect(prompt).toContain('只返回排序后的选项字母');
+    expect(prompt).toContain('【匹配题】');
+    expect(prompt).toContain('可选字母: A / B');
+    expect(prompt).toContain('【段落信息匹配】');
+    expect(prompt).toContain('可选段落字母: H N');
+    expect(prompt).toContain('【连线匹配】');
+    expect(prompt).toContain('1. first prompt');
+    expect(prompt).toContain('1.D 2.C 3.A 4.B');
+    expect(prompt).toContain('连线匹配: 提示序号配选项字母');
+  });
+
+  it('renders translation direction and multi-item suffix', () => {
+    const translation = question({
+      number: 10,
+      q_type: QuestionType.TEXT,
+      text: '这本书很有趣。',
+      directions: 'Translate the following into English.',
+      inputs: [null],
+    });
+    const another = question({
+      number: 11,
+      q_type: QuestionType.TEXT,
+      text: '天空很蓝。',
+      directions: 'Translate the following into English.',
+      inputs: [null],
+    });
+    const prompt = new PromptBuilder().build([translation, another]);
+    expect(prompt).toContain('翻译题：把原文完整翻译成英文');
+    expect(prompt).toContain('请按题号分别编号输出');
+    expect(prompt).toContain('简答题: 1.答案内容...');
+  });
+
+  it('adds the material-count note and vocabulary block only when needed', () => {
+    const store = new VocabularyStore();
+    store.add('beautiful', '美丽的');
+    const fill = question({
+      number: 12,
+      q_type: QuestionType.FILL_IN,
+      text: '（美丽的）景色',
+      inputs: [null],
+    });
+    const prompt = new PromptBuilder(store).build([fill], '', { materialCount: 3 });
+    expect(prompt).toContain('【注意】本章节共有 3 份材料/音频转写');
+    expect(prompt).toContain('【Vocabulary 对照表');
+    expect(prompt).toContain('美丽的 = beautiful');
+    expect(prompt).toContain('中文括注对应 Vocabulary 里的原词');
+  });
+
+  it('builds speaking scripts with bounded word counts', () => {
+    const store = new VocabularyStore();
+    store.add('focus', '专注');
+    const prompt = new PromptBuilder(store).buildSpeakingScript(
+      question({ q_type: QuestionType.RECORD, text: 'Talk about your study habits.' }),
+      'Speak for 90 seconds.',
+      90,
+    );
+    expect(prompt).toContain('【口语录音题】');
+    expect(prompt).toContain('【题目要求】Talk about your study habits.');
+    expect(prompt).toContain('【题目指示】Speak for 90 seconds.');
+    expect(prompt).toContain('专注 = focus');
+    expect(prompt).toContain('长度约 189-234 词');
+    expect(prompt).toContain('只输出可以直接朗读的英文正文');
+  });
+
+  it('builds v3 continuous blank numbering and dropdown candidates', () => {
+    const fill1 = question({
+      number: 1,
+      q_type: QuestionType.FILL_IN,
+      text: '(1) ____ (2) ____',
+      inputs: [null, null],
+    });
+    const fill2 = question({
+      number: 2,
+      q_type: QuestionType.FILL_IN,
+      text: '(1) ____ (2) ____',
+      inputs: [null, null],
+    });
+    const builder = new PromptBuilder();
+    const hint = builder.buildFillFormatHint([fill1, fill2]);
+    expect(hint).toContain('【本题组格式】');
+    expect(hint).toContain('本题目组共 2 道小题、4 个空');
+    expect(hint).toContain('请按空号 1..4 连续编号作答');
+    expect(hint).toContain('小题1 的局部空号 1..2 对应整组空号 1..2');
+    expect(hint).toContain('小题2 的局部空号 1..2 对应整组空号 3..4');
+    expect(builder.buildFillFormatHint([fill1])).toBe('');
+
+    const dropdown = question({
+      number: 3,
+      q_type: QuestionType.DROPDOWN_SELECT,
+      text: 'Choose',
+      banked_blanks: [{ options: ['alpha', 'beta'] }, { options: ['gamma', 'delta'] }],
+    });
+    const candidates = builder.buildDropdownOptionsPrompt([dropdown]);
+    expect(candidates).toContain('【空位候选】');
+    expect(candidates).toContain('空1 候选: alpha / beta');
+    expect(candidates).toContain('空2 候选: gamma / delta');
+    expect(dropdown.banked_options).toEqual(['alpha', 'beta', 'gamma', 'delta']);
+    expect(builder.buildDropdownOptionsPrompt([])).toBe('');
+  });
+});
+
+// --------------------------------------------------------------------------- //
+// OpenAI compatible client
+// --------------------------------------------------------------------------- //
+
+describe('OpenAICompatibleClient.ask', () => {
+  it('sends system + user messages with max_tokens >= 32768', async () => {
+    const { transport, calls } = makeAiTransport(() => successAnswer('A'));
+    const client = new OpenAICompatibleClient({ config: aiConfig, transport });
+    await expect(client.ask('Pick one')).resolves.toBe('A');
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe('https://api.test/v1/chat/completions');
+    expect(calls[0].headers.Authorization).toBe('Bearer k');
+    const body = JSON.parse(calls[0].body) as Record<string, unknown>;
+    expect(body.model).toBe('m');
+    expect(body.temperature).toBe(0.3);
+    expect(body.max_tokens).toBe(32768);
+    expect((body.messages as Array<{ role: string }>).map((message) => message.role)).toEqual([
+      'system',
+      'user',
+    ]);
+    expect(client.conversationHistory).toHaveLength(2);
+  });
+
+  it('halves max_tokens when the gateway rejects the budget', async () => {
+    const { transport, calls } = makeAiTransport((_body, index) =>
+      index === 0
+        ? { status: 400, text: 'max_tokens too large for this model' }
+        : successAnswer('B'),
+    );
+    const client = new OpenAICompatibleClient({ config: aiConfig, transport });
+    await expect(client.ask('q')).resolves.toBe('B');
+    const tokens = calls.map((call) => (JSON.parse(call.body) as { max_tokens: number }).max_tokens);
+    expect(tokens).toEqual([32768, 16384]);
+  });
+
+  it('doubles max_tokens after an empty finish_reason=length reply', async () => {
+    const { transport, calls } = makeAiTransport((_body, index) => {
+      if (index === 0) return { status: 400, text: 'maximum context exceeded' };
+      if (index === 1) return successAnswer('', 'length');
+      return successAnswer('C');
+    });
+    const client = new OpenAICompatibleClient({ config: aiConfig, transport });
+    await expect(client.ask('q')).resolves.toBe('C');
+    const tokens = calls.map((call) => (JSON.parse(call.body) as { max_tokens: number }).max_tokens);
+    expect(tokens).toEqual([32768, 16384, 32768]);
+    const retryPrompt = (
+      JSON.parse(calls[2].body) as { messages: Array<{ role: string; content: unknown }> }
+    ).messages.at(-1);
+    expect(String(retryPrompt?.content)).toContain('不要输出推理过程');
+  });
+
+  it('returns null on empty non-length answers and exhausted retries', async () => {
+    const { transport } = makeAiTransport(() => successAnswer(''));
+    const client = new OpenAICompatibleClient({ config: aiConfig, transport });
+    await expect(client.ask('q')).resolves.toBeNull();
+
+    const failing = makeAiTransport(() => ({ status: 500, text: 'server down' }));
+    const client2 = new OpenAICompatibleClient({
+      config: aiConfig,
+      transport: failing.transport,
+      sleep: async () => undefined,
+      random: () => 0,
+    });
+    await expect(client2.ask('q', { retryCount: 2 })).resolves.toBeNull();
+    expect(failing.calls).toHaveLength(2);
+  });
+
+  it('drops the screenshot when the model rejects images', async () => {
+    const { transport, calls } = makeAiTransport((_body, index) =>
+      index === 0
+        ? { status: 400, text: 'image_url unsupported content' }
+        : successAnswer('D'),
+    );
+    const client = new OpenAICompatibleClient({
+      config: aiConfig,
+      transport,
+      sleep: async () => undefined,
+      random: () => 0,
+    });
+    await expect(client.ask('q', { screenshot: new Uint8Array([1, 2, 3]) })).resolves.toBe('D');
+    const firstMessages = (JSON.parse(calls[0].body) as { messages: Array<{ role: string; content: unknown }> })
+      .messages;
+    expect(Array.isArray(firstMessages.at(-1)?.content)).toBe(true);
+    const secondMessages = (JSON.parse(calls[1].body) as { messages: Array<{ role: string; content: unknown }> })
+      .messages;
+    expect(typeof secondMessages.at(-1)?.content).toBe('string');
+
+    const required = makeAiTransport(() => ({ status: 400, text: 'image_url unsupported content' }));
+    const requiredClient = new OpenAICompatibleClient({
+      config: aiConfig,
+      transport: required.transport,
+      sleep: async () => undefined,
+    });
+    await expect(
+      requiredClient.ask('q', { screenshot: new Uint8Array([1]), requireImage: true }),
+    ).resolves.toBeNull();
+    expect(required.calls).toHaveLength(1);
+  });
+
+  it('deduplicates materials, keeps 20 history entries and resets on demand', async () => {
+    const { transport } = makeAiTransport(() => successAnswer('ok'));
+    const client = new OpenAICompatibleClient({ config: aiConfig, transport });
+    expect(client.addPassageIfNew('x'.repeat(80))).toBe(true);
+    expect(client.addPassageIfNew('x'.repeat(80))).toBe(false);
+    expect(client.addPassageIfNew('short')).toBe(false);
+    expect(client.addAudioTranscriptIfNew('   ')).toBe(false);
+    expect(client.addAudioTranscriptIfNew('audio transcript')).toBe(true);
+    expect(client.materialMessages).toHaveLength(4);
+    expect(client.accumulatedPassages.size).toBe(2);
+
+    for (let index = 0; index < 12; index += 1) {
+      await client.ask(`question ${index}`);
+    }
+    expect(client.conversationHistory).toHaveLength(20);
+
+    client.startNewChapter('chapter');
+    expect(client.currentChapterId).toBe('chapter');
+    client.forceReset('chapter2');
+    expect(client.conversationHistory).toEqual([]);
+    expect(client.materialMessages).toEqual([]);
+    expect(client.accumulatedPassages.size).toBe(0);
+  });
+
+  it('testConnection mirrors the §6.8 status strings', async () => {
+    const missing = new OpenAICompatibleClient({ config: {} });
+    await expect(missing.testConnection()).resolves.toMatchObject({
+      ok: true,
+      apiOk: false,
+      apiFail: false,
+      apiStatus: '未配置 API',
+    });
+
+    const ok = new OpenAICompatibleClient({
+      config: aiConfig,
+      transport: makeAiTransport(() => ({ status: 200, text: '{}' })).transport,
+    });
+    const okResult = await ok.testConnection();
+    expect(okResult.apiOk).toBe(true);
+    expect(okResult.apiStatus.startsWith('接口正常 · ')).toBe(true);
+
+    for (const [status, expected] of [
+      [401, 'API Key 无效 · 401'],
+      [403, 'API Key 无效 · 403'],
+      [500, '接口异常 · 500'],
+    ] as const) {
+      const client = new OpenAICompatibleClient({
+        config: aiConfig,
+        transport: makeAiTransport(() => ({ status, text: '' })).transport,
+      });
+      const result = await client.testConnection();
+      expect(result.apiFail).toBe(true);
+      expect(result.apiStatus).toBe(expected);
+    }
+
+    const network = new OpenAICompatibleClient({
+      config: aiConfig,
+      transport: async () => {
+        const error = new TypeError('failed to fetch');
+        throw error;
+      },
+    });
+    const networkResult = await network.testConnection();
+    expect(networkResult.apiStatus).toBe('接口连不上 · TypeError');
+  });
+});
+
+// --------------------------------------------------------------------------- //
+// speech
+// --------------------------------------------------------------------------- //
+
+describe('AudioTranscriber', () => {
+  function makeSpeechTransport(): {
+    transport: SpeechTransport;
+    calls: Array<Parameters<SpeechTransport>[0]>;
+  } {
+    const calls: Array<Parameters<SpeechTransport>[0]> = [];
+    const transport: SpeechTransport = async (request) => {
+      calls.push(request);
+      if (request.method === 'GET') {
+        return { status: 200, text: '', response: new Uint8Array([1, 2, 3]).buffer };
+      }
+      return { status: 200, text: JSON.stringify({ text: '  hello world  ' }) };
+    };
+    return { transport, calls };
+  }
+
+  it('downloads audio, uploads multipart, caches by URL without fragment', async () => {
+    const { transport, calls } = makeSpeechTransport();
+    const transcriber = new AudioTranscriber(
+      {
+        stt_enabled: true,
+        stt_base_url: 'https://asr.test/v1/',
+        stt_api_key: 'k',
+        stt_model: 'whisper-1',
+      },
+      { transport },
+    );
+    await expect(transcriber.transcribe('https://a.test/audio.mp3#t=1')).resolves.toBe(
+      'hello world',
+    );
+    expect(calls).toHaveLength(2);
+    expect(calls[0]).toMatchObject({
+      method: 'GET',
+      responseType: 'arraybuffer',
+      headers: { Referer: 'https://ucontent.unipus.cn/' },
+    });
+    expect(calls[1].url).toBe('https://asr.test/v1/audio/transcriptions');
+    expect(calls[1].headers.Authorization).toBe('Bearer k');
+    expect(calls[1].responseType).toBeUndefined();
+    expect(transcriber.transcriptCache.has('https://a.test/audio.mp3')).toBe(true);
+
+    await expect(transcriber.transcribe('https://a.test/audio.mp3#t=9')).resolves.toBe(
+      'hello world',
+    );
+    expect(calls).toHaveLength(2);
+  });
+
+  it('returns empty string when disabled or download/upload fails', async () => {
+    const disabled: SpeechTransport = async () => {
+      throw new Error('should not be called');
+    };
+    const transcriber = new AudioTranscriber(
+      { stt_enabled: false, stt_base_url: 'x', stt_api_key: 'k', stt_model: 'm' },
+      { transport: disabled },
+    );
+    await expect(transcriber.transcribe('https://a.test/x.mp3')).resolves.toBe('');
+
+    const downloadFail: SpeechTransport = async () => ({ status: 404, text: '' });
+    await expect(
+      new AudioTranscriber(
+        { stt_enabled: true, stt_base_url: 'https://asr.test', stt_api_key: 'k', stt_model: 'm' },
+        { transport: downloadFail },
+      ).transcribe('https://a.test/x.mp3'),
+    ).resolves.toBe('');
+
+    const uploadFail: SpeechTransport = async (request) =>
+      request.method === 'GET'
+        ? { status: 200, text: '', response: new Uint8Array([1]).buffer }
+        : { status: 500, text: '' };
+    await expect(
+      new AudioTranscriber(
+        { stt_enabled: true, stt_base_url: 'https://asr.test', stt_api_key: 'k', stt_model: 'm' },
+        { transport: uploadFail },
+      ).transcribe('https://a.test/x.mp3'),
+    ).resolves.toBe('');
+
+    const emptyText: SpeechTransport = async (request) =>
+      request.method === 'GET'
+        ? { status: 200, text: '', response: new Uint8Array([1]).buffer }
+        : { status: 200, text: JSON.stringify({ text: '   ' }) };
+    await expect(
+      new AudioTranscriber(
+        { stt_enabled: true, stt_base_url: 'https://asr.test', stt_api_key: 'k', stt_model: 'm' },
+        { transport: emptyText },
+      ).transcribe('https://a.test/x.mp3'),
+    ).resolves.toBe('');
+  });
+});
+
+describe('SpeechSynthesizer', () => {
+  function makeTts(
+    handler: (request: Parameters<SpeechTransport>[0]) => {
+      status: number;
+      text: string;
+      response?: unknown;
+    },
+  ) {
+    const calls: Array<Parameters<SpeechTransport>[0]> = [];
+    const transport: SpeechTransport = async (request) => {
+      calls.push(request);
+      return handler(request);
+    };
+    return { transport, calls };
+  }
+
+  it('returns null when the engine is off or unconfigured', async () => {
+    const { transport, calls } = makeTts(() => ({ status: 200, text: '' }));
+    await expect(new SpeechSynthesizer({ tts_engine: 'off' }, { transport }).synthesize('hi')).resolves.toBeNull();
+    await expect(
+      new SpeechSynthesizer({ tts_engine: 'custom', tts_custom_url: '' }, { transport }).synthesize('hi'),
+    ).resolves.toBeNull();
+    await expect(new SpeechSynthesizer({}, { transport }).synthesize('   ')).resolves.toBeNull();
+    expect(calls).toHaveLength(0);
+  });
+
+  it('calls OpenAI /audio/speech and caches the ArrayBuffer', async () => {
+    const { transport, calls } = makeTts(() => ({
+      status: 200,
+      text: '',
+      response: new Uint8Array([7, 8, 9]).buffer,
+    }));
+    const synth = new SpeechSynthesizer(
+      {
+        tts_engine: 'openai',
+        tts_base_url: 'https://tts.test/v1/',
+        tts_api_key: 'k',
+        tts_model: 'tts-1',
+        tts_voice: 'alloy',
+      },
+      { transport },
+    );
+    const buffer = await synth.synthesize('hello');
+    expect(new Uint8Array(buffer as ArrayBuffer)).toEqual(new Uint8Array([7, 8, 9]));
+    expect(calls[0].url).toBe('https://tts.test/v1/audio/speech');
+    const body = JSON.parse(String(calls[0].data)) as Record<string, unknown>;
+    expect(body).toMatchObject({ model: 'tts-1', voice: 'alloy', input: 'hello' });
+    await synth.synthesize('hello');
+    expect(calls).toHaveLength(1);
+  });
+
+  it('supports custom TTS URLs and failure handling', async () => {
+    const { transport, calls } = makeTts(() => ({
+      status: 200,
+      text: '',
+      response: new Uint8Array([1]).buffer,
+    }));
+    const synth = new SpeechSynthesizer(
+      { tts_engine: 'custom', tts_custom_url: 'https://my.tts/say' },
+      { transport },
+    );
+    const customBuffer = await synth.synthesize('hi');
+    expect(customBuffer).not.toBeNull();
+    expect(new Uint8Array(customBuffer as ArrayBuffer)).toEqual(new Uint8Array([1]));
+    expect(calls[0].url).toBe('https://my.tts/say');
+    expect(JSON.parse(String(calls[0].data))).toEqual({ text: 'hi', voice: 'alloy', model: 'tts-1' });
+
+    await expect(
+      new SpeechSynthesizer(
+        { tts_engine: 'custom', tts_custom_url: 'https://my.tts/fail' },
+        { transport: async () => ({ status: 500, text: '' }) },
+      ).synthesize('hi'),
+    ).resolves.toBeNull();
+  });
+
+  it('keeps at most 16 cached buffers', async () => {
+    const { transport } = makeTts(() => ({
+      status: 200,
+      text: '',
+      response: new Uint8Array([1]).buffer,
+    }));
+    const synth = new SpeechSynthesizer(
+      { tts_engine: 'custom', tts_custom_url: 'https://my.tts/say' },
+      { transport },
+    );
+    for (let index = 0; index < 17; index += 1) {
+      await synth.synthesize(`text-${index}`);
+    }
+    expect(synth.size).toBe(16);
+    expect(SpeechSynthesizer.CACHE_LIMIT).toBe(16);
+  });
+});
+
+// --------------------------------------------------------------------------- //
+// PromptBuilder · 下拉题与讨论板（B-1 / B-15 / C-21）
+// --------------------------------------------------------------------------- //
+
+describe('PromptBuilder · dropdown & discussion prompts', () => {
+  it('uses the compact dropdown format when blanks carry no context', () => {
+    const compact = question({
+      number: 3,
+      q_type: QuestionType.DROPDOWN_SELECT,
+      text: 'Choose the right word for each blank.',
+      banked_blanks: [
+        { index: 0, options: ['alpha', 'beta'] },
+        { index: 1, options: ['gamma', 'delta'] },
+      ],
+      banked_options: ['alpha', 'beta', 'gamma', 'delta'],
+    });
+    const prompt = new PromptBuilder().build([compact]);
+    expect(prompt).toContain('（共 2 个空，按空号 1..2 顺序作答）');
+    expect(prompt).toContain('可选选项: alpha, beta, gamma, delta');
+    expect(prompt).toContain('要求：按顺序给出答案，格式：1.答案1 2.答案2 ...');
+    // 旧实现会打印 N 行空的 `空i: `
+    expect(prompt).not.toContain('空1:');
+  });
+
+  it('prints the passage, options and per-blank contexts for v2 dropdown cloze', () => {
+    const cloze = question({
+      number: 4,
+      q_type: QuestionType.DROPDOWN_SELECT,
+      text: '【全文】The quick brown fox jumps over the lazy dog.',
+      banked_blanks: [
+        { index: 0, context: 'The quick ___ fox.' },
+        { index: 1, context: 'over the lazy ___.' },
+      ],
+      banked_options: ['brown', 'dog'],
+    });
+    const prompt = new PromptBuilder().build([cloze]);
+    expect(prompt).toContain('全文: The quick brown fox jumps over the lazy dog.');
+    expect(prompt).toContain('可选选项: brown, dog');
+    expect(prompt).toContain('空1: The quick ___ fox.');
+    expect(prompt).toContain('空2: over the lazy ___.');
+
+    const withoutFullText = question({
+      number: 5,
+      q_type: QuestionType.DROPDOWN_SELECT,
+      text: 'Fill these blanks from the word bank.',
+      banked_blanks: [{ index: 0, context: 'Fill these ___ blanks.' }],
+      banked_options: ['two'],
+    });
+    const fallbackPrompt = new PromptBuilder().build([withoutFullText]);
+    expect(fallbackPrompt).toContain('全文: Fill these blanks from the word bank.');
+  });
+
+  it('composes a 60–90 word English discussion-board reply prompt', () => {
+    const discussion = question({
+      number: 6,
+      q_type: QuestionType.DISCUSSION_BOARD,
+      text: 'Should students use AI tools while studying?',
+    });
+    const prompt = new PromptBuilder().build([discussion]);
+    expect(prompt).toContain('【讨论题】Should students use AI tools while studying?');
+    expect(prompt).toContain('60-90 词');
+    expect(prompt).toContain('直接输出正文');
+    expect(prompt).toContain('不要标题、不要编号、不要解释');
+  });
+});
