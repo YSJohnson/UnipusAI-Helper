@@ -3,7 +3,7 @@ import io
 import queue
 import threading
 import unittest
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from selenium.common.exceptions import InvalidSessionIdException, NoSuchElementException, TimeoutException
@@ -377,7 +377,39 @@ class MaterialTests(QuietTests):
         solver._processed_video_tabs = set()
         solver._skipped_video_tabs = set()
         solver._video_transcripts = {}
+        # 本组用例建模的是纯视频页；混排规则由 dedicated 用例单独覆盖
+        solver._page_has_mixed_questions.return_value = False
+        # 混排分支的转写方法用真实实现（测试为 MagicMock 桩，未 mock 的方法调用只会返回 Mock）
+        solver._transcribe_video_without_play = MethodType(
+            m.AISolver._transcribe_video_without_play, solver)
         return solver
+
+    def test_mixed_video_page_transcribes_without_playing(self):
+        solver = self.media_solver()
+        solver._page_has_mixed_questions.return_value = True
+        solver.video_handler._get_video_info.return_value = {'url': 'https://example.test/video.mp4'}
+        solver.video_handler.ensure_transcript.return_value = 'The interview.'
+        notify = MagicMock()
+        self.assertTrue(m.AISolver._preprocess_video_if_needed(solver, 'Task', 0, 0, False, notify))
+        solver.video_handler._play_video_and_handle_popups.assert_not_called()
+        solver.video_handler.ensure_transcript.assert_called_once()
+        notify.assert_called_once()
+        self.assertIn('The interview.', str(solver.ai_client.material_messages))
+
+    def test_mixed_video_page_skips_everything_when_transcription_skipped(self):
+        solver = self.media_solver()
+        solver._page_has_mixed_questions.return_value = True
+        self.assertTrue(m.AISolver._preprocess_video_if_needed(solver, 'Task', 0, 0, True, MagicMock()))
+        solver.video_handler._play_video_and_handle_popups.assert_not_called()
+        solver.video_handler.ensure_transcript.assert_not_called()
+
+    def test_mixed_video_page_answers_even_if_transcription_fails(self):
+        solver = self.media_solver()
+        solver._page_has_mixed_questions.return_value = True
+        solver.video_handler.ensure_transcript.return_value = ''
+        self.assertTrue(m.AISolver._preprocess_video_if_needed(solver, 'Task', 0, 0, False))
+        solver.video_handler._play_video_and_handle_popups.assert_not_called()
+        self.assertFalse(solver.ai_client.material_messages)
 
     def test_empty_audio_is_retried_and_never_starts_prefetch(self):
         solver = self.media_solver()

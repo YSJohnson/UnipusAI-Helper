@@ -22,9 +22,13 @@ ASSIGNS = {
     'DROPDOWN_TRIGGER_JS',
 }
 FUNCS = {'find_dropdown_triggers', 'has_visible_dropdown'}
+CLASS_ASSIGNS = {
+    'DropdownSelectStrategy': {'_BLANKS_BATCH_JS'},
+}
 CLASS_METHODS = {
     'DropdownSelectStrategy': {
         'can_parse', 'parse', '_cloze_material', '_peek_dropdown_options',
+        '_parse_dropdown_blanks_slow',
     },
     'PromptBuilder': {'_build_dropdown_select'},
 }
@@ -65,9 +69,14 @@ def load_components():
             nodes.append(node)
         elif isinstance(node, ast.ClassDef) and node.name in CLASS_METHODS:
             cls = copy.deepcopy(node)
+            allowed = CLASS_METHODS[node.name]
+            allowed_assigns = CLASS_ASSIGNS.get(node.name, set())
             cls.body = [part for part in cls.body
-                        if isinstance(part, ast.FunctionDef)
-                        and part.name in CLASS_METHODS[node.name]]
+                        if (isinstance(part, ast.FunctionDef)
+                            and part.name in allowed)
+                        or (isinstance(part, ast.Assign)
+                            and any(isinstance(t, ast.Name) and t.id in allowed_assigns
+                                    for t in part.targets))]
             cls.bases = []
             cls.keywords = []
             cls.decorator_list = []

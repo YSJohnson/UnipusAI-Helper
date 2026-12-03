@@ -348,6 +348,7 @@ class QuestionType(Enum):
     ORAL_ALOUD = auto()
     LINK_MATCH = auto()
     PARAGRAPH_MATCH = auto()
+    REVISE_MISTAKE = auto()
 
 
 @dataclass
@@ -386,7 +387,8 @@ class Question:
                            QuestionType.DISCUSSION_BOARD,
                            QuestionType.RECORD,
                            QuestionType.ORAL_ALOUD,
-                           QuestionType.SELF_CHECK]:
+                           QuestionType.SELF_CHECK,
+                           QuestionType.REVISE_MISTAKE]:
             return True
         return bool(self.options or self.inputs or self.banked_blanks)
 
@@ -1156,12 +1158,21 @@ class QuestionParser:
         self.driver = driver
         self.incomplete = False
         self.non_answer_containers = 0
+        # 同页重复解析缓存：key = 页面内容签名（文本哈希+控件数），value = 解析结果
+        # 慢页面上一次解析可达十几秒，同一页往往被解析 3 遍，命中缓存可省去重复开销
+        self._cache_sig = None
+        self._cache_questions = None
+        self._cache_directions = None
+        self._cache_flags = (False, 0)
+        self.last_parse_report = None
+        self._revise_mistake_dumped = False
         self.strategies: List[QuestionParserStrategy] = [
             RolePlayStrategy(),
             ParagraphMatchingStrategy(),
             VocabularyReadAloudStrategy(),
             OralAloudStrategy(),
             VideoDubStrategy(),
+            ReviseMistakeStrategy(),
             VideoStrategy(),
             AudioStrategy(),
             DiscussionBoardStrategy(),
@@ -1268,11 +1279,139 @@ class QuestionParser:
 
         return ""
 
+    _PAGE_SIG_JS = """
+        var root = document.body;
+        if (!root) return '';
+        var text = root.innerText || '';
+        var widgets = document.querySelectorAll(
+          '.question-common-abs-choice,.question-inputbox,.option,.fe-scoop,' +
+          'textarea,input[type=text],.scoop-select-wrapper,.ant-select,.question-common-abs-reply'
+        ).length;
+        var h = 5381;
+        for (var i = 0; i < text.length; i++) {
+          h = (((h << 5) + h) + text.charCodeAt(i)) | 0;
+        }
+        return text.length + ':' + widgets + ':' + h;
+    """
+
+    def _page_signature(self) -> str:
+        """一次 JS 往返计算页面内容签名（文本长度+控件数+djb2哈希），用于解析缓存。"""
+        try:
+            return str(self.driver.execute_script(self._PAGE_SIG_JS) or '')
+        except Exception:
+            return ""
+
+    def _cache_is_alive(self) -> bool:
+        """缓存命中的前提：缓存的题目元素仍然挂在 DOM 上（没被前端重渲染替换）。"""
+        questions = self._cache_questions
+        if not questions:
+            return False
+
+        def _probe(el):
+            if el is None:
+                return True
+            try:
+                el.tag_name
+                return True
+            except StaleElementReferenceException:
+                return False
+            except Exception:
+                return True
+
+        for q in questions:
+            if not _probe(getattr(q, 'element', None)):
+                return False
+            inputs = getattr(q, 'inputs', None) or []
+            for el in inputs[:1] + inputs[-1:]:
+                if not _probe(el):
+                    return False
+            blanks = getattr(q, 'banked_blanks', None) or []
+            for b in blanks[:1] + blanks[-1:]:
+                if isinstance(b, dict):
+                    if not _probe(b.get('element')) or not _probe(b.get('input')):
+                        return False
+        return True
+
+    def _dump_revise_mistake_page(self) -> None:
+        """静默诊断：页面出现 revise/mistake 类名（改错题）时，落盘整页 DOM 与控件清单。
+
+        改错题暂无解析策略，先收集真实交互结构，为后续专用策略做准备。
+        每次运行只落盘一次，不打断任何流程。
+        """
+        if self._revise_mistake_dumped:
+            return
+        try:
+            marked = self.driver.execute_script(
+                "var els = document.querySelectorAll('[class*=\"revise\"],[class*=\"mistake\"]');"
+                "var vis = 0;"
+                "for (var i = 0; i < els.length; i++) {"
+                "  var r = els[i].getBoundingClientRect();"
+                "  if (r.width > 0 && r.height > 0) vis++;"
+                "}"
+                "return vis;")
+            if not marked:
+                return
+            debug_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'debug')
+            os.makedirs(debug_dir, exist_ok=True)
+            html = self.driver.execute_script("return document.documentElement.outerHTML;") or ''
+            with io.open(os.path.join(debug_dir, 'revise_mistake_page.html'), 'w', encoding='utf-8') as fh:
+                fh.write(html[:3_000_000])
+            widgets = self.driver.execute_script("""
+                var out = {inputs: [], buttons: [], containers: []};
+                var els = document.querySelectorAll(
+                    'input, textarea, [contenteditable=true], .fe-scoop, .scoop-select-wrapper');
+                for (var i = 0; i < els.length; i++) {
+                    var e = els[i], r = e.getBoundingClientRect();
+                    out.inputs.push({
+                        tag: e.tagName,
+                        type: e.getAttribute('type') || '',
+                        cls: String(e.className || '').slice(0, 120),
+                        placeholder: e.getAttribute('placeholder') || '',
+                        value: String(e.value || '').slice(0, 60),
+                        vis: r.width > 0 && r.height > 0
+                    });
+                }
+                var btns = document.querySelectorAll('button, a, [role=button], .btn, [class*=btn]');
+                for (var j = 0; j < btns.length; j++) {
+                    var b = btns[j], br = b.getBoundingClientRect();
+                    var t = (b.innerText || b.value || '').trim();
+                    if (t && br.width > 0) out.buttons.push({text: t.slice(0, 50), cls: String(b.className || '').slice(0, 90)});
+                }
+                var cs = document.querySelectorAll('[class*="revise"], [class*="mistake"]');
+                for (var k = 0; k < cs.length && k < 30; k++) {
+                    var c = cs[k], cr = c.getBoundingClientRect();
+                    out.containers.push({
+                        cls: String(c.className || '').slice(0, 150),
+                        vis: cr.width > 0 && cr.height > 0,
+                        text: (c.innerText || '').trim().slice(0, 200)
+                    });
+                }
+                return JSON.stringify(out);
+            """)
+            with io.open(os.path.join(debug_dir, 'revise_mistake_widgets.json'), 'w', encoding='utf-8') as fh:
+                fh.write(str(widgets))
+            self._revise_mistake_dumped = True
+            print(f"     检测到改错题页面（revise/mistake），已落盘诊断文件到 debug/")
+        except Exception:
+            pass
+
+    def _write_parse_timing(self, report: Dict[str, Any]) -> None:
+        """解析耗时超过阈值时，追加一条 JSONL 记录到 debug/parse_timing.jsonl。"""
+        try:
+            debug_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'debug')
+            os.makedirs(debug_dir, exist_ok=True)
+            with io.open(os.path.join(debug_dir, 'parse_timing.jsonl'), 'a', encoding='utf-8') as fh:
+                fh.write(json.dumps(report, ensure_ascii=False, default=str) + '\n')
+        except Exception:
+            pass
+
     def parse_all(self) -> Tuple[List[Question], str]:
         try:
             return self._parse_all_once()
         except StaleElementReferenceException:
             print("     页面已更新，重新获取题目")
+            self._cache_sig = None
+            self._cache_questions = None
             return self._parse_all_once()
 
     def _parse_all_once(self) -> Tuple[List[Question], str]:
@@ -1295,6 +1434,15 @@ class QuestionParser:
             return [Question(number=1, text=topic or "讨论区发帖",
                              q_type=QuestionType.DISCUSSION_BOARD, element=element)], ""
 
+        sig = self._page_signature()
+        if (sig and sig == self._cache_sig
+                and self._cache_is_alive()):
+            self.incomplete, self.non_answer_containers = self._cache_flags
+            print("     页面未变化，复用上次解析结果（跳过重复解析）")
+            self._dump_revise_mistake_page()
+            return list(self._cache_questions), self._cache_directions
+
+        t_all0 = time.time()
         containers = self._find_containers()
         questions = []
         directions = self._extract_directions_from_page()
@@ -1335,6 +1483,30 @@ class QuestionParser:
                     self.incomplete = True
                 continue
 
+        total_s = time.time() - t_all0
+        self._dump_revise_mistake_page()
+        # 解析结果落缓存：只在解析完整（有结果且无缺件）时缓存，避免半渲染页面卡住缓存
+        if questions and not self.incomplete:
+            self._cache_sig = sig
+            self._cache_questions = list(questions)
+            self._cache_directions = directions
+            self._cache_flags = (self.incomplete, self.non_answer_containers)
+        else:
+            self._cache_sig = None
+            self._cache_questions = None
+
+        report = {
+            'time': time.strftime('%Y-%m-%d %H:%M:%S'),
+            'total_s': round(total_s, 2),
+            'containers': len(containers),
+            'questions': len(questions),
+            'incomplete': self.incomplete,
+            'cached': False,
+            'details': getattr(self, 'last_parse_report', None),
+        }
+        self.last_parse_report = report
+        if total_s > 2.0:
+            self._write_parse_timing(report)
         return questions, directions
 
     @staticmethod
@@ -1604,42 +1776,71 @@ class QuestionParser:
             return False
 
     def _parse_single(self, container, number: int, directions: str = "") -> Optional[Question]:
+        stats = []
+        result = None
         for strategy in self.strategies:
+            t0 = time.time()
             try:
-                if strategy.can_parse(container, self.driver):
+                matched = strategy.can_parse(container, self.driver)
+                t_can = time.time() - t0
+                if not matched:
+                    if t_can > 0.5:
+                        stats.append({'strategy': strategy.__class__.__name__,
+                                      'phase': 'can_parse_miss', 's': round(t_can, 2)})
+                    continue
+                t1 = time.time()
+                question = strategy.parse(container, self.driver, number, directions)
+                t_parse = time.time() - t1
+                q_type = getattr(question, 'q_type', None)
+                stats.append({'strategy': strategy.__class__.__name__,
+                              'q_type': getattr(q_type, 'name', str(q_type))
+                                        if q_type is not None else None,
+                              'can_parse_s': round(t_can, 2),
+                              'parse_s': round(t_parse, 2),
+                              'ok': bool(question)})
+                if question:
+                    if question.number is None:
+                        question.number = number
                     print(f"      使用策略: {strategy.__class__.__name__}")
-                    question = strategy.parse(container, self.driver, number, directions)
-                    if question:
-                        if question.number is None:
-                            question.number = number
-                        print(f"      解析成功: {question.q_type.name}")
-                        return question
-                    else:
-                        print(f"      策略返回None")
+                    print(f"      解析成功: {question.q_type.name}")
+                    result = question
+                    break
+                else:
+                    print(f"      使用策略: {strategy.__class__.__name__}")
+                    print(f"      策略返回None")
             except StaleElementReferenceException:
                 raise
             except Exception as e:
                 error_msg = str(e)
+                stats.append({'strategy': strategy.__class__.__name__,
+                              'error': error_msg[:80],
+                              's': round(time.time() - t0, 2)})
                 print(f"      策略 {strategy.__class__.__name__} 失败: {error_msg[:50]} ")
                 logger.error(f"详细错误: {error_msg}", exc_info=True)
                 continue
-        print(f"      没有匹配的策略")
-        try:
-            dom = container.get_attribute('outerHTML') or ''
+        if not result:
+            print(f"      没有匹配的策略")
+        if stats:
+            if not isinstance(getattr(self, 'last_parse_report', None), list):
+                self.last_parse_report = []
+            self.last_parse_report.append({'number': number, 'steps': stats})
+        if not result:
             try:
-                debug_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'debug')
-                os.makedirs(debug_dir, exist_ok=True)
-                with io.open(os.path.join(debug_dir, 'unmatched_dom.html'), 'w', encoding='utf-8') as fh:
-                    fh.write(dom)
-                # 整个页面一次拿全：按钮 / 所有容器 / iframe / 滚动位置
-                clickable = self.driver.execute_script("var out={buttons:[],containers:[],iframes:[],scroll:null};var all=document.querySelectorAll('button,a,[role=button],input[type=button],.btn,[class*=btn],[class*=next],[class*=finish],[class*=submit]');for(var i=0;i<all.length;i++){var e=all[i],r=e.getBoundingClientRect();var t=(e.innerText||e.value||'').trim();if(t||e.getAttribute('title')){out.buttons.push({tag:e.tagName,text:t.slice(0,60),cls:String(e.className||'').slice(0,90),id:e.id||'',vis:(r.width>0&&r.height>0),y:Math.round(r.top+window.scrollY)});}}var cs=document.querySelectorAll('.layoutBody-container,.layout-container,.layout-reply-container');for(var j=0;j<cs.length;j++){var c=cs[j],cr=c.getBoundingClientRect();out.containers.push({cls:String(c.className||'').slice(0,120),inputs:c.querySelectorAll('input,textarea,[contenteditable=true]').length,options:c.querySelectorAll('.option,[class*=option]').length,vis:(cr.width>0&&cr.height>0),h:Math.round(cr.height),text:(c.innerText||'').trim().slice(0,100)});}var fs=document.querySelectorAll('iframe');for(var k=0;k<fs.length;k++){out.iframes.push({src:(fs[k].src||'').slice(0,160),cls:String(fs[k].className||'').slice(0,80)});}out.scroll={y:Math.round(window.scrollY),h:document.body.scrollHeight,vh:window.innerHeight};return JSON.stringify(out);")
-                with io.open(os.path.join(debug_dir, 'unmatched_clickable.json'), 'w', encoding='utf-8') as fh:
-                    fh.write(str(clickable))
-            except Exception as dump_exc:
+                dom = container.get_attribute('outerHTML') or ''
+                try:
+                    debug_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'debug')
+                    os.makedirs(debug_dir, exist_ok=True)
+                    with io.open(os.path.join(debug_dir, 'unmatched_dom.html'), 'w', encoding='utf-8') as fh:
+                        fh.write(dom)
+                    # 整个页面一次拿全：按钮 / 所有容器 / iframe / 滚动位置
+                    clickable = self.driver.execute_script("var out={buttons:[],containers:[],iframes:[],scroll:null};var all=document.querySelectorAll('button,a,[role=button],input[type=button],.btn,[class*=btn],[class*=next],[class*=finish],[class*=submit]');for(var i=0;i<all.length;i++){var e=all[i],r=e.getBoundingClientRect();var t=(e.innerText||e.value||'').trim();if(t||e.getAttribute('title')){out.buttons.push({tag:e.tagName,text:t.slice(0,60),cls:String(e.className||'').slice(0,90),id:e.id||'',vis:(r.width>0&&r.height>0),y:Math.round(r.top+window.scrollY)});}}var cs=document.querySelectorAll('.layoutBody-container,.layout-container,.layout-reply-container');for(var j=0;j<cs.length;j++){var c=cs[j],cr=c.getBoundingClientRect();out.containers.push({cls:String(c.className||'').slice(0,120),inputs:c.querySelectorAll('input,textarea,[contenteditable=true]').length,options:c.querySelectorAll('.option,[class*=option]').length,vis:(cr.width>0&&cr.height>0),h:Math.round(cr.height),text:(c.innerText||'').trim().slice(0,100)});}var fs=document.querySelectorAll('iframe');for(var k=0;k<fs.length;k++){out.iframes.push({src:(fs[k].src||'').slice(0,160),cls:String(fs[k].className||'').slice(0,80)});}out.scroll={y:Math.round(window.scrollY),h:document.body.scrollHeight,vh:window.innerHeight};return JSON.stringify(out);")
+                    with io.open(os.path.join(debug_dir, 'unmatched_clickable.json'), 'w', encoding='utf-8') as fh:
+                        fh.write(str(clickable))
+                except Exception as dump_exc:
+                    pass
+            except Exception:
                 pass
-        except Exception:
-            pass
-        return None
+        return result
 
 
 class RolePlayStrategy(QuestionParserStrategy):
@@ -3853,22 +4054,32 @@ class FillInStrategy(QuestionParserStrategy):
         blanks = []
         segments = MatchingStrategy._container_segments(driver, container)
         given_initials = bool(re.search(r'\b(?:first|initial)\s+letters?\b', directions, re.I))
+        # 一次 JS 往返批量取每个空的上文/提示/后文，替代逐空 5-8 次 Selenium 往返（慢页面上这曾是 15s+ 的来源）
+        metas = self._blank_meta_batch(driver, inputs)
         for index, inp in enumerate(inputs):
-            context = MatchingStrategy._text_before_blank(driver, container, inp, segments)
-            context = re.sub(r'\s+', ' ', context).strip()
+            meta = metas[index] if index < len(metas) else {}
+            scoop_idx = meta.get('idx')
+            context = ""
+            if segments and isinstance(segments[0], dict) and scoop_idx is not None:
+                for item in segments:
+                    if item.get('idx') == scoop_idx:
+                        context = (item.get('text') or '').strip()
+                        break
+            if not context:
+                context = (meta.get('leading') or '').strip()
             if not context:
                 context = MatchingStrategy._statement_for(inp)
+            context = re.sub(r'\s+', ' ', context).strip()
             context = context[-180:] if len(context) > 180 else context
-            hint = MatchingStrategy._hint_before(inp)
+            hint = (meta.get('hint') or '').strip()
+            hint = hint if looks_like_given_prefix(hint) else ""
             if given_initials:
                 prefix = re.search(r'\b([A-Za-z]{1,4})$', context)
                 hint = prefix.group(1) if prefix else ''
             blanks.append({
                 'index': index,
                 'context': context,
-                'right_context': (
-                    MatchingStrategy._leading_text(inp).get('trailing') or ''
-                ).strip(),
+                'right_context': (meta.get('trailing') or '').strip(),
                 'hint': hint,
                 'input': inp,
             })
@@ -3891,6 +4102,57 @@ class FillInStrategy(QuestionParserStrategy):
             banked_blanks=blanks,
             directions=directions,
         )
+
+    @staticmethod
+    def _blank_meta_batch(driver, inputs: List[Any]) -> List[Dict[str, Any]]:
+        """单次 JS 往返批量提取每个输入框的 scoop 序号/上文/首字母提示/后文。
+
+        行为与 MatchingStrategy._text_before_blank / _leading_text / _hint_before 逐个调用一致，
+        只是把 N×(2~8) 次 Selenium 往返合并为 1 次。
+        """
+        if not inputs:
+            return []
+        try:
+            raw = driver.execute_script("""
+                var inputs = arguments[0];
+                var out = [];
+                for (var k = 0; k < inputs.length; k++) {
+                  var input = inputs[k];
+                  var scoop = input.closest ? input.closest('.fe-scoop') : null;
+                  var idx = null, leading = '', hint = '', trailing = '';
+                  if (scoop) {
+                    var v = scoop.getAttribute('data-scoop-index');
+                    if (v !== null && v !== undefined && v !== '') { idx = Number(v); }
+                    var node = scoop.previousSibling, rawTail = '';
+                    for (var g = 0; g < 12 && node; g++) {
+                      if (node.nodeType === 1 && node.querySelector && node.querySelector('.fe-scoop')) break;
+                      rawTail = (node.textContent || '') + rawTail;
+                      if (node.nodeType === 1 && /^(P|DIV|TD|LI|TR|TABLE|SECTION)$/.test(node.tagName)) break;
+                      node = node.previousSibling;
+                    }
+                    var norm = rawTail.replace(/\\s+/g, ' ').trim();
+                    var m = rawTail.match(/([A-Za-z]{1,4})$/);
+                    if (m && !/\\s$/.test(rawTail)) {
+                      hint = m[1];
+                      norm = norm.slice(0, norm.length - hint.length).trim();
+                    }
+                    leading = norm;
+                    var next = scoop.nextSibling, after = '';
+                    for (var g2 = 0; g2 < 8 && next; g2++) {
+                      if (next.nodeType === 1 && next.querySelector && next.querySelector('.fe-scoop')) break;
+                      after += (next.textContent || '');
+                      if (next.nodeType === 1 && /^(P|DIV|TD|LI|TR|TABLE|SECTION)$/.test(next.tagName)) break;
+                      next = next.nextSibling;
+                    }
+                    trailing = after.replace(/\\s+/g, ' ').trim().slice(0, 90);
+                  }
+                  out.push({idx: idx, leading: leading, hint: hint, trailing: trailing});
+                }
+                return out;
+            """, inputs) or []
+            return raw if isinstance(raw, list) else []
+        except Exception:
+            return []
 
     @staticmethod
     def _page_material(container, limit: int = 6000, inputs=None) -> str:
@@ -3945,6 +4207,68 @@ class AudioStrategy(QuestionParserStrategy):
                 '.question-common-abs-choice, .question-common-abs-dropdown'):
             return False
         return all(cls().can_parse(node, driver) for node in visible)
+
+
+class ReviseMistakeStrategy(QuestionParserStrategy):
+    """改错题（revise-mistake）：观看视频后改正句中错误。
+
+    页面结构（2026-11-30 debug/revise_mistake_page.html 实测）：
+      .question-revise-mistake 容器（内部还嵌着视频播放器）
+        └─ .revise-mistake-reply-content
+             └─ 每句: .mistake-marker[data-id] > .comp-revise-mistake-reply
+                  > .mistake-item.hide-helper > 逐词 .mistake-atom
+    作答交互：点击句子后页面才动态出现编辑区（静态 DOM 里没有），
+    由 AnswerExecutor._fill_revise_mistake 点击后探测处理。
+    注意：必须排在 VideoStrategy 之前，否则容器会被当成纯视频页。
+    """
+
+    def can_parse(self, container, driver) -> bool:
+        return bool(container.find_elements(
+            By.CSS_SELECTOR,
+            '.revise-mistake-reply-content .mistake-item, '
+            '.question-revise-mistake .mistake-marker'))
+
+    def parse(self, container, driver, question_number: int, directions: str = "") -> Optional[Question]:
+        markers = container.find_elements(By.CSS_SELECTOR, '.mistake-marker')
+        if not markers:
+            markers = container.find_elements(By.CSS_SELECTOR, '.mistake-item')
+        if not markers:
+            return None
+
+        items = []
+        for marker in markers:
+            text = ''
+            try:
+                text = str(driver.execute_script(
+                    "return (arguments[0].innerText || arguments[0].textContent || '').trim();",
+                    marker) or '').strip()
+            except Exception:
+                pass
+            if not text:
+                try:
+                    text = (marker.text or '').strip()
+                except Exception:
+                    text = ''
+            if not text:
+                continue
+            items.append({
+                'index': len(items),
+                'data_id': marker.get_attribute('data-id') or '',
+                'text': text,
+                'element': marker,
+            })
+
+        if not items:
+            return None
+
+        return Question(
+            number=question_number,
+            text=directions or "改错题：观看视频后改正下列句子中的错误",
+            q_type=QuestionType.REVISE_MISTAKE,
+            element=container,
+            record_items=items,
+            blank_count=len(items),
+        )
 
 
 class VideoStrategy(QuestionParserStrategy):
@@ -4024,50 +4348,8 @@ class DropdownSelectStrategy(QuestionParserStrategy):
         return bool(selects) or has_visible_dropdown(driver, container)
 
     @staticmethod
-    def _cloze_material(driver, container) -> str:
-        try:
-            raw = driver.execute_script("""
-                const clone = arguments[0].cloneNode(true);
-                const walker = document.createTreeWalker(clone, NodeFilter.SHOW_TEXT);
-                let n;
-                while ((n = walker.nextNode())) {
-                    if ((n.textContent || '').trim() === '点击选择') n.textContent = ' ____ ';
-                }
-                return (clone.textContent || '').trim();
-            """, container) or ""
-        except Exception:
-            return ""
-        return re.sub(r'\s+', ' ', raw).strip()
-
-    @staticmethod
-    def _peek_dropdown_options(driver, trigger) -> List[str]:
-        try:
-            ActionChains(driver).move_to_element(trigger).click().perform()
-            time.sleep(0.5)
-            items = driver.find_elements(By.CSS_SELECTOR,
-                                         '.ant-select-item-option, .ant-dropdown-menu-item, '
-                                         '[role="option"], li[class*="option"]')
-            options = []
-            for item in items:
-                try:
-                    if not item.is_displayed():
-                        continue
-                    label = (item.text or '').strip()
-                    if label and label != CLOZE_DROPDOWN_PLACEHOLDER and label not in options:
-                        options.append(label)
-                except Exception:
-                    continue
-            ActionChains(driver).send_keys(Keys.ESCAPE).perform()
-            return options
-        except Exception:
-            return []
-
-    def parse(self, container, driver, question_number: int, directions: str = "") -> Optional[Question]:
-        blanks = []
-        select_elements = container.find_elements(By.CSS_SELECTOR, '.scoop-select-wrapper')
-        if not select_elements:
-            select_elements = find_dropdown_triggers(driver, container)
-
+    def _parse_dropdown_blanks_slow(driver, select_elements, blanks) -> None:
+        """逐空慢路径：批处理不可用或元素对不上时，保持旧行为。"""
         for i, elem in enumerate(select_elements):
             context = ""
             try:
@@ -4119,6 +4401,113 @@ class DropdownSelectStrategy(QuestionParserStrategy):
                 'element': elem,
                 'options': options
             })
+
+    @staticmethod
+    def _cloze_material(driver, container) -> str:
+        try:
+            raw = driver.execute_script("""
+                const clone = arguments[0].cloneNode(true);
+                const walker = document.createTreeWalker(clone, NodeFilter.SHOW_TEXT);
+                let n;
+                while ((n = walker.nextNode())) {
+                    if ((n.textContent || '').trim() === '点击选择') n.textContent = ' ____ ';
+                }
+                return (clone.textContent || '').trim();
+            """, container) or ""
+        except Exception:
+            return ""
+        return re.sub(r'\s+', ' ', raw).strip()
+
+    @staticmethod
+    def _peek_dropdown_options(driver, trigger) -> List[str]:
+        try:
+            ActionChains(driver).move_to_element(trigger).click().perform()
+            time.sleep(0.5)
+            items = driver.find_elements(By.CSS_SELECTOR,
+                                         '.ant-select-item-option, .ant-dropdown-menu-item, '
+                                         '[role="option"], li[class*="option"]')
+            options = []
+            for item in items:
+                try:
+                    if not item.is_displayed():
+                        continue
+                    label = (item.text or '').strip()
+                    if label and label != CLOZE_DROPDOWN_PLACEHOLDER and label not in options:
+                        options.append(label)
+                except Exception:
+                    continue
+            ActionChains(driver).send_keys(Keys.ESCAPE).perform()
+            return options
+        except Exception:
+            return []
+
+    _BLANKS_BATCH_JS = """
+        var root = arguments[0];
+        var els = root.querySelectorAll('.scoop-select-wrapper');
+        var out = [];
+        for (var i = 0; i < els.length; i++) {
+          var elem = els[i];
+          var context = '';
+          try {
+            var ctxEl = elem.closest('li') || elem.closest('p');
+            if (ctxEl) {
+              var clone = ctxEl.cloneNode(true);
+              var label = (elem.textContent || '').trim();
+              var walker = document.createTreeWalker(clone, NodeFilter.SHOW_TEXT);
+              var n, done = false;
+              while ((n = walker.nextNode())) {
+                if (!done && label && (n.textContent || '').trim() === label) {
+                  n.textContent = ' ____ ';
+                  done = true;
+                }
+              }
+              context = (clone.textContent || '').trim().replace(/\\s+/g, ' ');
+            }
+          } catch (e) { context = ''; }
+          var options = [];
+          try {
+            var hidden = elem.querySelector('div[style*="visibility: hidden"]');
+            if (hidden) {
+              var opts = hidden.querySelectorAll('i');
+              for (var j = 0; j < opts.length; j++) {
+                var t = (opts[j].textContent || '').trim();
+                if (t && options.indexOf(t) < 0) options.push(t);
+              }
+            }
+          } catch (e2) {}
+          out.push({context: context, options: options, element: elem});
+        }
+        return out;
+    """
+
+    def parse(self, container, driver, question_number: int, directions: str = "") -> Optional[Question]:
+        blanks = []
+        select_elements = container.find_elements(By.CSS_SELECTOR, '.scoop-select-wrapper')
+        if not select_elements:
+            select_elements = find_dropdown_triggers(driver, container)
+
+        # 快路径：一次 JS 往返批量取每个下拉空的上文与选项（替代逐空 4-6 次 Selenium 往返，
+        # 慢页面上这是下拉题解析 16s+ 的主要来源）。批元素对不上时回退到逐空慢路径。
+        batch = []
+        if select_elements:
+            try:
+                raw = driver.execute_script(self._BLANKS_BATCH_JS, container) or []
+                if (isinstance(raw, list) and len(raw) == len(select_elements)
+                        and raw[0].get('element') == select_elements[0]):
+                    batch = raw
+            except Exception:
+                batch = []
+
+        if batch:
+            for i, item in enumerate(batch):
+                blanks.append({
+                    'index': i,
+                    'context': re.sub(r'\s+', ' ', str(item.get('context') or '')).strip(),
+                    'element': item.get('element') or select_elements[i],
+                    'options': [str(o) for o in (item.get('options') or [])],
+                })
+        else:
+            self._parse_dropdown_blanks_slow(driver, select_elements, blanks)
 
         title_elem = WebDriverHelper.safe_find_element(driver, Selectors.QUESTION_TITLE, container)
         text = title_elem.text.strip() if title_elem else "下拉选择填空"
@@ -4818,8 +5207,24 @@ class PromptBuilder:
             QuestionType.MATCHING: self._build_matching,
             QuestionType.PARAGRAPH_MATCH: self._build_paragraph_match,
             QuestionType.LINK_MATCH: self._build_link_match,
+            QuestionType.REVISE_MISTAKE: self._build_revise_mistake,
         }
         return builders.get(q_type, self._build_unknown)
+
+    def _build_revise_mistake(self, q: Question) -> List[str]:
+        lines = [
+            f"{q.number}. 【改错题】下列句子复述了视频内容，每句可能含错误（也可能本身正确）。",
+            "   请结合前面提供的视频转写内容逐句核对事实与语法，只改正错误之处，",
+            "   若句子本身正确则原样保留。",
+            "   【格式要求】按序号逐行输出改正后的完整句子，例如：",
+            "   1. At first, it was difficult.",
+            "   2. I noticed the mask, and I think we should change it completely.",
+            "   不要添加解释、不要合并行。原句：",
+        ]
+        for item in q.record_items:
+            lines.append(f"   {item['index'] + 1}. {item['text']}")
+        lines.append("")
+        return lines
 
     def _build_link_match(self, q: Question) -> List[str]:
         prompts = [item for item in q.link_items if item.get('side') == 'right']
@@ -5313,10 +5718,204 @@ class AnswerExecutor:
             QuestionType.PARAGRAPH_MATCH: self._fill_paragraph_match,
             QuestionType.RECORD: self._answer_record,
             QuestionType.ORAL_ALOUD: self._answer_oral_aloud,
+            QuestionType.REVISE_MISTAKE: self._fill_revise_mistake,
         }
 
         executor = executors.get(question.q_type, self._fill_unknown)
         return executor(question, answer)
+
+    REVISE_EDITOR_SELECTOR = (
+        'input[type="text"]:not(.ant-input), textarea, [contenteditable="true"]'
+    )
+
+    def _fill_revise_mistake(self, q: Question, answer: str) -> bool:
+        corrections = self._parse_numbered_corrections(answer, len(q.record_items))
+        if not corrections:
+            print("\t改错题答案无法解析出逐句编号列表")
+            return False
+        done = 0
+        for item in q.record_items:
+            idx = item['index']
+            fixed = corrections.get(idx + 1, corrections.get(idx, ''))
+            if not fixed:
+                print(f"\t第{idx + 1}句缺少改正结果，跳过")
+                continue
+            if self._submit_revise_statement(item['element'], fixed):
+                done += 1
+            else:
+                print(f"\t第{idx + 1}句提交失败")
+            if self.stop_requested.is_set():
+                return False
+            self.stop_requested.wait(0.5)
+        print(f"\t改错题提交 {done}/{len(q.record_items)} 句")
+        return done == len(q.record_items)
+
+    @staticmethod
+    def _parse_numbered_corrections(answer: str, count: int) -> Dict[int, str]:
+        """解析「1. xxx 2. xxx」形式的逐句改正结果（行内/多行均可）。"""
+        text = str(answer or '').strip()
+        out: Dict[int, str] = {}
+        for m in re.finditer(r'(\d+)\s*[.、:：)）]\s*(.+?)(?=\s*\d+\s*[.、:：)）]\s*|$)',
+                             text, re.S):
+            idx = int(m.group(1))
+            val = re.sub(r'\s+', ' ', m.group(2)).strip()
+            if val:
+                out[idx] = val
+        if not out and count == 1 and text:
+            out[1] = re.sub(r'\s+', ' ', text).strip()
+        return out
+
+    def _submit_revise_statement(self, element, corrected: str) -> bool:
+        """点击句子 → 探测动态编辑区 → 输入改正句 → 确认。
+
+        编辑区是点击后才动态出现的（静态 DOM 里只有笔记编辑器 mark-edit-in，
+        必须排除）。单击无效时尝试 JS 双击；仍无编辑区则落盘现场供诊断。
+        """
+        driver = self.driver
+        try:
+            driver.execute_script('arguments[0].scrollIntoView({block: "center"});', element)
+        except Exception:
+            pass
+        try:
+            element.click()
+        except Exception:
+            try:
+                driver.execute_script('arguments[0].click();', element)
+            except Exception:
+                return False
+        editor = self._wait_for_revise_editor(2.5)
+        if not editor:
+            # 双击兜底
+            try:
+                driver.execute_script(
+                    "const b = arguments[0];"
+                    "const ev = t => b.dispatchEvent(new MouseEvent(t, "
+                    "{view: window, bubbles: true, cancelable: true}));"
+                    "const click = () => {ev('mousedown');ev('mouseup');ev('click');};"
+                    "click();"
+                    "setTimeout(click, 130);", element)
+            except Exception:
+                pass
+            editor = self._wait_for_revise_editor(2.5)
+        if not editor:
+            self._dump_revise_after_click(element)
+            return False
+        if not self._type_revise_editor(editor, corrected):
+            return False
+        return self._confirm_revise_editor(editor)
+
+    def _wait_for_revise_editor(self, timeout: float):
+        """轮询探测点击后出现的可编辑区；排除笔记编辑器与页头搜索框。"""
+        driver = self.driver
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                candidates = driver.find_elements(By.CSS_SELECTOR, self.REVISE_EDITOR_SELECTOR)
+            except Exception:
+                candidates = []
+            for el in candidates:
+                try:
+                    if not el.is_displayed():
+                        continue
+                    el_id = el.get_attribute('id') or ''
+                    cls = el.get_attribute('class') or ''
+                    if el_id == 'mark-edit-in' or 'mark-edit' in cls or 'mark-edit' in el_id:
+                        continue  # 笔记编辑器
+                    placeholder = (el.get_attribute('placeholder') or '').strip()
+                    if placeholder in ('搜索', 'Search', 'search'):
+                        continue  # 页头搜索框
+                    return el
+                except Exception:
+                    continue
+            self.stop_requested.wait(0.2)
+        return None
+
+    def _type_revise_editor(self, editor, text: str) -> bool:
+        try:
+            tag = (editor.tag_name or '').lower()
+            if tag in ('input', 'textarea'):
+                editor.clear()
+                editor.send_keys(text)
+                return True
+            # contenteditable：全选后整体替换
+            try:
+                editor.click()
+            except Exception:
+                self.driver.execute_script('arguments[0].focus();', editor)
+            self.driver.execute_script(
+                "const el = arguments[0]; el.focus();"
+                "const sel = window.getSelection(); sel.removeAllRanges();"
+                "const range = document.createRange();"
+                "range.selectNodeContents(el); sel.addRange(range);", editor)
+            self.stop_requested.wait(0.1)
+            editor.send_keys(text)
+            return True
+        except Exception as e:
+            print(f"\t改错编辑区输入失败: {str(e)[:60]}")
+            return False
+
+    def _confirm_revise_editor(self, editor) -> bool:
+        btn = None
+        try:
+            candidates = self.driver.execute_script("""
+                const ed = arguments[0];
+                let root = ed;
+                for (let i = 0; i < 4 && root.parentElement; i++) root = root.parentElement;
+                const all = root.querySelectorAll(
+                    'button, span, a, div[class*="btn"], [role="button"]');
+                const out = [];
+                for (const b of all) {
+                    const t = (b.innerText || b.textContent || '').trim();
+                    if (t && t.length <= 6) out.push({t: t});
+                }
+                return out;
+            """, editor) or []
+            for cand in candidates:
+                if str(cand.get('t', '')) in ('确定', '确认', '保存', 'OK', 'ok', 'Save'):
+                    btn = cand
+                    break
+        except Exception:
+            btn = None
+        if btn is not None:
+            # candidates 只带回了文本，按同一路径重新找按钮元素点击
+            try:
+                clicked = self.driver.execute_script("""
+                    const ed = arguments[0], label = arguments[1];
+                    let root = ed;
+                    for (let i = 0; i < 4 && root.parentElement; i++) root = root.parentElement;
+                    const all = root.querySelectorAll(
+                        'button, span, a, div[class*="btn"], [role="button"]');
+                    for (const b of all) {
+                        const t = (b.innerText || b.textContent || '').trim();
+                        if (t === label) { b.click(); return true; }
+                    }
+                    return false;
+                """, editor, str(btn.get('t', '')))
+                if clicked:
+                    self.stop_requested.wait(0.4)
+                    return True
+            except Exception:
+                pass
+        # 兜底：回车提交
+        try:
+            editor.send_keys(Keys.ENTER)
+            self.stop_requested.wait(0.4)
+            return True
+        except Exception:
+            return False
+
+    def _dump_revise_after_click(self, element) -> None:
+        try:
+            debug_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'debug')
+            os.makedirs(debug_dir, exist_ok=True)
+            html = self.driver.execute_script(
+                "const c = arguments[0].closest('.question-revise-mistake');"
+                "return (c || arguments[0]).outerHTML;", element)
+            with io.open(os.path.join(debug_dir, 'revise_mistake_after_click.html'), 'w',
+                         encoding='utf-8') as fh:
+                fh.write(str(html))
+        except Exception:
+            pass
 
     def _fill_single_choice(self, q: Question, answer: str) -> bool:
         valid_letters = [opt.letter or chr(65 + idx) for idx, opt in enumerate(q.options)]
@@ -14656,6 +15255,12 @@ class AISolver:
         if not self._has_video_on_page():
             return True
 
+        # 播放规则：只有页面仅含单个视频（无混排题目）时才完整播放；
+        # 视频与题目混排的页面不播放，只按需补转写供作答使用。
+        if self._page_has_mixed_questions():
+            return self._transcribe_video_without_play(
+                tab_name, l1_idx, l2_idx, skip_transcription, on_transcript)
+
         if skip_transcription is None:
             skip_transcription = self._skip_transcription(tab_name)
         skip_transcription = bool(skip_transcription)
@@ -14757,6 +15362,77 @@ class AISolver:
             return any(v.is_displayed() for v in videos)
         except Exception:
             return False
+
+    _MIXED_QUESTION_SELECTOR = (
+        '.question-common-abs-choice:not(.popupBox *):not(.popupBox), '
+        '.question-inputbox:not(.popupBox *), '
+        '.option-wrap:not(.popupBox *), '
+        '.question-revise-mistake:not(.popupBox *), '
+        '.fe-scoop, '
+        'input[type="text"]:not(.ant-input)'
+    )
+
+    def _page_has_mixed_questions(self) -> bool:
+        """判断视频页是否混排了可作答题目（弹窗题除外——弹窗题在播放过程中处理）。"""
+        try:
+            for selector in self._MIXED_QUESTION_SELECTOR.split(','):
+                selector = selector.strip()
+                if not selector:
+                    continue
+                try:
+                    els = self.driver.find_elements(By.CSS_SELECTOR, selector)
+                except Exception:
+                    continue
+                for el in els:
+                    try:
+                        if el.is_displayed():
+                            return True
+                    except Exception:
+                        continue
+            return False
+        except Exception:
+            return False
+
+    def _transcribe_video_without_play(self, tab_name: str, l1_idx: int, l2_idx: int,
+                                       skip_transcription: Optional[bool],
+                                       on_transcript: Optional[Callable[[str], None]]) -> bool:
+        """视频题目混排页：不播放视频，只按需补转写（转写下载音轨，不干扰页面）。"""
+        print("   页面为视频与题目混排，按规则跳过视频播放")
+        if self._should_stop():
+            return False
+        if skip_transcription is None:
+            skip_transcription = self._skip_transcription(tab_name)
+        if skip_transcription:
+            return True
+        try:
+            video_info = self.video_handler._get_video_info()
+            if not video_info:
+                return True
+            tab_key = f"{tab_name}|{l1_idx}|{l2_idx}"
+            video_url = (video_info or {}).get('url', '')
+            video_key = video_url.split('#')[0] if video_url else tab_key
+            if video_key in self._processed_video_tabs:
+                transcript = self._video_transcripts.get(video_key, "")
+                if transcript:
+                    self.ai_client.add_video_transcript_if_new(transcript)
+                    if on_transcript:
+                        on_transcript(transcript)
+                return True
+            print("   补做视频转写（不播放）...")
+            transcript = self.video_handler.ensure_transcript(video_url)
+            if transcript and transcript.strip():
+                self.ai_client.add_video_transcript_if_new(transcript)
+                self._processed_video_tabs.add(video_key)
+                self._video_transcripts[video_key] = transcript
+                print(f"   视频转写完成（{len(transcript)}字符）")
+                if on_transcript:
+                    on_transcript(transcript)
+                return True
+            print("   视频转写失败，继续直接作答")
+            return True
+        except Exception as e:
+            print(f"   混排页视频转写异常: {str(e)[:60]}")
+            return True
 
     def _wait_for_submit_complete(self, timeout: int = 18, grading_timeout: int = 60) -> bool:
         if self.stop_requested.wait(1.5):
