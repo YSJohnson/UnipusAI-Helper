@@ -1217,6 +1217,116 @@ describe('WorkbenchUI', () => {
     ui.destroy();
   });
 
+  it('renders brand + action icons purely via createElementNS (no innerHTML)', () => {
+    // 挂载全过程不允许写 innerHTML：所有 SVG 都由 createElementNS 构建
+    const innerHTMLSpy = vi.spyOn(ctx.win.Element.prototype, 'innerHTML', 'set');
+    const { ui, runner, shadow } = mount();
+    expect(innerHTMLSpy).not.toHaveBeenCalled();
+    innerHTMLSpy.mockRestore();
+
+    // 1. 品牌 Squircle：在标题之前，20×20 渐变圆角方块 + 白色 U 线框
+    const brandIcon = shadow.querySelector<HTMLElement>('.uph-brand-icon')!;
+    const title = shadow.querySelector<HTMLElement>('.uph-brand-title')!;
+    expect(brandIcon).toBeTruthy();
+    expect(brandIcon.nextElementSibling).toBe(title);
+    const brandSvg = brandIcon.querySelector('svg')!;
+    expect(brandSvg.namespaceURI).toBe('http://www.w3.org/2000/svg');
+    expect(brandSvg.getAttribute('aria-hidden')).toBe('true');
+    expect(brandSvg.getAttribute('focusable')).toBe('false');
+    expect(brandSvg.querySelector('path')).toBeTruthy();
+
+    // 2. 任务页 4 枚按钮：图标 + 文本 span，textContent 仍是原中文文案
+    const actionButtons = [
+      ...shadow.querySelectorAll<HTMLButtonElement>('.uph-actions .uph-btn'),
+    ];
+    expect(actionButtons.map((button) => button.textContent)).toEqual([
+      '批量处理勾选',
+      '处理当前页',
+      '扫描全部',
+      '扫描本单元',
+    ]);
+    for (const button of actionButtons) {
+      const svg = button.querySelector('svg.uph-btn-icon')!;
+      expect(svg).toBeTruthy();
+      expect(svg.getAttribute('aria-hidden')).toBe('true');
+      expect(svg.getAttribute('focusable')).toBe('false');
+      expect(svg.getAttribute('stroke')).toBe('currentColor');
+      // 图标永远是按钮的第一个子节点，文字在独立的 span 里
+      expect(button.firstElementChild).toBe(svg);
+      expect(button.querySelector('.uph-btn-label')?.textContent).toBe(button.textContent);
+    }
+
+    // 3. 忙 / 闲切换：播放三角 ↔ Stop 方块，图标仍在、文字正确
+    const batch = shadow.querySelector<HTMLButtonElement>('[data-action="batch"]')!;
+    expect(batch.querySelector('path[fill="currentColor"]')).toBeTruthy();
+    runner.state.busy = true;
+    runner.emit();
+    expect(batch.textContent).toBe('停止处理');
+    expect(batch.querySelector('svg.uph-btn-icon')).toBeTruthy();
+    expect(batch.querySelector('rect[fill="currentColor"]')).toBeTruthy();
+    expect(batch.querySelector('path')).toBeNull();
+    runner.state.busy = false;
+    runner.emit();
+    expect(batch.textContent).toBe('批量处理勾选');
+    expect(batch.querySelector('path[fill="currentColor"]')).toBeTruthy();
+    expect(batch.querySelector('rect')).toBeNull();
+
+    // 4. 日志页工具栏 5 枚小图标，文案保持不变
+    const logButtons = [
+      ...shadow.querySelectorAll<HTMLButtonElement>(
+        '[data-panel="logs"] .uph-log-toolbar .uph-btn',
+      ),
+    ];
+    expect(logButtons.map((button) => button.textContent)).toEqual([
+      '停止处理',
+      '复制',
+      '导出',
+      '导出结构',
+      '清空',
+    ]);
+    for (const button of logButtons) {
+      expect(button.querySelector('svg.uph-btn-icon')).toBeTruthy();
+    }
+    ui.destroy();
+  });
+
+  it('locks one panel height and lets all three tabs flex-fill', () => {
+    const { ui, shadow } = mount();
+    const css = shadow.querySelector('style')!.textContent!;
+
+    const rule = (selector: string): string => {
+      const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const matched = css.match(new RegExp(`${escaped} \\{([^}]*)\\}`));
+      expect(matched, selector).toBeTruthy();
+      return matched![1];
+    };
+
+    // 统一外框高度 + 折叠态显式复位
+    const panel = rule('.uph-panel');
+    expect(panel).toContain('height: min(76vh, 636px)');
+    expect(panel).toContain('min-height: min(56vh, 480px)');
+    expect(panel).toContain('max-height: min(84vh, 720px)');
+    const collapsed = rule('.uph-panel.is-collapsed');
+    expect(collapsed).toContain('height: auto');
+    expect(collapsed).toContain('min-height: 0');
+    expect(collapsed).toContain('max-height: none');
+
+    // 三页主体都 flex 撑满，不再各自写死高度
+    const logView = rule('.uph-log-view');
+    expect(logView).toContain('flex: 1 1 auto');
+    expect(logView).toContain('min-height: 180px');
+    expect(logView).not.toContain('330px');
+    expect(logView).not.toContain('max-height');
+    expect(rule('.uph-task-list')).not.toContain('max-height');
+    expect(rule('.uph-settings')).not.toContain('max-height');
+
+    // 鸿蒙字体排在 Segoe UI 之前
+    const host = rule(':host');
+    expect(host).toContain('"HarmonyOS Sans SC"');
+    expect(host.indexOf('"HarmonyOS Sans SC"')).toBeLessThan(host.indexOf('"Segoe UI"'));
+    ui.destroy();
+  });
+
   it('auto-switches to Logs while a batch runs and returns to Tasks when it ends', () => {
     const adapter = new FakeGmAdapter();
     setGmAdapterForTest(adapter);
@@ -1250,6 +1360,77 @@ describe('WorkbenchUI', () => {
     expect(tasksPanel.hidden).toBe(false);
     expect(logsPanel.hidden).toBe(true);
     expect(stopBtn.hidden).toBe(true);
+    ui.destroy();
+  });
+
+  it('mirrors the live activity banner onto the Logs tab while busy', () => {
+    const { ui, runner, shadow } = mount();
+    const logsBanner = () =>
+      shadow.querySelector<HTMLElement>(
+        '[data-panel="logs"] [data-role="log-activity"]',
+      )!;
+    const tasksBanner = () =>
+      shadow.querySelector<HTMLElement>('[data-panel="tasks"] .uph-activity')!;
+    const read = (banner: HTMLElement) => {
+      const count = banner.querySelector<HTMLElement>('.uph-activity-count')!;
+      const track = banner.querySelector<HTMLElement>('.uph-progress')!;
+      const bar = banner.querySelector<HTMLElement>('.uph-progress-bar')!;
+      return {
+        hidden: banner.hidden,
+        text: banner.querySelector('.uph-activity-text')!.textContent,
+        count: count.hidden ? null : count.textContent,
+        indeterminate: track.classList.contains('is-indeterminate'),
+        width: bar.style.width,
+      };
+    };
+
+    // 两枚横幅都存在；空闲态都隐藏
+    expect(logsBanner()).toBeTruthy();
+    expect(tasksBanner()).toBeTruthy();
+    expect(read(logsBanner()).hidden).toBe(true);
+    expect(read(tasksBanner()).hidden).toBe(true);
+
+    // 忙碌 + 有总数：任务名 + 进度比 + 确定进度条宽度
+    runner.state.busy = true;
+    runner.state.operation = 'run';
+    runner.state.status = '正在处理';
+    runner.state.activeTaskTitle = 'Unit 1 Alpha';
+    runner.state.progress = { completed: 2, total: 5 };
+    runner.emit();
+
+    const busy = {
+      hidden: false,
+      text: '正在处理：Unit 1 Alpha',
+      count: '2/5',
+      indeterminate: false,
+      width: '40%',
+    };
+    expect(read(logsBanner())).toEqual(busy);
+    expect(read(tasksBanner())).toEqual(busy);
+
+    // 忙碌但无总数：切换为不确定滑动光条并隐藏计数
+    runner.state.activeTaskTitle = '';
+    runner.state.progress = { completed: 0, total: 0 };
+    runner.emit();
+
+    const indeterminate = {
+      hidden: false,
+      text: '正在处理…',
+      count: null,
+      indeterminate: true,
+      width: '35%',
+    };
+    expect(read(logsBanner())).toEqual(indeterminate);
+    expect(read(tasksBanner())).toEqual(indeterminate);
+
+    // 空闲态自动隐藏
+    runner.state.busy = false;
+    runner.state.operation = null;
+    runner.state.status = '就绪';
+    runner.state.progress = { completed: 0, total: 0 };
+    runner.emit();
+    expect(read(logsBanner()).hidden).toBe(true);
+    expect(read(tasksBanner()).hidden).toBe(true);
     ui.destroy();
   });
 

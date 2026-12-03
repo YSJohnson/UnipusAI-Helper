@@ -19,8 +19,9 @@ export const WORKBENCH_STYLES = String.raw`
   z-index: 2147483640;
   top: 72px;
   left: 16px;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
-    "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "HarmonyOS Sans SC", "HarmonyOS Sans",
+    "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC",
+    sans-serif;
   font-size: 12.5px;
   line-height: 1.4;
   color: #1d1d1f;
@@ -47,6 +48,9 @@ export const WORKBENCH_STYLES = String.raw`
   flex-direction: column;
   width: 410px;
   max-width: calc(100vw - 16px);
+  /* 三页共用同一高度：切 Tab 时外框不再跳动 */
+  height: min(76vh, 636px);
+  min-height: min(56vh, 480px);
   max-height: min(84vh, 720px);
   overflow: hidden;
   border-radius: 18px;
@@ -67,6 +71,9 @@ export const WORKBENCH_STYLES = String.raw`
 /* 折叠态：白色磨砂胶囊 */
 .uph-panel.is-collapsed {
   width: auto;
+  height: auto;
+  min-height: 0;
+  max-height: none;
   min-width: 224px;
   max-width: min(320px, calc(100vw - 16px));
   border-radius: 999px;
@@ -122,6 +129,29 @@ export const WORKBENCH_STYLES = String.raw`
   min-width: 0;
   flex: 1 1 auto;
   overflow: hidden;
+}
+
+/* 品牌 Squircle：20×20 黑曜石渐变 + 纯白一笔 U✓ + 冰蓝点 */
+.uph-brand-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  background: linear-gradient(145deg, #1f2937, #090d16);
+  color: #ffffff;
+  box-shadow:
+    0 1px 3px rgba(9, 13, 22, 0.36),
+    0 0 0 0.5px rgba(255, 255, 255, 0.14) inset;
+}
+
+.uph-brand-icon svg {
+  display: block;
+  width: 15px;
+  height: 15px;
+  overflow: visible;
 }
 
 .uph-brand-title {
@@ -451,6 +481,20 @@ export const WORKBENCH_STYLES = String.raw`
   transform: scale(0.99);
 }
 
+/* 按钮内小图标：继承 currentColor，不参与收缩 / 不撑开按钮 */
+.uph-btn-icon {
+  display: block;
+  flex: 0 0 auto;
+  width: 12px;
+  height: 12px;
+  overflow: visible;
+}
+
+.uph-btn-label {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
 .uph-btn:disabled {
   opacity: 0.4;
   cursor: not-allowed;
@@ -680,6 +724,22 @@ export const WORKBENCH_STYLES = String.raw`
   box-shadow: none;
 }
 
+.uph-activity-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.uph-activity-count {
+  flex: 0 0 auto;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #0066d6;
+  font-variant-numeric: tabular-nums;
+}
+
 .uph-activity-title {
   display: flex;
   align-items: center;
@@ -879,7 +939,6 @@ export const WORKBENCH_STYLES = String.raw`
   flex-direction: column;
   flex: 1 1 auto;
   min-height: 0;
-  max-height: min(42vh, 340px);
   overflow-y: auto;
   border-radius: 12px;
   background: #ffffff;
@@ -1383,6 +1442,11 @@ export const WORKBENCH_STYLES = String.raw`
   font-size: 11px;
 }
 
+.uph-log-toolbar .uph-btn-icon {
+  width: 11px;
+  height: 11px;
+}
+
 .uph-spacer {
   flex: 1 1 auto;
 }
@@ -1392,9 +1456,7 @@ export const WORKBENCH_STYLES = String.raw`
   flex-direction: column;
   gap: 0;
   flex: 1 1 auto;
-  height: min(50vh, 330px);
-  min-height: 160px;
-  max-height: min(50vh, 420px);
+  min-height: 180px;
   overflow-y: auto;
   padding: 10px 11px;
   border-radius: 12px;
@@ -1458,7 +1520,6 @@ export const WORKBENCH_STYLES = String.raw`
   gap: 8px;
   flex: 1 1 auto;
   min-height: 0;
-  max-height: min(54vh, 470px);
   overflow-y: auto;
   padding-right: 2px;
   padding-bottom: 6px;

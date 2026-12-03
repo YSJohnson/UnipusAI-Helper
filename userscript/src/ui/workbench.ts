@@ -60,6 +60,15 @@ export interface WorkbenchRunner {
   exportPageStructure?(): Promise<PageStructureSnapshot | null> | PageStructureSnapshot | null;
 }
 
+/** 活动横幅（任务页 / 日志页共用同一套结构与渲染逻辑）。 */
+interface ActivityBannerRefs {
+  root: HTMLElement;
+  title: HTMLElement;
+  count: HTMLElement;
+  track: HTMLElement;
+  bar: HTMLElement;
+}
+
 export interface WorkbenchUIOptions {
   runner: WorkbenchRunner;
   win?: Window | null;
@@ -340,10 +349,14 @@ export class WorkbenchUI {
   private _collapseBtn: HTMLButtonElement | null = null;
   private _hideBtn: HTMLButtonElement | null = null;
   private _batchBtn: HTMLButtonElement | null = null;
+  /** 英雄按钮里的文字 span（图标另存，不用 `textContent =` 覆盖，避免图标被清掉）。 */
+  private _batchLabel: HTMLElement | null = null;
+  private _batchIcon: Element | null = null;
   private _stopRunningBtn: HTMLButtonElement | null = null;
-  private _activity: HTMLElement | null = null;
-  private _activityTitle: HTMLElement | null = null;
-  private _progressBar: HTMLElement | null = null;
+  /** 任务页活动横幅。 */
+  private _activity: ActivityBannerRefs | null = null;
+  /** 日志页顶部的同步活动横幅（自动跳转到日志页后仍能看到实时进度）。 */
+  private _logActivity: ActivityBannerRefs | null = null;
   private _taskList: HTMLElement | null = null;
   private _countLabel: HTMLElement | null = null;
   private _logView: HTMLElement | null = null;
@@ -617,8 +630,9 @@ export class WorkbenchUI {
     const header = this._el('header', 'uph-header');
     header.dataset.role = 'drag-handle';
 
-    // 单行头部：品牌标题 + GitHub 徽标 + 状态/页面类型/进度全部横向排布
+    // 单行头部：品牌图标 + 标题 + GitHub 徽标 + 状态/页面类型/进度全部横向排布
     const brand = this._el('div', 'uph-brand');
+    brand.appendChild(this._brandIcon());
     this._brandTitle = this._el('span', 'uph-brand-title', 'UnipusAI-Helper');
     brand.appendChild(this._brandTitle);
     this._versionBadge = this._el('span', 'uph-version-badge', '');
@@ -691,6 +705,161 @@ export class WorkbenchUI {
     return svg;
   }
 
+  /**
+   * 极简 SVG 图标工厂：全部走 `createElementNS`，零 `innerHTML`。
+   * 默认线性（`fill: none` + `currentColor` 描边），单个 shape 可覆盖填充以做实心图标。
+   */
+  private _icon(
+    shapes: Array<[string, Record<string, string>]>,
+    className = 'uph-btn-icon',
+    size = 12,
+  ): SVGSVGElement {
+    const doc = this._doc!;
+    const svg = doc.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', String(size));
+    svg.setAttribute('height', String(size));
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '2');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('focusable', 'false');
+    if (className) svg.setAttribute('class', className);
+    for (const [tag, attrs] of shapes) {
+      const node = doc.createElementNS(SVG_NS, tag);
+      for (const [name, value] of Object.entries(attrs)) node.setAttribute(name, value);
+      svg.appendChild(node);
+    }
+    return svg;
+  }
+
+  /** 顶部品牌 Squircle：黑曜石圆角底 + 纯白一笔 U✓ + 冰蓝点（B4）。 */
+  private _brandIcon(): HTMLElement {
+    const badge = this._el('span', 'uph-brand-icon');
+    badge.dataset.role = 'brand-icon';
+    badge.setAttribute('aria-hidden', 'true');
+    badge.appendChild(
+      this._icon(
+        [
+          [
+            'path',
+            {
+              d: 'M5.5 7v6.2a4.8 4.8 0 0 0 4.8 4.8c2 0 3.7-1.2 4.4-3l3.8-8',
+              'stroke-width': '2.8',
+            },
+          ],
+          ['circle', { cx: '11.4', cy: '7.6', r: '1.8', fill: '#38BDF8', stroke: 'none' }],
+        ],
+        '',
+        15,
+      ),
+    );
+    return badge;
+  }
+
+  /** 实心小播放三角（空闲态主按钮）。 */
+  private _iconPlay(): SVGSVGElement {
+    return this._icon([
+      ['path', { d: 'M8.5 5.2v13.6L20 12 8.5 5.2Z', fill: 'currentColor', stroke: 'none' }],
+    ]);
+  }
+
+  /** 圆角小方块（忙时把播放三角换成 Stop）。 */
+  private _iconStop(): SVGSVGElement {
+    return this._icon([
+      [
+        'rect',
+        {
+          x: '5.5',
+          y: '5.5',
+          width: '13',
+          height: '13',
+          rx: '3',
+          fill: 'currentColor',
+          stroke: 'none',
+        },
+      ],
+    ]);
+  }
+
+  private _iconZap(): SVGSVGElement {
+    return this._icon([['path', { d: 'M13 2 3 14h7l-1 8 10-12h-7l1-8Z' }]]);
+  }
+
+  private _iconScan(): SVGSVGElement {
+    return this._icon([
+      ['path', { d: 'M3 7V5a2 2 0 0 1 2-2h2' }],
+      ['path', { d: 'M17 3h2a2 2 0 0 1 2 2v2' }],
+      ['path', { d: 'M21 17v2a2 2 0 0 1-2 2h-2' }],
+      ['path', { d: 'M7 21H5a2 2 0 0 1-2-2v-2' }],
+      ['path', { d: 'M7 12h10' }],
+    ]);
+  }
+
+  private _iconLayers(): SVGSVGElement {
+    return this._icon([
+      ['path', { d: 'm12 2 9 5-9 5-9-5 9-5Z' }],
+      ['path', { d: 'm3 12 9 5 9-5' }],
+      ['path', { d: 'm3 17 9 5 9-5' }],
+    ]);
+  }
+
+  private _iconCopy(): SVGSVGElement {
+    return this._icon([
+      ['rect', { x: '9', y: '9', width: '12', height: '12', rx: '2' }],
+      ['path', { d: 'M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1' }],
+    ], 'uph-btn-icon', 11);
+  }
+
+  private _iconDownload(): SVGSVGElement {
+    return this._icon([
+      ['path', { d: 'M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4' }],
+      ['path', { d: 'm7 10 5 5 5-5' }],
+      ['path', { d: 'M12 15V3' }],
+    ], 'uph-btn-icon', 11);
+  }
+
+  private _iconCode(): SVGSVGElement {
+    return this._icon([
+      ['path', { d: 'm16 18 6-6-6-6' }],
+      ['path', { d: 'm8 6-6 6 6 6' }],
+    ], 'uph-btn-icon', 11);
+  }
+
+  private _iconTrash(): SVGSVGElement {
+    return this._icon([
+      ['path', { d: 'M3 6h18' }],
+      ['path', { d: 'M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2' }],
+      ['path', { d: 'M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6' }],
+      ['path', { d: 'M10 11v6' }],
+      ['path', { d: 'M14 11v6' }],
+    ], 'uph-btn-icon', 11);
+  }
+
+  /** 图标 + 文字小按钮（文字在 span 里，`textContent` 与旧文案一致）。 */
+  private _iconButton(
+    text: string,
+    action: string,
+    className: string,
+    icon: SVGSVGElement,
+  ): HTMLButtonElement {
+    const button = this._el('button', className);
+    button.type = 'button';
+    button.dataset.action = action;
+    button.append(icon, this._el('span', 'uph-btn-label', text));
+    return button;
+  }
+
+  /** 忙 / 闲切换时只换图标，文字始终留在 label span 里。 */
+  private _setBatchIcon(stop: boolean): void {
+    if (!this._batchIcon) return;
+    const next = stop ? this._iconStop() : this._iconPlay();
+    this._batchIcon.replaceWith(next);
+    this._batchIcon = next;
+  }
+
   private _buildBody(): HTMLElement {
     const body = this._el('div', 'uph-body');
     const tabs = this._el('nav', 'uph-tabs');
@@ -729,30 +898,27 @@ export class WorkbenchUI {
     // ---- 英雄卡：1 枚整行主按钮 + 3 枚并排次级按钮 + 细线三指标条 ---------- //
     const hero = this._el('div', 'uph-hero-card');
     const actions = this._el('div', 'uph-actions');
-    const batch = this._button('批量处理勾选', 'batch', 'uph-btn');
+    const batch = this._el('button', 'uph-btn');
+    batch.type = 'button';
+    batch.dataset.action = 'batch';
+    const batchIcon = this._iconPlay();
+    const batchLabel = this._el('span', 'uph-btn-label', '批量处理勾选');
+    batch.append(batchIcon, batchLabel);
     this._batchBtn = batch;
+    this._batchIcon = batchIcon;
+    this._batchLabel = batchLabel;
     actions.append(
       batch,
-      this._button('处理当前页', 'quick', 'uph-btn'),
-      this._button('扫描全部', 'scan', 'uph-btn'),
-      this._button('扫描本单元', 'scan-unit', 'uph-btn'),
+      this._iconButton('处理当前页', 'quick', 'uph-btn', this._iconZap()),
+      this._iconButton('扫描全部', 'scan', 'uph-btn', this._iconScan()),
+      this._iconButton('扫描本单元', 'scan-unit', 'uph-btn', this._iconLayers()),
     );
     hero.append(actions, this._buildStatsStrip());
     panel.appendChild(hero);
 
     // ---- 活动横幅 ---------------------------------------------------------- //
-    const activity = this._el('div', 'uph-activity');
-    activity.hidden = true;
-    const title = this._el('div', 'uph-activity-title');
-    title.appendChild(this._el('span', 'uph-activity-dot'));
-    this._activityTitle = this._el('span', 'uph-activity-text', '');
-    title.appendChild(this._activityTitle);
-    const progress = this._el('div', 'uph-progress');
-    this._progressBar = this._el('div', 'uph-progress-bar');
-    progress.appendChild(this._progressBar);
-    activity.append(title, progress);
-    this._activity = activity;
-    panel.appendChild(activity);
+    this._activity = this._createActivityBanner();
+    panel.appendChild(this._activity.root);
 
     // ---- 筛选 / 快捷选择卡 -------------------------------------------------- //
     const filterCard = this._el('div', 'uph-filter-card');
@@ -806,6 +972,52 @@ export class WorkbenchUI {
     return panel;
   }
 
+  /**
+   * 创建一枚活动横幅：标题 + 计数头部行、进度轨道。
+   *
+   * @param role 可选 `data-role`（日志页那枚用 `log-activity` 区分）。
+   */
+  private _createActivityBanner(role?: string): ActivityBannerRefs {
+    const root = this._el('div', 'uph-activity');
+    root.hidden = true;
+    if (role) root.dataset.role = role;
+    const head = this._el('div', 'uph-activity-head');
+    const title = this._el('div', 'uph-activity-title');
+    title.appendChild(this._el('span', 'uph-activity-dot'));
+    const text = this._el('span', 'uph-activity-text', '');
+    title.appendChild(text);
+    const count = this._el('span', 'uph-activity-count', '');
+    count.hidden = true;
+    head.append(title, count);
+    const track = this._el('div', 'uph-progress');
+    const bar = this._el('div', 'uph-progress-bar');
+    track.appendChild(bar);
+    root.append(head, track);
+    return { root, title: text, count, track, bar };
+  }
+
+  /** 把同一份快照同步到任务页与日志页两枚横幅。 */
+  private _renderActivity(snapshot: AppSnapshot): void {
+    const active = Boolean(snapshot.activeTaskTitle) || snapshot.busy;
+    const text = snapshot.activeTaskTitle
+      ? `正在处理：${snapshot.activeTaskTitle}`
+      : `${snapshot.status}…`;
+    const { completed, total } = snapshot.progress;
+    const indeterminate = total <= 0 && snapshot.busy;
+    const percent = total > 0 ? Math.min(100, (completed / total) * 100) : 0;
+    const countText = total > 0 ? `${completed}/${total}` : '';
+    for (const banner of [this._activity, this._logActivity]) {
+      if (!banner) continue;
+      banner.root.hidden = !active;
+      banner.title.textContent = text;
+      banner.title.title = text;
+      banner.count.textContent = countText;
+      banner.count.hidden = !countText;
+      banner.track.classList.toggle('is-indeterminate', indeterminate);
+      banner.bar.style.width = indeterminate ? '35%' : `${percent}%`;
+    }
+  }
+
   /** 3 个 KPI 指标（已选 / 待完成 / 已完成）。 */
   private _buildStatsStrip(): HTMLElement {
     const stats = this._el('div', 'uph-stats');
@@ -831,6 +1043,10 @@ export class WorkbenchUI {
     panel.dataset.panel = 'logs';
     panel.hidden = true;
 
+    // 日志页顶部的实时活动横幅（与任务页那枚完全同步）
+    this._logActivity = this._createActivityBanner('log-activity');
+    panel.appendChild(this._logActivity.root);
+
     const toolbar = this._el('div', 'uph-log-toolbar');
     const select = this._el('select', 'uph-select');
     select.dataset.role = 'log-filter';
@@ -846,10 +1062,11 @@ export class WorkbenchUI {
     }
     select.value = 'all';
     // 自动跳到日志页后可以就地停止，不必再切回任务页
-    const stopRunning = this._button(
+    const stopRunning = this._iconButton(
       '停止处理',
       'stop-running',
       'uph-btn is-small is-danger',
+      this._iconStop(),
     );
     stopRunning.hidden = true;
     this._stopRunningBtn = stopRunning;
@@ -857,10 +1074,15 @@ export class WorkbenchUI {
       select,
       stopRunning,
       this._el('span', 'uph-spacer'),
-      this._button('复制', 'copy-logs', 'uph-btn is-small'),
-      this._button('导出', 'export-logs', 'uph-btn is-small'),
-      this._button('导出结构', 'export-structure', 'uph-btn is-small'),
-      this._button('清空', 'clear-logs', 'uph-btn is-small is-ghost'),
+      this._iconButton('复制', 'copy-logs', 'uph-btn is-small', this._iconCopy()),
+      this._iconButton('导出', 'export-logs', 'uph-btn is-small', this._iconDownload()),
+      this._iconButton('导出结构', 'export-structure', 'uph-btn is-small', this._iconCode()),
+      this._iconButton(
+        '清空',
+        'clear-logs',
+        'uph-btn is-small is-ghost',
+        this._iconTrash(),
+      ),
     );
     panel.appendChild(toolbar);
 
@@ -1354,6 +1576,7 @@ export class WorkbenchUI {
     this._renderHeader(snapshot);
     this._renderActions(snapshot);
     this._renderTasks(snapshot);
+    this._renderActivity(snapshot);
     this._renderLogs(snapshot);
     if (!this._settingsPopulated) {
       this._populateSettings(snapshot.config);
@@ -1451,7 +1674,11 @@ export class WorkbenchUI {
     if (this._batchBtn) {
       // 后台 `stop()` 覆盖 run / scan / scan_unit / quick，UI 也不再把「可停止」绑死到 run
       const stoppable = snapshot.busy;
-      this._batchBtn.textContent = stoppable ? '停止处理' : '批量处理勾选';
+      // 只改文字 span 与图标，绝不 `textContent =`（否则会把图标清掉）
+      if (this._batchLabel) {
+        this._batchLabel.textContent = stoppable ? '停止处理' : '批量处理勾选';
+      }
+      this._setBatchIcon(stoppable);
       this._batchBtn.classList.toggle('is-danger', stoppable);
       this._batchBtn.classList.toggle('is-primary', !stoppable && primaryAction === 'batch');
       this._batchBtn.classList.toggle('is-hero', stoppable || primaryAction === 'batch');
@@ -1521,26 +1748,6 @@ export class WorkbenchUI {
       '[data-role="exclude-ungraded"]',
     );
     if (excludeInput) excludeInput.checked = snapshot.excludeUngraded;
-
-    if (this._activity && this._activityTitle && this._progressBar) {
-      const active = Boolean(snapshot.activeTaskTitle) || snapshot.busy;
-      this._activity.hidden = !active;
-      if (active) {
-        const text = snapshot.activeTaskTitle
-          ? `正在处理：${snapshot.activeTaskTitle}`
-          : `${snapshot.status}…`;
-        this._activityTitle.textContent = text;
-        this._activityTitle.title = text;
-        const { completed, total } = snapshot.progress;
-        const indeterminate = total <= 0 && snapshot.busy;
-        this._progressBar.parentElement?.classList.toggle(
-          'is-indeterminate',
-          indeterminate,
-        );
-        const percent = total > 0 ? Math.min(100, (completed / total) * 100) : 0;
-        this._progressBar.style.width = indeterminate ? '35%' : `${percent}%`;
-      }
-    }
 
     const visible = this._visibleTasks(snapshot);
     const selected = new Set(snapshot.selectedIds);
