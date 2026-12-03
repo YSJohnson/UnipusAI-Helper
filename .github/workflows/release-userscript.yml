@@ -1,0 +1,86 @@
+name: Release Userscript
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "userscript/**"
+      - ".github/workflows/release-userscript.yml"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "可选：指定 Release Tag（留空则自动使用 userscript-v<package.json version>）"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-userscript
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build & Publish Userscript Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: userscript/package-lock.json
+
+      - name: Install userscript dependencies
+        working-directory: userscript
+        run: npm ci
+
+      - name: Run typecheck, build, and unit tests
+        working-directory: userscript
+        run: npm run check
+
+      - name: Verify bundle output
+        run: |
+          test -s dist/unipus-ai-helper.user.js
+          ls -lh dist/unipus-ai-helper.user.js
+
+      - name: Upload userscript workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: unipus-ai-helper-userscript
+          path: dist/unipus-ai-helper.user.js
+          retention-days: 30
+
+      - name: Publish or update GitHub Release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          APP_VERSION=$(node -e "const p=require('./userscript/package.json'); console.log(String(p.version||'0.1').replace(/\.0$/,''))")
+          if [ -n "${INPUT_TAG:-}" ]; then
+            TAG="$INPUT_TAG"
+          elif [[ "${GITHUB_REF:-}" == refs/tags/userscript-v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            TAG="userscript-v${APP_VERSION}"
+          fi
+
+          echo "Target release tag: ${TAG} (appVersion=${APP_VERSION})"
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Release ${TAG} exists; uploading updated unipus-ai-helper.user.js..."
+            gh release upload "${TAG}" dist/unipus-ai-helper.user.js --clobber
+          else
+            echo "Release ${TAG} not found; creating new Latest release..."
+            gh release create "${TAG}" dist/unipus-ai-helper.user.js \
+              --title "Userscript v${APP_VERSION}" \
+              --generate-notes \
+              --latest
+          fi
