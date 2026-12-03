@@ -212,10 +212,14 @@ class WorkbenchController(CourseCatalogMixin):
             scope = {item for item in ids if isinstance(item, str)}
             self._selected.difference_update(scope)
             if mode != "none":
-                self._selected.update(t["id"] for t in self._tasks if t["id"] in scope
-                                      and selectable_task(t, self._exclude_ungraded)
-                                      and (mode == "all" or t.get("is_compulsory"))
-                                      and (mode != "pending" or t.get("status") != "done"))
+                for task in self._tasks:
+                    if task["id"] not in scope:
+                        continue
+                    if not selectable_task(task, self._exclude_ungraded):
+                        continue
+                    if mode == "all" or task.get("is_compulsory"):
+                        if mode != "pending" or task.get("status") != "done":
+                            self._selected.add(task["id"])
             return {"ok": True}
 
     def set_exclude_ungraded(self, enabled):

@@ -23,7 +23,8 @@ ApplicationWindow {
         let values = {"token_full": tokenInput.text, "debug_mode": debugCheck.checked,
                       "screenshot": screenshotCheck.checked,
                       "answer_api_enabled": answerApiCheck.checked,
-                      "skip_record_mode": skipRecordCombo.currentValue || "off"}
+                      "skip_record_mode": skipRecordCombo.currentValue || "off",
+                      "retry_low_score": retryCheck.checked}
         for (let i = 0; i < fields.count; ++i) {
             let row = fields.itemAt(i)
             values[row.fieldKey] = row.value
@@ -211,6 +212,15 @@ ApplicationWindow {
                             Layout.fillWidth: true; spacing: 16
                             UiText { Layout.preferredWidth: 150; text: "调试模式"; color: Theme.secondary; font.pixelSize: 13 }
                             UiCheck { id: debugCheck; objectName: "field_debug_mode"; text: "开启调试输出"; checked: !!configEditor.values.debug_mode; Layout.fillWidth: true }
+                        }
+                        RowLayout {
+                            Layout.fillWidth: true; spacing: 16
+                            UiText { Layout.preferredWidth: 150; text: "低分重做"; color: Theme.secondary; font.pixelSize: 13 }
+                            ColumnLayout {
+                                Layout.fillWidth: true; spacing: 4
+                                UiCheck { id: retryCheck; objectName: "field_retry_low_score"; text: "分数异常时自动重做（最多 3 次）"; checked: configEditor.values.retry_low_score == null ? true : !!configEditor.values.retry_low_score; Layout.fillWidth: true }
+                                UiText { text: "关闭后低分只标红，不再用答案解析或 AI 重做。"; color: Theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                            }
                         }
                         RowLayout {
                             Layout.fillWidth: true; spacing: 16

@@ -343,7 +343,6 @@ class NativeBridge(QObject):
         self._result(self.controller.set_selection(
             [r["taskId"] for r in rows], not (rows and all(r["chosen"] for r in rows))))
 
-    @Slot()
     def clearSelection(self):
         self._result(self.controller.select_tasks("none", [t["id"] for t in self._state["tasks"]]))
 
@@ -395,13 +394,15 @@ class NativeBridge(QObject):
         scoped = [t for t in tasks if self._unit == "all" or t["unit"] == self._unit]
         counts = {"all": len(scoped), "pending": sum(t["status"] != "done" for t in scoped),
                   "done": sum(t["status"] == "done" for t in scoped),
-                  "required": sum(t["required"] for t in scoped)}
+                  "required": sum(t["required"] for t in scoped),
+                  "ungraded": sum(t["scored"] is False for t in scoped)}
         visible = [t for t in scoped if (
             self._query in (f'{t["title"]} {t["section"]} {t["unit"]} {score_text(t.get("score"))} ' + (
                 "不计分" if t["scored"] is False else "计分未知" if t["scored"] is None else "计分")).casefold()) and (
             self._filter == "all" or self._filter == "pending" and t["status"] != "done"
             or self._filter == "done" and t["status"] == "done"
-            or self._filter == "required" and t["required"])]
+            or self._filter == "required" and t["required"]
+            or self._filter == "ungraded" and t["scored"] is False)]
         statuses = {"done": "已完成", "doing": "进行中", "todo": "未开始", "unknown": "待确认"}
         rows = [dict(t, taskId=t["id"], chosen=t["selected"], isRequired=t["required"],
                      statusName=statuses.get(t["status"], "待确认"),

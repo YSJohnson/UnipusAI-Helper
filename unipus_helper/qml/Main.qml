@@ -236,7 +236,7 @@ ApplicationWindow {
                             RowLayout {
                                 spacing: 8
                                 Repeater {
-                                    model: [{key:"all",title:"全部"},{key:"pending",title:"未完成"},{key:"required",title:"必修"},{key:"done",title:"已完成"}]
+                                    model: [{key:"all",title:"全部"},{key:"pending",title:"未完成"},{key:"required",title:"必修"},{key:"done",title:"已完成"},{key:"ungraded",title:"不计分"}]
                                     Button {
                                         id: filterButton
                                         required property var modelData

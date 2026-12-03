@@ -32,3 +32,6 @@ docs/answer-api.md
 # 油猴脚本依赖与测试缓存目录
 userscript/node_modules/
 .vite/
+
+# 本地诊断落盘目录
+debug/
