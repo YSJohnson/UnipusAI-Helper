@@ -293,8 +293,6 @@ class FakeDriver:
         js = str(js)
         if 'var h = 5381' in js:                       # _PAGE_SIG_JS
             return self.sig
-        if '[class*="revise"]' in js:                  # 改错题检测
-            return 0
         if 'if (!el.getClientRects()' in js:           # _is_element_visible
             return True
         if 'previousSibling' in js:                    # FillInStrategy._blank_meta_batch
@@ -480,53 +478,6 @@ class FillInBatchTest(unittest.TestCase):
         q = U.FillInStrategy().parse(self.container, self.driver, 1,
                                      'Fill in the blanks with the words given.')
         self.assertEqual(q.banked_blanks[0]['context'], 'In the morning the sun')
-
-
-class ReviseMistakeTest(unittest.TestCase):
-    """改错题（revise-mistake）：解析、策略优先级、答案解析全链路。"""
-
-    def _container(self):
-        mk1 = FakeEl('span', cls='mistake-marker', attrs={'data-id': 'a'},
-                     text="At first, it isn't difficult.")
-        mk2 = FakeEl('span', cls='mistake-marker', attrs={'data-id': 'b'},
-                     text="I noticed the mask.")
-        reply = FakeEl('div', cls='revise-mistake-reply-content', children=[mk1, mk2])
-        return FakeEl('div', cls='question-revise-mistake question-abs-question',
-                      children=[reply]), mk1, mk2
-
-    def test_strategy_parses_statements(self):
-        container, _, _ = self._container()
-        s = U.ReviseMistakeStrategy()
-        self.assertTrue(s.can_parse(container, FakeDriver()))
-        q = s.parse(container, FakeDriver(), 7,
-                    'Read the statements. Then watch the video clip again and correct the mistakes.')
-        self.assertIsNotNone(q)
-        self.assertEqual(q.q_type, U.QuestionType.REVISE_MISTAKE)
-        self.assertEqual(len(q.record_items), 2)
-        self.assertEqual(q.blank_count, 2)
-        self.assertTrue(q.is_interactive())
-
-    def test_revise_strategy_beats_video_strategy(self):
-        """改错容器里嵌着视频，必须由 ReviseMistakeStrategy 抢在 VideoStrategy 之前解析。"""
-        names = [type(s).__name__ for s in U.QuestionParser(FakeDriver()).strategies]
-        self.assertLess(names.index('ReviseMistakeStrategy'), names.index('VideoStrategy'))
-
-    def test_dispatch_includes_revise_mistake(self):
-        ex = U.AnswerExecutor(FakeDriver())
-        container, _, _ = self._container()
-        q = U.ReviseMistakeStrategy().parse(container, FakeDriver(), 1, '')
-        # 空答案 → 解析不出编号列表 → 走到 _fill_revise_mistake 且不炸
-        self.assertFalse(ex.execute(q, ''))
-
-    def test_answer_parsing_formats(self):
-        parse = U.AnswerExecutor._parse_numbered_corrections
-        self.assertEqual(parse("1. At first, it was difficult.\n2. I noticed the mask.", 2),
-                         {1: 'At first, it was difficult.', 2: 'I noticed the mask.'})
-        self.assertEqual(parse("1. It was difficult. 2. He noticed the mask.", 2),
-                         {1: 'It was difficult.', 2: 'He noticed the mask.'})
-        self.assertEqual(parse("At first, it was difficult.", 1),
-                         {1: 'At first, it was difficult.'})
-        self.assertEqual(parse('', 2), {})
 
 
 if __name__ == '__main__':

@@ -348,7 +348,6 @@ class QuestionType(Enum):
     ORAL_ALOUD = auto()
     LINK_MATCH = auto()
     PARAGRAPH_MATCH = auto()
-    REVISE_MISTAKE = auto()
 
 
 @dataclass
@@ -387,8 +386,7 @@ class Question:
                            QuestionType.DISCUSSION_BOARD,
                            QuestionType.RECORD,
                            QuestionType.ORAL_ALOUD,
-                           QuestionType.SELF_CHECK,
-                           QuestionType.REVISE_MISTAKE]:
+                           QuestionType.SELF_CHECK]:
             return True
         return bool(self.options or self.inputs or self.banked_blanks)
 
@@ -1165,14 +1163,12 @@ class QuestionParser:
         self._cache_directions = None
         self._cache_flags = (False, 0)
         self.last_parse_report = None
-        self._revise_mistake_dumped = False
         self.strategies: List[QuestionParserStrategy] = [
             RolePlayStrategy(),
             ParagraphMatchingStrategy(),
             VocabularyReadAloudStrategy(),
             OralAloudStrategy(),
             VideoDubStrategy(),
-            ReviseMistakeStrategy(),
             VideoStrategy(),
             AudioStrategy(),
             DiscussionBoardStrategy(),
@@ -1332,69 +1328,6 @@ class QuestionParser:
                         return False
         return True
 
-    def _dump_revise_mistake_page(self) -> None:
-        """静默诊断：页面出现 revise/mistake 类名（改错题）时，落盘整页 DOM 与控件清单。
-
-        改错题暂无解析策略，先收集真实交互结构，为后续专用策略做准备。
-        每次运行只落盘一次，不打断任何流程。
-        """
-        if self._revise_mistake_dumped:
-            return
-        try:
-            marked = self.driver.execute_script(
-                "var els = document.querySelectorAll('[class*=\"revise\"],[class*=\"mistake\"]');"
-                "var vis = 0;"
-                "for (var i = 0; i < els.length; i++) {"
-                "  var r = els[i].getBoundingClientRect();"
-                "  if (r.width > 0 && r.height > 0) vis++;"
-                "}"
-                "return vis;")
-            if not marked:
-                return
-            debug_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'debug')
-            os.makedirs(debug_dir, exist_ok=True)
-            html = self.driver.execute_script("return document.documentElement.outerHTML;") or ''
-            with io.open(os.path.join(debug_dir, 'revise_mistake_page.html'), 'w', encoding='utf-8') as fh:
-                fh.write(html[:3_000_000])
-            widgets = self.driver.execute_script("""
-                var out = {inputs: [], buttons: [], containers: []};
-                var els = document.querySelectorAll(
-                    'input, textarea, [contenteditable=true], .fe-scoop, .scoop-select-wrapper');
-                for (var i = 0; i < els.length; i++) {
-                    var e = els[i], r = e.getBoundingClientRect();
-                    out.inputs.push({
-                        tag: e.tagName,
-                        type: e.getAttribute('type') || '',
-                        cls: String(e.className || '').slice(0, 120),
-                        placeholder: e.getAttribute('placeholder') || '',
-                        value: String(e.value || '').slice(0, 60),
-                        vis: r.width > 0 && r.height > 0
-                    });
-                }
-                var btns = document.querySelectorAll('button, a, [role=button], .btn, [class*=btn]');
-                for (var j = 0; j < btns.length; j++) {
-                    var b = btns[j], br = b.getBoundingClientRect();
-                    var t = (b.innerText || b.value || '').trim();
-                    if (t && br.width > 0) out.buttons.push({text: t.slice(0, 50), cls: String(b.className || '').slice(0, 90)});
-                }
-                var cs = document.querySelectorAll('[class*="revise"], [class*="mistake"]');
-                for (var k = 0; k < cs.length && k < 30; k++) {
-                    var c = cs[k], cr = c.getBoundingClientRect();
-                    out.containers.push({
-                        cls: String(c.className || '').slice(0, 150),
-                        vis: cr.width > 0 && cr.height > 0,
-                        text: (c.innerText || '').trim().slice(0, 200)
-                    });
-                }
-                return JSON.stringify(out);
-            """)
-            with io.open(os.path.join(debug_dir, 'revise_mistake_widgets.json'), 'w', encoding='utf-8') as fh:
-                fh.write(str(widgets))
-            self._revise_mistake_dumped = True
-            print(f"     检测到改错题页面（revise/mistake），已落盘诊断文件到 debug/")
-        except Exception:
-            pass
-
     def _write_parse_timing(self, report: Dict[str, Any]) -> None:
         """解析耗时超过阈值时，追加一条 JSONL 记录到 debug/parse_timing.jsonl。"""
         try:
@@ -1439,7 +1372,6 @@ class QuestionParser:
                 and self._cache_is_alive()):
             self.incomplete, self.non_answer_containers = self._cache_flags
             print("     页面未变化，复用上次解析结果（跳过重复解析）")
-            self._dump_revise_mistake_page()
             return list(self._cache_questions), self._cache_directions
 
         t_all0 = time.time()
@@ -1484,7 +1416,6 @@ class QuestionParser:
                 continue
 
         total_s = time.time() - t_all0
-        self._dump_revise_mistake_page()
         # 解析结果落缓存：只在解析完整（有结果且无缺件）时缓存，避免半渲染页面卡住缓存
         if questions and not self.incomplete:
             self._cache_sig = sig
@@ -4209,68 +4140,6 @@ class AudioStrategy(QuestionParserStrategy):
         return all(cls().can_parse(node, driver) for node in visible)
 
 
-class ReviseMistakeStrategy(QuestionParserStrategy):
-    """改错题（revise-mistake）：观看视频后改正句中错误。
-
-    页面结构（2026-11-30 debug/revise_mistake_page.html 实测）：
-      .question-revise-mistake 容器（内部还嵌着视频播放器）
-        └─ .revise-mistake-reply-content
-             └─ 每句: .mistake-marker[data-id] > .comp-revise-mistake-reply
-                  > .mistake-item.hide-helper > 逐词 .mistake-atom
-    作答交互：点击句子后页面才动态出现编辑区（静态 DOM 里没有），
-    由 AnswerExecutor._fill_revise_mistake 点击后探测处理。
-    注意：必须排在 VideoStrategy 之前，否则容器会被当成纯视频页。
-    """
-
-    def can_parse(self, container, driver) -> bool:
-        return bool(container.find_elements(
-            By.CSS_SELECTOR,
-            '.revise-mistake-reply-content .mistake-item, '
-            '.question-revise-mistake .mistake-marker'))
-
-    def parse(self, container, driver, question_number: int, directions: str = "") -> Optional[Question]:
-        markers = container.find_elements(By.CSS_SELECTOR, '.mistake-marker')
-        if not markers:
-            markers = container.find_elements(By.CSS_SELECTOR, '.mistake-item')
-        if not markers:
-            return None
-
-        items = []
-        for marker in markers:
-            text = ''
-            try:
-                text = str(driver.execute_script(
-                    "return (arguments[0].innerText || arguments[0].textContent || '').trim();",
-                    marker) or '').strip()
-            except Exception:
-                pass
-            if not text:
-                try:
-                    text = (marker.text or '').strip()
-                except Exception:
-                    text = ''
-            if not text:
-                continue
-            items.append({
-                'index': len(items),
-                'data_id': marker.get_attribute('data-id') or '',
-                'text': text,
-                'element': marker,
-            })
-
-        if not items:
-            return None
-
-        return Question(
-            number=question_number,
-            text=directions or "改错题：观看视频后改正下列句子中的错误",
-            q_type=QuestionType.REVISE_MISTAKE,
-            element=container,
-            record_items=items,
-            blank_count=len(items),
-        )
-
-
 class VideoStrategy(QuestionParserStrategy):
 
     def can_parse(self, container, driver) -> bool:
@@ -5207,24 +5076,8 @@ class PromptBuilder:
             QuestionType.MATCHING: self._build_matching,
             QuestionType.PARAGRAPH_MATCH: self._build_paragraph_match,
             QuestionType.LINK_MATCH: self._build_link_match,
-            QuestionType.REVISE_MISTAKE: self._build_revise_mistake,
         }
         return builders.get(q_type, self._build_unknown)
-
-    def _build_revise_mistake(self, q: Question) -> List[str]:
-        lines = [
-            f"{q.number}. 【改错题】下列句子复述了视频内容，每句可能含错误（也可能本身正确）。",
-            "   请结合前面提供的视频转写内容逐句核对事实与语法，只改正错误之处，",
-            "   若句子本身正确则原样保留。",
-            "   【格式要求】按序号逐行输出改正后的完整句子，例如：",
-            "   1. At first, it was difficult.",
-            "   2. I noticed the mask, and I think we should change it completely.",
-            "   不要添加解释、不要合并行。原句：",
-        ]
-        for item in q.record_items:
-            lines.append(f"   {item['index'] + 1}. {item['text']}")
-        lines.append("")
-        return lines
 
     def _build_link_match(self, q: Question) -> List[str]:
         prompts = [item for item in q.link_items if item.get('side') == 'right']
@@ -5718,204 +5571,10 @@ class AnswerExecutor:
             QuestionType.PARAGRAPH_MATCH: self._fill_paragraph_match,
             QuestionType.RECORD: self._answer_record,
             QuestionType.ORAL_ALOUD: self._answer_oral_aloud,
-            QuestionType.REVISE_MISTAKE: self._fill_revise_mistake,
         }
 
         executor = executors.get(question.q_type, self._fill_unknown)
         return executor(question, answer)
-
-    REVISE_EDITOR_SELECTOR = (
-        'input[type="text"]:not(.ant-input), textarea, [contenteditable="true"]'
-    )
-
-    def _fill_revise_mistake(self, q: Question, answer: str) -> bool:
-        corrections = self._parse_numbered_corrections(answer, len(q.record_items))
-        if not corrections:
-            print("\t改错题答案无法解析出逐句编号列表")
-            return False
-        done = 0
-        for item in q.record_items:
-            idx = item['index']
-            fixed = corrections.get(idx + 1, corrections.get(idx, ''))
-            if not fixed:
-                print(f"\t第{idx + 1}句缺少改正结果，跳过")
-                continue
-            if self._submit_revise_statement(item['element'], fixed):
-                done += 1
-            else:
-                print(f"\t第{idx + 1}句提交失败")
-            if self.stop_requested.is_set():
-                return False
-            self.stop_requested.wait(0.5)
-        print(f"\t改错题提交 {done}/{len(q.record_items)} 句")
-        return done == len(q.record_items)
-
-    @staticmethod
-    def _parse_numbered_corrections(answer: str, count: int) -> Dict[int, str]:
-        """解析「1. xxx 2. xxx」形式的逐句改正结果（行内/多行均可）。"""
-        text = str(answer or '').strip()
-        out: Dict[int, str] = {}
-        for m in re.finditer(r'(\d+)\s*[.、:：)）]\s*(.+?)(?=\s*\d+\s*[.、:：)）]\s*|$)',
-                             text, re.S):
-            idx = int(m.group(1))
-            val = re.sub(r'\s+', ' ', m.group(2)).strip()
-            if val:
-                out[idx] = val
-        if not out and count == 1 and text:
-            out[1] = re.sub(r'\s+', ' ', text).strip()
-        return out
-
-    def _submit_revise_statement(self, element, corrected: str) -> bool:
-        """点击句子 → 探测动态编辑区 → 输入改正句 → 确认。
-
-        编辑区是点击后才动态出现的（静态 DOM 里只有笔记编辑器 mark-edit-in，
-        必须排除）。单击无效时尝试 JS 双击；仍无编辑区则落盘现场供诊断。
-        """
-        driver = self.driver
-        try:
-            driver.execute_script('arguments[0].scrollIntoView({block: "center"});', element)
-        except Exception:
-            pass
-        try:
-            element.click()
-        except Exception:
-            try:
-                driver.execute_script('arguments[0].click();', element)
-            except Exception:
-                return False
-        editor = self._wait_for_revise_editor(2.5)
-        if not editor:
-            # 双击兜底
-            try:
-                driver.execute_script(
-                    "const b = arguments[0];"
-                    "const ev = t => b.dispatchEvent(new MouseEvent(t, "
-                    "{view: window, bubbles: true, cancelable: true}));"
-                    "const click = () => {ev('mousedown');ev('mouseup');ev('click');};"
-                    "click();"
-                    "setTimeout(click, 130);", element)
-            except Exception:
-                pass
-            editor = self._wait_for_revise_editor(2.5)
-        if not editor:
-            self._dump_revise_after_click(element)
-            return False
-        if not self._type_revise_editor(editor, corrected):
-            return False
-        return self._confirm_revise_editor(editor)
-
-    def _wait_for_revise_editor(self, timeout: float):
-        """轮询探测点击后出现的可编辑区；排除笔记编辑器与页头搜索框。"""
-        driver = self.driver
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            try:
-                candidates = driver.find_elements(By.CSS_SELECTOR, self.REVISE_EDITOR_SELECTOR)
-            except Exception:
-                candidates = []
-            for el in candidates:
-                try:
-                    if not el.is_displayed():
-                        continue
-                    el_id = el.get_attribute('id') or ''
-                    cls = el.get_attribute('class') or ''
-                    if el_id == 'mark-edit-in' or 'mark-edit' in cls or 'mark-edit' in el_id:
-                        continue  # 笔记编辑器
-                    placeholder = (el.get_attribute('placeholder') or '').strip()
-                    if placeholder in ('搜索', 'Search', 'search'):
-                        continue  # 页头搜索框
-                    return el
-                except Exception:
-                    continue
-            self.stop_requested.wait(0.2)
-        return None
-
-    def _type_revise_editor(self, editor, text: str) -> bool:
-        try:
-            tag = (editor.tag_name or '').lower()
-            if tag in ('input', 'textarea'):
-                editor.clear()
-                editor.send_keys(text)
-                return True
-            # contenteditable：全选后整体替换
-            try:
-                editor.click()
-            except Exception:
-                self.driver.execute_script('arguments[0].focus();', editor)
-            self.driver.execute_script(
-                "const el = arguments[0]; el.focus();"
-                "const sel = window.getSelection(); sel.removeAllRanges();"
-                "const range = document.createRange();"
-                "range.selectNodeContents(el); sel.addRange(range);", editor)
-            self.stop_requested.wait(0.1)
-            editor.send_keys(text)
-            return True
-        except Exception as e:
-            print(f"\t改错编辑区输入失败: {str(e)[:60]}")
-            return False
-
-    def _confirm_revise_editor(self, editor) -> bool:
-        btn = None
-        try:
-            candidates = self.driver.execute_script("""
-                const ed = arguments[0];
-                let root = ed;
-                for (let i = 0; i < 4 && root.parentElement; i++) root = root.parentElement;
-                const all = root.querySelectorAll(
-                    'button, span, a, div[class*="btn"], [role="button"]');
-                const out = [];
-                for (const b of all) {
-                    const t = (b.innerText || b.textContent || '').trim();
-                    if (t && t.length <= 6) out.push({t: t});
-                }
-                return out;
-            """, editor) or []
-            for cand in candidates:
-                if str(cand.get('t', '')) in ('确定', '确认', '保存', 'OK', 'ok', 'Save'):
-                    btn = cand
-                    break
-        except Exception:
-            btn = None
-        if btn is not None:
-            # candidates 只带回了文本，按同一路径重新找按钮元素点击
-            try:
-                clicked = self.driver.execute_script("""
-                    const ed = arguments[0], label = arguments[1];
-                    let root = ed;
-                    for (let i = 0; i < 4 && root.parentElement; i++) root = root.parentElement;
-                    const all = root.querySelectorAll(
-                        'button, span, a, div[class*="btn"], [role="button"]');
-                    for (const b of all) {
-                        const t = (b.innerText || b.textContent || '').trim();
-                        if (t === label) { b.click(); return true; }
-                    }
-                    return false;
-                """, editor, str(btn.get('t', '')))
-                if clicked:
-                    self.stop_requested.wait(0.4)
-                    return True
-            except Exception:
-                pass
-        # 兜底：回车提交
-        try:
-            editor.send_keys(Keys.ENTER)
-            self.stop_requested.wait(0.4)
-            return True
-        except Exception:
-            return False
-
-    def _dump_revise_after_click(self, element) -> None:
-        try:
-            debug_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'debug')
-            os.makedirs(debug_dir, exist_ok=True)
-            html = self.driver.execute_script(
-                "const c = arguments[0].closest('.question-revise-mistake');"
-                "return (c || arguments[0]).outerHTML;", element)
-            with io.open(os.path.join(debug_dir, 'revise_mistake_after_click.html'), 'w',
-                         encoding='utf-8') as fh:
-                fh.write(str(html))
-        except Exception:
-            pass
 
     def _fill_single_choice(self, q: Question, answer: str) -> bool:
         valid_letters = [opt.letter or chr(65 + idx) for idx, opt in enumerate(q.options)]
@@ -15424,7 +15083,6 @@ class AISolver:
         '.question-common-abs-choice:not(.popupBox *):not(.popupBox), '
         '.question-inputbox:not(.popupBox *), '
         '.option-wrap:not(.popupBox *), '
-        '.question-revise-mistake:not(.popupBox *), '
         '.fe-scoop, '
         'input[type="text"]:not(.ant-input)'
     )
