@@ -7550,10 +7550,53 @@ class AnswerExecutor:
                 hits.append(opt.letter.upper())
         return list(dict.fromkeys(hits))
 
+    _TRAILING_NOTE_LINE_RE = re.compile(
+        r'\r?\n(?:[ \t]*\r?\n)*(?:[ \t]*[-—_*]{3,}[ \t]*\r?\n(?:[ \t]*\r?\n)*)?'
+        r'[ \t]*(?:>[ \t]*)?(?:[-*•][ \t]+)?'
+        r'(?:[\(\[（【][ \t]*)?'
+        r'(?:\*{1,2}|_{1,2})?'
+        r'(?:(?:注|注意|说明|备注|附注|提示|补充说明|补充|温馨提示|notes?|ps)(?:\*{1,2}|_{1,2})?[ \t]*[:：]'
+        r'|p\.s\.(?:\*{1,2}|_{1,2})?(?:[ \t]*[:：]|[ \t]+))',
+        re.IGNORECASE,
+    )
+    _TRAILING_INLINE_NOTE_RE = re.compile(
+        r'[ \t]*(?:（(?:注|注意|说明|备注|附注|提示)\s*[：:][^）]*）'
+        r'|\((?:注|注意|说明|备注|附注|提示|notes?)\s*[：:][^)]*\))\s*$',
+        re.IGNORECASE,
+    )
+    _HAS_NUMBERED_ANSWER_RE = re.compile(
+        r'(?:^|[\s：:])(?:(?:空|Blank)\s*)?\d{1,2}\s*[.、:：\)\]]',
+        re.IGNORECASE,
+    )
+    _NEXT_NUMBERED_LINE_RE = re.compile(
+        r'\r?\n[ \t]*(?:(?:空|Blank)\s*)?\d{1,2}\s*[.、:：\)\]]',
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _strip_trailing_ai_notes(cls, answer: str) -> str:
+        """剥离 AI 在填空答案末尾追加的「注：…… / Note: ...」等说明行，避免污染最后一个空。"""
+        text = (answer or '').strip()
+        if not text:
+            return ''
+        for match in cls._TRAILING_NOTE_LINE_RE.finditer(text):
+            before = text[:match.start()]
+            if not before.strip():
+                continue
+            # 若说明行出现在编号答案之前（如「选词填空\n说明：以下是答案\n1. a」），则跳过
+            after = text[match.end():]
+            if not cls._HAS_NUMBERED_ANSWER_RE.search(before) and cls._NEXT_NUMBERED_LINE_RE.search(after):
+                continue
+            text = before.rstrip()
+            break
+        inline_stripped = cls._TRAILING_INLINE_NOTE_RE.sub('', text).rstrip()
+        return inline_stripped if inline_stripped else text
+
     @staticmethod
     def _split_numbered_answers(answer: str, expected_count: int) -> List[str]:
+        text = AnswerExecutor._strip_trailing_ai_notes(answer or '')
         text = re.sub(
-            rf'^{AnswerExecutor.ANSWER_LABEL_PATTERN}\s*[：:]\s*', '', answer.strip(), flags=re.I
+            rf'^{AnswerExecutor.ANSWER_LABEL_PATTERN}\s*[：:]\s*', '', text.strip(), flags=re.I
         )
         token_re = re.compile(
             r'(?<![\d.])(?:(?:空|Blank)\s*)?(\d{1,2})\s*(?:\.(?!\d)|\.(?=\d+\.\d)|[、:：\)\]])', re.I
@@ -7584,6 +7627,7 @@ class AnswerExecutor:
     @staticmethod
     def _parse_banked_answer(answer: str, expected_count: int) -> List[str]:
         result = [''] * expected_count
+        answer = AnswerExecutor._strip_trailing_ai_notes(answer or '')
         answer = AnswerExecutor._normalize_answer_labels(answer)
         answer = re.sub(rf'^{AnswerExecutor.ANSWER_LABEL_PATTERN}\s*[：:]\s*', '', answer.strip(), flags=re.I)
         numbered = AnswerExecutor._split_numbered_answers(answer, expected_count)
@@ -14567,9 +14611,16 @@ class AISolver:
                 return self._shift_blank_answer(answer, blank_offset, count, total_blanks)
         return answer
 
+    _SENTENCE_END_PUNCT = '.!?。！？'
+    _NON_SENTENCE_END_ABBREV_RE = re.compile(
+        r'(?:^|[\s(\["\'“‘（,/、])(?:e\.g|i\.e|vs|cf|approx|vol|pp)\.$',
+        re.IGNORECASE,
+    )
+
     @staticmethod
     def _sanitize_fill_answer(answer: str) -> str:
-        cleaned = re.sub(r'(?<=\d\.)\s*\(\s*\d+\s*\)', ' ', answer or '')
+        cleaned = AnswerExecutor._strip_trailing_ai_notes(answer or '')
+        cleaned = re.sub(r'(?<=\d\.)\s*\(\s*\d+\s*\)', ' ', cleaned)
         return re.sub(r'[ \t]+', ' ', cleaned).strip()
 
     def _normalize_fill_answer_capitalization(self, question: Question, answer: str) -> str:
@@ -14593,7 +14644,13 @@ class AISolver:
                 continue
             if not needs_capital:
                 prefix = text[:position].rstrip()
-                needs_capital = (not prefix) or prefix[-1] in '.!?;:。！？；：'
+                needs_capital = (
+                    (not prefix)
+                    or (
+                        prefix[-1] in AISolver._SENTENCE_END_PUNCT
+                        and not AISolver._NON_SENTENCE_END_ABBREV_RE.search(prefix)
+                    )
+                )
             if needs_capital and value and value[0].isalpha():
                 value = value[0].upper() + value[1:]
             result.append(value)

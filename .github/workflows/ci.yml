@@ -84,3 +84,26 @@ jobs:
           if result.testsRun == 0 or not result.wasSuccessful():
               sys.exit(1)
           "
+
+  userscript-checks:
+    name: Userscript Typecheck, Tests & Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: userscript/package-lock.json
+
+      - name: Install userscript dependencies
+        working-directory: userscript
+        run: npm ci
+
+      - name: Run typecheck, unit tests and build
+        working-directory: userscript
+        run: npm run check
