@@ -803,24 +803,21 @@ describe('V2AnswerExecutor', () => {
     expect(await failing.execute(question, 'This is my introduction.')).toBe(false);
   });
 
-  it('publishes discussion posts only when count increases or textarea clears', async () => {
+  it.each(['发布', '发 布'])('publishes discussion posts through the %s button', async (label) => {
     const { win, doc } = createWindow(`
       <div class="discussion-title">Discuss</div>
       <div class="ds-discussion-bottom-textArea-container"></div>
       <div class="layoutBody-container"><div class="ds-discussion-bottom">
         <textarea placeholder="评论"></textarea>
-        <button class="submit-btn">发布</button>
-      </div><div>全部评论（1）</div></div>
+        <button class="submit-btn">${label}</button>
+      </div><div>全部评论（1条）</div></div>
     `);
     const textarea = doc.querySelector('textarea')!;
     doc.querySelector('button')!.addEventListener('click', () => {
-      const counter = doc.querySelector('div:not(.discussion-title):not(.layoutBody-container)');
-      void counter;
       const all = [...doc.querySelectorAll('div')].find((node) =>
         (node.textContent ?? '').startsWith('全部评论'),
       );
-      if (all) all.textContent = '全部评论（2）';
-      textarea.value = '';
+      if (all) all.textContent = '全部评论（2条）';
     });
     const question: Question = {
       number: 1,
@@ -830,7 +827,7 @@ describe('V2AnswerExecutor', () => {
       inputs: [textarea],
     };
     expect(await executor(win).execute(question, 'I think this is a good idea.')).toBe(true);
-    expect(doc.body.textContent).toContain('全部评论（2）');
+    expect(doc.body.textContent).toContain('全部评论（2条）');
   });
 
   it('clicks self-check rows and flashcard next until disabled', async () => {
@@ -1655,6 +1652,30 @@ describe('v2 orchestration regressions', () => {
     const result = await orchestrator(win).solveV2Task({ doc, win, readyTimeoutMs: 0 });
     expect(result.outcome).toBe('error');
     expect(result.reason).toContain('未确认有可处理内容');
+  });
+
+  it('waits for the editor when the v2 discussion shell appears first', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layout-container discussion-view">
+        <div class="discussion-title">Discuss the topic</div>
+        <div class="layoutBody-container">A visible discussion prompt</div>
+      </div>
+    `);
+    let clock = 0;
+    const result = await orchestrator(win, {
+      now: () => clock,
+      sleepFn: async (ms: number) => {
+        clock += ms;
+        doc.querySelector('.discussion-view')!.insertAdjacentHTML('beforeend', `
+          <div class="discussion-course-page-sdk">
+            <div class="ds-discussion-bottom"><textarea placeholder="我来评论"></textarea></div>
+          </div>
+        `);
+      },
+    }).solveV2Task({ doc, win, readyTimeoutMs: 1000 });
+    expect(clock).toBe(250);
+    expect(result.outcome).toBe('skipped_no_ai');
+    expect(result.question_types).toContain(QuestionType.DISCUSSION_BOARD);
   });
 
   it('skips a pure display page only when non-answer containers exist', async () => {

@@ -1390,6 +1390,22 @@ export class V2QuestionParser {
     return markers.reduce((count, selector) => count + (doc.querySelector(selector) ? 1 : 0), 0) >= 2;
   }
 
+  private _discussionEditor(doc: Document): HTMLTextAreaElement | null {
+    return first<HTMLTextAreaElement>(doc, [
+      '.ds-discussion-bottom textarea.uai-bbs-ant-input',
+      'textarea.uai-bbs-ant-input',
+      '.discussion-view textarea',
+      '.ds-discussion-bottom textarea',
+      'textarea[placeholder*="评论"]',
+      '.ds-discussion-reply textarea',
+    ]);
+  }
+
+  private _discussionEditorPending(doc: Document): boolean {
+    return Boolean(doc.querySelector('.discussion-view, .discussion-course-page-sdk, .discussion-title')) &&
+      !this._discussionEditor(doc);
+  }
+
   private _parseDiscussionBoard(container: Element): ParseResult {
     if (!this._isDiscussionBoard(container.ownerDocument)) return null;
     return this._buildDiscussionBoard(container);
@@ -1407,14 +1423,7 @@ export class V2QuestionParser {
 
   private _buildDiscussionBoard(container: Element, docArg?: Document): Question {
     const doc = docArg ?? container.ownerDocument;
-    const textarea = first<HTMLTextAreaElement>(doc, [
-      '.ds-discussion-bottom textarea.uai-bbs-ant-input',
-      'textarea.uai-bbs-ant-input',
-      '.discussion-view textarea',
-      '.ds-discussion-bottom textarea',
-      'textarea[placeholder*="评论"]',
-      '.ds-discussion-reply textarea',
-    ]);
+    const textarea = this._discussionEditor(doc);
     const topics: string[] = [];
     const seen = new Set<string>();
     for (const node of queryAllRaw(
@@ -2261,6 +2270,8 @@ export class V2QuestionParser {
       this._markIncomplete('无法定位当前文档');
       return [];
     }
+    // The discussion shell can render before the comment editor.
+    if (this._discussionEditorPending(target)) return [];
     // B-15：讨论板整页只出一道题，避免多个 layout 容器重复发帖 / 重复解析
     const board = this._parseDiscussionBoardPage(target);
     if (board && !Array.isArray(board)) {
@@ -2287,6 +2298,7 @@ export class V2QuestionParser {
   pageNeedsAnswer(doc?: Document | null): { needsAnswer: boolean; nonAnswerContainers: number } {
     const target = this._doc(doc);
     if (!target) return { needsAnswer: false, nonAnswerContainers: 0 };
+    if (this._discussionEditorPending(target)) return { needsAnswer: false, nonAnswerContainers: 0 };
     for (const selector of ANSWER_WIDGET_SELECTORS) {
       let elements: Element[] = [];
       try {

@@ -1310,7 +1310,7 @@ export class V2AnswerExecutor {
       this.log('  讨论区本页已发布过，跳过重复发帖');
       return true;
     }
-    const countRe = /全部评论[（(]\s*(\d+)\s*[）)]/g;
+    const countRe = /全部评论\s*[（(]\s*(\d+)\s*条?\s*[）)]/g;
     const countBefore = this._commentCount(doc, countRe);
     if (!fillTextInputVerified(textarea, text, this.win)) return false;
 
