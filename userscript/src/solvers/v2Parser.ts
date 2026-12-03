@@ -1402,8 +1402,10 @@ export class V2QuestionParser {
   }
 
   private _discussionEditorPending(doc: Document): boolean {
-    return Boolean(doc.querySelector('.discussion-view, .discussion-course-page-sdk, .discussion-title')) &&
-      !this._discussionEditor(doc);
+    return (
+      Boolean(doc.querySelector('.discussion-view, .discussion-course-page-sdk, .discussion-title')) &&
+      !this._discussionEditor(doc)
+    );
   }
 
   private _parseDiscussionBoard(container: Element): ParseResult {
@@ -2270,7 +2272,7 @@ export class V2QuestionParser {
       this._markIncomplete('无法定位当前文档');
       return [];
     }
-    // The discussion shell can render before the comment editor.
+    // 讨论区外壳可能先于评论输入框渲染。
     if (this._discussionEditorPending(target)) return [];
     // B-15：讨论板整页只出一道题，避免多个 layout 容器重复发帖 / 重复解析
     const board = this._parseDiscussionBoardPage(target);

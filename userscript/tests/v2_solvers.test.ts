@@ -803,21 +803,21 @@ describe('V2AnswerExecutor', () => {
     expect(await failing.execute(question, 'This is my introduction.')).toBe(false);
   });
 
-  it.each(['发布', '发 布'])('publishes discussion posts through the %s button', async (label) => {
+  it.each([
+    ['发布', '全部评论（1）', '全部评论（2）'],
+    ['发 布', '全部评论 （ 13 条）', '全部评论 （ 14 条）'],
+  ])('publishes discussion posts through the %s button', async (label, before, after) => {
     const { win, doc } = createWindow(`
       <div class="discussion-title">Discuss</div>
       <div class="ds-discussion-bottom-textArea-container"></div>
       <div class="layoutBody-container"><div class="ds-discussion-bottom">
         <textarea placeholder="评论"></textarea>
         <button class="submit-btn">${label}</button>
-      </div><div>全部评论（1条）</div></div>
+      </div><div class="discussion-cloud-recordList-title">${before}</div></div>
     `);
     const textarea = doc.querySelector('textarea')!;
     doc.querySelector('button')!.addEventListener('click', () => {
-      const all = [...doc.querySelectorAll('div')].find((node) =>
-        (node.textContent ?? '').startsWith('全部评论'),
-      );
-      if (all) all.textContent = '全部评论（2条）';
+      doc.querySelector('.discussion-cloud-recordList-title')!.textContent = after;
     });
     const question: Question = {
       number: 1,
@@ -827,7 +827,8 @@ describe('V2AnswerExecutor', () => {
       inputs: [textarea],
     };
     expect(await executor(win).execute(question, 'I think this is a good idea.')).toBe(true);
-    expect(doc.body.textContent).toContain('全部评论（2条）');
+    expect(doc.body.textContent).toContain(after);
+    expect(textarea.value).toBe('I think this is a good idea.');
   });
 
   it('clicks self-check rows and flashcard next until disabled', async () => {
@@ -1676,6 +1677,23 @@ describe('v2 orchestration regressions', () => {
     expect(clock).toBe(250);
     expect(result.outcome).toBe('skipped_no_ai');
     expect(result.question_types).toContain(QuestionType.DISCUSSION_BOARD);
+  });
+
+  it('leaves a discussion unfinished if its editor never loads', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layout-container discussion-view">
+        <div class="discussion-title">Discuss the topic</div>
+        <div class="discussion-course-page-sdk"></div>
+      </div>
+    `);
+    const result = await orchestrator(win, fakeClock()).solveV2Task({
+      doc,
+      win,
+      readyTimeoutMs: 500,
+    });
+
+    expect(result.outcome).toBe('error');
+    expect(result.reason).toContain('未确认有可处理内容');
   });
 
   it('skips a pure display page only when non-answer containers exist', async () => {
