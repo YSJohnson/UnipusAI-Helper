@@ -777,6 +777,9 @@ export const ANSWER_WIDGET_SELECTORS: readonly string[] = [
   'textarea',
   'select',
   '[contenteditable="true"]',
+  // 量表评分 / 滑块自我评估（无原生 input，只能按容器识别）
+  '.pc-question-evaluation',
+  '.evaluation-slider-reply-component-wrapper_option_item',
 ];
 
 /** 仍在加载的骨架屏 / 转圈：命中则绝不能当成「纯展示页」跳过。 */
@@ -966,7 +969,9 @@ export class V2QuestionParser {
         this._looksLikeSelfCheck(element),
       ),
     );
-    // 7. 阅读问答
+    // 7. 量表评分 / 滑块自我评估（`.pc-question-evaluation`）
+    containers.push(queryAll(target, '.pc-question-evaluation', this.win));
+    // 8. 阅读问答
     containers.push(this._findReadingQuestionContainers(target));
     // 8. 排序
     containers.push(
@@ -1356,8 +1361,11 @@ export class V2QuestionParser {
     const markers = [
       '.discussion-course-page-sdk',
       '.discussion-title',
+      '.discussion-view',
       '.ds-discussion-bottom-textArea-container',
+      '.ds-discussion-bottom',
       '.discussion-cloud-recordList',
+      '.uai-bbs-ant-input-textarea',
     ];
     return markers.reduce((count, selector) => count + (doc.querySelector(selector) ? 1 : 0), 0) >= 2;
   }
@@ -1380,6 +1388,9 @@ export class V2QuestionParser {
   private _buildDiscussionBoard(container: Element, docArg?: Document): Question {
     const doc = docArg ?? container.ownerDocument;
     const textarea = first<HTMLTextAreaElement>(doc, [
+      '.ds-discussion-bottom textarea.uai-bbs-ant-input',
+      'textarea.uai-bbs-ant-input',
+      '.discussion-view textarea',
       '.ds-discussion-bottom textarea',
       'textarea[placeholder*="评论"]',
       '.ds-discussion-reply textarea',
@@ -1490,6 +1501,36 @@ export class V2QuestionParser {
       q_type: QuestionType.SELF_CHECK,
       element: container,
       blank_count: 1,
+    };
+  }
+
+  /**
+   * 量表评分 / 滑块自我评估（`.pc-question-evaluation`）。
+   *
+   * 每行 `.evaluation-slider-reply-wrapper` 有一组 `_option_item` 分值（1..n），
+   * 属于主观自评：不需要 AI 与官方答案，选中「中间偏高」的一档后点提交即可。
+   */
+  private _parseEvaluation(container: Element): ParseResult {
+    const root = matchesAny(container, '.pc-question-evaluation')
+      ? container
+      : container.querySelector('.pc-question-evaluation');
+    if (!root) return null;
+    const items = queryAllRaw(
+      root,
+      '.evaluation-slider-reply-component-wrapper_option_item',
+    );
+    if (!items.length) return null;
+    const rows = queryAllRaw(root, '.evaluation-slider-reply-wrapper');
+    const titles = [...root.querySelectorAll('.evaluation-slider-reply-wrapper_ques_title')]
+      .map((element) => textOf(element))
+      .filter(Boolean);
+    return {
+      number: 0,
+      text: (titles.join('\n') || textOf(root)).slice(0, 900),
+      q_type: QuestionType.EVALUATION,
+      element: root,
+      blank_count: rows.length || 1,
+      is_evaluation: true,
     };
   }
 
@@ -2140,6 +2181,7 @@ export class V2QuestionParser {
       () => this._parseRecord(container),
       () => this._parseChecklist(container),
       () => this._parseSelfCheck(container),
+      () => this._parseEvaluation(container),
       () => this._parseSorting(container),
       () => this._parseVocabularyFlashcard(container),
       () => this._parseVocabularyTest(container, extractOptions(container, this.win)),
@@ -2274,6 +2316,63 @@ export class V2QuestionParser {
           '.ant-checkbox-wrapper, .oral-paragraph-container, .oral-study-sentence',
       );
     });
+  }
+
+  /**
+   * 已提交并停留在「答案解析 / 查看答题小结」视图。
+   *
+   * 判定口径：存在解析视图证据（`查看答题小结` / `答案解析` / `评分评语`），
+   * 且没有可编辑作答控件、也没有可见的提交按钮 —— 此时既不该作答也不该重做。
+   */
+  isSubmittedAnalysisView(doc?: Document | null): boolean {
+    const target = this._doc(doc);
+    if (!target?.body) return false;
+    const bodyText = `${target.body.textContent ?? ''}`;
+    const normalized = bodyText.replace(/\s+/g, '');
+    const hasSummary = normalized.includes('查看答题小结');
+    const hasAnalysis =
+      /答案解析|评分评语/.test(bodyText) &&
+      queryAll(target, '.component-analysis, [class*="analysis"]', this.win).length > 0;
+    if (!hasSummary && !hasAnalysis) return false;
+    // 仍可编辑 → 用户还没提交，不能当成解析视图。
+    if (
+      queryAll(
+        target,
+        'textarea, input:not([type="hidden"]), [contenteditable="true"]',
+        this.win,
+      ).length
+    ) {
+      return false;
+    }
+    // 还有「提交 / 交卷」→ 本页仍可提交，交给正常作答流程。
+    const pendingSubmit = queryAll(target, 'button, a.btn, .btn, a', this.win).find(
+      (element) => /^(?:提交|交卷|确认提交|提交答案)$/.test(textOf(element).replace(/\s+/g, '')),
+    );
+    return !pendingSubmit;
+  }
+
+  /**
+   * 附件上传题（`.question-multi-file-upload` / 拖拽上传区）：明确不在适配范围内。
+   *
+   * 只认「附件上传」结构（多文件上传 / 拖拽区 / 题目内 file input），
+   * My Voice 这类录音题由独立策略处理，不走这里。
+   */
+  isAttachmentUploadQuestion(question: Question | null | undefined): boolean {
+    const root = question?.element as Element | null | undefined;
+    if (!root) return false;
+    if (
+      matchesAny(
+        root,
+        '.question-multi-file-upload, .unipus-upload-drag, .ant-upload-drag',
+      )
+    ) {
+      return true;
+    }
+    return Boolean(
+      root.querySelector?.(
+        '.question-multi-file-upload, .unipus-upload-drag, .ant-upload-drag',
+      ),
+    );
   }
 }
 

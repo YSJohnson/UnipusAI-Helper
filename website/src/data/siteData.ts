@@ -5,8 +5,8 @@
 
 export const site = {
   name: 'UnipusAI-Helper',
-  version: 'v0.1',
-  versionLabel: 'v0.1 Beta',
+  version: 'v0.1.1',
+  versionLabel: 'v0.1.1 Beta',
   desktopVersion: 'v3.9.20',
   license: 'AGPLv3',
   repoUrl: 'https://github.com/YSJohnson/UnipusAI-Helper',
@@ -36,7 +36,7 @@ export const navItems = [
 ] as const;
 
 export const heroCopy = {
-  status: 'Userscript v0.1',
+  status: 'Userscript v0.1.1',
   titleLineOne: 'UnipusAI-Helper',
   titleLineTwoBefore: 'U 校园全自动',
   titleGradient: '学习助手',
@@ -54,8 +54,8 @@ export interface ReadmeBadge {
 
 export const readmeBadges: readonly ReadmeBadge[] = [
   {
-    alt: 'Userscript v0.1 Beta',
-    src: 'https://img.shields.io/badge/userscript-v0.1%20Beta-007AFF',
+    alt: 'Userscript v0.1.1 Beta',
+    src: 'https://img.shields.io/badge/userscript-v0.1.1%20Beta-007AFF',
     href: site.releasesUrl,
   },
   {

@@ -74,13 +74,34 @@ jobs:
 
           echo "Target release tag: ${TAG} (appVersion=${APP_VERSION})"
 
+          NOTES_FILE="dist/release-notes.md"
+          HAS_NOTES="false"
+          if node userscript/scripts/extract-release-notes.mjs "${APP_VERSION}" "${NOTES_FILE}" "${TAG}"; then
+            if [ -s "${NOTES_FILE}" ]; then
+              HAS_NOTES="true"
+            fi
+          fi
+
           if gh release view "${TAG}" >/dev/null 2>&1; then
             echo "Release ${TAG} exists; uploading updated unipus-ai-helper.user.js..."
             gh release upload "${TAG}" dist/unipus-ai-helper.user.js --clobber
+            if [ "${HAS_NOTES}" = "true" ]; then
+              echo "Updating release notes for ${TAG} from CHANGELOG.md..."
+              gh release edit "${TAG}" \
+                --title "Userscript v${APP_VERSION}" \
+                --notes-file "${NOTES_FILE}"
+            fi
           else
             echo "Release ${TAG} not found; creating new Latest release..."
-            gh release create "${TAG}" dist/unipus-ai-helper.user.js \
-              --title "Userscript v${APP_VERSION}" \
-              --generate-notes \
-              --latest
+            if [ "${HAS_NOTES}" = "true" ]; then
+              gh release create "${TAG}" dist/unipus-ai-helper.user.js \
+                --title "Userscript v${APP_VERSION}" \
+                --notes-file "${NOTES_FILE}" \
+                --latest
+            else
+              gh release create "${TAG}" dist/unipus-ai-helper.user.js \
+                --title "Userscript v${APP_VERSION}" \
+                --generate-notes \
+                --latest
+            fi
           fi

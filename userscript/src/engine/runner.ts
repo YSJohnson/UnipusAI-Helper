@@ -32,7 +32,13 @@ import {
   scanTasks,
   type ScanTasksOptions,
 } from '../browser/courseCatalog';
-import { readAnswerAnalysis, readPageScore, safeClick, isReallyVisible } from '../browser/domUtils';
+import {
+  readAnswerAnalysis,
+  readPageScore,
+  readSubmittedAverageScore,
+  safeClick,
+  isReallyVisible,
+} from '../browser/domUtils';
 import {
   BRIDGE_CHANNEL,
   FrameBridgeChild,
@@ -344,9 +350,9 @@ export function shouldRunPageReady(kind: PageKind): boolean {
 
 function defaultVersion(): string {
   try {
-    return typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '0.1';
+    return typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '0.1.1';
   } catch {
-    return '0.1';
+    return '0.1.1';
   }
 }
 
@@ -740,6 +746,9 @@ export class AppRunner {
   private _relayTimer: ReturnType<typeof setInterval> | null = null;
   private _relayBusy = false;
   private _retryNavigationPending = false;
+  /** #5：`onPageReady` 幂等键（pageKind + href + activeTaskId），防止路由复检重复拉起同一任务。 */
+  private _pageReadyKey = '';
+  private _pageReadyBusy = false;
 
   private _aiClient: RunnerAiClient | null;
   private _answerCache: AnswerCache;
@@ -1086,8 +1095,34 @@ export class AppRunner {
   // 页面生命周期
   // ----------------------------------------------------------------------- //
 
-  /** 当前页面加载完成后由 `index.ts` 调用；负责跨页扫描 / 批量接力。 */
+  /**
+   * 当前页面加载完成后由 `index.ts` / 路由复检调用；负责跨页扫描 / 批量接力。
+   *
+   * #5：同一页面（pageKind + href + activeTaskId）只处理一次。`ucontent` 播放器
+   * 加载时的 hash 重定向会让 `init()` 与 `routeWatcher` 各触发一次，不幂等就会
+   * 打印两次「工作台已就绪」并重复调度同一个播放器任务。
+   */
   async onPageReady(): Promise<void> {
+    if (this._disposed) return;
+    this._session.load();
+    this.refreshPageKind();
+    const readyKey = `${this._pageKind}|${currentHref(this._win)}|${String(
+      this._session.state.activeTaskId ?? '',
+    )}`;
+    if (this._pageReadyBusy || readyKey === this._pageReadyKey) {
+      this._logger.log(`页面就绪已处理，跳过重复初始化（${readyKey}）`, 'debug');
+      return;
+    }
+    this._pageReadyBusy = true;
+    this._pageReadyKey = readyKey;
+    try {
+      await this._handlePageReady();
+    } finally {
+      this._pageReadyBusy = false;
+    }
+  }
+
+  private async _handlePageReady(): Promise<void> {
     if (this._disposed) return;
     this._session.load();
     this.refreshPageKind();
@@ -1287,6 +1322,12 @@ export class AppRunner {
         const suffix =
           typeof result.score === 'number' ? `，得分 ${result.score}` : '，本次未读到成绩';
         this._logger.success(`当前页面处理完成${suffix}`);
+        this._status = '就绪';
+        return { ok: true };
+      }
+      if (result.outcome === 'already_done') {
+        // #8：已提交并停留在解析视图，既不该重做也不该报错。
+        this._logger.success('当前页面已提交（解析视图），无需重复处理');
         this._status = '就绪';
         return { ok: true };
       }
@@ -1712,6 +1753,9 @@ export class AppRunner {
         if (score === null && (recordFromTypes || recordFromPage)) {
           score = await this._pollRecordScore(signal);
         }
+        // #9.2：已过截止期的单元顶部大字是 `0分`，但下方仍有 `提交平均分：100` /
+        // `客观题正确 (10/10)`。只信 0 分会把 100% 正确率判成异常并触发无效重做。
+        score = this._effectiveScore(score, this._analysisDoc());
         const nonGradedTypes = new Set([
           'VIDEO',
           'AUDIO',
@@ -2561,6 +2605,17 @@ export class AppRunner {
       config,
       log: (message) => this._logger.log(message),
     }) as unknown as RunnerAiClient;
+  }
+  /**
+   * #9.2：过期单元顶部大字 `0分`，实际 `提交平均分` / `客观题正确率` 仍是满分。
+   * 只在读到的分数为 0 / 缺失且页面另有更高完成度证据时采用后者，真 0 分不受影响。
+   */
+  private _effectiveScore(score: number | null, doc: Document | null): number | null {
+    const current = score !== null && Number.isFinite(Number(score)) ? Number(score) : null;
+    if (current !== null && current > 0) return score;
+    const evidence = readSubmittedAverageScore(doc);
+    if (evidence === null) return score;
+    return current === null || evidence > current ? evidence : score;
   }
 
   private _isScoreAbnormal(score: number | null, types: readonly string[]): boolean {

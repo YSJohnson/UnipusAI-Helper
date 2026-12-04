@@ -4,6 +4,22 @@
 
 ---
 
+## Userscript v0.1.1（2026-12-04）
+
+补齐新题型适配并集中修复作答、交卷、媒体播放与批量流程问题。
+
+- `[feat]` 新增量表评分 / 滑块自我评估题型（`.pc-question-evaluation` / `.evaluation-slider-reply-wrapper`）解析与执行，通过带元素中心坐标（`clientX / clientY`）的鼠标事件触发 React `dataHandler` 逐行选档并自动提交（零 AI 消耗）。
+- `[feat]` 新增多文件 / 附件上传题（`.question-multi-file-upload` / `.unipus-upload-drag`）自动识别与跳过（`skipped_unsupported`），不再调用 AI 填充文本或触发 18s 提交确认超时。
+- `[feat]` 新增已提交题目「答案解析 / 查看答题小结」视图识别，直接按 `already_done` 跳过，避免重访或批量处理时误报失败。
+- `[fix]` 修复拖拽排序题（`question-sequence` / `react-sortable-hoc`）因读取过期缓存顺序导致 0 分交卷的问题：改为逐次触发 `onSortEnd({ oldIndex, newIndex })` 并在重渲染后从实时 DOM 文本校验当前顺序，未达标时拒绝提交且不再退回无效的 `appendChild` 伪排。
+- `[fix]` 修复弹窗答题视频（`question-video-popup`）播完后漏点页面「提 交」按钮导致未交卷的问题；同时将视频弹窗题作答升级为「官方答案接口 → 大模型 AI（显式处理 `NOT / EXCEPT / INCORRECT` 等否定词）→ 关键词兜底」三级策略。
+- `[fix]` 修复新版 UAI BBS 讨论区（`.discussion-view` / `textarea.uai-bbs-ant-input`）发帖失败的问题：写入受控输入框后等待初始禁用的「发 布」按钮（去空格归一化匹配）解锁再点击发布。
+- `[fix]` 修复 `uai.unipus.cn` 目录页批量处理点击任务后同标签跳转瞬间被误记「页面无反应」的问题：跳转验证窗口放宽至 5s，并将 `pagehide` / `beforeunload` 监听提前至 `capture` 阶段；同时对 `onPageReady` 做幂等去重，消除播放器端重复初始化。
+- `[fix]` 修复音频精读页（`question-rich-text-read`）播放无日志、强制归零重播及切页延迟 30s 报错的问题：补充开始播放 / 倍速 / 续播日志，保留已有进度并在轮询中持续维护倍速与静音，路由切换或 DOM 卸载时立即优雅中止。
+- `[fix]` 修复同标签页连续切题时跨页材料上下文持续累加、过期单元客观题 100% 正确却被顶部 `0分` 误判重做（改结合「提交平均分 / 客观题正确率」判定）、词汇跟读手动停止日志误报 `failed`（改为 `cancelled`）以及源码侧 `unload` 监听问题。
+
+---
+
 ## Userscript v0.1（2026-12-01 · 早期测试）
 
 全新推出 **浏览器油猴 / 脚本猫版（JavaScript Userscript）**，无需 Python、Selenium 与浏览器驱动，零外部 CDN 依赖打包为单文件 `dist/unipus-ai-helper.user.js`。当前阶段与 Python 桌面版同步更新，后期项目将全面转向 JS 脚本版。

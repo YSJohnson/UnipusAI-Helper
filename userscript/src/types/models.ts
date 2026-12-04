@@ -32,6 +32,8 @@ export enum QuestionType {
   RECORD = 'RECORD',
   ORAL_ALOUD = 'ORAL_ALOUD',
   VOCABULARY_FLASHCARD = 'VOCABULARY_FLASHCARD',
+  /** 量表评分 / 滑块自我评估（`pc-question-evaluation`），无需 AI 与官方答案。 */
+  EVALUATION = 'EVALUATION',
 }
 
 /** 题型名（兼容 `q_type` 为枚举值、字符串或 { name } 对象三种形态）。 */
@@ -153,6 +155,10 @@ export type TaskOutcome =
   | 'skipped_record'
   | 'skipped_no_ai'
   | 'skipped_no_answer'
+  /** 附件上传题等明确不在适配范围内的题型：跳过，不记失败。 */
+  | 'skipped_unsupported'
+  /** 已提交并停留在解析视图：既不需作答也不应重做。 */
+  | 'already_done'
   | 'rejected'
   | 'error'
   | 'pending';

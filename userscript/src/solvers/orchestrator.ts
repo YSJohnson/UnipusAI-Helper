@@ -324,6 +324,8 @@ export class TaskOrchestrator {
   ) => void;
   private readonly _solvesMedia: Required<MediaSolversLike>;
   private _providerPrepared = false;
+  /** P2-9：同一 SPA 标签页切换任务节点时，材料上下文必须按页面隔离。 */
+  private _aiContextKey = '';
   private _processedGroups = new Set<string>();
   private _processedVideos = new Set<string>();
   private _playedMediaElements = new Set<Element>();
@@ -523,6 +525,13 @@ export class TaskOrchestrator {
       0,
       options.readyTimeoutMs ?? (isLayoutAvailable(doc.defaultView) ? 6000 : 0),
     );
+    // #9.1 跨题材料上下文隔离：同一 SPA 标签页切换到别的任务节点（hash / elementId 变化）时，
+    // 必须清掉上一节点累积的阅读材料 / 转写，否则 AI prompt 会被无关单元文章污染。
+    const contextKey = this._documentHref(doc);
+    if (contextKey && contextKey !== this._aiContextKey) {
+      this._aiContextKey = contextKey;
+      this.aiClient?.forceReset?.(contextKey);
+    }
 
     for (let page = 0; page < maxPages; page += 1) {
       if (this._stop(signal)) return { outcome: 'error', reason: '已停止' };
@@ -530,6 +539,28 @@ export class TaskOrchestrator {
       if (this.v2Parser.incomplete) {
         this._log('页面存在未解析的交互容器，安全中止且不提交', 'error');
         return { outcome: 'error', reason: '解析不完整' };
+      }
+
+      // #8：已提交并停留在「答案解析 / 查看答题小结」视图 → 不答题、不重做。
+      if (this.v2Parser.isSubmittedAnalysisView?.(doc)) {
+        this._log('该页已提交（当前处于解析视图），跳过');
+        return { outcome: 'already_done', pages, question_types: questionTypes };
+      }
+
+      // #7：附件上传题明确不在适配范围内：不调 AI、不填文本、不点提交。
+      // 用结构判定而不是题型名：`.question-multi-file-upload` 常常被解析成
+      // MY_VOICE_TEXT（textarea 在附件区里），按题型名排除会漏掉真正的上传题。
+      const uploadTask = questions.find((question) =>
+        this.v2Parser.isAttachmentUploadQuestion?.(question),
+      );
+      if (uploadTask) {
+        this._log('检测到附件上传题，不在适配范围内，跳过处理', 'warning');
+        return {
+          outcome: 'skipped_unsupported',
+          reason: '附件上传题不在适配范围内',
+          pages,
+          question_types: questionTypes,
+        };
       }
 
       // 首屏没有任何题目时，先区分「纯展示页」与「容器尚未渲染」
@@ -600,9 +631,31 @@ export class TaskOrchestrator {
           if (!outcome) mediaDone = false;
         }
         if (!mediaDone) return { outcome: 'error', reason: '音视频播放失败' };
-        if (page === maxPages - 1) break;
-        const next = findNextPageButton(doc);
-        if (!next) break;
+        const next = page === maxPages - 1 ? null : findNextPageButton(doc);
+        if (!next) {
+          // 视频弹窗页 / 纯媒体页播完后平台仍需点「提 交」才计分：
+          // 这里必须先提交，否则会出现「播放完成 → 0 题完成 → 0 分」。
+          const autoSubmitMedia = options.autoSubmit ?? this.config.auto_submit !== false;
+          if (autoSubmitMedia) {
+            const submitted = await this._submitPageIfPresent(
+              doc,
+              win,
+              signal,
+              options.submitTimeoutMs,
+            );
+            if (submitted === false) {
+              this._log('提交未被确认，保留任务为未完成', 'error');
+              return {
+                outcome: 'error',
+                reason: '提交未被确认',
+                pages,
+                question_types: questionTypes,
+              };
+            }
+            if (submitted === true) finalScore = readPageScore(doc);
+          }
+          break;
+        }
         safeClick(next, win);
         const changed = await this.waitForContentChange(
           doc,
@@ -666,7 +719,7 @@ export class TaskOrchestrator {
 
       const providerNeeded = textQuestionsToAnswer.some(
         (question) =>
-          !['SELF_CHECK', 'CHECKLIST', 'VOCABULARY_FLASHCARD'].includes(
+          !['SELF_CHECK', 'CHECKLIST', 'VOCABULARY_FLASHCARD', 'EVALUATION'].includes(
             questionTypeName(question),
           ),
       );
@@ -806,6 +859,8 @@ export class TaskOrchestrator {
           continue;
         }
         if (outcome !== 'done') {
+          // #9.4：用户中止时是 cancelled（不是失败），且不再弹「设备/上传」类错误。
+          if (this._stop(signal)) return { outcome: 'error', reason: '已停止' };
           this._log('录音题未完成，停止当前页', 'error');
           return {
             outcome: 'error',
@@ -923,6 +978,38 @@ export class TaskOrchestrator {
     };
   }
 
+  /**
+   * 纯媒体页 / 视频弹窗题播完后，若页面存在可见提交按钮则点击并等待提交确认。
+   *
+   * 返回 `null` 表示页面没有提交按钮（无需提交），`false` 表示提交未被确认。
+   */
+  private async _submitPageIfPresent(
+    doc: Document,
+    win: Window | null,
+    signal?: AbortSignal,
+    timeoutMs?: number,
+  ): Promise<boolean | null> {
+    const button = findVisibleSubmitButton(doc);
+    if (!button) return null;
+    this._log('播放完成，点击提交');
+    safeClick(button, win);
+    const completed = await waitForSubmitComplete({
+      doc,
+      win,
+      signal,
+      timeoutMs: timeoutMs ?? 18000,
+      logger: (message: string) => this._log(message),
+      submitFn: () => {
+        const target = findVisibleSubmitButton(doc);
+        if (!target) return false;
+        return safeClick(target, win);
+      },
+      sleepFn: this._sleepWith(signal),
+      nowFn: this.now,
+      pollMs: 50,
+    });
+    return completed;
+  }
   private _mediaDeps(): SpeakingDeps & Record<string, unknown> {
     return {
       doc: this.document,
@@ -936,6 +1023,23 @@ export class TaskOrchestrator {
       signal: this._signal,
       transcriber: this.transcriber as never,
       parser: this.v2Parser,
+      // #6：`video_playback_rate` 同时作用于 <audio>（上限 2x 由 mediaSolvers 兜底）。
+      playbackRate: Number(this.config.video_playback_rate ?? 2),
+      // #2：视频弹窗题优先用官方答案（只 peek，不推进游标），失败再走 AI。
+      officialAnswer: (popup: { options: { letter?: string }[] }): string | null => {
+        const provider = this.answerProvider;
+        if (!provider?.active) return null;
+        try {
+          const aligned = provider.peekAligned(1);
+          if (!aligned) return null;
+          const raw = String(aligned[1]?.[0]?.[0] ?? '').toUpperCase();
+          const valid = popup.options.map((option) => String(option.letter ?? '').toUpperCase());
+          const hit = (raw.match(/[A-Z]/g) ?? []).find((letter) => valid.includes(letter));
+          return hit ?? null;
+        } catch {
+          return null;
+        }
+      },
     } as SpeakingDeps & Record<string, unknown>;
   }
 
@@ -952,14 +1056,25 @@ export class TaskOrchestrator {
       signal,
     });
     if (outcome !== 'done') {
-      this._log(`录音题未完成（${outcome}）`, outcome === 'skipped_record' ? 'warning' : 'error');
+      // #9.4：用户主动「停止处理」是 cancelled，不是 failed。
+      const aborted = Boolean(signal?.aborted) || this._stop(signal);
+      if (aborted) {
+        this._log('用户已停止，录音题中止（cancelled）', 'warning');
+      } else {
+        this._log(`录音题未完成（${outcome}）`, outcome === 'skipped_record' ? 'warning' : 'error');
+      }
     }
     return outcome;
   }
 
   private _questionNeedsAi(question: Question): boolean {
     const name = questionTypeName(question);
-    if (name === 'SELF_CHECK' || name === 'CHECKLIST' || name === 'VOCABULARY_FLASHCARD') {
+    if (
+      name === 'SELF_CHECK' ||
+      name === 'CHECKLIST' ||
+      name === 'VOCABULARY_FLASHCARD' ||
+      name === 'EVALUATION'
+    ) {
       return false;
     }
     if (RECORD_TYPES.has(name)) return false;

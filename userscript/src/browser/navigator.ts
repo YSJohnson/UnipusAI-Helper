@@ -52,8 +52,13 @@ export type OpenTaskResult = 'opened' | 'skipped' | 'not_ready' | 'not_opened';
 /** 对齐 Python `_wait_for_unit_container`。 */
 export const DEFAULT_WAIT_FOR_UNITS_MS = 12000;
 export const DEFAULT_WAIT_FOR_TASKS_MS = 6000;
-/** 点击任务后验证「真的进去了」的等待窗口（真实浏览器）。 */
-export const DEFAULT_VERIFY_OPEN_MS = 4000;
+/**
+ * 点击任务后验证「真的进去了」的等待窗口（真实浏览器）。
+ *
+ * UAI 目录点击任务条目后约 1.2s 才同标签页跳转（先走 SPA 再整页跳），
+ * 窗口太短会把正常跳转误判成 `not_opened`，这里放宽到 5s。
+ */
+export const DEFAULT_VERIFY_OPEN_MS = 5000;
 /** 首轮无反应时补点整行的时刻。 */
 const OPEN_RETRY_CLICK_MS = 1200;
 /** SPA 渲染轮询间隔。 */
@@ -295,8 +300,9 @@ async function verifyTaskOpened(
   let listening = false;
   try {
     if (win && typeof win.addEventListener === 'function') {
-      win.addEventListener('pagehide', markNavigating, { once: true });
-      win.addEventListener('beforeunload', markNavigating, { once: true });
+      // capture 阶段监听：早于 runner 在冒泡阶段注册的 dispose/abort，避免正常跳页时误报 not_opened
+      win.addEventListener('pagehide', markNavigating, { once: true, capture: true });
+      win.addEventListener('beforeunload', markNavigating, { once: true, capture: true });
       listening = true;
     }
   } catch {
@@ -348,8 +354,8 @@ async function verifyTaskOpened(
   } finally {
     if (listening) {
       try {
-        win?.removeEventListener('pagehide', markNavigating);
-        win?.removeEventListener('beforeunload', markNavigating);
+        win?.removeEventListener('pagehide', markNavigating, true);
+        win?.removeEventListener('beforeunload', markNavigating, true);
       } catch {
         // ignore
       }

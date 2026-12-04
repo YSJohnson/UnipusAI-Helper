@@ -40,6 +40,8 @@ export interface MediaSolverDeps {
   maxWaitSeconds?: number;
   stallAbortSeconds?: number;
   audioStallSeconds?: number;
+  /** 音频倍速（来自 `video_playback_rate`，上限 2x，避免平台判为异常）。 */
+  playbackRate?: number;
 }
 
 export interface VideoTranscriptDeps {
@@ -55,6 +57,8 @@ export interface VideoTranscriptDeps {
     enabled?: boolean;
   } | null;
   enableStt?: boolean;
+  /** 官方答案接口：视频弹窗题优先用它作答。 */
+  officialAnswer?: (popup: PopupQuestion) => string | null | Promise<string | null>;
 }
 
 export interface PopupAnswerDeps {
@@ -67,6 +71,8 @@ export interface PopupAnswerDeps {
   signal?: AbortSignal;
   /** 测试用：处理一条弹窗题的最长等待。 */
   popupSubmitTimeoutMs?: number;
+  /** 官方答案接口：命中时优先于 AI 与关键词匹配。 */
+  officialAnswer?: (popup: PopupQuestion) => string | null | Promise<string | null>;
 }
 
 export interface PopupQuestion {
@@ -231,26 +237,46 @@ export async function answerPopupQuestion(
   let letter = '';
 
   const transcript = String(deps.transcript ?? '');
+  // 0) 官方答案接口（本页有对应客观题答案时最优）
+  if (deps.officialAnswer) {
+    try {
+      const official = await deps.officialAnswer(popup);
+      const letters = parsePopupLetters(official ?? '', valid);
+      if (letters.length) {
+        letter = letters[0];
+        log(`   弹窗题使用官方答案：${letter}`);
+      }
+    } catch (error) {
+      log(`   弹窗题官方答案查询失败：${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  // 1) AI：没有转写也要问（否定题靠题干语义，关键词匹配必错）
   const ai = deps.aiClient;
-  if (ai && ai.enabled !== false && typeof ai.ask === 'function' && transcript) {
+  if (!letter && ai && ai.enabled !== false && typeof ai.ask === 'function') {
     const prompt = [
-      '【视频弹窗题】请根据视频转写选择最佳答案，只返回选项字母。',
+      '【视频弹窗题】请根据视频内容与题干选择答案，只返回一个选项字母。',
+      '注意题干中的 NOT / EXCEPT / INCORRECT / 不正确 等否定词：必须选择不符合的那一项。',
       `【题目】${popup.text}`,
       ...popup.options.map((option) => `${option.letter}. ${option.text}`),
-      '【视频转写】',
-      transcript.slice(0, 12000),
+      ...(transcript ? ['【视频转写】', transcript.slice(0, 12000)] : []),
     ].join('\n');
     try {
       const answer = await ai.ask(prompt);
       const letters = parsePopupLetters(answer ?? '', valid);
-      if (letters.length) letter = letters[0];
+      if (letters.length) {
+        letter = letters[0];
+        log(`   弹窗题使用 AI 作答：${letter}`);
+      } else {
+        log('   弹窗题 AI 未返回有效选项字母');
+      }
     } catch (error) {
       log(`   弹窗题 AI 作答失败：${error instanceof Error ? error.message : String(error)}`);
     }
   }
+  // 2) 关键词匹配仅作最后兜底
   if (!letter) {
     letter = keywordMatchPopup(popup, transcript);
-    if (letter) log(`   弹窗题使用关键词匹配：${letter}`);
+    if (letter) log(`   弹窗题降级为关键词匹配：${letter}`);
   }
   if (!letter) letter = popup.options[0]?.letter ?? '';
 
@@ -461,6 +487,7 @@ export async function solveVideoQuestion(
           sleepFn,
           signal: deps.signal,
           popupSubmitTimeoutMs: 1500,
+          officialAnswer: deps.officialAnswer,
         });
       } finally {
         if (popupActiveStart !== null) popupTotal += now() - popupActiveStart;
@@ -525,10 +552,32 @@ export async function solveAudioQuestion(
     return false;
   }
   const stallSeconds = Math.max(1, deps.audioStallSeconds ?? AUDIO_STALL_SECONDS);
+  // `video_playback_rate` 同样适用于 <audio>；上限 2x，超过容易被平台判为异常。
+  const rate = Math.min(2, Math.max(0.25, Number(deps.playbackRate ?? 2) || 2));
+  const hrefAtStart = (() => {
+    try {
+      return String(audios[0].ownerDocument?.defaultView?.location?.href ?? '');
+    } catch {
+      return '';
+    }
+  })();
   let completed = 0;
   for (const audio of audios) {
     if (deps.signal?.aborted) return false;
-    setMediaProps(audio, { loop: false, playbackRate: 1, currentTime: 0 });
+    const duration = mediaValue(audio, 'duration');
+    const existing = mediaValue(audio, 'currentTime');
+    // 平台可能已经听了一部分：只要不是「没开始 / 已到末尾」，绝不归零重来。
+    const resume = existing > 1 && (duration <= 0 || existing < duration - 2);
+    setMediaProps(audio, {
+      loop: false,
+      muted: true,
+      playbackRate: rate,
+      ...(resume ? {} : { currentTime: 0 }),
+    });
+    log(
+      `   开始播放音频（静音 ${rate}x${duration > 0 ? `，时长 ${Math.round(duration)}s` : ''}` +
+        `${resume ? `，从 ${Math.round(existing)}s 续播` : ''}）`,
+    );
     if (!(await playMedia(audio))) {
       log('   音频播放失败');
       return false;
@@ -538,9 +587,30 @@ export async function solveAudioQuestion(
     let lastProgress = now();
     for (;;) {
       if (deps.signal?.aborted) return false;
+      // 切页 / SPA 换节点：立刻优雅中止，不要傻等 30s 再报「无进度」。
+      if (!(audio as unknown as { isConnected?: unknown }).isConnected) {
+        log('   音频元素已随页面切换卸载，停止当前任务');
+        return false;
+      }
+      const hrefNow = (() => {
+        try {
+          return String(audio.ownerDocument?.defaultView?.location?.href ?? '');
+        } catch {
+          return hrefAtStart;
+        }
+      })();
+      if (hrefAtStart && hrefNow && hrefNow !== hrefAtStart) {
+        log('   页面已切换，停止当前音频任务');
+        return false;
+      }
       if ((audio as unknown as { error?: unknown }).error) {
         log('   音频播放出错');
         return false;
+      }
+      // 真机：平台 `unipus-audio-h5` 播放器会在 play() 启动瞬间把 playbackRate 改回 1、
+      // muted 改回 false（与视频一致），必须每轮检查并重新拉回。
+      if (audio.muted !== true || Math.abs(mediaValue(audio, 'playbackRate') - rate) > 0.01) {
+        setMediaProps(audio, { muted: true, playbackRate: rate });
       }
       const tick = now();
       const current = mediaValue(audio, 'currentTime');

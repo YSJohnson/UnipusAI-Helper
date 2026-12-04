@@ -782,6 +782,30 @@ export function readPageScore(doc?: Document | null): number | null {
   return pythonRound(value, 1);
 }
 
+/**
+ * 已过截止期单元的真实完成度：平台顶部大字显示 `0分`，但下方仍有
+ * `提交平均分：100` / `客观题正确 (10/10)`。读分与重做判定必须参考它，
+ * 否则 100% 正确率会被误判成 0 分并触发无效重做。
+ */
+export function readSubmittedAverageScore(doc?: Document | null): number | null {
+  const target = resolveDocument(doc);
+  if (!target) return null;
+  const body = collectVisibleText(target);
+  const average = body.match(/提交平均分\s*[:：]?\s*(\d{1,3}(?:\.\d+)?)/);
+  if (average) {
+    const value = Number.parseFloat(average[1]);
+    if (Number.isFinite(value) && value >= 0 && value <= 100) return pythonRound(value, 1);
+  }
+  const objective = body.match(/客观题正确\s*[（(]?\s*(\d+)\s*\/\s*(\d+)/);
+  if (objective) {
+    const correct = Number(objective[1]);
+    const total = Number(objective[2]);
+    if (Number.isFinite(correct) && Number.isFinite(total) && total > 0) {
+      return pythonRound(Math.min(100, (correct / total) * 100), 1);
+    }
+  }
+  return null;
+}
 /** `_read_answer_analysis`：读取可见的正确答案/答案解析文本（≤1500 字）。 */
 export function readAnswerAnalysis(doc?: Document | null): string {
   const target = resolveDocument(doc);

@@ -33,3 +33,4 @@ docs/answer-api.md
 userscript/node_modules/
 .vite/
 website/node_modules/
+AGENTS.md

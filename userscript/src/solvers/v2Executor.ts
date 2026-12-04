@@ -235,6 +235,34 @@ function optionLetter(option: Element, index: number): string {
   return String.fromCharCode(65 + index);
 }
 
+/** 排序项节点：优先取 `.sequence-reply-view-item-text`，按文档顺序返回。 */
+function sortingItemElements(wrapper: Element): Element[] {
+  const sequence = [...wrapper.querySelectorAll<Element>('.sequence-reply-view-item-text')];
+  const items = sequence.length
+    ? sequence
+    : [...wrapper.querySelectorAll<Element>('.sortable-list-option')];
+  return items.sort(compareDocumentOrder);
+}
+
+/**
+ * 排序项字母：只看 DOM 现况。
+ *
+ * React 原地复用节点时 `__letter` / `question.options[].letter` 全是排序前的旧缓存，
+ * 所以这里既不能读 `__letter`，也不能读解析结果。
+ */
+function liveLetterOf(element: Element, index: number): string {
+  const label = element.querySelector(
+    '.caption, .option-label, .choice-label, span[class*="index"], [class*="optionIndex"], span',
+  );
+  const raw = textOf(label).replace(/[.、)\]]/g, '').trim();
+  if (/^[A-Za-z]$/.test(raw)) return raw.toUpperCase();
+  const head = textOf(element).match(/^([A-Za-z])[.、)\]:：]/);
+  if (head) return head[1].toUpperCase();
+  const explicit = attr(element, 'data-option-value') || attr(element, 'data-letter');
+  if (/^[A-Za-z]$/.test(explicit)) return explicit.toUpperCase();
+  return String.fromCharCode(65 + index);
+}
+
 function optionText(option: Element, letter: string): string {
   const body = option.querySelector(
     '.component-htmlview.content, .html-view, .content, .option-content, .choice-text, p',
@@ -411,6 +439,8 @@ export class V2AnswerExecutor {
         return this._fillSelfCheckOrChecklist(question, signal);
       case 'VOCABULARY_FLASHCARD':
         return this._fillVocabularyFlashcard(question, signal);
+      case 'EVALUATION':
+        return this._fillEvaluation(question, signal);
       default:
         this.log(`  暂不支持执行题型：${name}`);
         return false;
@@ -947,44 +977,24 @@ export class V2AnswerExecutor {
     );
   }
 
-  private _domSortingOrder(question: Question, wrapper: Element): string[] {
-    const options = optionElementsOf(question, this.win);
-    const listed = question.options ?? [];
-    const letterFor = (element: Element, index: number): string => {
-      // 字母真源永远是解析阶段写下的 `question.options[].letter`，DOM 顺序不参与字母推导
-      const option = listed.find((item) => asElement(item.element) === element);
-      const explicit = String(option?.letter ?? '').trim();
-      if (/^[A-Za-z]$/.test(explicit)) return explicit.toUpperCase();
-      return optionLetter(element, index);
-    };
-    const byPosition = compareDocumentOrder;
-    const target = options.length
-      ? [...options].sort(byPosition).map((element, index) => letterFor(element, index))
-      : [...wrapper.querySelectorAll<Element>('.sequence-reply-view-item-text, .sortable-list-option')]
-          .sort(byPosition)
-          .map((element, index) => optionLetter(element, index));
-    return target;
+  /**
+   * 实时排序顺序：只读 DOM 现况。
+   *
+   * 真机实测 React 按下标 0..3 复用同一批 `.sequence-reply-view-item-text` 节点，仅原地更新
+   * `dangerouslySetInnerHTML`，所以 `question.options[].letter` / `__letter` 全是排序前的旧
+   * 缓存，读它们会把已排好的顺序看成「没变」而提前退出。
+   */
+  private _domSortingOrder(wrapper: Element): string[] {
+    return sortingItemElements(wrapper).map((element, index) => liveLetterOf(element, index));
   }
-
   private _sortingPairs(
-    question: Question,
     wrapper: Element,
   ): Array<{ letter: string; item: Element; number: Element | null }> {
-    const options = optionElementsOf(question, this.win);
-    const listed = question.options ?? [];
-    const elements = options.length
-      ? options
-      : [...wrapper.querySelectorAll<Element>('.sequence-reply-view-item-text, .sortable-list-option')];
-    return elements.map((element, index) => {
-      const option = listed.find((item) => asElement(item.element) === element);
-      const explicit = String(option?.letter ?? '').trim();
-      const letter = /^[A-Za-z]$/.test(explicit)
-        ? explicit.toUpperCase()
-        : optionLetter(element, index);
+    return sortingItemElements(wrapper).map((element, index) => {
       const previous = element.previousElementSibling;
       const number =
         previous && previous.classList.contains('sortable-list-question-no') ? previous : null;
-      return { letter, item: element, number };
+      return { letter: liveLetterOf(element, index), item: element, number };
     });
   }
 
@@ -995,36 +1005,65 @@ export class V2AnswerExecutor {
     return parseSortingOrder(answer, valid);
   }
 
-  private _trySortingViaReact(question: Question, target: readonly string[]): boolean {
-    const wrapper = this._sortingWrapper(question);
-    if (!wrapper) return false;
+  /** 先按 DOM 的当前真实顺序逐位修正，再把顺序校验交给 DOM 真值。 */
+  private _sortingMoveTarget(
+    current: readonly string[],
+    target: readonly string[],
+  ): { oldIndex: number; newIndex: number } | null {
+    for (let position = 0; position < target.length; position += 1) {
+      if (current[position] === target[position]) continue;
+      const from = current.indexOf(target[position], position);
+      if (from < 0 || from === position) return null;
+      return { oldIndex: from, newIndex: position };
+    }
+    return null;
+  }
+
+  /** 在 wrapper 的 React fiber 上找 `onSortEnd`（排序页唯一的受控入口）。 */
+  private _onSortEndHandler(wrapper: Element): ((event: unknown) => void) | null {
     for (const fiber of walkFibers(wrapper, { maxDepth: 12, includeChildren: true })) {
       const props = fiber.memoizedProps as Record<string, unknown> | undefined;
-      const state = fiber.memoizedState as Record<string, unknown> | undefined;
-      const onSortEnd = props?.onSortEnd;
-      const options = state?.options;
-      if (typeof onSortEnd !== 'function' || !Array.isArray(options)) continue;
-      const values = options.map((item) =>
-        typeof item === 'string'
-          ? item
-          : String((item as { value?: unknown })?.value ?? '').toUpperCase(),
-      );
-      if (!target.every((letter) => values.includes(letter))) continue;
-      const current = [...values];
-      try {
-        for (let index = 0; index < target.length; index += 1) {
-          if (current[index] === target[index]) continue;
-          const from = current.indexOf(target[index]);
-          if (from < 0) continue;
-          (onSortEnd as (event: unknown) => void)({ oldIndex: from, newIndex: index });
-          [current[index], current[from]] = [current[from], current[index]];
-        }
-      } catch {
-        continue;
-      }
-      if (this._domSortingOrder(question, wrapper).join('') === target.join('')) return true;
+      const candidate = props?.onSortEnd;
+      if (typeof candidate === 'function') return candidate as (event: unknown) => void;
     }
-    return false;
+    return null;
+  }
+
+  /**
+   * react-sortable-hoc 的 `onSortEnd({oldIndex, newIndex})` 是排序页唯一的受控入口。
+   *
+   * 每次只移动一项，`await sleep(80)` 让 React 重新渲染后再读 DOM 当前顺序：
+   * 一次性同步循环调用会拿旧索引继续移动，最终顺序是乱的（实测 `C D A B` → `D C B A`）。
+   */
+  private async _trySortingViaReact(
+    wrapper: Element,
+    onSortEnd: (event: unknown) => void,
+    target: readonly string[],
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    // 最多 target.length 次有效移动；多留一倍余量防止某次点击被 React 忽略。
+    for (let attempt = 0; attempt < target.length * 2; attempt += 1) {
+      const current = this._domSortingOrder(wrapper);
+      if (current.join('') === target.join('')) return true;
+      const move = this._sortingMoveTarget(current, target);
+      if (!move) return false;
+      try {
+        onSortEnd({ ...move, node: null });
+      } catch {
+        return false;
+      }
+      const before = current.join('');
+      try {
+        await this._sleepMs(80, signal);
+      } catch {
+        return false;
+      }
+      if (this._domSortingOrder(wrapper).join('') === before) {
+        // React 没有重排（不是同一个 state）：退出，由调用方决定要不要放弃。
+        return false;
+      }
+    }
+    return this._domSortingOrder(wrapper).join('') === target.join('');
   }
 
   private async _fillSortingAsync(
@@ -1036,17 +1075,22 @@ export class V2AnswerExecutor {
     if (!wrapper) return false;
     const target = this._sortingTarget(question, answer);
     if (!target.length) return false;
-    if (this._domSortingOrder(question, wrapper).join('') === target.join('')) return true;
+    if (this._domSortingOrder(wrapper).join('') === target.join('')) return true;
 
-    // 1) React fiber onSortEnd
-    if (this._trySortingViaReact(question, target)) return true;
+    // 1) React fiber `onSortEnd`（逐次移动 + 重渲染等待）
+    const onSortEnd = this._onSortEndHandler(wrapper);
+    if (onSortEnd) {
+      if (await this._trySortingViaReact(wrapper, onSortEnd, target, signal)) return true;
+      // 受控排序页的顺序由 React state 决定：`appendChild` 只能伪造视觉顺序、不会更新 state，
+      // 提交后仍是平台原顺序（真机实测 0 分），所以这里必须直接放弃而不是落入 Step 2/3。
+      this.log('  排序题 React onSortEnd 未能达到目标顺序，放弃作答');
+      return false;
+    }
 
     // 2) 拖拽（逐位修正）
     for (let index = 0; index < target.length; index += 1) {
       if (signal?.aborted) return false;
-      const ordered = this._sortingPairs(question, wrapper).sort((left, right) =>
-        compareDocumentOrder(left.item, right.item),
-      );
+      const ordered = this._sortingPairs(wrapper);
       if (ordered.map((pair) => pair.letter).join('') === target.join('')) return true;
       const sourcePair = ordered.find((pair) => pair.letter === target[index]);
       const targetPair = ordered[index];
@@ -1060,11 +1104,11 @@ export class V2AnswerExecutor {
       } catch {
         // ignore
       }
-      if (this._domSortingOrder(question, wrapper).join('') === target.join('')) return true;
+      if (this._domSortingOrder(wrapper).join('') === target.join('')) return true;
     }
 
     // 3) DOM 重排 + 事件 + React onChange 同步
-    const pairs = this._sortingPairs(question, wrapper);
+    const pairs = this._sortingPairs(wrapper);
     const byLetter = new Map(pairs.map((pair) => [pair.letter, pair]));
     if (!target.every((letter) => byLetter.has(letter))) return false;
     // `.sortable-list-wrapper` 的序号节点（`.sortable-list-question-no`）必须与选项成对移动
@@ -1107,7 +1151,7 @@ export class V2AnswerExecutor {
         }
       }
     }
-    const verified = this._domSortingOrder(question, wrapper).join('') === target.join('');
+    const verified = this._domSortingOrder(wrapper).join('') === target.join('');
     if (!verified) this.log('  排序题未能确认最终顺序，保留未完成');
     return verified;
   }
@@ -1225,7 +1269,10 @@ export class V2AnswerExecutor {
     const textarea =
       (asElement(question.inputs?.[0]) as HTMLTextAreaElement | null) ??
       root.querySelector<HTMLTextAreaElement>(
-        '.ds-discussion-bottom textarea, textarea[placeholder*="评论"], .ds-discussion-reply textarea',
+        // 新版 UAI BBS SDK：`.ds-discussion-bottom` + `textarea.uai-bbs-ant-input`
+        '.ds-discussion-bottom textarea.uai-bbs-ant-input, textarea.uai-bbs-ant-input, ' +
+          '.discussion-view textarea, .ds-discussion-bottom textarea, ' +
+          'textarea[placeholder*="评论"], .ds-discussion-reply textarea',
       );
     if (!textarea) return false;
     const text = cleanDirectTextAnswer(answer).slice(0, 900);
@@ -1242,18 +1289,28 @@ export class V2AnswerExecutor {
 
     const buttons = queryAll(
       root,
-      'button.submit-btn, .btns-submit button, .ds-discussion-bottom-btns button, ' +
-        '.ds-discussion-bottom button, button.ant-btn-default, button',
+      'button.submit-btn, button.uai-bbs-ant-btn, .submit-btn, .uai-bbs-ant-btn, ' +
+        '.btns-submit button, .ds-discussion-bottom-btns button, ' +
+        '.ds-discussion-bottom button, button.ant-btn-default, button, a.btn',
       this.win,
     );
-    const publish = buttons.find((button) => {
-      const label = textOf(button).toLowerCase();
-      return label.includes('发布') || label.includes('submit');
-    });
+    // 按钮文本必须去空白归一化：平台渲染成「发 布」（字间空格）。
+    const labels = ['发布', '发表', '提交', '回复', '发送', 'submit', 'post'];
+    const publish =
+      buttons.find((button) => labels.some((label) => normalizeComparable(textOf(button)) === label)) ??
+      buttons.find((button) => labels.some((label) => normalizeComparable(textOf(button)).includes(label)));
     if (!publish) {
       this.log('  未找到讨论区发布按钮，保留未完成');
       return false;
     }
+    // 受控组件：填完内容后按钮要等 React 重新计算才解除 disabled（最多等 2s）。
+    const enabled = await this._waitUntil(
+      () => this._buttonEnabled(publish),
+      2000,
+      100,
+      signal,
+    );
+    if (!enabled) this.log('  讨论区发布按钮仍为禁用态，尝试直接点击');
     this._postedDiscussionDocs.add(doc);
     if (!safeClick(publish, this.win) && !jsMouseClick(publish, this.win)) {
       this._postedDiscussionDocs.delete(doc);
@@ -1288,6 +1345,75 @@ export class V2AnswerExecutor {
       last = Number(match[1]);
     }
     return last;
+  }
+
+  /** 按钮是否已解除禁用（`disabled` 属性 / disabled 类 / `aria-disabled`）。 */
+  private _buttonEnabled(button: Element): boolean {
+    if ((button as HTMLButtonElement).disabled === true) return false;
+    if (button.hasAttribute('disabled')) return false;
+    if (String(button.getAttribute('aria-disabled') ?? '') === 'true') return false;
+    return !/disabled/i.test(classOf(button));
+  }
+
+  /**
+   * 量表评分 / 滑块自我评估（`.pc-question-evaluation`）。
+   *
+   * 主观自评题：无需 AI / 官方答案，每行选「中间偏高」的一档（5 档 → 第 4 档），
+   * 点击后必须看到选中态变化，全部行选完才交给编排器点「提 交」。
+   */
+  async _fillEvaluation(question: Question, signal?: AbortSignal): Promise<boolean> {
+    const root = asElement(question.element) ?? this._doc;
+    if (!root) return false;
+    const rows = queryAll(root, '.evaluation-slider-reply-wrapper', this.win);
+    const scopes = rows.length ? rows : [root];
+    let selected = 0;
+    for (const row of scopes) {
+      if (signal?.aborted) return false;
+      const items = queryAll(
+        row,
+        '.evaluation-slider-reply-component-wrapper_option_item',
+        this.win,
+      );
+      if (!items.length) continue;
+      if (items.some((item) => optionSelected(item))) {
+        selected += 1;
+        continue;
+      }
+      const target = items[Math.max(0, items.length - 2)];
+      const before = items.map((item) => classOf(item));
+      // 真机：React onClick 用 `e.clientX / e.clientY` 反算滑块分值，原生 `el.click()` 坐标是 0
+      // → 点了完全没反应。必须先滚入视口，再派发带中心坐标的 mousedown / mouseup / click。
+      try {
+        (target as HTMLElement).scrollIntoView?.({ block: 'center', inline: 'center' });
+      } catch {
+        // 环境不支持 scrollIntoView 的 options
+      }
+      if (!jsMouseClick(target, this.win)) {
+        this.log('  量表评估点击事件派发失败，保留未完成');
+        return false;
+      }
+      try {
+        await this._sleepMs(80, signal);
+      } catch {
+        return false;
+      }
+      const index = items.indexOf(target);
+      // 选中判定兼容平台只移除 `_unselected` 类名（不额外加 `_selected`）的写法。
+      const clearedUnselected =
+        /_unselected/i.test(before[index] ?? '') && !/_unselected/i.test(classOf(target));
+      const changed = items.some((item, position) => classOf(item) !== before[position]);
+      if (!optionSelected(target) && !clearedUnselected && !changed) {
+        this.log('  量表评估点击后选中态未变化，保留未完成');
+        return false;
+      }
+      selected += 1;
+    }
+    if (!selected) {
+      this.log('  未找到量表评估的可选项，保留未完成');
+      return false;
+    }
+    this.log(`  量表评估已选择 ${selected} 行`);
+    return true;
   }
 
   _fillSelfCheckOrChecklist(question: Question, signal?: AbortSignal): boolean {
