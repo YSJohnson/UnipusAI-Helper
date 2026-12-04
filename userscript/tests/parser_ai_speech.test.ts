@@ -474,7 +474,7 @@ describe('PromptBuilder', () => {
     expect(prompt).toContain('可选段落字母: H N');
     expect(prompt).toContain('【连线匹配】');
     expect(prompt).toContain('1. first prompt');
-    expect(prompt).toContain('1.D 2.C 3.A 4.B');
+    expect(prompt).toContain('1. D 2. C 3. A 4. B');
     expect(prompt).toContain('连线匹配: 提示序号配选项字母');
   });
 
@@ -496,7 +496,7 @@ describe('PromptBuilder', () => {
     const prompt = new PromptBuilder().build([translation, another]);
     expect(prompt).toContain('翻译题：把原文完整翻译成英文');
     expect(prompt).toContain('请按题号分别编号输出');
-    expect(prompt).toContain('简答题: 1.答案内容...');
+    expect(prompt).toContain('简答题: 1. 答案内容...');
   });
 
   it('adds the material-count note and vocabulary block only when needed', () => {
@@ -939,7 +939,7 @@ describe('PromptBuilder · dropdown & discussion prompts', () => {
     const prompt = new PromptBuilder().build([compact]);
     expect(prompt).toContain('（共 2 个空，按空号 1..2 顺序作答）');
     expect(prompt).toContain('可选选项: alpha, beta, gamma, delta');
-    expect(prompt).toContain('要求：按顺序给出答案，格式：1.答案1 2.答案2 ...');
+    expect(prompt).toContain('要求：按顺序给出答案，格式：1. 答案1 2. 答案2 ...');
     // 旧实现会打印 N 行空的 `空i: `
     expect(prompt).not.toContain('空1:');
   });
