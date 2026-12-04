@@ -743,6 +743,10 @@ class UnitSelectionTests(QuietTests):
     def test_section_mismatch_blocks_same_named_task(self):
         solver, container, tab = self.selected_solver()
         solver.driver.execute_script.return_value = [{'index': 0, 'name': 'Practicing', 'section': 'Other section'}]
+        # 点击逻辑已收敛到 _click_publish_task_by_name；MagicMock 会把它替换成恒真桩，
+        # 这里委托真实实现，确保“分节索引不一致就跳过”的判断真的被执行。
+        solver._click_publish_task_by_name.side_effect = (
+            lambda *args, **kwargs: m.AISolver._click_publish_task_by_name(solver, *args, **kwargs))
         with patch.object(m, 'WebDriverWait') as wait, patch.object(m, 'select_course_unit'):
             wait.return_value.until.return_value = container
             self.assertEqual(m.AISolver._process_selected_tab(solver, tab, 1, 2, 'Chapter', 'directory'), 'skipped')
@@ -765,6 +769,100 @@ class UnitSelectionTests(QuietTests):
         with patch('unipus_helper.course_catalog.select_course_unit', side_effect=TimeoutException('locked')):
             self.assertEqual(catalog._scan_course_directory(), [])
         self.assertEqual(catalog.driver.execute_script.call_count, 2)
+
+
+class PublishTaskNavigationTests(QuietTests):
+    class _Anchor:
+        def __init__(self, target):
+            self.target = target
+
+        def get_attribute(self, name):
+            return self.target if name == 'target' else None
+
+    class _NameElement:
+        def __init__(self, text, anchor):
+            self.text = text
+            self.anchor = anchor
+
+        def find_element(self, by, value):
+            if by == m.By.XPATH and self.anchor is not None:
+                return self.anchor
+            raise NoSuchElementException('no anchor')
+
+    class _Row:
+        def __init__(self, name_element, anchor):
+            self.name_element = name_element
+            self.anchor = anchor
+
+        def is_displayed(self):
+            return True
+
+        def find_element(self, by, value):
+            if by == m.By.CSS_SELECTOR and 'taskTypeName' in value:
+                return self.name_element
+            if by == m.By.CSS_SELECTOR and value == 'a[href]' and self.anchor is not None:
+                return self.anchor
+            raise NoSuchElementException('no anchor')
+
+    class _Driver:
+        def __init__(self, rows, url):
+            self.rows = rows
+            self.current_url = url
+            self.calls = []
+
+        def find_elements(self, _by, _value):
+            return self.rows
+
+        def execute_script(self, script, *args):
+            self.calls.append((script, args))
+            if 'setAttribute' in script:
+                args[0].target = '_self'
+            elif '.click()' in script:
+                self.current_url = 'https://example.test/task'
+
+    def _solver(self, driver):
+        solver = object.__new__(m.AISolver)
+        solver.driver = driver
+        solver.stop_requested = threading.Event()
+        return solver
+
+    def test_click_normalizes_blank_target_before_clicking(self):
+        anchor = self._Anchor('_blank')
+        name = self._NameElement('Practicing', anchor)
+        row = self._Row(name, anchor)
+        driver = self._Driver([row], 'https://example.test/directory')
+        solver = self._solver(driver)
+        with patch.object(m.PublishPlayer, 'find_frame', return_value=None):
+            self.assertTrue(m.AISolver._click_publish_task_by_name(
+                solver, 'Practicing', {0}, 'https://example.test/directory'))
+        self.assertEqual(anchor.target, '_self')
+        normalized = [i for i, (script, _args) in enumerate(driver.calls)
+                      if 'setAttribute' in script]
+        clicked = [i for i, (script, _args) in enumerate(driver.calls) if '.click()' in script]
+        self.assertTrue(normalized and clicked)
+        self.assertLess(normalized[0], clicked[0])
+
+    def test_wait_task_page_opened_detects_same_tab_navigation(self):
+        driver = self._Driver([], 'https://example.test/task')
+        solver = self._solver(driver)
+        with patch.object(m.PublishPlayer, 'find_frame', return_value=None):
+            self.assertTrue(m.AISolver._wait_task_page_opened(
+                solver, 'https://example.test/directory'))
+
+    def test_wait_task_page_opened_returns_false_on_unchanged_directory(self):
+        driver = self._Driver([], 'https://example.test/directory')
+        solver = self._solver(driver)
+        with patch.object(m.PublishPlayer, 'find_frame', return_value=None), \
+                patch.object(m.time, 'monotonic', side_effect=[0.0, 100.0]):
+            self.assertFalse(m.AISolver._wait_task_page_opened(
+                solver, 'https://example.test/directory'))
+
+    def test_wait_task_page_opened_detects_player_frame(self):
+        driver = self._Driver([], 'https://example.test/directory')
+        solver = self._solver(driver)
+        with patch.object(m.PublishPlayer, 'find_frame', return_value=object()):
+            self.assertTrue(m.AISolver._wait_task_page_opened(
+                solver, 'https://example.test/directory'))
 
 
 class Issue73ReliabilityTests(QuietTests):

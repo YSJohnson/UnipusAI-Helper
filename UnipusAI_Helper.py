@@ -4698,7 +4698,7 @@ class PromptBuilder:
             lines.append(f"     {opt.letter}. {opt.text}")
         lines.extend([
             "   请判断每个提示对应哪个选项（同一选项不应重复使用），",
-            f"   只返回 {{提示序号}}.{{选项字母}}，例如 1.D 2.C 3.A 4.B（共 {len(prompts)} 组）",
+            f"   只返回 {{提示序号}}.{{选项字母}}，例如 1. D 2. C 3. A 4. B（共 {len(prompts)} 组）",
             "",
         ])
         return lines
@@ -4714,7 +4714,7 @@ class PromptBuilder:
             lines.append(f"   空{item['index'] + 1}: {item.get('statement', '')}")
         lines.extend([
             "   请根据音频/视频转写判断每个人说了哪一句，",
-            f"   只返回 {{空号}}.{{字母}}，例如 1.A 2.C（共 {len(q.banked_blanks)} 个空）",
+            f"   只返回 {{空号}}.{{字母}}，例如 1. A 2. C（共 {len(q.banked_blanks)} 个空）",
             "   同一个字母可以在不同题里重复使用，但如果人数与陈述数相同则不要重复。",
             "",
         ])
@@ -4735,7 +4735,7 @@ class PromptBuilder:
         lines.extend([
             "",
             "   要求：每条陈述只填一个段落字母，不要写单词或句子；同一个段落可以被多条陈述重复选用。",
-            f"   只返回 空号.字母，例如 1.{letters[0]} 2.{letters[-1]}（共 {len(q.banked_blanks)} 个空）",
+            f"   只返回 空号.字母，例如 1. {letters[0]} 2. {letters[-1]}（共 {len(q.banked_blanks)} 个空）",
             "",
         ])
         return lines
@@ -4861,9 +4861,9 @@ class PromptBuilder:
 
         if is_phrase:
             lines.append("1. 必须填写完整短语（不要只填部分）")
-            lines.append("2. 按顺序给出答案，格式：1.in advance 2.make the most of ...")
+            lines.append("2. 按顺序给出答案，格式：1. in advance 2. make the most of ...")
         else:
-            lines.append("1. 按顺序给出答案，格式：1.word1 2.word2 ...")
+            lines.append("1. 按顺序给出答案，格式：1. word1 2. word2 ...")
 
         lines.append("")
         return lines
@@ -5039,11 +5039,11 @@ class PromptBuilder:
         has_multiple = QuestionType.MULTIPLE_CHOICE in type_counts
 
         if has_single and not has_multiple:
-            lines.append("单选题: 直接返回选项字母，如：A 或 1.A")
+            lines.append("单选题: 直接返回选项字母，如：A 或 1. A")
             lines.append("注意：每道题只选一个答案！")
 
         elif has_multiple and not has_single:
-            lines.append("多选题: 返回多个字母，如：AB 或 1.AB")
+            lines.append("多选题: 返回多个字母，如：AB 或 1. AB")
             lines.append("注意：每道题可能有一个或多个正确答案！")
 
         elif has_single and has_multiple:
@@ -5054,7 +5054,7 @@ class PromptBuilder:
             lines.append("判断依据：题目明确标注'多选'或有多个正确选项时选多个，否则单选")
 
         if QuestionType.BANKED_CLOZE in type_counts or QuestionType.DROPDOWN_SELECT in type_counts:
-            lines.append("选词/选择填空: 1.答案1 2.答案2 ...（答案可以是多词短语）")
+            lines.append("选词/选择填空: 1. 答案1 2. 答案2 ...（答案可以是多词短语）")
 
         if QuestionType.FILL_IN in type_counts:
             lines.append("填空题: 每空一行，按空号编号：\n1. 答案1\n2. 答案2 ...（可多词，保留小数）")
@@ -5063,25 +5063,25 @@ class PromptBuilder:
             lines.append("听力/视频填空题: 每空一行，按空号编号：\n1. 答案1\n2. 答案2 ...（照抄转写原文，保留小数）")
 
         if QuestionType.TRUE_FALSE in type_counts:
-            lines.append("判断题: 每题回答 T 或 F，如：1.T 2.F")
+            lines.append("判断题: 每题回答 T 或 F，如：1. T 2. F")
 
         if QuestionType.TEXT in type_counts:
-            lines.append("简答题: 1.答案内容...")
+            lines.append("简答题: 1. 答案内容...")
 
         if QuestionType.MY_VOICE_TEXT in type_counts:
-            lines.append("My voice文字作答: 1.英文介绍内容（500字符以内）")
+            lines.append("My voice文字作答: 1. 英文介绍内容（500字符以内）")
 
         if QuestionType.SORTING in type_counts:
-            lines.append("排序题: 按题号返回排序后的字母，如：1.B E A D C F")
+            lines.append("排序题: 按题号返回排序后的字母，如：1. B E A D C F")
 
         if QuestionType.MATCHING in type_counts:
-            lines.append("匹配题: 每空一个字母，格式：1.B 2.A 3.F（不要写单词）")
+            lines.append("匹配题: 每空一个字母，格式：1. B 2. A 3. F（不要写单词）")
 
         if QuestionType.PARAGRAPH_MATCH in type_counts:
-            lines.append("段落信息匹配: 1.H 2.N ...（只填段落字母，同一段可重复）")
+            lines.append("段落信息匹配: 1. H 2. N ...（只填段落字母，同一段可重复）")
 
         if QuestionType.LINK_MATCH in type_counts:
-            lines.append("连线匹配: 提示序号配选项字母，格式：1.D 2.C 3.A 4.B（不要写选项原文）")
+            lines.append("连线匹配: 提示序号配选项字母，格式：1. D 2. C 3. A 4. B（不要写选项原文）")
 
         lines.append("-" * 50)
         return lines
@@ -5096,7 +5096,7 @@ class PromptBuilder:
             if q.banked_options:
                 lines.append(f"   可选选项: {', '.join(q.banked_options)}")
                 lines.append("   （只能从选项中选择；必要时按语法改变词形，句首记得大写）")
-            lines.append("   要求：按顺序给出答案，格式：1.答案1 2.答案2 ...")
+            lines.append("   要求：按顺序给出答案，格式：1. 答案1 2. 答案2 ...")
             lines.append("")
             return lines
 
@@ -5117,7 +5117,7 @@ class PromptBuilder:
             lines.append(f"   空{i}: {context}")
 
         lines.append("")
-        lines.append("要求：按顺序给出答案，格式：1.do 2.make ...")
+        lines.append("要求：按顺序给出答案，格式：1. do 2. make ...")
         lines.append("")
         return lines
 
@@ -5125,7 +5125,10 @@ class PromptBuilder:
 class AnswerExecutor:
 
     ANSWER_LABEL_PATTERN = r'(?:My voice文字作答|简答题|选词/选择填空|填空题|答案|选词填空|翻译|Answer)'
-    NUMBER_PREFIX_PATTERN = r'(?:空\s*)?\d+\s*[.、:：\)\]]|Blank\s*\d+\s*[.、:：\)\]]'
+    NUMBER_PREFIX_PATTERN = (
+        r'(?:空\s*)?\d+\s*(?:\.(?!\d)|[、:：\)\]])'
+        r'|Blank\s*\d+\s*(?:\.(?!\d)|[、:：\)\]])'
+    )
 
     def __init__(self, driver, tts: Optional["TTSEngine"] = None, stop_requested=None):
         self.driver = driver
@@ -5585,7 +5588,8 @@ class AnswerExecutor:
 
     @staticmethod
     def _number_prefix_pattern(number: int) -> str:
-        return rf'(?:(?:空\s*)?{number}\s*[.、:：\)\]]|Blank\s*{number}\s*[.、:：\)\]])'
+        return (rf'(?:(?:空\s*)?{number}\s*(?:\.(?!\d)|[、:：\)\]])'
+                rf'|Blank\s*{number}\s*(?:\.(?!\d)|[、:：\)\]]))')
 
     RECORD_LEAD_PAD = 0.8
     RECORD_RETRY_PAD = 1.3
@@ -7794,12 +7798,25 @@ class PublishQuestionParser:
             blocks = self.driver.execute_script("""
                 const block = arguments[0].closest('[data-lexical-node-type="question-block"]');
                 const parts = [];
+                let skipped = 0;
                 for (let el = block && block.previousElementSibling; el && parts.length < 12;
                      el = el.previousElementSibling) {
                     const type = el.getAttribute('data-lexical-node-type') || '';
-                    if (!/^(base-paragraph|paragraph|highlight-block|table|list)$/.test(type) &&
-                        !/^(P|TABLE|UL|OL|BLOCKQUOTE)$/.test(el.tagName)) break;
+                    // 跳过不可见的 anchor 占位节点（Lexical 用它做定位，没有任何文本）
+                    if (type === 'anchor') {
+                        if (++skipped > 8) break;
+                        continue;
+                    }
+                    const isBodyBlock =
+                        /^(base-paragraph|paragraph|highlight-block|table|list)$/.test(type) ||
+                        /^(P|TABLE|UL|OL|BLOCKQUOTE)$/.test(el.tagName);
+                    if (!isBodyBlock) break;
                     if (el.querySelector('[data-ipublish-question-group-type]')) break;
+                    // 跳过只含空白/anchor 的空段落，继续向前找真正的题干
+                    if (!(el.innerText || '').trim()) {
+                        if (++skipped > 8) break;
+                        continue;
+                    }
                     parts.unshift(el);
                 }
                 return parts;
@@ -10369,7 +10386,7 @@ def _format_webdriver_error(exc: Exception, driver=None) -> str:
 
 
 def _wait_for_unit_container(driver, course_home_url: str, stop_requested=None,
-                             max_attempts: int = 3, per_attempt_timeout: int = 18):
+                             max_attempts: int = 4, per_attempt_timeout: int = 15):
     last_summary = ''
     for attempt in range(1, max_attempts + 1):
         if stop_requested is not None and stop_requested.is_set():
@@ -11024,8 +11041,110 @@ class AISolver:
             return round(float(value), 1)
         return None
 
+    def _wait_task_page_opened(self, course_home_url: str, timeout: float = 12.0) -> bool:
+        """等待任务页真正打开；目录页原地不动说明点击没有生效。"""
+        home = (course_home_url or '').split('#')[0].rstrip('/')
+        deadline = time.monotonic() + timeout
+        while not self._should_stop() and time.monotonic() < deadline:
+            try:
+                url = (self.driver.current_url or '').split('#')[0].rstrip('/')
+            except Exception:
+                url = ''
+            if url and home and url != home:
+                return True
+            if PublishPlayer.find_frame(self.driver) is not None:
+                return True
+            if self.stop_requested.wait(0.25):
+                return False
+        return False
+
+    @staticmethod
+    def _normalize_task_link_target(driver, element) -> None:
+        """把任务行链接的 target 归一化为 ``_self``，避免点击后新开标签页。
+
+        目录里的任务行可能是 ``<a target="_blank">``：点击后当前目录页不会跳转，
+        既会让“任务页是否打开”的校验误判，也会把新标签页变成无人处理的孤儿页。
+        """
+        anchor = None
+        for by, selector in (
+            (By.XPATH, 'ancestor-or-self::a[@href][1]'),
+            (By.CSS_SELECTOR, 'a[href]'),
+        ):
+            try:
+                anchor = element.find_element(by, selector)
+                break
+            except Exception:
+                anchor = None
+        if anchor is None:
+            return
+        try:
+            target = (anchor.get_attribute('target') or '').strip()
+        except Exception:
+            return
+        if target and target.lower() != '_self':
+            try:
+                driver.execute_script(
+                    "arguments[0].setAttribute('target', '_self');", anchor)
+            except Exception:
+                pass
+
+    def _click_publish_task_by_name(self, tab_name: str, matching_indices: set,
+                                    home_url: str, timeout: float = 3.0,
+                                    name_occurrence: int = 0) -> bool:
+        """在课程目录里点击任务行。
+
+        同名任务在每个 Unit 都会出现，必须按扫描时的分节索引确认目标行；
+        索引对不上就跳过，绝不回退去点其他同名任务（避免误进别的 Unit）。
+        """
+        for _round in range(2):
+            if self._should_stop():
+                return False
+            try:
+                rows = self.driver.find_elements(
+                    By.CSS_SELECTOR,
+                    '[class*="taskItemInnerLayout"], [class*="nodeItemInnerLayout"]')
+            except Exception:
+                return False
+            seen_same_name = 0
+            target = None
+            for dom_index, row in enumerate(rows):
+                try:
+                    if not row.is_displayed():
+                        continue
+                    name_elem = row.find_element(
+                        By.CSS_SELECTOR, '[class*="taskTypeName"], [class*="nodeTypeName"]')
+                    if name_elem.text.strip() != tab_name:
+                        continue
+                except Exception:
+                    continue
+                if seen_same_name != name_occurrence:
+                    seen_same_name += 1
+                    continue
+                target = (dom_index, row, name_elem)
+                break
+            if target is None:
+                if self.stop_requested.wait(0.8):
+                    return False
+                continue
+            dom_index, row, name_elem = target
+            if dom_index not in matching_indices:
+                print("    任务所在章节与扫描结果不一致，跳过")
+                return False
+            for element in (name_elem, row):
+                self._normalize_task_link_target(self.driver, element)
+                try:
+                    self.driver.execute_script("arguments[0].click();", element)
+                except Exception:
+                    continue
+                if self._wait_task_page_opened(home_url, timeout=timeout):
+                    return True
+            if self.stop_requested.wait(0.8):
+                return False
+        return False
+
     def _process_selected_tab(self, tab: Dict, task_idx: int, total: int,
-                              chapter_name: str, course_home_url: str) -> str:
+                              chapter_name: str, course_home_url: str,
+                              _retry: bool = True) -> str:
         tab_name = tab.get('l1_title', 'unknown')
 
         if self._should_stop():
@@ -11078,7 +11197,7 @@ class AISolver:
                         return 'skipped'
                     if self._should_stop():
                         return 'stopped'
-                    select_course_unit(self.driver, unit_tabs[unit_index], self.stop_requested, settle_timeout=0)
+                    select_course_unit(self.driver, unit_tabs[unit_index], self.stop_requested, settle_timeout=0.8)
                 except Exception as e:
                     if (AISolver._is_window_closed_error(e)
                             or AISolver._is_fatal_driver_error(e)
@@ -11097,29 +11216,9 @@ class AISolver:
                 matching_indices = {row['index'] for row in task_rows
                                     if (row.get('name') or '').strip() == tab_name
                                     and (row.get('section') or '').strip() == expected_section}
-                chapters = self.driver.find_elements(
-                    By.CSS_SELECTOR, '[class*="taskItemInnerLayout"], [class*="nodeItemInnerLayout"]'
-                )
-                name_occurrence = 0
-                for dom_index, ch in enumerate(chapters):
-                    if self._should_stop():
-                        return 'stopped'
-                    try:
-                        if not ch.is_displayed():
-                            continue
-                        name_elem = ch.find_element(
-                            By.CSS_SELECTOR, '[class*="taskTypeName"], [class*="nodeTypeName"]')
-                        if name_elem.text.strip() == tab_name:
-                            if name_occurrence == tab.get('_name_occurrence', 0):
-                                if dom_index not in matching_indices:
-                                    print("    任务所在章节与扫描结果不一致，跳过")
-                                    return 'skipped'
-                                self.driver.execute_script("arguments[0].click();", name_elem)
-                                chapter_clicked = True
-                                break
-                            name_occurrence += 1
-                    except Exception:
-                        continue
+                chapter_clicked = self._click_publish_task_by_name(
+                    tab_name, matching_indices, course_home_url,
+                    name_occurrence=tab.get('_name_occurrence', 0))
             except Exception as e:
                 print(f"    重新定位章节失败: {_format_webdriver_error(e, self.driver)}")
 
@@ -11128,7 +11227,21 @@ class AISolver:
             if not chapter_clicked:
                 print("  点击章节失败，跳过")
                 return 'skipped'
-            if self.stop_requested.wait(3):
+            if not self._wait_task_page_opened(course_home_url, timeout=12.0 if _retry else 8.0):
+                if _retry:
+                    print("    任务页未打开，重新定位后重试...")
+                    try:
+                        self.driver.get(course_home_url)
+                    except Exception as exc:
+                        print(f"    返回目录失败：{str(exc)[:80]}")
+                        return 'skipped'
+                    if self.stop_requested.wait(1.0):
+                        return 'stopped'
+                    return self._process_selected_tab(tab, task_idx, total, chapter_name,
+                                                      course_home_url, _retry=False)
+                print("    任务页仍未打开，跳过")
+                return 'skipped'
+            if self.stop_requested.wait(1.0):
                 return 'stopped'
             success = self._process_tab_with_accumulation(tab_name, task_idx, 0)
             if self._should_stop():
@@ -11232,7 +11345,7 @@ class AISolver:
             if not prompt:
                 continue
             prompt += (f"\n本批只包含第 {start + 1}-{end} 空，请按这些空号作答，"
-                       f"格式：{start + 1}.答案 {start + 2}.答案 ...")
+                       f"格式：{start + 1}. 答案 {start + 2}. 答案 ...")
             if used_answers and re.search(r'\b(?:only\s+once|once\s+only)\b', q.directions or '', re.I):
                 prompt += ("\n【已用答案】前面批次已填入：" + "；".join(used_answers) +
                            "。词库里的每个表达只能用一次，本批不得重复使用，"
@@ -11246,7 +11359,7 @@ class AISolver:
                     pending[0:0] = [(start, mid), (mid, end)]
                 else:
                     retry_prompt = (f"【填空】请只回答第 {start + 1}-{end} 空，"
-                                    f"每空一个答案（可以是多词短语），格式：{start + 1}.答案\n"
+                                    f"每空一个答案（可以是多词短语），格式：{start + 1}. 答案\n"
                                     f"{q.text[:1200]}")
                     for item in sub_blanks:
                         retry_prompt += f"\n空{item['index'] + 1}: 提示 {item.get('hint', '') or '无'}；前文 {item.get('context', '')[-80:]}"
@@ -11735,7 +11848,7 @@ class AISolver:
             return 0
         prompt = self.prompt_builder.build(questions, directions)
         prompt += ("\n\n【修正要求】上一轮这些题没有填好：答案格式不符合题型或没有写进输入框。"
-                   "请严格按题型作答——选项/匹配题只输出字母（如 1.B），填空题每空一个答案，"
+                   "请严格按题型作答——选项/匹配题只输出字母（如 1. B），填空题每空一个答案，"
                    "文本题给完整段落，不要解释、不要重复题号之外的文字。")
         response = self.ai_client.ask(
             prompt, stop_requested=self.stop_requested,
@@ -12084,7 +12197,7 @@ class AISolver:
             value = (value or '').strip()
             if not value:
                 return ''
-            parts.append(f'{index + 1}.{value}')
+            parts.append(f'{index + 1}. {value}')
         return '\n'.join(parts)
 
     def _answer_api_link_answer(self, values: List[str]) -> str:
@@ -12797,9 +12910,12 @@ class AISolver:
 
     def _process_publish_content(self, task_name: str = '') -> bool:
         print("    检测到新版 ipublish 播放器（course-v3），启用专用适配流程")
+        self._publish_diag_reset()
         self.publish_executor.dismiss_rules_popup()
         if not self._publish_prepare_scope(task_name):
             return False
+        # 阅读器正文加载后「本单元学习规则」弹窗才出现，这里再关一次
+        self.publish_executor.dismiss_rules_popup()
         # 新版播放器：优先请求官方答案接口；仅当本任务需要且已配置 AI 时才读取隔壁原文
         api_ready = self._answer_api_prepare(task_name)
         if getattr(self, '_pending_reading_context', None):
@@ -12881,6 +12997,7 @@ class AISolver:
             print(f"    另有 {rejected} 个题目组因正确率不足 60% 被平台拒绝提交")
         if skipped:
             print(f"    另有 {skipped} 个题目组题型暂不支持或未渲染，已跳过")
+            self._publish_print_skip_diagnostics()
         self._answer_api_report()
         if ai_skipped and not skipped and not rejected:
             self._last_tab_outcome = 'skipped_no_ai'
@@ -12890,9 +13007,16 @@ class AISolver:
             return False
         if not handled and not skipped and not rejected and not record_skipped and not ai_skipped:
             if not videos and not reading:
-                print("    当前任务没有可处理的题目或视频，请检查课程目录中的实际进度")
+                if getattr(self, '_publish_media_failed', False):
+                    print("    检测到音视频节点但无法播放，保留未确认")
+                    return False
+                print(f"    {self._publish_no_content_reason()}")
+                self._publish_print_skip_diagnostics()
                 return False
             print("    本任务正文已浏览，请以课程目录显示的进度为准")
+        if getattr(self, '_publish_media_failed', False):
+            print("    有音视频节点未能播放，本任务保留未完成")
+            return False
         return not self._should_stop() and not skipped and not rejected and not record_skipped and not ai_skipped
 
     def _publish_read_task(self):
@@ -12917,6 +13041,13 @@ class AISolver:
             return count
 
     def _publish_play_task_media(self):
+        # 视频页的「单元学习规则」弹窗常在正文渲染后才出现，会挡住页面；
+        # 进入播放前连续尝试关闭，避免用户看到页面一直停在弹窗上。
+        for _ in range(3):
+            if self.publish_executor.dismiss_rules_popup():
+                break
+            if self.stop_requested.wait(0.4):
+                return None
         with PublishFrameContext(self.driver) as context:
             if not context.entered:
                 return None
@@ -12924,6 +13055,7 @@ class AISolver:
                 '[data-lexical-node-type="insert-video"], [data-lexical-node-type="insert-audio"]')
             scoped = self._publish_scoped_groups([{'element': wrapper} for wrapper in wrappers])
             played = 0
+            self._publish_media_failed = False
             for state in scoped:
                 wrapper = state['element']
                 if self.driver.execute_script('return !!arguments[0].closest("[data-ipublish-question-group-type]")', wrapper):
@@ -12934,27 +13066,88 @@ class AISolver:
                 try:
                     self.driver.execute_script('arguments[0].scrollIntoView({block:"center"});', wrapper)
                     tag = 'audio' if wrapper.get_attribute('data-lexical-node-type') == 'insert-audio' else 'video'
-                    video = WebDriverWait(self.driver, 15).until(
-                        lambda d: wrapper.find_elements(By.TAG_NAME, tag) or False)[0]
-                    self.driver.execute_script('arguments[0].muted=true; arguments[0].playbackRate=2; arguments[0].play();', video)
+                    try:
+                        video = WebDriverWait(self.driver, 10).until(
+                            lambda d: wrapper.find_elements(By.TAG_NAME, tag) or False)[0]
+                    except TimeoutException:
+                        # 有些视频节点只渲染封面图，点击后才在弹层里生成 <video>
+                        try:
+                            self.driver.execute_script('arguments[0].click();', wrapper)
+                        except Exception:
+                            pass
+                        try:
+                            video = WebDriverWait(self.driver, 5).until(
+                                lambda d: (wrapper.find_elements(By.TAG_NAME, tag)
+                                           or d.find_elements(By.TAG_NAME, tag)) or False)[0]
+                        except TimeoutException:
+                            print(f'    跳过无法播放的音视频节点（页面内未找到 <{tag}>）')
+                            self._publish_media_failed = True
+                            continue
+                    play_state = self.driver.execute_async_script(
+                        'const v=arguments[0], done=arguments[arguments.length-1];'
+                        'v.muted=true; v.playbackRate=2;'
+                        'v.play().then(function(){done("ok");})'
+                        '.catch(function(e){done("rejected:"+((e&&e.name)||"unknown"));});',
+                        video)
+                    if str(play_state).startswith('rejected'):
+                        print(f'    视频自动播放被拒绝（{play_state}），1 秒后重试')
+                        if self.stop_requested.wait(1.0):
+                            return None
+                        self.driver.execute_script(
+                            'arguments[0].muted=true; arguments[0].play();', video)
                     duration = WebDriverWait(self.driver, 15).until(
                         lambda d: d.execute_script('return Number.isFinite(arguments[0].duration) && arguments[0].duration || 0', video))
                     print(f'    播放当前任务音视频（{int(duration)} 秒）')
                     deadline = time.monotonic() + duration + 60
+                    last_time = -1.0
+                    last_move = time.monotonic()
+                    stalled = 0
+                    media_failed = False
                     while not self._should_stop() and time.monotonic() < deadline:
                         progress = self.driver.execute_script(
-                            'return {ended:arguments[0].ended, error:!!arguments[0].error}', video)
+                            'const v=arguments[0]; return {ended:v.ended, error:!!v.error, '
+                            'code:(v.error&&v.error.code)||0, t:v.currentTime, '
+                            'paused:v.paused, ready:v.readyState};', video)
                         if progress['ended']:
                             break
-                        if progress['error'] or self.stop_requested.wait(0.5):
+                        if progress['error']:
+                            print(f"    视频解码失败（错误码 {progress['code']}）")
+                            media_failed = True
+                            break
+                        current_time = progress['t'] or 0
+                        if current_time > last_time + 0.2:
+                            last_time = current_time
+                            last_move = time.monotonic()
+                        elif time.monotonic() - last_move > 8.0:
+                            stalled += 1
+                            if stalled <= 2:
+                                print(f"    视频没有播放进度（paused={progress['paused']}，"
+                                      f"ready={progress['ready']}），尝试恢复播放（第 {stalled} 次）")
+                                self.driver.execute_script(
+                                    'arguments[0].muted=true; arguments[0].play();', video)
+                                last_move = time.monotonic()
+                            else:
+                                print('    视频持续无进度，停止等待')
+                                media_failed = True
+                                break
+                        if self.stop_requested.wait(0.5):
                             return None
                     else:
                         print('    视频未播放完成')
-                        return None
+                        media_failed = True
+                    if media_failed:
+                        self._publish_media_failed = True
+                        continue
                     played += 1
                 except Exception as exc:
-                    print(f'    视频播放失败: {str(exc)[:100]}')
-                    return None
+                    if (self._is_window_closed_error(exc) or self._is_fatal_driver_error(exc)):
+                        raise
+                    detail = ' '.join(str(exc).split())
+                    if detail in ('', 'Message:'):
+                        detail = f'未找到 {locals().get("tag", "video")} 元素或读取时长超时'
+                    print(f'    视频播放失败（{type(exc).__name__}）: {detail[:120]}')
+                    self._publish_media_failed = True
+                    continue
                 finally:
                     try:
                         if video is not None:
@@ -13205,17 +13398,85 @@ class AISolver:
                 return True
             return False
 
+    def _publish_diag_reset(self) -> None:
+        self._publish_diag = {
+            'iframe_failed': False,
+            'no_groups': False,
+            'body_not_rendered': False,
+            'parse_empty': [],
+            'unknown_type': [],
+            'render_failed': [],
+        }
+
+    def _publish_diag_add(self, bucket: str, group_type: str, key: str) -> None:
+        if getattr(self, '_publish_diag', None) is None:
+            self._publish_diag_reset()
+        item = {'type': group_type or '(无类型)', 'key': self._publish_diag_key(key)}
+        target = self._publish_diag.setdefault(bucket, [])
+        if item not in target:
+            target.append(item)
+
+    @staticmethod
+    def _publish_diag_key(key: str) -> str:
+        return re.sub(r'\s+', ' ', key or '').strip()[:120] or '未知'
+
+    @staticmethod
+    def _publish_diag_item_text(item: Dict[str, str]) -> str:
+        return f"{item.get('type') or '(无类型)'}（容器 {item.get('key') or '未知'}）"
+
+    def _publish_frame_body_rendered(self) -> bool:
+        try:
+            return bool(self.driver.execute_script("""
+                const root = document.querySelector('.editor-content') || document.body;
+                if (!root) return false;
+                const text = (root.innerText || root.textContent || '').trim();
+                return !!text || !!root.querySelector('[data-lexical-node-type], [data-question-id]');
+            """))
+        except Exception:
+            return False
+
+    def _publish_print_skip_diagnostics(self) -> None:
+        diag = getattr(self, '_publish_diag', None) or {}
+        for item in diag.get('unknown_type', []):
+            print(f"      题组类型不认识：{self._publish_diag_item_text(item)}")
+        for item in diag.get('parse_empty', []):
+            print(f"      有题组但解析出 0 道题：{self._publish_diag_item_text(item)}")
+        for item in diag.get('render_failed', []):
+            print(f"      题组正文未渲染出来：{self._publish_diag_item_text(item)}")
+
+    def _publish_no_content_reason(self) -> str:
+        diag = getattr(self, '_publish_diag', None) or {}
+        if diag.get('iframe_failed'):
+            return "当前任务没有可处理内容：未能进入 ipublish 内容 iframe（iframe 未渲染）"
+        if diag.get('body_not_rendered'):
+            return "当前任务没有可处理内容：iframe 已进入但正文内容没渲染出来"
+        if diag.get('no_groups'):
+            return "当前任务没有可处理内容：正文已渲染，但页面里没有任何题组"
+        if diag.get('parse_empty'):
+            return "当前任务没有可处理内容：有题组但解析出 0 道题"
+        if diag.get('unknown_type'):
+            return "当前任务没有可处理内容：题组类型不认识"
+        if diag.get('render_failed'):
+            return "当前任务没有可处理内容：有题组但正文内容没渲染出来"
+        return "当前任务没有可处理的题目或视频，请检查课程目录中的实际进度"
+
     def _publish_process_next_group(self) -> str:
         self.publish_executor.dismiss_rules_popup()
         with PublishFrameContext(self.driver) as context:
             if not context.entered:
-                print("    未能进入 ipublish 内容 iframe")
+                self._publish_diag['iframe_failed'] = True
+                print("    未能进入 ipublish 内容 iframe（iframe 未渲染或未加载）")
                 return 'error'
 
             parser = self.publish_parser
             groups = parser.collect_groups()
             if not groups:
-                print("    内容层没有找到题目组（可能仍在加载）")
+                if self._publish_frame_body_rendered():
+                    self._publish_diag['no_groups'] = True
+                    print("    正文已渲染，但页面里没有任何题组")
+                else:
+                    self._publish_diag['body_not_rendered'] = True
+                    print("    ipublish 内容 iframe 已进入，但正文内容没渲染出来，未检测到题组")
                 return 'done'
 
             try:
@@ -13291,7 +13552,8 @@ class AISolver:
         time.sleep(0.4)
 
         if not self._publish_wait_group_rendered(group):
-            print("    题目组滚动后仍未渲染，跳过该组（下次再处理）")
+            self._publish_diag_add('render_failed', group_type, key)
+            print(f"    题目组 {group_type}（容器 {self._publish_diag_key(key)}）滚动后仍未渲染，跳过该组（下次再处理）")
             self._publish_processed_groups.add(key)
             return 'skipped'
 
@@ -13303,7 +13565,13 @@ class AISolver:
 
         print(f"\n    题目组 {group_type}：{len(questions)} 道题")
         if not questions:
-            print("    该题目组没有可解析的题目，跳过")
+            group_kind = parser.classify_group(group_type)
+            if group_kind == 'unknown' and parser._kind_from_questions(group) == 'unknown':
+                self._publish_diag_add('unknown_type', group_type, key)
+                print(f"    题目组 {group_type}（容器 {self._publish_diag_key(key)}）类型不认识，跳过")
+            else:
+                self._publish_diag_add('parse_empty', group_type, key)
+                print(f"    题目组 {group_type}（容器 {self._publish_diag_key(key)}）解析出 0 道题，跳过")
             self._publish_processed_groups.add(key)
             return 'skipped'
         self._last_question_types = set(getattr(self, '_last_question_types', None) or ()) | {q.q_type for q in questions}
@@ -13639,7 +13907,7 @@ class AISolver:
             f"本题目组共 {len(fill_questions)} 道小题、{total_blanks} 个空，"
             f"请按空号 1..{total_blanks} 连续编号作答，"
             "不要按小题再分组，也不要在答案里加括号或额外题号，"
-            "例如：1.answer1 2.answer2 3.answer3\n"
+            "例如：1. answer1 2. answer2 3. answer3\n"
             + '\n'.join(ranges) + '\n'
         )
 
@@ -13721,10 +13989,10 @@ class AISolver:
     def _normalize_fill_answer_capitalization(self, question: Question, answer: str) -> str:
         count = question.answer_count or 1
         values = AnswerExecutor._parse_banked_answer(answer, count)
-        if not values or not any(values):
+        if not values or not all((value or '').strip() for value in values):
             return answer
         values = self._capitalize_sentence_initial_answers(question.text, values)
-        return ' '.join(f'{index + 1}.{value}'
+        return ' '.join(f'{index + 1}. {value}'
                         for index, value in enumerate(values) if value)
 
     @staticmethod
@@ -13757,7 +14025,7 @@ class AISolver:
         parse_count = max(offset + count, total_blanks)
         parsed = AnswerExecutor._parse_banked_answer(answer, parse_count)
         values = parsed[offset:offset + count]
-        return ' '.join(f'{index + 1}.{value}'
+        return ' '.join(f'{index + 1}. {value}'
                         for index, value in enumerate(values) if value)
 
     def _publish_advance_page(self) -> bool:

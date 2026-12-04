@@ -1414,7 +1414,7 @@ export class TaskOrchestrator {
     if (!questions.length || !this.aiClient) return [];
     const prompt = [
       '【修正要求】以下题目上一次作答为空或格式不正确，请重新作答。',
-      '选项/匹配题只输出字母（如 1.B），填空题每空一个答案，文本题给完整段落。',
+      '选项/匹配题只输出字母（如 1. B），填空题每空一个答案，文本题给完整段落。',
       directions ? `【题目指示】${directions}` : '',
       ...questions.map((question, position) => {
         const index = indices[position] ?? 0;
@@ -1491,7 +1491,7 @@ export class TaskOrchestrator {
       `\n【本批要求】本批只包含第 ${start}-${end} 空，` +
         `请按整组空号作答，格式：${Array.from(
           { length: end - start + 1 },
-          (_, index) => `${start + index}.答案`,
+          (_, index) => `${start + index}. 答案`,
         ).join(' ')}`,
     ];
     if (usedAnswers.length) {

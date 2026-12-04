@@ -388,7 +388,7 @@ export class PromptBuilder {
     }
     lines.push(
       '   请判断每个提示对应哪个选项（同一选项不应重复使用），',
-      `   只返回 {提示序号}.{选项字母}，例如 1.D 2.C 3.A 4.B（共 ${prompts.length} 组）`,
+      `   只返回 {提示序号}.{选项字母}，例如 1. D 2. C 3. A 4. B（共 ${prompts.length} 组）`,
       '',
     );
     return lines;
@@ -408,7 +408,7 @@ export class PromptBuilder {
     });
     lines.push(
       '   请根据音频/视频转写判断每个人说了哪一句，',
-      `   只返回 {空号}.{字母}，例如 1.A 2.C（共 ${(question.banked_blanks ?? []).length} 个空）`,
+      `   只返回 {空号}.{字母}，例如 1. A 2. C（共 ${(question.banked_blanks ?? []).length} 个空）`,
       '   同一个字母可以在不同题里重复使用，但如果人数与陈述数相同则不要重复。',
       '',
     );
@@ -433,7 +433,7 @@ export class PromptBuilder {
     lines.push(
       '',
       '   要求：每条陈述只填一个段落字母，不要写单词或句子；同一个段落可以被多条陈述重复选用。',
-      `   只返回 空号.字母，例如 1.${letters[0]} 2.${letters[letters.length - 1]}（共 ${(question.banked_blanks ?? []).length} 个空）`,
+      `   只返回 空号.字母，例如 1. ${letters[0]} 2. ${letters[letters.length - 1]}（共 ${(question.banked_blanks ?? []).length} 个空）`,
       '',
     );
     return lines;
@@ -563,9 +563,9 @@ export class PromptBuilder {
     lines.push('', '   要求：');
     if (phrase) {
       lines.push('1. 必须填写完整短语（不要只填部分）');
-      lines.push('2. 按顺序给出答案，格式：1.in advance 2.make the most of ...');
+      lines.push('2. 按顺序给出答案，格式：1. in advance 2. make the most of ...');
     } else {
-      lines.push('1. 按顺序给出答案，格式：1.word1 2.word2 ...');
+      lines.push('1. 按顺序给出答案，格式：1. word1 2. word2 ...');
     }
     lines.push('');
     return lines;
@@ -773,7 +773,7 @@ export class PromptBuilder {
         lines.push(`   可选选项: ${optionsLine}`);
         lines.push('   （只能从选项中选择；必要时按语法改变词形，句首记得大写）');
       }
-      lines.push('   要求：按顺序给出答案，格式：1.答案1 2.答案2 ...');
+      lines.push('   要求：按顺序给出答案，格式：1. 答案1 2. 答案2 ...');
       lines.push('');
       return lines;
     }
@@ -795,7 +795,7 @@ export class PromptBuilder {
       const clipped = context.length > 400 ? `${context.slice(0, 400)}...` : context;
       lines.push(`   空${index + 1}: ${clipped.replace(/<[^>]+>/g, '')}`);
     });
-    lines.push('', '要求：按顺序给出答案，格式：1.do 2.make ...', '');
+    lines.push('', '要求：按顺序给出答案，格式：1. do 2. make ...', '');
     return lines;
   }
 
@@ -809,10 +809,10 @@ export class PromptBuilder {
     const hasMultiple = typeCounts.has('MULTIPLE_CHOICE');
 
     if (hasSingle && !hasMultiple) {
-      lines.push('单选题: 直接返回选项字母，如：A 或 1.A');
+      lines.push('单选题: 直接返回选项字母，如：A 或 1. A');
       lines.push('注意：每道题只选一个答案！');
     } else if (hasMultiple && !hasSingle) {
-      lines.push('多选题: 返回多个字母，如：AB 或 1.AB');
+      lines.push('多选题: 返回多个字母，如：AB 或 1. AB');
       lines.push('注意：每道题可能有一个或多个正确答案！');
     } else if (hasSingle && hasMultiple) {
       lines.push('混合题型：');
@@ -823,7 +823,7 @@ export class PromptBuilder {
     }
 
     if (typeCounts.has('BANKED_CLOZE') || typeCounts.has('DROPDOWN_SELECT')) {
-      lines.push('选词/选择填空: 1.答案1 2.答案2 ...（答案可以是多词短语）');
+      lines.push('选词/选择填空: 1. 答案1 2. 答案2 ...（答案可以是多词短语）');
     }
     if (typeCounts.has('FILL_IN')) {
       lines.push('填空题: 每空一行，按空号编号：\n1. 答案1\n2. 答案2 ...（可多词，保留小数）');
@@ -831,24 +831,24 @@ export class PromptBuilder {
     if (typeCounts.has('LISTENING_FILL_IN')) {
       lines.push('听力/视频填空题: 每空一行，按空号编号：\n1. 答案1\n2. 答案2 ...（照抄转写原文，保留小数）');
     }
-    if (typeCounts.has('TRUE_FALSE')) lines.push('判断题: 每题回答 T 或 F，如：1.T 2.F');
+    if (typeCounts.has('TRUE_FALSE')) lines.push('判断题: 每题回答 T 或 F，如：1. T 2. F');
     if (typeCounts.has('TEXT')) {
       const textCount = typeCounts.get('TEXT') ?? 0;
       lines.push(
         textCount > 1
-          ? `简答题: 1.答案内容...（本页共 ${textCount} 道简答题，必须从 1 到 ${textCount} 逐题编号、` +
+          ? `简答题: 1. 答案内容...（本页共 ${textCount} 道简答题，必须从 1 到 ${textCount} 逐题编号、` +
               '每题单独一行输出；答案正文里出现的 Para. 2. / Note 3. 之类引用不是题号，不要省略）'
-          : '简答题: 1.答案内容...',
+          : '简答题: 1. 答案内容...',
       );
     }
-    if (typeCounts.has('MY_VOICE_TEXT')) lines.push('My voice文字作答: 1.英文介绍内容（500字符以内）');
-    if (typeCounts.has('SORTING')) lines.push('排序题: 按题号返回排序后的字母，如：1.B E A D C F');
-    if (typeCounts.has('MATCHING')) lines.push('匹配题: 每空一个字母，格式：1.B 2.A 3.F（不要写单词）');
+    if (typeCounts.has('MY_VOICE_TEXT')) lines.push('My voice文字作答: 1. 英文介绍内容（500字符以内）');
+    if (typeCounts.has('SORTING')) lines.push('排序题: 按题号返回排序后的字母，如：1. B E A D C F');
+    if (typeCounts.has('MATCHING')) lines.push('匹配题: 每空一个字母，格式：1. B 2. A 3. F（不要写单词）');
     if (typeCounts.has('PARAGRAPH_MATCH')) {
-      lines.push('段落信息匹配: 1.H 2.N ...（只填段落字母，同一段可重复）');
+      lines.push('段落信息匹配: 1. H 2. N ...（只填段落字母，同一段可重复）');
     }
     if (typeCounts.has('LINK_MATCH')) {
-      lines.push('连线匹配: 提示序号配选项字母，格式：1.D 2.C 3.A 4.B（不要写选项原文）');
+      lines.push('连线匹配: 提示序号配选项字母，格式：1. D 2. C 3. A 4. B（不要写选项原文）');
     }
     lines.push('-'.repeat(50));
     return lines;
@@ -876,7 +876,7 @@ export class PromptBuilder {
       `本题目组共 ${fillQuestions.length} 道小题、${totalBlanks} 个空，` +
       `请按空号 1..${totalBlanks} 连续编号作答，` +
       '不要按小题再分组，也不要在答案里加括号或额外题号，' +
-      '例如：1.answer1 2.answer2 3.answer3\n' +
+      '例如：1. answer1 2. answer2 3. answer3\n' +
       ranges.join('\n') +
       '\n'
     );
