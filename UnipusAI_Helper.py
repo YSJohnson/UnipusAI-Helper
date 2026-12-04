@@ -1,4 +1,4 @@
-﻿import hashlib, json, logging, os, sys, random, re, tempfile, threading, time, base64
+import hashlib, json, logging, os, sys, random, re, tempfile, threading, time, base64
 try:
     import winsound
 except ImportError:
@@ -4740,7 +4740,7 @@ class PromptBuilder:
             lines.append(f"     {opt.letter}. {opt.text}")
         lines.extend([
             "   请判断每个提示对应哪个选项（同一选项不应重复使用），",
-            f"   只返回 {{提示序号}}.{{选项字母}}，例如 1.D 2.C 3.A 4.B（共 {len(prompts)} 组）",
+            f"   只返回 {{提示序号}}.{{选项字母}}，例如 1. D 2. C 3. A 4. B（共 {len(prompts)} 组）",
             "",
         ])
         return lines
@@ -4756,7 +4756,7 @@ class PromptBuilder:
             lines.append(f"   空{item['index'] + 1}: {item.get('statement', '')}")
         lines.extend([
             "   请根据音频/视频转写判断每个人说了哪一句，",
-            f"   只返回 {{空号}}.{{字母}}，例如 1.A 2.C（共 {len(q.banked_blanks)} 个空）",
+            f"   只返回 {{空号}}.{{字母}}，例如 1. A 2. C（共 {len(q.banked_blanks)} 个空）",
             "   同一个字母可以在不同题里重复使用，但如果人数与陈述数相同则不要重复。",
             "",
         ])
@@ -4777,7 +4777,7 @@ class PromptBuilder:
         lines.extend([
             "",
             "   要求：每条陈述只填一个段落字母，不要写单词或句子；同一个段落可以被多条陈述重复选用。",
-            f"   只返回 空号.字母，例如 1.{letters[0]} 2.{letters[-1]}（共 {len(q.banked_blanks)} 个空）",
+            f"   只返回 空号.字母，例如 1. {letters[0]} 2. {letters[-1]}（共 {len(q.banked_blanks)} 个空）",
             "",
         ])
         return lines
@@ -4903,9 +4903,9 @@ class PromptBuilder:
 
         if is_phrase:
             lines.append("1. 必须填写完整短语（不要只填部分）")
-            lines.append("2. 按顺序给出答案，格式：1.in advance 2.make the most of ...")
+            lines.append("2. 按顺序给出答案，格式：1. in advance 2. make the most of ...")
         else:
-            lines.append("1. 按顺序给出答案，格式：1.word1 2.word2 ...")
+            lines.append("1. 按顺序给出答案，格式：1. word1 2. word2 ...")
 
         lines.append("")
         return lines
@@ -5081,11 +5081,11 @@ class PromptBuilder:
         has_multiple = QuestionType.MULTIPLE_CHOICE in type_counts
 
         if has_single and not has_multiple:
-            lines.append("单选题: 直接返回选项字母，如：A 或 1.A")
+            lines.append("单选题: 直接返回选项字母，如：A 或 1. A")
             lines.append("注意：每道题只选一个答案！")
 
         elif has_multiple and not has_single:
-            lines.append("多选题: 返回多个字母，如：AB 或 1.AB")
+            lines.append("多选题: 返回多个字母，如：AB 或 1. AB")
             lines.append("注意：每道题可能有一个或多个正确答案！")
 
         elif has_single and has_multiple:
@@ -5096,7 +5096,7 @@ class PromptBuilder:
             lines.append("判断依据：题目明确标注'多选'或有多个正确选项时选多个，否则单选")
 
         if QuestionType.BANKED_CLOZE in type_counts or QuestionType.DROPDOWN_SELECT in type_counts:
-            lines.append("选词/选择填空: 1.答案1 2.答案2 ...（答案可以是多词短语）")
+            lines.append("选词/选择填空: 1. 答案1 2. 答案2 ...（答案可以是多词短语）")
 
         if QuestionType.FILL_IN in type_counts:
             lines.append("填空题: 每空一行，按空号编号：\n1. 答案1\n2. 答案2 ...（可多词，保留小数）")
@@ -5105,25 +5105,25 @@ class PromptBuilder:
             lines.append("听力/视频填空题: 每空一行，按空号编号：\n1. 答案1\n2. 答案2 ...（照抄转写原文，保留小数）")
 
         if QuestionType.TRUE_FALSE in type_counts:
-            lines.append("判断题: 每题回答 T 或 F，如：1.T 2.F")
+            lines.append("判断题: 每题回答 T 或 F，如：1. T 2. F")
 
         if QuestionType.TEXT in type_counts:
-            lines.append("简答题: 1.答案内容...")
+            lines.append("简答题: 1. 答案内容...")
 
         if QuestionType.MY_VOICE_TEXT in type_counts:
-            lines.append("My voice文字作答: 1.英文介绍内容（500字符以内）")
+            lines.append("My voice文字作答: 1. 英文介绍内容（500字符以内）")
 
         if QuestionType.SORTING in type_counts:
-            lines.append("排序题: 按题号返回排序后的字母，如：1.B E A D C F")
+            lines.append("排序题: 按题号返回排序后的字母，如：1. B E A D C F")
 
         if QuestionType.MATCHING in type_counts:
-            lines.append("匹配题: 每空一个字母，格式：1.B 2.A 3.F（不要写单词）")
+            lines.append("匹配题: 每空一个字母，格式：1. B 2. A 3. F（不要写单词）")
 
         if QuestionType.PARAGRAPH_MATCH in type_counts:
-            lines.append("段落信息匹配: 1.H 2.N ...（只填段落字母，同一段可重复）")
+            lines.append("段落信息匹配: 1. H 2. N ...（只填段落字母，同一段可重复）")
 
         if QuestionType.LINK_MATCH in type_counts:
-            lines.append("连线匹配: 提示序号配选项字母，格式：1.D 2.C 3.A 4.B（不要写选项原文）")
+            lines.append("连线匹配: 提示序号配选项字母，格式：1. D 2. C 3. A 4. B（不要写选项原文）")
 
         lines.append("-" * 50)
         return lines
@@ -5138,7 +5138,7 @@ class PromptBuilder:
             if q.banked_options:
                 lines.append(f"   可选选项: {', '.join(q.banked_options)}")
                 lines.append("   （只能从选项中选择；必要时按语法改变词形，句首记得大写）")
-            lines.append("   要求：按顺序给出答案，格式：1.答案1 2.答案2 ...")
+            lines.append("   要求：按顺序给出答案，格式：1. 答案1 2. 答案2 ...")
             lines.append("")
             return lines
 
@@ -5159,7 +5159,7 @@ class PromptBuilder:
             lines.append(f"   空{i}: {context}")
 
         lines.append("")
-        lines.append("要求：按顺序给出答案，格式：1.do 2.make ...")
+        lines.append("要求：按顺序给出答案，格式：1. do 2. make ...")
         lines.append("")
         return lines
 
@@ -11541,6 +11541,36 @@ class AISolver:
                 return False
         return False
 
+    @staticmethod
+    def _normalize_task_link_target(driver, element) -> None:
+        """把任务行链接的 target 归一化为 ``_self``，避免点击后新开标签页。
+
+        目录里的任务行可能是 ``<a target="_blank">``：点击后当前目录页不会跳转，
+        既会让“任务页是否打开”的校验误判，也会把新标签页变成无人处理的孤儿页。
+        """
+        anchor = None
+        for by, selector in (
+            (By.XPATH, 'ancestor-or-self::a[@href][1]'),
+            (By.CSS_SELECTOR, 'a[href]'),
+        ):
+            try:
+                anchor = element.find_element(by, selector)
+                break
+            except Exception:
+                anchor = None
+        if anchor is None:
+            return
+        try:
+            target = (anchor.get_attribute('target') or '').strip()
+        except Exception:
+            return
+        if target and target.lower() != '_self':
+            try:
+                driver.execute_script(
+                    "arguments[0].setAttribute('target', '_self');", anchor)
+            except Exception:
+                pass
+
     def _click_publish_task_by_name(self, tab_name: str, matching_indices: set,
                                     home_url: str, timeout: float = 3.0,
                                     name_occurrence: int = 0) -> bool:
@@ -11584,6 +11614,7 @@ class AISolver:
                 print("    任务所在章节与扫描结果不一致，跳过")
                 return False
             for element in (name_elem, row):
+                self._normalize_task_link_target(self.driver, element)
                 try:
                     self.driver.execute_script("arguments[0].click();", element)
                 except Exception:
@@ -11798,7 +11829,7 @@ class AISolver:
             if not prompt:
                 continue
             prompt += (f"\n本批只包含第 {start + 1}-{end} 空，请按这些空号作答，"
-                       f"格式：{start + 1}.答案 {start + 2}.答案 ...")
+                       f"格式：{start + 1}. 答案 {start + 2}. 答案 ...")
             if used_answers and re.search(r'\b(?:only\s+once|once\s+only)\b', q.directions or '', re.I):
                 prompt += ("\n【已用答案】前面批次已填入：" + "；".join(used_answers) +
                            "。词库里的每个表达只能用一次，本批不得重复使用，"
@@ -11812,7 +11843,7 @@ class AISolver:
                     pending[0:0] = [(start, mid), (mid, end)]
                 else:
                     retry_prompt = (f"【填空】请只回答第 {start + 1}-{end} 空，"
-                                    f"每空一个答案（可以是多词短语），格式：{start + 1}.答案\n"
+                                    f"每空一个答案（可以是多词短语），格式：{start + 1}. 答案\n"
                                     f"{q.text[:1200]}")
                     for item in sub_blanks:
                         retry_prompt += f"\n空{item['index'] + 1}: 提示 {item.get('hint', '') or '无'}；前文 {item.get('context', '')[-80:]}"
@@ -12301,7 +12332,7 @@ class AISolver:
             return 0
         prompt = self.prompt_builder.build(questions, directions)
         prompt += ("\n\n【修正要求】上一轮这些题没有填好：答案格式不符合题型或没有写进输入框。"
-                   "请严格按题型作答——选项/匹配题只输出字母（如 1.B），填空题每空一个答案，"
+                   "请严格按题型作答——选项/匹配题只输出字母（如 1. B），填空题每空一个答案，"
                    "文本题给完整段落，不要解释、不要重复题号之外的文字。")
         response = self.ai_client.ask(
             prompt, stop_requested=self.stop_requested,
@@ -14831,7 +14862,7 @@ class AISolver:
             f"本题目组共 {len(fill_questions)} 道小题、{total_blanks} 个空，"
             f"请按空号 1..{total_blanks} 连续编号作答，"
             "不要按小题再分组，也不要在答案里加括号或额外题号，"
-            "例如：1.answer1 2.answer2 3.answer3\n"
+            "例如：1. answer1 2. answer2 3. answer3\n"
             + '\n'.join(ranges) + '\n'
         )
 

@@ -9,6 +9,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import UnipusAI_Helper as m
@@ -194,6 +195,24 @@ class AnswerExecutorParsingTests(unittest.TestCase):
             ["clean energy", "optimistic"],
         )
 
+    def test_compact_numbered_answers_are_not_blank_markers(self):
+        # `\.(?!\d)` 收紧后，无空格的 `1.24` 不再被当作空位号，避免把小数答案拆坏。
+        self.assertEqual(m.AnswerExecutor._split_numbered_answers("1.24", 1), [])
+        self.assertEqual(m.AnswerExecutor._split_numbered_answers("1.24 2.36", 2), [])
+        # 单个小数答案仍按字面值保留，不会被误拆成空位 3 + 答案 14
+        self.assertEqual(m.AnswerExecutor._parse_banked_answer("3.14", 1), ["3.14"])
+
+    def test_spaced_numbered_answers_keep_numeric_values(self):
+        self.assertEqual(
+            m.AnswerExecutor._split_numbered_answers("1. 24 2. 36", 2), ["24", "36"]
+        )
+        self.assertEqual(
+            m.AnswerExecutor._split_numbered_answers("1. 3.14 2. 2.5", 2), ["3.14", "2.5"]
+        )
+        self.assertEqual(
+            m.AnswerExecutor._parse_banked_answer("1. 24 2. 36", 2), ["24", "36"]
+        )
+
     def test_resolve_dropdown_choice(self):
         blank = {"options": ["/s/", "/z/", "/ɪz/"]}
         self.assertEqual(m.AnswerExecutor._resolve_dropdown_choice("/z/", blank), ("/z/", 1))
@@ -235,6 +254,69 @@ class AnswerExecutorParsingTests(unittest.TestCase):
             ex._match_to_option("having something to do with", ["have ... to do with"], True),
             "having something to do with",
         )
+
+
+class PromptNumberingFormatTests(unittest.TestCase):
+    def _builder(self):
+        return m.PromptBuilder(SimpleNamespace(accumulated_passages=[]))
+
+    def test_format_instructions_use_spaced_numbering(self):
+        text = "\n".join(self._builder()._format_instructions({
+            m.QuestionType.BANKED_CLOZE: 1,
+            m.QuestionType.DROPDOWN_SELECT: 1,
+            m.QuestionType.TEXT: 1,
+        }))
+        self.assertIn("1. 答案1", text)
+        self.assertIn("1. 答案内容", text)
+        self.assertNotIn("1.答案", text)
+
+    def test_dropdown_prompt_uses_spaced_numbering(self):
+        q = m.Question(
+            number=1,
+            text="Choose (1) and (2)",
+            q_type=m.QuestionType.DROPDOWN_SELECT,
+            element=None,
+            blank_count=2,
+        )
+        text = "\n".join(self._builder()._build_dropdown_select(q))
+        self.assertIn("1. 答案1", text)
+        self.assertNotIn("1.答案", text)
+
+    def test_chunked_fill_prompt_uses_spaced_numbering(self):
+        asked = []
+
+        def ask(prompt, **_kwargs):
+            asked.append(prompt)
+            return "1. 24 2. 36"
+
+        solver = object.__new__(m.AISolver)
+        solver.ai_client = SimpleNamespace(accumulated_passages=[], material_messages=[], ask=ask)
+        solver.prompt_builder = self._builder()
+        solver.vocab_store = None
+        solver.stop_requested = threading.Event()
+        solver._should_stop = lambda: False
+        solver._question_screenshot = lambda _questions: None
+        solver._accuracy_controller = lambda: SimpleNamespace(
+            apply_to_blank_list=lambda answers, **_kwargs: (list(answers), 0)
+        )
+        solver.executor = SimpleNamespace(
+            _strip_given_prefix=lambda _hint, answer: answer,
+            _fill_text_input_verified=lambda _inp, _answer: True,
+        )
+        q = m.Question(
+            number=1,
+            text="Fill (1) and (2)",
+            q_type=m.QuestionType.FILL_IN,
+            element=None,
+            inputs=[object(), object()],
+            banked_blanks=[
+                {"index": 0, "hint": "", "context": ""},
+                {"index": 1, "hint": "", "context": ""},
+            ],
+        )
+        self.assertTrue(m.AISolver._answer_chunked_fill(solver, q))
+        self.assertIn("格式：1. 答案 2. 答案 ...", asked[0])
+        self.assertNotIn("1.答案", asked[0])
 
 
 class VocabularyStoreTests(unittest.TestCase):
