@@ -1144,6 +1144,10 @@ class UnitSelectionTests(QuietTests):
     def test_section_mismatch_blocks_same_named_task(self):
         solver, container, tab = self.selected_solver()
         solver.driver.execute_script.return_value = [{'index': 0, 'name': 'Practicing', 'section': 'Other section'}]
+        # 点击逻辑已收敛到 _click_publish_task_by_name；MagicMock 会把它替换成恒真桩，
+        # 这里委托真实实现，确保“分节索引不一致就跳过”的判断真的被执行。
+        solver._click_publish_task_by_name.side_effect = (
+            lambda *args, **kwargs: m.AISolver._click_publish_task_by_name(solver, *args, **kwargs))
         with patch.object(m, 'WebDriverWait') as wait, patch.object(m, 'select_course_unit'):
             wait.return_value.until.return_value = container
             self.assertEqual(m.AISolver._process_selected_tab(solver, tab, 1, 2, 'Chapter', 'directory'), 'skipped')
