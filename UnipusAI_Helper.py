@@ -13189,8 +13189,8 @@ class AISolver:
                 anchor_missing_since = None
                 print("    阅读器未渲染出任务锚点，改用新标签页重新打开...")
                 if self._publish_open_task_in_new_tab():
-                    # 新标签页要重新加载整章，给它额外的时间并先等 5 秒再重查 iframe
-                    deadline = max(deadline, time.monotonic() + 25.0)
+                    # 新标签页要重新加载整章：5 秒固定等待之外再留满 25 秒加载余量
+                    deadline = max(deadline, time.monotonic() + 5.0 + 25.0)
                     if self.stop_requested.wait(5.0):
                         return False
                     continue
@@ -13857,22 +13857,13 @@ class AISolver:
             "Object.defineProperty(navigator, 'webdriver', {get: () => false});",
             RECORD_MIC_BOOTSTRAP_JS,
         ]
-        guard = globals().get('BACKGROUND_GUARD_JS')
-        if guard:
-            scripts.append(guard)
         for source in scripts:
             try:
                 driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": source})
             except Exception as exc:
                 print(f"    新标签页脚本注入失败：{str(exc)[:80]}")
-        for command, params in (
-            ("Emulation.setFocusEmulationEnabled", {"enabled": True}),
-            ("Page.setWebLifecycleState", {"state": "active"}),
-        ):
-            try:
-                driver.execute_cdp_cmd(command, params)
-            except Exception:
-                pass
+        # 焦点/生命周期保活与后台可见性守卫和启动阶段共用同一实现
+        UCampusBot._apply_background_keepalive(driver)
 
     def _publish_restore_after_failed_tab(self, new_handle, previous) -> None:
         """新标签页加载失败时关掉空白页并切回原标签，避免后续在空白页空转。"""
