@@ -525,6 +525,94 @@ class PublishQuizFlowTests(QuietQuizTests):
         self.assertTrue(result)
         solver.publish_executor.execute.assert_called_once_with(q_link, '1.A')
 
+    def test_carousel_mini_quiz_slides_offscreen_group_and_finalizes_score_submit(self):
+        # element_text falls back to textContent for off-screen carousel slides
+        drv = MagicMock()
+        drv.execute_script.return_value = 'Off-screen question stem'
+        parser = PublishQuestionParser(drv)
+        off_el = MagicMock()
+        off_el.text = ''
+        self.assertEqual(parser.element_text(off_el), 'Off-screen question stem')
+
+        # Carousel slide helper clicks 下一题 until group enters viewport
+        solver = self._build_solver()
+        next_btn = MagicMock()
+        next_btn.is_displayed.return_value = True
+        slide_checks = iter([True, False])
+        solver.driver.execute_script.side_effect = lambda script, *args: next(slide_checks)
+        solver.driver.find_elements.return_value = [next_btn]
+        with patch('UnipusAI_Helper.WebDriverHelper.safe_click', return_value=True) as click_mock, \
+                patch.object(solver.stop_requested, 'wait', return_value=False):
+            solver._publish_slide_carousel_to_group(MagicMock())
+        click_mock.assert_called_once_with(solver.driver, next_btn)
+
+        # Full carousel quiz without 答题卡共计 & without parent confirm modal, followed by 成绩提交
+        solver2 = self._build_solver()
+        frame = MagicMock()
+        cover = MagicMock()
+        quiz_link = MagicMock()
+        quiz_link.find_elements.return_value = [cover]
+        submit_btn = MagicMock()
+        score_submit_btn = MagicMock()
+        score_submit_btn.is_displayed.return_value = True
+        score_submit_btn.is_enabled.return_value = True
+        body_texts = iter([
+            '第 1 轮 问题 0 / 1',
+            '第 1 轮 问题 1 / 1',
+            '本轮得分 100 成绩提交 继续挑战',
+            '最终得分：100',
+        ])
+        body = MagicMock()
+        type(body).text = property(lambda self: next(body_texts, '最终得分：100'))
+        solver2.driver.find_element.return_value = body
+        score_btn_visible = [True]
+
+        def fake_find_elements(by, sel):
+            if sel == '[data-lexical-node-type="quiz-paper-link"]':
+                return [quiz_link]
+            if '提交' in sel and '成绩提交' not in sel:
+                return [submit_btn]
+            if '成绩提交' in sel:
+                return [score_submit_btn] if score_btn_visible[0] else []
+            return []
+
+        solver2.driver.find_elements.side_effect = fake_find_elements
+        solver2.driver.execute_script.return_value = False
+        solver2._publish_scoped_groups = MagicMock(return_value=[{'element': quiz_link}])
+        grp_el = MagicMock()
+        solver2.publish_parser.collect_groups.return_value = [
+            {'type': 'single_choice_group', 'kind': 'choice', 'element': grp_el}
+        ]
+        q1 = Question(
+            number=1, text='Q1', q_type=QuestionType.SINGLE_CHOICE,
+            element=grp_el, group=grp_el,
+            options=[Option(letter='A', text='Alpha', element=MagicMock(), is_selected=False)],
+        )
+        solver2.publish_parser.parse_group.return_value = [q1]
+        solver2.publish_parser._question_nodes.return_value = [grp_el]
+        solver2.publish_parser.group_direction.return_value = 'Pick one'
+        solver2.ai_client.ask.return_value = 'A'
+
+        clicked = []
+        def fake_click(_d, el):
+            clicked.append(el)
+            if el is score_submit_btn:
+                score_btn_visible[0] = False
+            return True
+
+        wait_results = iter([True, frame, True, True])
+        with patch('UnipusAI_Helper.PublishFrameContext') as ctx, \
+                patch('UnipusAI_Helper.WebDriverHelper.safe_click', side_effect=fake_click), \
+                patch('UnipusAI_Helper.WebDriverWait') as wait_cls, \
+                patch.object(solver2.stop_requested, 'wait', return_value=False):
+            ctx.return_value.__enter__.return_value = SimpleNamespace(entered=True)
+            wait_cls.return_value.until.side_effect = lambda pred: next(wait_results)
+            ok = solver2._publish_process_quiz()
+
+        self.assertTrue(ok)
+        self.assertIn(submit_btn, clicked)
+        self.assertIn(score_submit_btn, clicked)
+
 
 if __name__ == '__main__':
     unittest.main()
