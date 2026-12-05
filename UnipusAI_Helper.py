@@ -8518,10 +8518,11 @@ class PublishAnswerExecutor(AnswerExecutor):
 
     LINK_ONCE_JS = """
     const group = arguments[0];
-    const sourceId = arguments[1];
-    const targetId = arguments[2];
+    const sourceId = String(arguments[1] || '');
+    const targetId = String(arguments[2] || '');
     const steps = 12;
-    const nodeOf = (id) => group.querySelector('.react-flow__node[data-id="' + id + '"]');
+    const allNodes = [...group.querySelectorAll('.react-flow__node')];
+    const nodeOf = (id) => allNodes.find((n) => (n.getAttribute('data-id') || '') === id);
     const sourceNode = nodeOf(sourceId);
     const targetNode = nodeOf(targetId);
     if (!sourceNode || !targetNode) return 'no-node';
@@ -8532,8 +8533,17 @@ class PublishAnswerExecutor(AnswerExecutor):
       const box = el.getBoundingClientRect();
       return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
     };
-    const from = centerOf(sourceHandle);
-    const to = centerOf(targetHandle);
+    const ensureVisible = (el) => {
+      try {
+        const box = el.getBoundingClientRect();
+        const margin = Math.min(110, Math.floor((window.innerHeight || 600) * 0.16));
+        if (box.top < margin || box.bottom > (window.innerHeight - margin)) {
+          el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+        }
+      } catch (_) {
+        try { el.scrollIntoView({ block: 'center' }); } catch (_) {}
+      }
+    };
     const fire = (el, type, point, buttons) => {
       el.dispatchEvent(new MouseEvent(type, {
         bubbles: true, cancelable: true, composed: true,
@@ -8541,11 +8551,24 @@ class PublishAnswerExecutor(AnswerExecutor):
         button: 0, buttons: buttons, view: window,
       }));
     };
+    ensureVisible(sourceHandle);
+    const from = centerOf(sourceHandle);
     fire(sourceHandle, 'mousedown', from, 1);
-    for (let step = 1; step <= steps; step++) {
+    const half = Math.max(1, Math.floor(steps / 2));
+    const midTarget = centerOf(targetHandle);
+    for (let step = 1; step <= half; step++) {
       fire(sourceHandle, 'mousemove', {
-        x: from.x + (to.x - from.x) * step / steps,
-        y: from.y + (to.y - from.y) * step / steps,
+        x: from.x + (midTarget.x - from.x) * step / steps,
+        y: from.y + (midTarget.y - from.y) * step / steps,
+      }, 1);
+    }
+    ensureVisible(targetHandle);
+    const fromAfter = centerOf(sourceHandle);
+    const to = centerOf(targetHandle);
+    for (let step = half + 1; step <= steps; step++) {
+      fire(sourceHandle, 'mousemove', {
+        x: fromAfter.x + (to.x - fromAfter.x) * step / steps,
+        y: fromAfter.y + (to.y - fromAfter.y) * step / steps,
       }, 1);
     }
     fire(targetHandle, 'mousemove', to, 1);
@@ -8604,18 +8627,41 @@ class PublishAnswerExecutor(AnswerExecutor):
         before = self._link_edge_count(group)
         linked = 0
         for index, letter in pairs:
+            if self.stop_requested is not None and self.stop_requested.is_set():
+                return False
             source = prompts[index]
             target = letter_to_item.get(letter)
             if not target:
                 continue
-            try:
-                result = self.driver.execute_script(
-                    self.LINK_ONCE_JS, group, source.get('id'), target.get('id'))
-            except Exception as exc:
-                print(f"\t连线匹配：{index + 1}→{letter} 异常 {type(exc).__name__}")
+            source_id = str(source.get('id') or '')
+            target_id = str(target.get('id') or '')
+            if not source_id or not target_id:
                 continue
-            time.sleep(0.35)
-            now = self._link_edge_count(group)
+            result = 'error'
+            now = before
+            for link_attempt in range(3):
+                src_arg = target_id if link_attempt == 2 else source_id
+                dst_arg = source_id if link_attempt == 2 else target_id
+                try:
+                    result = self.driver.execute_script(
+                        self.LINK_ONCE_JS, group, src_arg, dst_arg)
+                except Exception as exc:
+                    result = f'error:{type(exc).__name__}'
+                    if link_attempt == 2:
+                        print(f"\t连线匹配：{index + 1}→{letter} 异常 {type(exc).__name__}")
+                    continue
+                if self.stop_requested is not None and self.stop_requested.wait(0.35):
+                    return False
+                if self.stop_requested is None:
+                    time.sleep(0.35)
+                now = self._link_edge_count(group)
+                if result == 'ok' and now > before:
+                    break
+                if link_attempt < 2:
+                    if self.stop_requested is not None and self.stop_requested.wait(0.25):
+                        return False
+                    if self.stop_requested is None:
+                        time.sleep(0.25)
             if result == 'ok' and now > before:
                 linked += 1
                 before = now
