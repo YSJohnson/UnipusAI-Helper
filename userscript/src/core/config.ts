@@ -45,6 +45,7 @@ export const DEFAULT_CONFIG: UserConfig = {
   video_playback_rate: 2,
   exclude_ungraded: false,
   vocab_record_enabled: true,
+  media_fast_skip: false,
 };
 
 const TTS_ENGINES: readonly TtsEngine[] = ['openai', 'custom', 'off'];
@@ -148,6 +149,10 @@ export function validateConfig(raw: unknown): UserConfig {
     vocab_record_enabled: truthy(
       data.vocab_record_enabled ?? DEFAULT_CONFIG.vocab_record_enabled,
       DEFAULT_CONFIG.vocab_record_enabled,
+    ),
+    media_fast_skip: truthy(
+      data.media_fast_skip ?? DEFAULT_CONFIG.media_fast_skip,
+      DEFAULT_CONFIG.media_fast_skip,
     ),
   };
 }

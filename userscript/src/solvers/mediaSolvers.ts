@@ -13,6 +13,179 @@ import { md5Hex, sleep } from '../core/py';
 export const STALL_ABORT_SECONDS = 90;
 export const AUDIO_STALL_SECONDS = 30;
 export const POPUP_PAUSE_CAP_SECONDS = 300;
+/** 音视频快进开关：起播满 2 秒后跳到结尾前 2 秒（仅针对时长 > 5 秒的媒体）。 */
+export const FAST_SKIP_PLAY_SECONDS = 2;
+export const FAST_SKIP_TAIL_SECONDS = 2;
+export const FAST_SKIP_MIN_DURATION = 5;
+
+const fastSkippedMedia = new WeakMap<HTMLMediaElement, string>();
+
+function mediaSourceKey(media: HTMLMediaElement): string {
+  try {
+    const src =
+      String((media as unknown as { currentSrc?: unknown }).currentSrc ?? '') ||
+      String(media.getAttribute?.('src') ?? '') ||
+      String(media.querySelector?.('source[src]')?.getAttribute('src') ?? '');
+    return src.split('#')[0] || '__inline_media__';
+  } catch {
+    return '__inline_media__';
+  }
+}
+
+function isFastSkipExcluded(media: HTMLMediaElement): boolean {
+  try {
+    if (media.closest?.('.audio-replay')) return true;
+    // 角色扮演的对白播放器需要按对话轮次完整触发录音衔接，不能被快进跳过。
+    if (media.closest?.('.role-play-wrapper, .role-reply, .role-play-quiz')) return true;
+    const lexicalAudio = media.closest?.('[data-lexical-node-type="insert-audio"]');
+    if (lexicalAudio && String(lexicalAudio.getAttribute('data-media-inline') ?? '').toLowerCase() === 'true') {
+      return true;
+    }
+    if (String(media.getAttribute?.('data-media-inline') ?? '').toLowerCase() === 'true') {
+      return true;
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
+/**
+ * 若满足「播放满 2 秒 + 总时长 > 5 秒 + 尚未接近结尾」则直接将媒体进度拖到结尾前 2 秒。
+ * 同一媒体（按 `src` 去重）仅执行一次，返回是否实际触发了跳转。
+ */
+export function tryFastSkipMedia(
+  media: HTMLMediaElement,
+  state: { startedAtMs: number; startCurrentTime: number; nowMs: number },
+  log?: (message: string) => void,
+): boolean {
+  if (!media || mediaEnded(media) || isFastSkipExcluded(media)) return false;
+  const duration = mediaValue(media, 'duration');
+  if (!(duration > FAST_SKIP_MIN_DURATION)) return false;
+  const current = mediaValue(media, 'currentTime');
+  const target = Math.max(0, duration - FAST_SKIP_TAIL_SECONDS);
+  if (current >= target - 0.2) return false;
+  const key = mediaSourceKey(media);
+  if (fastSkippedMedia.get(media) === key) return false;
+
+  const playedElapsedMs = state.nowMs - state.startedAtMs;
+  const advancedSec = current - state.startCurrentTime;
+  const playedEnough =
+    advancedSec >= FAST_SKIP_PLAY_SECONDS ||
+    (playedElapsedMs >= FAST_SKIP_PLAY_SECONDS * 1000 && advancedSec > 0.05);
+  if (!playedEnough) return false;
+
+  setMediaProps(media, { currentTime: target });
+  fastSkippedMedia.set(media, key);
+  log?.(
+    `   音视频快进：已播放 2s，跳转至结尾前 2s（${target.toFixed(1)}s / ${duration.toFixed(1)}s）`,
+  );
+  return true;
+}
+
+/**
+ * 全局捕获阶段监听页面中任意 `<audio>` / `<video>` 播放：
+ * 当 `isEnabled()` 为真时，检测到播放满 2 秒即自动拖到结尾前 2 秒（支持脚本自动与手动点播，实时响应开关变化）。
+ */
+export function installMediaFastSkipWatcher(
+  doc: Document | null | undefined,
+  isEnabled: () => boolean,
+  options: { now?: () => number; log?: (message: string) => void } = {},
+): { dispose: () => void } {
+  if (!doc || typeof doc.addEventListener !== 'function') {
+    return { dispose: () => undefined };
+  }
+  const now = options.now ?? (() => Date.now());
+  const trackers = new WeakMap<
+    HTMLMediaElement,
+    { key: string; startedAtMs: number; startCurrentTime: number; timer?: ReturnType<typeof setTimeout> }
+  >();
+
+  const isMedia = (target: EventTarget | null): target is HTMLMediaElement => {
+    if (!target || typeof target !== 'object') return false;
+    const tag = String((target as { tagName?: unknown }).tagName ?? '').toUpperCase();
+    return tag === 'AUDIO' || tag === 'VIDEO';
+  };
+
+  const ensureTracker = (media: HTMLMediaElement) => {
+    const key = mediaSourceKey(media);
+    const existing = trackers.get(media);
+    if (existing && existing.key === key) return existing;
+    if (existing?.timer) clearTimeout(existing.timer);
+    const created = {
+      key,
+      startedAtMs: now(),
+      startCurrentTime: mediaValue(media, 'currentTime'),
+    };
+    trackers.set(media, created);
+    return created;
+  };
+
+  const checkMedia = (media: HTMLMediaElement): void => {
+    if (!isEnabled()) return;
+    if ((media as unknown as { paused?: unknown }).paused === true) return;
+    const tracker = ensureTracker(media);
+    tryFastSkipMedia(
+      media,
+      {
+        startedAtMs: tracker.startedAtMs,
+        startCurrentTime: tracker.startCurrentTime,
+        nowMs: now(),
+      },
+      options.log,
+    );
+  };
+
+  const onPlay = (event: Event): void => {
+    if (!isMedia(event.target)) return;
+    const media = event.target;
+    if (isFastSkipExcluded(media)) return;
+    const key = mediaSourceKey(media);
+    const prev = trackers.get(media);
+    if (prev?.timer) clearTimeout(prev.timer);
+    // 重新从头播放时允许再次快进
+    if (mediaValue(media, 'currentTime') < 1 && fastSkippedMedia.get(media) === key) {
+      fastSkippedMedia.delete(media);
+    }
+    const tracker: {
+      key: string;
+      startedAtMs: number;
+      startCurrentTime: number;
+      timer?: ReturnType<typeof setTimeout>;
+    } = {
+      key,
+      startedAtMs: now(),
+      startCurrentTime: mediaValue(media, 'currentTime'),
+    };
+    tracker.timer = setTimeout(() => {
+      checkMedia(media);
+    }, FAST_SKIP_PLAY_SECONDS * 1000 + 150);
+    trackers.set(media, tracker);
+  };
+
+  const onTimeUpdate = (event: Event): void => {
+    if (!isMedia(event.target)) return;
+    checkMedia(event.target);
+  };
+
+  const onEnded = (event: Event): void => {
+    if (!isMedia(event.target)) return;
+    const prev = trackers.get(event.target);
+    if (prev?.timer) clearTimeout(prev.timer);
+    trackers.delete(event.target);
+  };
+
+  doc.addEventListener('play', onPlay, true);
+  doc.addEventListener('timeupdate', onTimeUpdate, true);
+  doc.addEventListener('ended', onEnded, true);
+  return {
+    dispose: () => {
+      doc.removeEventListener('play', onPlay, true);
+      doc.removeEventListener('timeupdate', onTimeUpdate, true);
+      doc.removeEventListener('ended', onEnded, true);
+    },
+  };
+}
 
 export type SolverLogLike =
   | ((message: string) => void)
@@ -42,6 +215,8 @@ export interface MediaSolverDeps {
   audioStallSeconds?: number;
   /** 音频倍速（来自 `video_playback_rate`，上限 2x，避免平台判为异常）。 */
   playbackRate?: number;
+  /** 开启后，音视频播放满 2 秒自动跳至结尾前 2 秒。 */
+  fastSkip?: boolean;
 }
 
 export interface VideoTranscriptDeps {
@@ -455,6 +630,7 @@ export async function solveVideoQuestion(
   let popupTotal = 0;
   let popupActiveStart: number | null = null;
   let current = mediaValue(video, 'currentTime');
+  const startCurrentTime = current;
   let lastChange = now();
   let lastPopupAttempt = 0;
   const seenPopups = new Set<string>();
@@ -473,6 +649,18 @@ export async function solveVideoQuestion(
     }
 
     const popup = detectPopupQuestion(doc, win, seenPopups);
+    if (deps.fastSkip && !popup) {
+      if (
+        tryFastSkipMedia(
+          video,
+          { startedAtMs: start, startCurrentTime, nowMs: tick },
+          log,
+        )
+      ) {
+        current = mediaValue(video, 'currentTime');
+        lastChange = tick;
+      }
+    }
     if (popup && tick - lastPopupAttempt >= 500) {
       lastPopupAttempt = tick;
       popupActiveStart = tick;
@@ -617,6 +805,7 @@ export async function solveAudioQuestion(
     }
     const start = now();
     let lastTime = mediaValue(audio, 'currentTime');
+    const startCurrentTime = lastTime;
     let lastProgress = now();
     for (;;) {
       if (deps.signal?.aborted) return false;
@@ -653,6 +842,17 @@ export async function solveAudioQuestion(
       }
       if (Math.abs(current - lastTime) > 0.01) {
         lastTime = current;
+        lastProgress = tick;
+      }
+      if (
+        deps.fastSkip &&
+        tryFastSkipMedia(
+          audio,
+          { startedAtMs: start, startCurrentTime, nowMs: tick },
+          log,
+        )
+      ) {
+        lastTime = mediaValue(audio, 'currentTime');
         lastProgress = tick;
       }
       if (tick - lastProgress >= stallSeconds * 1000) {

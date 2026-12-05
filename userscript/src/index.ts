@@ -19,6 +19,7 @@ import type { AppSnapshot } from './engine/runner';
 import { AppRunner, attachIframeWorker } from './engine/runner';
 import type { IframeWorkerHandle } from './engine/runner';
 import { installRouteWatcher } from './engine/routeWatcher';
+import { installMediaFastSkipWatcher } from './solvers/mediaSolvers';
 import { WorkbenchUI } from './ui/workbench';
 import type { LogEntry } from './types/models';
 
@@ -97,6 +98,11 @@ function init(): void {
 
   if (!isTop) {
     const worker = attachIframeWorker(win, doc, { config });
+    const fastSkipWatcher = installMediaFastSkipWatcher(
+      doc,
+      () => Boolean(loadConfig().media_fast_skip),
+      { log: (message) => worker.logger.info(message) },
+    );
     worker.logger.info(
       `UnipusAI-Helper v${VERSION} 子页面执行器已就绪（${worker.pageKind}）`,
     );
@@ -109,6 +115,7 @@ function init(): void {
     win.addEventListener(
       'pagehide',
       () => {
+        fastSkipWatcher.dispose();
         worker.dispose();
       },
       { once: true },
@@ -117,6 +124,11 @@ function init(): void {
   }
 
   const runner = new AppRunner({ win, doc, config, version: VERSION });
+  const fastSkipWatcher = installMediaFastSkipWatcher(
+    doc,
+    () => Boolean(runner.config.media_fast_skip),
+    { log: (message) => runner.logger.info(message) },
+  );
   const ui = new WorkbenchUI({ runner, win, doc });
   ui.registerMenuCommands();
   // SPA 路由感知：ucloud.unipus.cn 是 React 应用，跨页不整页刷新
@@ -137,6 +149,7 @@ function init(): void {
   win.addEventListener(
     'pagehide',
     () => {
+      fastSkipWatcher.dispose();
       routeWatcher.dispose();
       ui.destroy();
       runner.dispose();

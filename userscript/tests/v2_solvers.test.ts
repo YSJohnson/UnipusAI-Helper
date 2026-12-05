@@ -23,11 +23,13 @@ import {
 } from '../src/solvers/speakingSolvers';
 import {
   detectPopupQuestion,
+  installMediaFastSkipWatcher,
   preprocessAudioTranscriptIfNeeded,
   solveAudioQuestion,
   solveVideoQuestion,
+  tryFastSkipMedia,
 } from '../src/solvers/mediaSolvers';
-import { DEFAULT_CONFIG } from '../src/core/config';
+import { DEFAULT_CONFIG, validateConfig } from '../src/core/config';
 import { isLayoutAvailable } from '../src/browser/domUtils';
 import { installSubmitNetworkHook } from '../src/browser/bootstrap';
 
@@ -3963,5 +3965,182 @@ describe('Issue #82 · banked-cloze block splitting and video-to-next-page tasks
     expect(result.pages).toBe(2);
     expect(solveVideoQuestion).toHaveBeenCalledTimes(1);
     expect(textInputValue(doc.getElementById('s2-one'))).toBe('T');
+  });
+});
+
+// --------------------------------------------------------------------------- //
+// 音视频快进开关（media_fast_skip）
+// --------------------------------------------------------------------------- //
+
+describe('media_fast_skip switch', () => {
+  it('fast-skips video and audio to duration - 2 after 2s when fastSkip is enabled', async () => {
+    expect(DEFAULT_CONFIG.media_fast_skip).toBe(false);
+    expect(validateConfig({ media_fast_skip: true }).media_fast_skip).toBe(true);
+
+    // 1) 视频快进
+    const { win, doc } = createWindow(
+      '<div class="layoutBody-container"><video src="https://cdn/v.mp4"></video></div>',
+    );
+    const video = doc.querySelector('video')!;
+    let vCur = 0;
+    let vEnded = false;
+    Object.defineProperties(video, {
+      duration: { get: () => 120, configurable: true },
+      currentTime: {
+        get: () => vCur,
+        set: (val: number) => {
+          vCur = val;
+        },
+        configurable: true,
+      },
+      ended: { get: () => vEnded, configurable: true },
+      play: { value: () => Promise.resolve(), configurable: true },
+    });
+    let vNow = 0;
+    const vOk = await solveVideoQuestion(
+      { number: 1, text: '', q_type: QuestionType.VIDEO, element: doc.querySelector('.layoutBody-container') },
+      {
+        win,
+        doc,
+        fastSkip: true,
+        now: () => vNow,
+        sleepFn: async (ms: number) => {
+          vNow += ms;
+          vCur += ms / 1000;
+          if (vCur >= 120) vEnded = true;
+        },
+      },
+    );
+    expect(vOk).toBe(true);
+    expect(vNow).toBeLessThan(10_000);
+
+    // 2) 音频快进
+    const { win: aWin, doc: aDoc } = createWindow(
+      '<div class="layoutBody-container"><audio src="https://cdn/a.mp3"></audio></div>',
+    );
+    const audio = aDoc.querySelector('audio')!;
+    let aCur = 0;
+    let aEnded = false;
+    Object.defineProperties(audio, {
+      duration: { get: () => 90, configurable: true },
+      currentTime: {
+        get: () => aCur,
+        set: (val: number) => {
+          aCur = val;
+        },
+        configurable: true,
+      },
+      ended: { get: () => aEnded, configurable: true },
+      play: { value: () => Promise.resolve(), configurable: true },
+    });
+    let aNow = 0;
+    const aOk = await solveAudioQuestion(
+      { number: 1, text: '', q_type: QuestionType.AUDIO, element: aDoc.querySelector('.layoutBody-container') },
+      {
+        win: aWin,
+        doc: aDoc,
+        fastSkip: true,
+        now: () => aNow,
+        sleepFn: async (ms: number) => {
+          aNow += ms;
+          aCur += ms / 1000;
+          if (aCur >= 90) aEnded = true;
+        },
+      },
+    );
+    expect(aOk).toBe(true);
+    expect(aNow).toBeLessThan(10_000);
+  });
+
+  it('installMediaFastSkipWatcher jumps playing media to tail after 2s and skips short or replay audio', () => {
+    const { win, doc } = createWindow(`
+      <video id="v" src="https://cdn/lesson.mp4"></video>
+      <div class="audio-replay"><audio id="replay" src="https://cdn/mine.mp3"></audio></div>
+      <audio id="short" src="https://cdn/word.mp3"></audio>
+    `);
+    let enabled = false;
+    let nowMs = 1000;
+    const watcher = installMediaFastSkipWatcher(doc, () => enabled, { now: () => nowMs });
+
+    const setupMedia = (el: HTMLMediaElement, duration: number) => {
+      let cur = 0;
+      Object.defineProperties(el, {
+        duration: { get: () => duration, configurable: true },
+        paused: { get: () => false, configurable: true },
+        ended: { get: () => false, configurable: true },
+        currentTime: {
+          get: () => cur,
+          set: (val: number) => {
+            cur = val;
+          },
+          configurable: true,
+        },
+      });
+      return {
+        getCur: () => cur,
+        setCur: (val: number) => {
+          cur = val;
+        },
+      };
+    };
+
+    const video = doc.getElementById('v') as HTMLVideoElement;
+    const replay = doc.getElementById('replay') as HTMLAudioElement;
+    const shortAudio = doc.getElementById('short') as HTMLAudioElement;
+    const vState = setupMedia(video, 100);
+    const rState = setupMedia(replay, 30);
+    const sState = setupMedia(shortAudio, 4);
+
+    // 开关关闭时不跳转
+    video.dispatchEvent(new win.Event('play'));
+    nowMs += 2500;
+    vState.setCur(2.5);
+    video.dispatchEvent(new win.Event('timeupdate'));
+    expect(vState.getCur()).toBe(2.5);
+
+    // 打开开关后立即生效，拖到 duration - 2 = 98
+    enabled = true;
+    video.dispatchEvent(new win.Event('timeupdate'));
+    expect(vState.getCur()).toBe(98);
+
+    // 录音回放 (.audio-replay) 与短音频 (<= 5s) 不被跳转
+    replay.dispatchEvent(new win.Event('play'));
+    shortAudio.dispatchEvent(new win.Event('play'));
+    nowMs += 2500;
+    rState.setCur(2.5);
+    sState.setCur(2.5);
+    replay.dispatchEvent(new win.Event('timeupdate'));
+    shortAudio.dispatchEvent(new win.Event('timeupdate'));
+    expect(rState.getCur()).toBe(2.5);
+    expect(sState.getCur()).toBe(2.5);
+
+    watcher.dispose();
+  });
+
+  it('excludes role-play dialogue audio from media_fast_skip', () => {
+    const { doc } = createWindow(`
+      <div class="role-play-wrapper">
+        <div class="role-reply">
+          <audio src="https://cdn/dialogue.mp3"></audio>
+        </div>
+      </div>
+    `);
+    const audio = doc.querySelector('audio') as HTMLAudioElement;
+    let currentTime = 3;
+    Object.defineProperty(audio, 'duration', { value: 40, configurable: true });
+    Object.defineProperty(audio, 'currentTime', {
+      get: () => currentTime,
+      set: (value: number) => {
+        currentTime = value;
+      },
+      configurable: true,
+    });
+    const skipped = tryFastSkipMedia(audio, {
+      startedAtMs: 0,
+      startCurrentTime: 0,
+      nowMs: 3000,
+    });
+    expect(skipped).toBe(false);
+    expect(currentTime).toBe(3);
   });
 });
