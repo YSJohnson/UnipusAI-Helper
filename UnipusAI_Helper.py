@@ -1,4 +1,4 @@
-import hashlib, json, logging, os, sys, random, re, tempfile, threading, time, base64
+import hashlib, html, ipaddress, json, logging, os, sys, random, re, tempfile, threading, time, base64
 try:
     import winsound
 except ImportError:
@@ -13496,6 +13496,260 @@ class AISolver:
     )
     # 懒加载场景下多轮遍历，直到没有新的音视频节点
     PUBLISH_MEDIA_MAX_PASSES = 3
+    _SUBTITLE_SAFE_HOST_RE = re.compile(r'^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$')
+    _VTT_TIMING_RE = re.compile(r'^(?:\d+:)?\d{1,2}:\d{2}[.,]\d{1,3}\s*-->\s*(?:\d+:)?\d{1,2}:\d{2}[.,]\d{1,3}(?:\s|$)')
+    _EN_LANG_RE = re.compile(r'^(?:en|eng|english)(?:[-_][a-z0-9]+)*$', re.I)
+    _EN_LABEL_RE = re.compile(r'(?:^|[^a-z])(?:en|eng|english)(?:[^a-z]|$)|英文|英语', re.I)
+    _ZH_OR_BILINGUAL_RE = re.compile(r'(?:^|[^a-z])(?:zh|cn|chs|cht|chinese|bilingual)(?:[^a-z]|$)|中文|汉语|简体|繁体|中英|英中|双语', re.I)
+    _VOCAB_SECTION_RE = re.compile(r'vocabulary|glossary|words?\s*(?:and|&)\s*expressions?|new\s+words?|word\s*list|词汇|生词', re.I)
+    _LISTENING_SECTION_RE = re.compile(r'listening|audio|dictation|speaking|read\s+aloud|shadowing|听力|跟读|听写', re.I)
+
+    def _is_inline_glossary_audio_wrapper(self, wrapper, *, scope_title: str = '') -> bool:
+        try:
+            if (str(wrapper.get_attribute('data-lexical-node-type') or '').strip().lower() != 'insert-audio'
+                    or str(getattr(wrapper, 'tag_name', '') or '').strip().lower() != 'span'):
+                return False
+        except Exception:
+            return False
+        info = {}
+        try:
+            raw = self.driver.execute_script("""
+                const el = arguments[0];
+                if (!el || typeof el.closest !== 'function') return null;
+                const col = el.closest('[data-lexical-node-type="collapsible-block"], [data-lexical-node-type="collapsible-content"], details');
+                const blk = col && (col.closest('[data-lexical-node-type="collapsible-block"], details') || col.parentElement);
+                const head = blk && blk.querySelector('[data-lexical-node-type="collapsible-head"], summary');
+                let sec = '';
+                for (let c = el.closest('[data-lexical-node-type="base-paragraph"], [data-lexical-node-type="collapsible-block"], li, tr, div') || el; c && !sec; c = c.parentElement)
+                    for (let p = c.previousElementSibling; p; p = p.previousElementSibling)
+                        if (p.matches && p.matches('h1,h2,h3,h4,h5,h6,[data-lexical-node-type="heading"]')) { sec = (p.innerText || p.textContent || '').trim(); break; }
+                return {
+                    in_question_group: !!el.closest('[data-ipublish-question-group-type]'),
+                    media_inline: String(el.getAttribute('data-media-inline') || '').trim().toLowerCase() === 'true',
+                    in_vocab_container: !!el.closest('[class*="vocab" i], [class*="glossary" i], [class*="word-list" i], [class*="wordlist" i]'),
+                    in_collapsible: !!col,
+                    heading: (sec + ' ' + ((head && (head.innerText || head.textContent)) || '')).trim(),
+                };
+            """, wrapper)
+            if isinstance(raw, dict):
+                info = raw
+        except Exception:
+            pass
+        if info.get('in_question_group'):
+            return False
+        heading = str(info.get('heading') or '')
+        if info.get('in_vocab_container'):
+            return True
+        for title in (heading, scope_title):
+            if title and self._VOCAB_SECTION_RE.search(title) and not self._LISTENING_SECTION_RE.search(title):
+                return True
+        if not info.get('in_collapsible') or self._LISTENING_SECTION_RE.search(f"{scope_title} {heading}"):
+            return False
+        if 'media_inline' in info:
+            return bool(info['media_inline'])
+        try:
+            raw_inline = wrapper.get_attribute('data-media-inline')
+            return isinstance(raw_inline, str) and raw_inline.strip().lower() == 'true'
+        except Exception:
+            return False
+
+    @classmethod
+    def _parse_vtt_subtitles(cls, raw_vtt: str) -> str:
+        """从 WebVTT 字幕原文提取干净的纯文本台词，仅收集时间轴后的 cue 正文并解码 HTML 实体。"""
+        if not raw_vtt or not isinstance(raw_vtt, str):
+            return ''
+        lines, state = [], 'idle'
+        for raw_line in raw_vtt.lstrip('\ufeff').replace('\r\n', '\n').replace('\r', '\n').split('\n'):
+            stripped = raw_line.strip()
+            if not stripped:
+                state = 'idle'
+                continue
+            if state == 'skip_block':
+                continue
+            if state == 'idle':
+                upper = stripped.upper()
+                if upper.startswith(('NOTE', 'STYLE', 'REGION')):
+                    state = 'skip_block'
+                elif not upper.startswith('WEBVTT') and cls._VTT_TIMING_RE.match(stripped):
+                    state = 'cue'
+                continue
+            if cls._VTT_TIMING_RE.match(stripped):
+                continue
+            cleaned = re.sub(r'\s+', ' ', html.unescape(re.sub(r'<[^>]+>', '', stripped))).strip()
+            if cleaned and (not lines or lines[-1] != cleaned):
+                lines.append(cleaned)
+        return ' '.join(lines).strip()
+
+    @classmethod
+    def _subtitle_host(cls, url: str) -> str:
+        """提取公开 HTTP(S) URL 的规范化主机名；拒绝凭据、空白/控制字符、IP 与本机/内网主机。"""
+        cleaned = url.strip() if isinstance(url, str) else ''
+        if not cleaned or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+            return ''
+        try:
+            parsed = urlsplit(cleaned)
+            port = parsed.port
+        except Exception:
+            return ''
+        if ((parsed.scheme or '').lower() not in ('http', 'https') or '@' in (parsed.netloc or '')
+                or parsed.username is not None or parsed.password is not None
+                or not parsed.hostname or (port is not None and not (1 <= port <= 65535))):
+            return ''
+        try:
+            ipaddress.ip_address(parsed.hostname)
+            return ''
+        except ValueError:
+            pass
+        try:
+            host = parsed.hostname.encode('idna').decode('ascii').rstrip('.').lower()
+        except UnicodeError:
+            return ''
+        if (not cls._SUBTITLE_SAFE_HOST_RE.fullmatch(host) or host.rsplit('.', 1)[-1].isdigit()
+                or host == 'localhost' or host.endswith(('.localhost', '.local', '.internal', '.lan', '.home.arpa'))):
+            return ''
+        return host
+
+    @classmethod
+    def _is_trusted_subtitle_url(cls, url: str, reference_urls=()) -> bool:
+        """校验字幕 URL 属于 *.unipus.cn 或与当前页/视频 URL 同主机（防 SSRF）。"""
+        host = cls._subtitle_host(url)
+        if not host:
+            return False
+        if host == 'unipus.cn' or host.endswith('.unipus.cn'):
+            return True
+        return any(host == ref for ref in (cls._subtitle_host(u) for u in reference_urls) if ref)
+
+    @classmethod
+    def _subtitle_track_priority(cls, item: Dict[str, Any]) -> int:
+        """字幕语轨优先级：0=纯英文，1=中英双语，2=未标注，3=其他语言（如纯中文）。"""
+        langs = [v.strip() for k in ('lang', 'language', 'srclang', 'srcLang', 'langCode', 'code')
+                 for v in (item.get(k),) if isinstance(v, str) and v.strip()]
+        labels = [v.strip() for k in ('name', 'label', 'title', 'text')
+                  for v in (item.get(k),) if isinstance(v, str) and v.strip()]
+        combined = ' '.join(langs + labels)
+        if not combined:
+            return 2
+        has_zh_bi = bool(cls._ZH_OR_BILINGUAL_RE.search(combined))
+        has_en = any(cls._EN_LANG_RE.fullmatch(v) for v in langs) or bool(cls._EN_LABEL_RE.search(combined))
+        if has_en and not has_zh_bi:
+            return 0
+        if has_en or any(t in combined.lower() for t in ('中英', '英中', '双语', 'bilingual')):
+            return 1
+        return 2 if (not langs and not has_zh_bi) else 3
+
+    def _fetch_publish_subtitle_text(self, url: str, reference_urls=()) -> Tuple[str, str]:
+        """优先通过页面内 fetch 拉取字幕（沿用浏览器 Cookie/代理），失败时回退 urllib。"""
+        in_page_err = ''
+        driver = getattr(self, 'driver', None)
+        if driver is not None and hasattr(driver, 'execute_async_script'):
+            try:
+                res = driver.execute_async_script("""
+                    const [url, maxChars, done] = [arguments[0], arguments[1], arguments[arguments.length - 1]];
+                    let settled = false;
+                    const finish = p => { if (!settled) { settled = true; clearTimeout(t); done(p); } };
+                    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+                    const t = setTimeout(() => { try { ctrl && ctrl.abort(); } catch (_) {} finish({ok: false, error: 'timeout'}); }, 10000);
+                    const req = c => fetch(url, {credentials: c, signal: ctrl ? ctrl.signal : undefined});
+                    (async () => {
+                        try {
+                            let r = await req('same-origin');
+                            if (r.status === 401 || r.status === 403) {
+                                try { const r2 = await req('include'); if (r2 && r2.ok) r = r2; } catch (_) {}
+                            }
+                            if (!r.ok) return finish({ok: false, error: 'HTTP ' + r.status});
+                            finish({ok: true, text: String(await r.text() || '').slice(0, maxChars), url: r.url || ''});
+                        } catch (e) { finish({ok: false, error: String((e && e.message) || e || 'fetch failed')}); }
+                    })();
+                """, url, 512 * 1024)
+                if isinstance(res, dict):
+                    if res.get('ok') and isinstance(res.get('text'), str):
+                        final_url = res.get('url')
+                        if isinstance(final_url, str) and final_url and not self._is_trusted_subtitle_url(final_url, reference_urls):
+                            return '', '重定向至非白名单主机'
+                        return res['text'], ''
+                    in_page_err = str(res.get('error') or 'fetch failed')[:80]
+            except Exception as exc:
+                in_page_err = f"{type(exc).__name__}: {str(exc)[:80]}"
+        try:
+            req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                final_url = resp.geturl() if hasattr(resp, 'geturl') else ''
+                if isinstance(final_url, str) and final_url and not self._is_trusted_subtitle_url(final_url, reference_urls):
+                    return '', '重定向至非白名单主机'
+                return resp.read(512 * 1024).decode('utf-8-sig', errors='replace'), ''
+        except Exception as exc:
+            urllib_err = f"{type(exc).__name__}: {str(exc)[:80]}"
+            return '', f"page={in_page_err}; urllib={urllib_err}" if in_page_err else urllib_err
+
+    def _fetch_publish_subtitle_transcript(self, wrapper) -> str:
+        """从 ipublish insert-video 的 data-subtitle-array 属性抓取官方 .vtt 字幕。"""
+        try:
+            raw_attr = wrapper.get_attribute('data-subtitle-array') or ''
+            items = json.loads(raw_attr) if isinstance(raw_attr, str) and raw_attr else []
+        except Exception:
+            return ''
+        if not isinstance(items, list):
+            return ''
+        ref_urls = []
+        for fn in (lambda: wrapper.get_attribute('data-video-url'),
+                   lambda: getattr(getattr(self, '_publish_scope', None), 'document_url', None),
+                   lambda: getattr(getattr(self, 'driver', None), 'current_url', None)):
+            try:
+                val = fn()
+                if isinstance(val, str) and val.strip():
+                    ref_urls.append(val.strip())
+            except Exception:
+                pass
+        for item in sorted((i for i in items if isinstance(i, dict)), key=self._subtitle_track_priority):
+            url = str(item.get('fileUrl') or item.get('url') or '').strip()
+            if not url:
+                continue
+            if not self._is_trusted_subtitle_url(url, ref_urls):
+                try:
+                    bad_host = (urlsplit(url).hostname or '')[:80]
+                except Exception:
+                    bad_host = ''
+                print(f"    跳过非白名单字幕地址: {bad_host or '<invalid>'}")
+                continue
+            text, err = self._fetch_publish_subtitle_text(url, ref_urls)
+            if err:
+                print(f"    官方字幕获取失败（{self._subtitle_host(url) or '<host>'}）: {err}")
+                continue
+            parsed = self._parse_vtt_subtitles(text)
+            if len(parsed) >= 20:
+                return parsed
+        return ''
+
+    def _ingest_publish_media_transcript(self, wrapper, media_el, *, is_video: bool) -> bool:
+        """优先读取官方 VTT 字幕，失败时回退到音视频转写，并将文稿注入 AI 上下文。"""
+        transcript = self._fetch_publish_subtitle_transcript(wrapper) if is_video else ''
+        if self._should_stop():
+            return False
+        source = '官方字幕'
+        if not transcript:
+            vh = getattr(self, 'video_handler', None)
+            transcriber = getattr(vh, 'transcriber', None) if vh is not None else None
+            if not self._ai_available() or transcriber is None or not hasattr(transcriber, 'transcribe'):
+                return False
+            try:
+                url = (wrapper.get_attribute('data-video-url') if is_video
+                       else (media_el.get_attribute('src') if media_el is not None else '')) or ''
+            except Exception:
+                url = ''
+            if urlsplit(url).scheme not in ('http', 'https'):
+                return False
+            try:
+                transcript = transcriber.transcribe(url.split('#')[0], language='en') or ''
+                source = '语音转写'
+            except Exception as exc:
+                print(f"    音视频语音转写失败: {type(exc).__name__}: {str(exc)[:80]}")
+                transcript = ''
+        if not (transcript or '').strip() or self._should_stop():
+            return False
+        adder = self.ai_client.add_video_transcript_if_new if is_video else self.ai_client.add_audio_transcript_if_new
+        if adder(transcript):
+            print(f"    已提取任务音视频文稿（{source}，{len(transcript)} 字符）")
+        return True
 
     def _publish_media_anchor(self, wrapper) -> str:
         for attr in ('data-lexical-node-anchor', 'id'):
@@ -13509,7 +13763,11 @@ class AISolver:
 
     def _publish_mark_media_seen(self, key: str, wrapper=None) -> None:
         if key:
-            self._publish_played_media_keys.add(key)
+            seen = getattr(self, '_publish_played_media_keys', None)
+            if seen is None:
+                seen = set()
+                self._publish_played_media_keys = seen
+            seen.add(key)
         if wrapper is not None:
             try:
                 self.driver.execute_script(
@@ -13538,7 +13796,8 @@ class AISolver:
         return str(self.driver.execute_async_script(
             'const v=arguments[0], done=arguments[arguments.length-1];'
             'try{v.muted=true;'
-            'if(!v.playbackRate||v.playbackRate<2)v.playbackRate=2;}catch(e){}'
+            'if(!v.playbackRate||v.playbackRate<2)v.playbackRate=2;'
+            'if(v.readyState===0&&typeof v.load==="function")v.load();}catch(e){}'
             'v.play().then(function(){done("ok");})'
             '.catch(function(e){done("rejected:"+((e&&e.name)||"unknown"));});',
             media) or '')
@@ -13611,9 +13870,11 @@ class AISolver:
                 raise
             return False
 
-    def _publish_play_one_media(self, wrapper, key: str, index: int, total: int) -> int:
+    def _publish_play_one_media(self, wrapper, key: str, index: int, total: int,
+                                *, need_transcript: bool = False) -> int:
         """播放单个音视频节点；返回 1 表示成功，0 表示跳过/失败。"""
         media = None
+        result = ''
         tag = ('audio' if (wrapper.get_attribute('data-lexical-node-type') or '')
                == 'insert-audio' else 'video')
         label = '音频' if tag == 'audio' else '视频'
@@ -13624,6 +13885,18 @@ class AISolver:
         try:
             self.driver.execute_script(
                 'arguments[0].scrollIntoView({block:"center"});', wrapper)
+            if need_transcript and tag == 'video':
+                self._ingest_publish_media_transcript(wrapper, None, is_video=True)
+            if not wrapper.find_elements(By.TAG_NAME, tag):
+                # 部分新版视频容器为懒挂载封面，点击封面/播放触发器后才生成 <video>
+                try:
+                    self.driver.execute_script(
+                        "const w = arguments[0];"
+                        "(w.querySelector('button, [class*=\"play\"], [class*=\"Play\"], img, [class*=\"playerContainer\"]') || w).click();",
+                        wrapper,
+                    )
+                except Exception:
+                    pass
             try:
                 media = WebDriverWait(self.driver, 8).until(
                     lambda d: wrapper.find_elements(By.TAG_NAME, tag) or False)[0]
@@ -13641,6 +13914,14 @@ class AISolver:
                     print(f'    [{label}] 第 {index}/{total} 个：页面内未找到 <{tag}>，'
                           f'本轮跳过（可能仍在加载）')
                     return 0
+            if tag == 'video':
+                try:
+                    self.driver.execute_script(
+                        'const v=arguments[0];'
+                        'if(v.readyState===0&&typeof v.load==="function"){try{v.load();}catch(_){}}',
+                        media)
+                except Exception:
+                    pass
             try:
                 duration = float(WebDriverWait(self.driver, 10).until(
                     lambda d: d.execute_script(
@@ -13656,6 +13937,8 @@ class AISolver:
                 print(f'    [音频] 第 {index}/{total} 个（时长 {int(round(duration))} 秒）：'
                       f'跳过（词汇容器内的发音控件）')
                 return 0
+            if need_transcript and tag == 'audio':
+                self._ingest_publish_media_transcript(wrapper, media, is_video=False)
             play_state = self._publish_try_play(media)
             if play_state.startswith('rejected'):
                 print(f'    [{label}] 第 {index}/{total} 个：自动播放被拒绝（{play_state}），重试')
@@ -13672,31 +13955,48 @@ class AISolver:
             last_time = -1.0
             last_move = time.monotonic()
             stalled = 0
-            result = ''
             while not self._should_stop() and time.monotonic() < deadline:
-                progress = self.driver.execute_script(
-                    'const v=arguments[0]; return {ended:!!v.ended, error:!!v.error, '
-                    'code:(v.error&&v.error.code)||0, t:v.currentTime||0, '
-                    'paused:!!v.paused, ready:v.readyState};', media)
-                if progress['ended']:
+                progress = self.driver.execute_script("""
+                    const v = arguments[0];
+                    const vis = el => {
+                        const s = window.getComputedStyle ? window.getComputedStyle(el) : null;
+                        if (s && (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0')) return false;
+                        const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+                        return !!(r && r.width > 0 && r.height > 0);
+                    };
+                    const hasPopup = [...document.querySelectorAll(
+                        '[role="dialog"], .ant-modal, .ant-modal-confirm, [class*="question-modal" i], [class*="video-question" i], [class*="popup-question" i], [class*="quiz-modal" i]'
+                    )].some(el => !el.classList.contains('ant-modal-mask') && vis(el));
+                    return {ended: !!v.ended, error: !!v.error,
+                            code: (v.error && v.error.code) || 0, t: Number(v.currentTime || 0),
+                            paused: !!v.paused, ready: v.readyState, hasPopup};
+                """, media)
+                if not isinstance(progress, dict):
+                    if self.stop_requested.wait(0.5):
+                        return 0
+                    continue
+                if progress.get('ended'):
                     # 接近终点不算结束：必须由 ended 或后续平台完成状态确认
                     result = '播放完成'
                     break
-                if progress['error']:
+                if progress.get('error'):
                     print(f'    [{label}] 第 {index}/{total} 个：解码失败'
-                          f'（错误码 {progress["code"]}）')
+                          f'（错误码 {progress.get("code", 0)}）')
                     self._publish_media_failed = True
                     self._publish_mark_media_seen(key, wrapper)
                     return 0
-                current_time = progress['t'] or 0
-                if current_time > last_time + 0.2:
+                current_time = float(progress.get('t') or progress.get('currentTime') or 0)
+                if progress.get('hasPopup'):
+                    # 视频弹窗题显示期间不强制恢复播放，也不计入无进度停滞
+                    last_move = time.monotonic()
+                elif current_time > last_time + 0.2:
                     last_time = current_time
                     last_move = time.monotonic()
                 elif time.monotonic() - last_move > 8.0:
                     stalled += 1
                     if stalled <= 3:
                         print(f'    [{label}] 第 {index}/{total} 个：无进度'
-                              f'（paused={progress["paused"]}，ready={progress["ready"]}），'
+                              f'（paused={progress.get("paused")}，ready={progress.get("ready")}），'
                               f'尝试恢复（第 {stalled} 次）')
                         self._publish_click_media_play(wrapper, media)
                         last_move = time.monotonic()
@@ -13721,7 +14021,7 @@ class AISolver:
             return 0
         finally:
             try:
-                if media is not None:
+                if media is not None and result != '播放完成':
                     self.driver.execute_script('arguments[0].pause()', media)
             except Exception:
                 pass
@@ -13736,6 +14036,12 @@ class AISolver:
                 return None
         if reset_failed:
             self._publish_media_failed = False
+        played_keys = getattr(self, '_publish_played_media_keys', None)
+        if played_keys is None:
+            played_keys = set()
+            self._publish_played_media_keys = played_keys
+        scope_title = str(getattr(getattr(self, '_publish_scope', None), 'title', '') or '').strip()
+        need_transcript = False
         played = 0
         with PublishFrameContext(self.driver) as context:
             if not context.entered:
@@ -13753,33 +14059,48 @@ class AISolver:
                     print(f'    读取任务音视频节点失败：{str(exc)[:100]}')
                     return None
                 pending = []
+                glossary_skipped = 0
                 for state in scoped:
                     wrapper = state['element']
                     key = self._publish_media_anchor(wrapper)
-                    if key and key in self._publish_played_media_keys:
+                    if key and key in played_keys:
                         continue
                     try:
                         if (wrapper.get_attribute('data-uc-media-played') or '') == '1':
                             continue
                     except Exception:
                         pass
-                    if self.driver.execute_script(
-                            'return !!arguments[0].closest('
-                            '"[data-ipublish-question-group-type]")', wrapper):
-                        group = self.driver.execute_script(
-                            'return arguments[0].closest('
-                            '"[data-ipublish-question-group-type]")', wrapper)
-                        if group is not None and not self.publish_parser.group_submitted(group):
-                            continue
+                    if self._is_inline_glossary_audio_wrapper(wrapper, scope_title=scope_title):
+                        self._publish_mark_media_seen(key, wrapper)
+                        glossary_skipped += 1
+                        continue
+                    group = self.driver.execute_script(
+                        'return arguments[0].closest("[data-ipublish-question-group-type]")',
+                        wrapper)
+                    if group and not self.publish_parser.group_submitted(group):
+                        continue
                     pending.append((wrapper, key))
+                if glossary_skipped:
+                    print(f"    跳过词汇表内嵌单词发音按钮（{glossary_skipped} 个），保留正文阅读流程")
                 if not pending:
                     if pass_index == 0:
                         self._publish_expand_task_content(max_steps=6, wait=0.2)
                     break
+                if not need_transcript:
+                    try:
+                        all_groups = self.publish_parser.collect_groups()
+                        scoped_groups = self._publish_scoped_groups(all_groups) if all_groups else []
+                        need_transcript = any(
+                            g.get('element') is not None and g.get('kind') != 'skip'
+                            for g in scoped_groups
+                        )
+                    except Exception:
+                        need_transcript = False
                 for index, (wrapper, key) in enumerate(pending, 1):
                     if self._should_stop():
                         return None
-                    played += self._publish_play_one_media(wrapper, key, index, len(pending))
+                    played += self._publish_play_one_media(
+                        wrapper, key, index, len(pending), need_transcript=need_transcript)
                 if pass_index + 1 < self.PUBLISH_MEDIA_MAX_PASSES:
                     self._publish_expand_task_content(max_steps=6, wait=0.25)
         return None if self._should_stop() else played
@@ -14686,6 +15007,14 @@ class AISolver:
                 return False
             if skip_transcription:
                 continue
+            if is_video:
+                subtitle = self._fetch_publish_subtitle_transcript(wrapper)
+                if self._should_stop():
+                    return False
+                if subtitle:
+                    if self.ai_client.add_video_transcript_if_new(subtitle):
+                        print(f"    已提取任务音视频文稿（官方字幕，{len(subtitle)} 字符）")
+                    continue
             url = (wrapper.get_attribute('data-video-url') if is_video
                    else media[0].get_attribute('src')) or ''
             if urlsplit(url).scheme not in ('http', 'https'):
