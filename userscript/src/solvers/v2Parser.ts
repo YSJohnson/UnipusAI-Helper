@@ -1027,7 +1027,7 @@ export class V2QuestionParser {
     ).filter(
       (element) =>
         Boolean(element.querySelector('video, .video-js, .question-video-player')) &&
-        !element.querySelector(
+        !(element.closest('.layoutBody-container, .layout-container') ?? element).querySelector(
           '.question-common-abs-choice, .question-inputbox, .option, .fe-scoop',
         ),
     );
