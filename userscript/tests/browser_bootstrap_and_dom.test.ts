@@ -1044,4 +1044,34 @@ describe('page hook target', () => {
     // `setBackgroundGuardEventAllowance` 的兜底读取不得抛错
     expect(() => setBackgroundGuardEventAllowance(null, true)).not.toThrow();
   });
+
+  it('uses Firefox exportFunction and page-realm Promise when exportFunction is available', () => {
+    class PagePromise<T> extends Promise<T> {}
+    const page: Record<string, any> = {
+      navigator: {},
+      Promise: PagePromise,
+    };
+    const exportedNames: string[] = [];
+    vi.stubGlobal(
+      'exportFunction',
+      <F extends (...args: never[]) => unknown>(
+        fn: F,
+        target: Record<string, unknown>,
+        options?: { defineAs?: string },
+      ): F => {
+        if (options?.defineAs) {
+          exportedNames.push(options.defineAs);
+          target[options.defineAs] = fn;
+        }
+        return fn;
+      },
+    );
+
+    const mic = installVirtualMicHook(page as unknown as Window);
+    expect(mic).toBeTruthy();
+    expect(exportedNames).toEqual(['getUserMedia', 'getDisplayMedia']);
+    const rejected = page.navigator.mediaDevices.getUserMedia();
+    expect(rejected).toBeInstanceOf(PagePromise);
+    return expect(rejected).rejects.toThrow('getUserMedia is not available');
+  });
 });
