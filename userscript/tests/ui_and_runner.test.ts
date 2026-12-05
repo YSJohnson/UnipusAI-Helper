@@ -3916,3 +3916,591 @@ describe('AppRunner · v3 content iframe readiness', () => {
     runner.dispose();
   });
 });
+
+// --------------------------------------------------------------------------- //
+// v2 播放器页内连续切换下一题（不退出到目录）
+// --------------------------------------------------------------------------- //
+
+describe('v2 in-player continuous switching', () => {
+  it('switches to next v2 task via top tab click without navigating back to directory', async () => {
+    const v2Url =
+      'https://ucontent.unipus.cn/_explorationpc_default/pc.html?cid=1#/course-v2:75a716cec0028c4+nsce_3_vls_3+20240227/courseware/6f9180b58a82d9d/6f9180b57532d9d';
+    const { win, doc } = createWindow(
+      `<!doctype html><html><body>
+        <div class="header-tabs">
+          <div role="tab" aria-selected="true" class="tab-item active">Oral practice 1</div>
+          <div role="tab" aria-selected="false" class="tab-item" id="tab-op2">Oral practice 2</div>
+        </div>
+        <div class="layoutBody-container">
+          <div class="question-common-abs-reply">
+            <div class="question-common-abs-choice">
+              <div class="ques-title">1. First task question</div>
+              <div class="option"><span class="caption">A</span><div class="component-htmlview content">Yes</div></div>
+              <div class="option"><span class="caption">B</span><div class="component-htmlview content">No</div></div>
+            </div>
+          </div>
+        </div>
+      </body></html>`,
+      v2Url,
+    );
+
+    doc.getElementById('tab-op2')!.addEventListener('click', () => {
+      win.location.hash =
+        '#/course-v2:75a716cec0028c4+nsce_3_vls_3+20240227/courseware/6f9180b58a82d9d/73ea7cc91002c50';
+      doc.querySelector('.layoutBody-container')!.innerHTML = `
+        <div class="question-common-abs-reply">
+          <div class="question-common-abs-choice">
+            <div class="ques-title">1. Second task question</div>
+            <div class="option"><span class="caption">A</span><div class="component-htmlview content">Fact</div></div>
+            <div class="option"><span class="caption">B</span><div class="component-htmlview content">Opinion</div></div>
+          </div>
+        </div>
+      `;
+    });
+
+    const session = new SessionStore({ now: () => 5000 });
+    session.setTasks([
+      makeTask({
+        id: 'v2-0',
+        l1_title: 'Oral practice 1',
+        section: 'Inside view / Everyday English',
+        unit_label: 'Unit 2 Beyond the horizon',
+        _unit_idx: 1,
+        status: 'todo',
+      }),
+      makeTask({
+        id: 'v2-1',
+        l1_title: 'Oral practice 2',
+        section: 'Inside view / Everyday English',
+        unit_label: 'Unit 2 Beyond the horizon',
+        _unit_idx: 1,
+        status: 'todo',
+      }),
+    ]);
+    session.startBatch('https://uai.unipus.cn/app/cmgt/resource-detail/999');
+    session.setActiveTask('v2-0', 0, '');
+    session.save();
+
+    const visited: string[] = [];
+    const solvedUrls: string[] = [];
+    const fake: RunnerOrchestratorLike = {
+      solveV2Task: async (opts) => {
+        solvedUrls.push(String(opts.url ?? ''));
+        return { outcome: 'done', score: 95 };
+      },
+      solveV3InDocument: async () => ({ outcome: 'done', groups: 1, score: 100 }),
+      solvePublishQuizInDocument: async () => true,
+      isScoreAbnormal: () => false,
+    };
+
+    const runner = new AppRunner({
+      win,
+      doc,
+      config: makeConfig({ answer_api_enabled: false }),
+      session,
+      tabId: 'tab-v2-inline',
+      navigate: (url) => visited.push(url),
+      orchestratorFactory: () => fake,
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+      sleepFn: async () => undefined,
+    });
+
+    await runner.onPageReady();
+    expect(visited).toEqual([]);
+    expect(solvedUrls).toHaveLength(2);
+    expect(solvedUrls[0]).toContain('6f9180b57532d9d');
+    expect(solvedUrls[1]).toContain('73ea7cc91002c50');
+    expect(runner.snapshot().tasks.map((t) => t.status)).toEqual(['done', 'done']);
+    runner.dispose();
+  });
+
+  it('falls back safely to directory when v2 in-player switch cannot confirm page change', async () => {
+    const v2Url =
+      'https://ucontent.unipus.cn/_explorationpc_default/pc.html?cid=1#/course-v2:75a716cec0028c4+nsce_3_vls_3+20240227/courseware/6f9180b58a82d9d/6f9180b57532d9d';
+    const { win, doc } = createWindow(
+      `<!doctype html><html><body>
+        <div class="layoutBody-container">
+          <div class="question-common-abs-reply">
+            <div class="question-common-abs-choice">
+              <div class="ques-title">1. Stuck page</div>
+              <div class="option"><span class="caption">A</span><div class="component-htmlview content">Yes</div></div>
+              <div class="option"><span class="caption">B</span><div class="component-htmlview content">No</div></div>
+            </div>
+          </div>
+        </div>
+      </body></html>`,
+      v2Url,
+    );
+
+    const session = new SessionStore({ now: () => 6000 });
+    session.setTasks([
+      makeTask({
+        id: 'v2-0',
+        l1_title: 'Oral practice 1',
+        section: 'Inside view / Everyday English',
+        status: 'todo',
+      }),
+      makeTask({
+        id: 'v2-1',
+        l1_title: 'Exercise 1',
+        section: 'Outside view / Watching',
+        status: 'todo',
+      }),
+    ]);
+    session.startBatch('https://uai.unipus.cn/app/cmgt/resource-detail/999');
+    session.setActiveTask('v2-0', 0, '');
+    session.save();
+
+    const visited: string[] = [];
+    const fake: RunnerOrchestratorLike = {
+      solveV2Task: async () => ({ outcome: 'done', score: 95 }),
+      solveV3InDocument: async () => ({ outcome: 'done', groups: 1, score: 100 }),
+      solvePublishQuizInDocument: async () => true,
+      isScoreAbnormal: () => false,
+    };
+
+    const runner = new AppRunner({
+      win,
+      doc,
+      config: makeConfig({ answer_api_enabled: false }),
+      session,
+      tabId: 'tab-v2-fallback',
+      navigate: (url) => visited.push(url),
+      orchestratorFactory: () => fake,
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+      sleepFn: async () => undefined,
+    });
+
+    await runner.onPageReady();
+    expect(visited).toEqual(['https://uai.unipus.cn/app/cmgt/resource-detail/999']);
+    runner.dispose();
+  });
+
+  it('syncs stale status_text on markTaskDone and never renders green "✓ 未完成" or green abnormal pill', () => {
+    const store = new SessionStore();
+    store.setTasks([
+      makeTask({ id: 't-done', l1_title: 'Warming up', status: 'todo', status_text: '未完成' }),
+      makeTask({ id: 't-stale', l1_title: 'Cached', status: 'done', status_text: '未完成' }),
+      makeTask({
+        id: 't-abn',
+        l1_title: 'Quiz',
+        status: 'done',
+        status_text: '未完成',
+        score: null,
+        score_abnormal: true,
+      }),
+      makeTask({ id: 't-skip', l1_title: 'Skipped', status: 'todo', status_text: '未完成' }),
+    ]);
+
+    store.markTaskDone('t-done', null, false);
+    store.markTaskSkipped('t-skip', 'skipped_no_answer');
+
+    const doneTask = store.tasks.find((item) => item.id === 't-done')!;
+    const skippedTask = store.tasks.find((item) => item.id === 't-skip')!;
+    expect(doneTask.status).toBe('done');
+    expect(doneTask.status_text).toBe('已完成');
+    expect(skippedTask.status).toBe('todo');
+
+    const { win, doc } = createWindow();
+    const runner = new AppRunner({
+      win,
+      doc,
+      config: makeConfig(),
+      session: store,
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+    });
+    const ui = new WorkbenchUI({ runner, win, doc });
+    const shadow = doc.getElementById(PANEL_HOST_ID)!.shadowRoot!;
+
+    const pillOf = (id: string): HTMLElement =>
+      shadow.querySelector(`.uph-task[data-task-id="${id}"] .uph-task-status`) as HTMLElement;
+
+    expect(pillOf('t-done').classList.contains('is-done')).toBe(true);
+    expect(pillOf('t-done').textContent).toBe('✓ 已完成');
+    expect(pillOf('t-stale').textContent).toBe('✓ 已完成');
+    expect(pillOf('t-abn').classList.contains('is-abnormal')).toBe(true);
+    expect(pillOf('t-abn').classList.contains('is-done')).toBe(false);
+    expect(pillOf('t-abn').textContent).toBe('⚠ 成绩异常');
+    expect(pillOf('t-skip').classList.contains('is-todo')).toBe(true);
+    expect(pillOf('t-skip').classList.contains('is-done')).toBe(false);
+
+    ui.destroy();
+    runner.dispose();
+  });
+
+  it('stays in v2 player when Exercise 1 -> Exercise 2 shares the same video element but swaps questions', async () => {
+    const { win, doc } = createWindow(
+      `<!doctype html><html><body>
+        <div class="tabs">
+          <div role="tab" aria-selected="true" class="ant-tabs-tab ant-tabs-tab-active">Exercise 1</div>
+          <div role="tab" aria-selected="false" class="ant-tabs-tab" id="tab-ex2">Exercise 2</div>
+        </div>
+        <div class="layoutBody-container">
+          <video id="shared-video" src="https://cdn.example.com/shared.mp4"></video>
+          <div id="quiz-slot">
+            <div class="question-common-abs-choice">
+              <div class="component-htmlview">1. Old question in Exercise 1</div>
+              <div class="option" data-option-value="A"><span class="caption">A</span><div class="content">Yes</div></div>
+              <div class="option" data-option-value="B"><span class="caption">B</span><div class="content">No</div></div>
+            </div>
+          </div>
+        </div>
+      </body></html>`,
+      'https://ucontent.unipus.cn/_explorationpc_default/pc.html?cid=1#/course-v2:inst/courseware/u2/ex1',
+    );
+    // 点击 Exercise 2 Tab：复用同一个 <video id="shared-video"> 节点（src 不变），仅替换右侧题目
+    doc.getElementById('tab-ex2')!.addEventListener('click', () => {
+      win.location.hash = '#/course-v2:inst/courseware/u2/ex2';
+      doc.getElementById('quiz-slot')!.innerHTML = `
+        <div class="question-common-abs-choice">
+          <div class="component-htmlview">1. New question in Exercise 2</div>
+          <div class="option" data-option-value="A"><span class="caption">A</span><div class="content">True</div></div>
+          <div class="option" data-option-value="B"><span class="caption">B</span><div class="content">False</div></div>
+        </div>
+      `;
+    });
+
+    const session = new SessionStore({ now: () => 1000 });
+    session.setTasks([
+      makeTask({
+        id: 'v2-ex1',
+        l1_title: 'Exercise 1',
+        section: 'Outside view / Watching and understanding',
+        unit_label: 'Unit 3',
+        status: 'todo',
+      }),
+      makeTask({
+        id: 'v2-ex2',
+        l1_title: 'Exercise 2',
+        section: 'Outside view / Watching and understanding',
+        unit_label: 'Unit 3',
+        status: 'todo',
+      }),
+    ]);
+    session.startBatch('https://uai.unipus.cn/app/cmgt/resource-detail/999');
+    session.setActiveTask('v2-ex1', 0, '');
+    session.save();
+
+    const visited: string[] = [];
+    const solvedHashes: string[] = [];
+    const fake: RunnerOrchestratorLike = {
+      solveV2Task: async () => {
+        solvedHashes.push(win.location.hash);
+        return { outcome: 'done', score: 100 };
+      },
+      solveV3InDocument: async () => ({ outcome: 'done', groups: 1, score: 100 }),
+      solvePublishQuizInDocument: async () => true,
+      isScoreAbnormal: () => false,
+    };
+
+    const runner = new AppRunner({
+      win,
+      doc,
+      config: makeConfig({ answer_api_enabled: false }),
+      session,
+      tabId: 'tab-v2-shared-media',
+      navigate: (url) => visited.push(url),
+      orchestratorFactory: () => fake,
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+      sleepFn: async () => undefined,
+    });
+
+    await runner.onPageReady();
+    // 必须留在播放器内连续做完两题，绝不能因为共享 video 退回课程目录
+    expect(visited).toEqual([]);
+    expect(solvedHashes).toEqual([
+      '#/course-v2:inst/courseware/u2/ex1',
+      '#/course-v2:inst/courseware/u2/ex2',
+    ]);
+    runner.dispose();
+  });
+
+  it('clicks the bottom-right 「继续学习」 button on v2 答题小结 page to enter the next task directly', async () => {
+    const { win, doc } = createWindow(
+      `<!doctype html><html><body>
+        <div id="root-loading" style="display: none">Loading...</div>
+        <div class="header-tabs">
+          <div class="tab-item">News report</div>
+          <div class="tab-item active">Conversation</div>
+          <div class="tab-item">Passage</div>
+        </div>
+        <div class="layoutBody-container" id="main-stage">
+          <div class="summary-panel">
+            <h2>答题小结</h2>
+            <div>答题情况：共4道题</div>
+            <div>100分</div>
+          </div>
+        </div>
+        <div class="footer-bar">
+          <button type="button" id="continue-learning-btn" class="primary-btn"><span>继续学习</span></button>
+        </div>
+      </body></html>`,
+      'https://ucontent.unipus.cn/_explorationpc_default/pc.html?cid=1#/course-v2:inst/courseware/u3/conv',
+    );
+
+    let continueClicked = 0;
+    doc.getElementById('continue-learning-btn')!.addEventListener('click', () => {
+      continueClicked += 1;
+      win.location.hash = '#/course-v2:inst/courseware/u3/passage';
+      doc.querySelectorAll('.header-tabs .tab-item').forEach((el) => {
+        el.classList.toggle('active', el.textContent?.trim() === 'Passage');
+      });
+      doc.getElementById('continue-learning-btn')!.remove();
+      doc.getElementById('main-stage')!.innerHTML = `
+        <div class="question-common-abs-choice">
+          <div class="component-htmlview">1. Passage listening question</div>
+          <div class="option" data-option-value="A"><span class="caption">A</span><div class="content">Option A</div></div>
+          <div class="option" data-option-value="B"><span class="caption">B</span><div class="content">Option B</div></div>
+        </div>
+      `;
+    });
+
+    const session = new SessionStore({ now: () => 2000 });
+    session.setTasks([
+      makeTask({
+        id: 'v2-conv',
+        l1_title: 'Conversation',
+        section: 'Expansion and review / Extended listening / Conversation',
+        unit_label: 'Unit 3',
+        status: 'todo',
+      }),
+      makeTask({
+        id: 'v2-passage',
+        l1_title: 'Passage',
+        section: 'Expansion and review / Extended listening / Passage',
+        unit_label: 'Unit 3',
+        status: 'todo',
+      }),
+    ]);
+    session.startBatch('https://uai.unipus.cn/app/cmgt/resource-detail/999');
+    session.setActiveTask('v2-conv', 0, '');
+    session.save();
+
+    const visited: string[] = [];
+    const solvedHashes: string[] = [];
+    const fake: RunnerOrchestratorLike = {
+      solveV2Task: async () => {
+        solvedHashes.push(win.location.hash);
+        return { outcome: 'done', score: 100 };
+      },
+      solveV3InDocument: async () => ({ outcome: 'done', groups: 1, score: 100 }),
+      solvePublishQuizInDocument: async () => true,
+      isScoreAbnormal: () => false,
+    };
+
+    const runner = new AppRunner({
+      win,
+      doc,
+      config: makeConfig({ answer_api_enabled: false }),
+      session,
+      tabId: 'tab-v2-continue-btn',
+      navigate: (url) => visited.push(url),
+      orchestratorFactory: () => fake,
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+      sleepFn: async () => undefined,
+    });
+
+    await runner.onPageReady();
+    expect(continueClicked).toBe(1);
+    expect(visited).toEqual([]);
+    expect(solvedHashes).toEqual([
+      '#/course-v2:inst/courseware/u3/conv',
+      '#/course-v2:inst/courseware/u3/passage',
+    ]);
+    runner.dispose();
+  });
+
+  it('recognizes .component-htmlview pure display pages when switching v2 skipped tasks in-player', async () => {
+    const { win, doc } = createWindow(
+      `<!doctype html><html><body>
+        <div class="header-tabs">
+          <div class="tab-item active">Overview</div>
+          <div class="tab-item">Gather information</div>
+        </div>
+        <div class="component-htmlview" id="html-stage">Unit 4 Overview content</div>
+      </body></html>`,
+      'https://ucontent.unipus.cn/_explorationpc_default/pc.html?cid=1#/course-v2:inst/courseware/u4/overview',
+    );
+
+    const gatherTab = [...doc.querySelectorAll('.tab-item')].find(
+      (el) => el.textContent?.trim() === 'Gather information',
+    )!;
+    gatherTab.addEventListener('click', () => {
+      win.location.hash = '#/course-v2:inst/courseware/u4/gather';
+      doc.querySelectorAll('.tab-item').forEach((el) => {
+        el.classList.toggle('active', el.textContent?.trim() === 'Gather information');
+      });
+      doc.getElementById('html-stage')!.textContent = 'Gather information reading instructions';
+    });
+
+    const session = new SessionStore({ now: () => 3000 });
+    session.setTasks([
+      makeTask({
+        id: 'v2-overview',
+        l1_title: 'Overview',
+        section: 'Talking about China / Overview',
+        unit_label: 'Unit 4',
+        status: 'todo',
+      }),
+      makeTask({
+        id: 'v2-gather',
+        l1_title: 'Gather information',
+        section: 'Talking about China / Gather information',
+        unit_label: 'Unit 4',
+        status: 'todo',
+      }),
+    ]);
+    session.startBatch('https://uai.unipus.cn/app/cmgt/resource-detail/999');
+    session.setActiveTask('v2-overview', 0, '');
+    session.save();
+
+    const visited: string[] = [];
+    const solvedHashes: string[] = [];
+    const fake: RunnerOrchestratorLike = {
+      solveV2Task: async () => {
+        solvedHashes.push(win.location.hash);
+        return { outcome: 'skipped_no_answer' };
+      },
+      solveV3InDocument: async () => ({ outcome: 'done', groups: 1, score: 100 }),
+      solvePublishQuizInDocument: async () => true,
+      isScoreAbnormal: () => false,
+    };
+
+    const runner = new AppRunner({
+      win,
+      doc,
+      config: makeConfig({ answer_api_enabled: false }),
+      session,
+      tabId: 'tab-v2-htmlview',
+      navigate: (url) => visited.push(url),
+      orchestratorFactory: () => fake,
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+      sleepFn: async () => undefined,
+    });
+
+    await runner.onPageReady();
+    expect(visited).toEqual([]);
+    expect(solvedHashes).toEqual([
+      '#/course-v2:inst/courseware/u4/overview',
+      '#/course-v2:inst/courseware/u4/gather',
+    ]);
+    runner.dispose();
+  });
+
+  it('aborts v2 hash-only switch early (~1.8s) instead of waiting 8s when SPA ignores cross-section hash change', async () => {
+    const { win, doc } = createWindow(
+      `<!doctype html><html><body>
+        <div class="component-htmlview">Overview page without tabs or continue button</div>
+      </body></html>`,
+      'https://ucontent.unipus.cn/_explorationpc_default/#/course-v2:inst/courseware/6f9180b58f82d9d/6f9180b57f92d9d/6f9180b57fa2d9d/6f9180b57fb2d9d',
+    );
+
+    let clock = 10_000;
+    const session = new SessionStore({ now: () => clock });
+    session.setTasks([
+      makeTask({
+        id: 'v2-ov',
+        l1_title: 'Overview',
+        section: 'Talking about China / Overview',
+        unit_label: 'Unit 4',
+        status: 'todo',
+      }),
+      makeTask({
+        id: 'v2-ga',
+        l1_title: 'Gather information',
+        section: 'Talking about China / Gather information',
+        unit_label: 'Unit 4',
+        status: 'todo',
+      }),
+    ]);
+    session.startBatch('https://uai.unipus.cn/app/cmgt/resource-detail/999');
+    session.setActiveTask('v2-ov', 0, '');
+    session.save();
+
+    const visited: string[] = [];
+    const fake: RunnerOrchestratorLike = {
+      solveV2Task: async () => ({ outcome: 'skipped_no_answer' }),
+      solveV3InDocument: async () => ({ outcome: 'done', groups: 1, score: 100 }),
+      solvePublishQuizInDocument: async () => true,
+      isScoreAbnormal: () => false,
+    };
+
+    const runner = new AppRunner({
+      win,
+      doc,
+      config: makeConfig({ answer_api_enabled: true }),
+      session,
+      tabId: 'tab-v2-fast-fail',
+      navigate: (url) => visited.push(url),
+      orchestratorFactory: () => fake,
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 10,
+      sleepFn: async (ms: number) => {
+        clock += ms;
+      },
+    });
+
+    // 注入课程树缓存，模拟策略 3 改写 hash 后页面 DOM 纹丝不动
+    const overviewNode = {
+      nodeId: '6f9180b57fb2d9d',
+      externalNodeId: '',
+      name: 'Overview',
+      role: 'group',
+      unitId: '6f9180b58f82d9d',
+      unitName: 'The heartbeat of a city',
+      unitIndex: 3,
+      sectionNames: ['Talking about China', 'Overview', 'Overview'],
+      pathIds: ['6f9180b58f82d9d', '6f9180b57f92d9d', '6f9180b57fa2d9d', '6f9180b57fb2d9d'],
+      urlPathIds: ['6f9180b58f82d9d', '6f9180b57f92d9d', '6f9180b57fa2d9d', '6f9180b57fb2d9d'],
+    };
+    const gatherNode = {
+      nodeId: '6f9180b58042d9d',
+      externalNodeId: '',
+      name: 'Gather information',
+      role: 'group',
+      unitId: '6f9180b58f82d9d',
+      unitName: 'The heartbeat of a city',
+      unitIndex: 3,
+      sectionNames: ['Talking about China', 'Gather information', 'Gather information'],
+      pathIds: ['6f9180b58f82d9d', '6f9180b58ba2d9d', '6f9180b58032d9d', '6f9180b58042d9d'],
+      urlPathIds: ['6f9180b58f82d9d', '6f9180b58ba2d9d', '6f9180b58032d9d', '6f9180b58042d9d'],
+    };
+    (runner as unknown as { _courseIndexCache: Map<string, unknown> })._courseIndexCache.set(
+      'course-v2:inst',
+      {
+        byExternalNodeId: new Map(),
+        parentByNode: new Map(),
+        sectionNodes: [overviewNode, gatherNode],
+        leafNodes: [overviewNode, gatherNode],
+        nodeById: new Map([
+          [overviewNode.nodeId, overviewNode],
+          [gatherNode.nodeId, gatherNode],
+        ]),
+      },
+    );
+
+    const startClock = clock;
+    await runner.onPageReady();
+    const elapsed = clock - startClock;
+
+    // 必须在 3s 内果断止损回退目录，绝不能死等 8000ms
+    expect(elapsed).toBeLessThan(3000);
+    expect(visited).toEqual(['https://uai.unipus.cn/app/cmgt/resource-detail/999']);
+    const logs = runner.snapshot().logs.map((entry) => entry.message);
+    expect(logs.some((msg) => msg.includes('页面未响应 hash 变更（已快速回退）'))).toBe(true);
+    runner.dispose();
+  });
+});

@@ -3965,3 +3965,461 @@ describe('Issue #82 · banked-cloze block splitting and video-to-next-page tasks
     expect(textInputValue(doc.getElementById('s2-one'))).toBe('T');
   });
 });
+
+// --------------------------------------------------------------------------- //
+// v2 多页翻页防假变化、单选题干提取与图片选项下拉回归
+// --------------------------------------------------------------------------- //
+
+describe('v2 multi-page pagination & choice stem extraction regressions', () => {
+  it('re-samples pre-click signature so page-1 DOM mutation does not consume page-2 official answers', async () => {
+    const page1Html = `
+      <div class="layout-direction-container"><div class="component-htmlview">Listen to the interview and fill in the blanks.</div></div>
+      <div class="layoutBody-container">
+        <div class="question-common-abs-reply">
+          <p>1. One of the <span class="fe-scoop"><input type="text" id="b1"></span><span class="mirror"></span> I noticed.</p>
+          <p>2. There are reasons, <span class="fe-scoop"><input type="text" id="b2"></span><span class="mirror"></span>.</p>
+          <p>3. <span class="fe-scoop"><input type="text" id="b3"></span><span class="mirror"></span> entrance is free.</p>
+          <p>4. No, <span class="fe-scoop"><input type="text" id="b4"></span><span class="mirror"></span> they do mind.</p>
+          <p>5. But <span class="fe-scoop"><input type="text" id="b5"></span><span class="mirror"></span> families visit.</p>
+        </div>
+      </div>
+      <button class="next-btn">下一题</button>
+    `;
+    const page2Html = `
+      <div class="layout-direction-container"><div class="component-htmlview">Listen to the interview again and decide whether the statements are facts or opinions.</div></div>
+      <div class="layoutBody-container">
+        <div class="question-common-abs-reply">
+          ${[
+            "1. Well, one of the <u></u> I've noticed is a huge increase in visitors.",
+            '2. Well, there are several reasons, <u></u>',
+            '3. <u></u> entrance to the collection is free.',
+            '4. No, <u></u> they do mind.',
+            '5. But <u></u> 25 percent of visits were families.',
+          ]
+            .map(
+              (stem, i) => `
+            <div class="question-item">
+              <div class="stem-row">${stem}</div>
+              <div class="question-common-abs-choice" data-q="${i + 1}">
+                <div class="option" data-option-value="A"><span class="caption">A</span><div class="component-htmlview content">Fact.</div></div>
+                <div class="option" data-option-value="B"><span class="caption">B</span><div class="component-htmlview content">Opinion.</div></div>
+              </div>
+            </div>`,
+            )
+            .join('')}
+        </div>
+      </div>
+      <button class="prev-btn">上一题</button>
+      <button class="submit-btn">提交</button>
+    `;
+
+    const { win, doc } = createWindow(page1Html);
+    // 模拟真实 React 行为：填入输入框后同步镜像文本，导致答题后页面签名立刻与答题前不同
+    for (const inp of doc.querySelectorAll('input')) {
+      inp.addEventListener('input', () => {
+        const mirror = inp.parentElement?.nextElementSibling;
+        if (mirror) mirror.textContent = (inp as HTMLInputElement).value;
+      });
+    }
+
+    const selectedOnPage2: string[] = [];
+    let flipPending = false;
+    let pollsAfterClick = 0;
+    doc.querySelector('.next-btn')!.addEventListener('click', () => {
+      flipPending = true;
+    });
+
+    const items: string[][][] = [
+      [['biggest phenomena'], ['I think'], ["It's true that"], ["I don't think"], ['in fact']],
+      [['A'], ['B'], ['A'], ['B'], ['A']],
+    ];
+    let cursor = 0;
+    const provider = {
+      active: true,
+      abandoned: false,
+      itemCount: 2,
+      prepare: vi.fn(async () => true),
+      answersAt: (index: number) => items[index] ?? null,
+      peekAligned: (count: number): [number, string[][]] | null => {
+        for (let i = cursor; i < items.length; i += 1) {
+          if (items[i].length === count) return [i, items[i]];
+        }
+        return null;
+      },
+      answersFor: (idx: number | null | undefined, count: number): [number, string[][]] | null => {
+        if (idx !== null && idx !== undefined && items[idx]?.length === count) return [idx, items[idx]];
+        return provider.peekAligned(count);
+      },
+      consume: (idx: number) => {
+        cursor = Math.max(cursor, idx + 1);
+      },
+      abandon: vi.fn(),
+      markFallback: vi.fn(),
+    };
+
+    const ask = vi.fn(async () => 'should not call AI');
+    const clock = fakeClock();
+    const orchestrator = new TaskOrchestrator({
+      config: baseConfig({ api_key: 'k', base_url: 'https://api.test/v1', model: 'm' }),
+      win,
+      aiClient: { enabled: true, ask },
+      answerProvider: provider as never,
+      now: clock.now,
+      sleepFn: async (ms: number) => {
+        await clock.sleepFn(ms);
+        if (flipPending) {
+          pollsAfterClick += 1;
+          // 模拟 React 延迟 2 次轮询后才真正把 DOM 切到第 2 页
+          if (pollsAfterClick === 2) {
+            flipPending = false;
+            doc.body.innerHTML = page2Html;
+            doc.querySelectorAll('.option').forEach((opt) => {
+              opt.addEventListener('click', () => {
+                opt.classList.add('selected');
+                selectedOnPage2.push(opt.getAttribute('data-option-value') ?? '');
+              });
+            });
+            doc.querySelector('.submit-btn')!.addEventListener('click', (ev) => {
+              (ev.currentTarget as Element).remove();
+            });
+          }
+        }
+      },
+    });
+
+    const result = await orchestrator.solveV2Task({
+      doc,
+      win,
+      readyTimeoutMs: 0,
+      pageChangeTimeoutMs: 5000,
+      pageChangePollMs: 50,
+    });
+
+    expect(result.outcome).toBe('done');
+    expect(result.pages).toBe(2);
+    expect(cursor).toBe(2);
+    expect(selectedOnPage2).toEqual(['A', 'B', 'A', 'B', 'A']);
+    expect(ask).not.toHaveBeenCalled();
+    expect(provider.abandon).not.toHaveBeenCalled();
+  });
+
+  it('extracts choice stems from preceding sibling or outer single-question wrapper and passes them to AI', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layout-direction-container">
+        <div class="component-htmlview">Listen to the interview again and decide whether the statements are facts or opinions.</div>
+      </div>
+      <div class="layoutBody-container">
+        <div class="question-common-abs-reply">
+          <div class="question-item">
+            <div class="stem-block">1. Well, one of the <span class="underline"></span> I've noticed is a huge increase in visitors.</div>
+            <div class="choice-shell">
+              <div class="question-common-abs-choice">
+                <div class="option" data-option-value="A"><span class="caption">A</span><div class="component-htmlview content">Fact.</div></div>
+                <div class="option" data-option-value="B"><span class="caption">B</span><div class="component-htmlview content">Opinion.</div></div>
+              </div>
+            </div>
+          </div>
+          <div class="question-item">
+            <div class="stem-block">2. Well, there are several reasons, <span class="underline"></span></div>
+            <div class="choice-shell">
+              <div class="question-common-abs-choice">
+                <div class="option" data-option-value="A"><span class="caption">A</span><div class="component-htmlview content">Fact.</div></div>
+                <div class="option" data-option-value="B"><span class="caption">B</span><div class="component-htmlview content">Opinion.</div></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <button class="submit-btn">提交</button>
+    `);
+
+    const parsed = new V2QuestionParser({ win }).parseAll(doc);
+    expect(parsed).toHaveLength(2);
+    expect(parsed[0].text).toContain("Well, one of the ____ I've noticed is a huge increase in visitors.");
+    expect(parsed[1].text).toContain('Well, there are several reasons, ____');
+
+    let capturedPrompt = '';
+    const ask = vi.fn(async (prompt: string) => {
+      capturedPrompt = prompt;
+      return '1.A\n2.B';
+    });
+    doc.querySelectorAll('.option').forEach((opt) => {
+      opt.addEventListener('click', () => opt.classList.add('selected'));
+    });
+    doc.querySelector('.submit-btn')!.addEventListener('click', (ev) => {
+      (ev.currentTarget as Element).remove();
+    });
+
+    const clock = fakeClock();
+    const orchestrator = new TaskOrchestrator({
+      config: baseConfig({ api_key: 'k', base_url: 'https://api.test/v1', model: 'm' }),
+      win,
+      aiClient: { enabled: true, ask },
+      answerProvider: null,
+      now: clock.now,
+      sleepFn: (ms) => clock.sleepFn(ms),
+    });
+    const res = await orchestrator.solveV2Task({ doc, win, readyTimeoutMs: 0 });
+    expect(res.outcome).toBe('done');
+    expect(capturedPrompt).toContain("Well, one of the ____ I've noticed");
+    expect(capturedPrompt).toContain('Well, there are several reasons, ____');
+  });
+
+  it('ignores same-page DOM blur jitter after clicking next and waits for real page turn so page-2 official answers never overwrite page-1 blanks', async () => {
+    const { win, doc } = createWindow(`
+      <div class="comp-question-progress"><div class="percent" style="width: 50%"></div></div>
+      <div class="layoutBody-container">
+        <div class="direction-box">Directions: Listen to the interview and complete the following statements with the expressions you have heard.</div>
+        <div class="question-common-abs-reply">
+          <div class="question-inputbox">
+            <div class="component-htmlview">1. Well, one of the <input class="input" type="text" /> I've noticed is a huge increase.<span class="hint-badge"></span></div>
+            <div class="component-htmlview">2. Well, there are several reasons, <input class="input" type="text" />.<span class="hint-badge"></span></div>
+          </div>
+        </div>
+      </div>
+      <button class="next-btn">下一页</button>
+    `);
+
+    const savedPage1Values: string[] = [];
+    const selectedPage2: string[] = [];
+    const nextBtn = doc.querySelector('.next-btn')!;
+    let nextClicks = 0;
+
+    // 模拟点击「下一页」瞬间触发同页 DOM 校验提示变化（导致 md5 签名抖动，但仍停在第 1 页），
+    // 在下一次轮询才真正切换到第 2 页单选并出现提交按钮。
+    nextBtn.addEventListener('click', () => {
+      nextClicks += 1;
+      const inputs = Array.from(doc.querySelectorAll('.question-inputbox input')) as HTMLInputElement[];
+      savedPage1Values.splice(0, savedPage1Values.length, ...inputs.map((i) => i.value));
+      doc.querySelectorAll('.hint-badge').forEach((badge) => {
+        badge.textContent = ' saved';
+      });
+    });
+
+    const page1Items = [['biggest phenomena'], ['I think']];
+    const page2Items = [['A'], ['B']];
+    const allItems = [page1Items, page2Items];
+    let cursor = 0;
+    const provider = {
+      active: true,
+      abandoned: false,
+      get cursor() {
+        return cursor;
+      },
+      itemCount: allItems.length,
+      answersFor: (idx: number, count: number) =>
+        allItems[idx]?.length === count ? ([idx, allItems[idx]] as [number, string[][]]) : null,
+      answersAt: (idx: number) => allItems[idx] ?? null,
+      peekAligned: (count: number) =>
+        allItems[cursor]?.length === count
+          ? ([cursor, allItems[cursor]] as [number, string[][]])
+          : null,
+      consume: (idx: number) => {
+        cursor = Math.max(cursor, idx + 1);
+      },
+      markFallback: () => undefined,
+      abandon: () => undefined,
+    };
+
+    const clock = fakeClock();
+    let sleepTicks = 0;
+    const orchestrator = new TaskOrchestrator({
+      config: baseConfig(),
+      win,
+      answerProvider: provider as never,
+      now: clock.now,
+      sleepFn: async (ms) => {
+        await clock.sleepFn(ms);
+        sleepTicks += 1;
+        // 在第 2 次翻页等待轮询时才真正渲染第 2 页（第 1 次轮询期间仍停在第 1 页但有 hint-badge 抖动）
+        if (nextClicks === 1 && sleepTicks >= 2 && !doc.querySelector('.question-common-abs-choice')) {
+          (doc.querySelector('.comp-question-progress .percent') as HTMLElement).style.width = '100%';
+          doc.querySelector('.layoutBody-container')!.innerHTML = `
+            <div class="direction-box">Directions: Listen the interview again and decide whether the statements are facts or opinions.</div>
+            <div class="question-common-abs-reply">
+              <div class="question-common-abs-choice">
+                <div class="component-htmlview">1. Well, one of the ____ I've noticed...</div>
+                <div class="option" data-option-value="A"><span class="caption">A</span><div class="content">Fact.</div></div>
+                <div class="option" data-option-value="B"><span class="caption">B</span><div class="content">Opinion.</div></div>
+              </div>
+              <div class="question-common-abs-choice">
+                <div class="component-htmlview">2. Well, there are several reasons...</div>
+                <div class="option" data-option-value="A"><span class="caption">A</span><div class="content">Fact.</div></div>
+                <div class="option" data-option-value="B"><span class="caption">B</span><div class="content">Opinion.</div></div>
+              </div>
+            </div>
+          `;
+          nextBtn.remove();
+          const submit = doc.createElement('button');
+          submit.className = 'submit-btn';
+          submit.textContent = '提交';
+          submit.addEventListener('click', () => submit.remove());
+          doc.body.appendChild(submit);
+          doc.querySelectorAll('.option').forEach((opt) => {
+            opt.addEventListener('click', () => {
+              opt.classList.add('selected');
+              selectedPage2.push(opt.getAttribute('data-option-value') ?? '');
+            });
+          });
+        }
+      },
+    });
+
+    const result = await orchestrator.solveV2Task({
+      doc,
+      win,
+      readyTimeoutMs: 0,
+      pageChangeTimeoutMs: 5000,
+      pageChangePollMs: 100,
+      submitTimeoutMs: 5000,
+    });
+
+    expect(result.outcome).toBe('done');
+    expect(result.pages).toBe(2);
+    expect(savedPage1Values).toEqual(['biggest phenomena', 'I think']);
+    expect(selectedPage2).toEqual(['A', 'B']);
+  });
+
+  it('嵌套 .scoop-select-wrapper + .ant-dropdown-trigger 不重复计数，且图片选项下拉能对齐官方字母答案并确认选中', async () => {
+    const letters = ['C', 'D', 'A', 'F', 'D', 'E', 'A', 'B', 'A'];
+    const speakerImgs = [
+      'https://cdn.example.com/speaker-a.jpg',
+      'https://cdn.example.com/speaker-b.jpg',
+      'https://cdn.example.com/speaker-c.jpg',
+      'https://cdn.example.com/speaker-d.jpg',
+      'https://cdn.example.com/speaker-e.jpg',
+      'https://cdn.example.com/speaker-f.jpg',
+    ];
+    const rowsHtml = letters
+      .map(
+        (_, idx) => `
+          <tr>
+            <td>Opinion ${idx + 1}</td>
+            <td>
+              <div class="scoop-select-wrapper" data-row="${idx}">
+                <div class="ant-dropdown-trigger" role="combobox">
+                  <span class="user-answer-text">点击选择</span>
+                </div>
+              </div>
+            </td>
+          </tr>
+        `,
+      )
+      .join('');
+    const { win, doc } = createWindow(`
+      <div class="layoutBody-container">
+        <div class="question-common-abs-dropdown">
+          <table><tbody>${rowsHtml}</tbody></table>
+        </div>
+      </div>
+    `);
+
+    // 模拟真实 Ant Design 图片下拉弹层：仅点击内部 .ant-dropdown-trigger 才展开，且每次点击打开挂在 body 上的唯一可见菜单
+    const selectedByRow: string[] = Array(letters.length).fill('');
+    let activePopup: HTMLElement | null = null;
+    const wrappers = [...doc.querySelectorAll('.scoop-select-wrapper')];
+    wrappers.forEach((wrapper, rowIndex) => {
+      const triggerBtn = wrapper.querySelector('.ant-dropdown-trigger')!;
+      const displayNode = wrapper.querySelector('.user-answer-text')!;
+      triggerBtn.addEventListener('click', () => {
+        if (activePopup) {
+          activePopup.remove();
+          activePopup = null;
+          return;
+        }
+        const popup = doc.createElement('div');
+        popup.className = 'ant-dropdown';
+        const menu = doc.createElement('ul');
+        menu.className = 'ant-dropdown-menu';
+        speakerImgs.forEach((src, optIdx) => {
+          const li = doc.createElement('li');
+          li.className = 'ant-dropdown-menu-item';
+          const img = doc.createElement('img');
+          img.setAttribute('src', src);
+          li.appendChild(img);
+          li.addEventListener('click', () => {
+            // 选中头像图片后：占位文字清空并替换为头像 <img>，同时收起弹层
+            displayNode.innerHTML = `<img src="${src}" />`;
+            selectedByRow[rowIndex] = String.fromCharCode(65 + optIdx);
+            popup.remove();
+            activePopup = null;
+          });
+          menu.appendChild(li);
+        });
+        popup.appendChild(menu);
+        doc.body.appendChild(popup);
+        activePopup = popup;
+      });
+    });
+
+    // 1. 解析阶段必须是精确 9 个空位，绝不能把 wrapper + trigger 重复计成 18 个
+    const parser = new V2QuestionParser({ doc, win });
+    const parsed = parser.parseAll(doc);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].q_type).toBe(QuestionType.DROPDOWN_SELECT);
+    expect(parsed[0].blank_count).toBe(9);
+    expect(parsed[0].inputs).toHaveLength(9);
+
+    // 2. 执行器使用官方答案格式化串 1.C ... 9.A，真实点击纯图片选项并确认选中
+    const logs: string[] = [];
+    const clock = fakeClock();
+    const exec = new V2AnswerExecutor({
+      win,
+      log: (msg) => logs.push(msg),
+      now: clock.now,
+      sleepFn: (ms) => clock.sleepFn(ms),
+      dropdownTimeoutMs: 500,
+    });
+    const formatted = letters.map((letter, idx) => `${idx + 1}.${letter}`).join('\n');
+    const ok = await exec.execute(parsed[0], formatted);
+
+    expect(ok).toBe(true);
+    expect(selectedByRow).toEqual(letters);
+    expect(logs.some((line) => line.includes('React onChange'))).toBe(false);
+    // 每个空位内部均应渲染对应头像图片
+    wrappers.forEach((wrapper, idx) => {
+      const expectedSrc = speakerImgs[letters[idx].charCodeAt(0) - 65];
+      expect(wrapper.querySelector('img')?.getAttribute('src')).toBe(expectedSrc);
+    });
+  });
+
+  it('下拉空 React onChange 为 no-op 且 UI 仍停留在「点击选择」时返回 false，禁止假成功', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layoutBody-container">
+        <div class="scoop-select-wrapper" id="w1">
+          <div class="ant-dropdown-trigger"><span class="user-answer-text">点击选择</span></div>
+        </div>
+      </div>
+    `);
+    const wrapper = doc.querySelector('#w1')!;
+    // 挂一个什么都不改的假 onChange（带 options 通过前置校验但未更新 UI）
+    (wrapper as unknown as Record<string, unknown>)['__reactFiber$noop'] = {
+      memoizedProps: {
+        options: [{ value: 'C', text: 'C' }],
+        onChange: () => undefined,
+      },
+    };
+    const question: Question = {
+      number: 1,
+      text: '',
+      q_type: QuestionType.DROPDOWN_SELECT,
+      element: doc.querySelector('.layoutBody-container'),
+      inputs: [wrapper],
+      banked_blanks: [{ options: [] }],
+      blank_count: 1,
+    };
+    const logs: string[] = [];
+    const clock = fakeClock();
+    const exec = new V2AnswerExecutor({
+      win,
+      log: (msg) => logs.push(msg),
+      now: clock.now,
+      sleepFn: (ms) => clock.sleepFn(ms),
+      dropdownTimeoutMs: 200,
+    });
+
+    const ok = await exec.execute(question, '1.C');
+    expect(ok).toBe(false);
+    expect(logs.some((line) => line.includes('React onChange 未改变占位文本'))).toBe(true);
+  });
+});

@@ -538,7 +538,11 @@ export async function openCatalogTask(
     return 'skipped';
   }
 
-  const element = target.nameElement ?? target.element;
+  const nameContainer =
+    target.nameElement?.closest?.('[class*="nodeNameContainer"], [class*="taskNameContainer"]') ??
+    target.element.querySelector?.('[class*="nodeNameContainer"], [class*="taskNameContainer"]') ??
+    null;
+  const element = nameContainer ?? target.nameElement ?? target.element;
   // `<a target="_blank">` 的默认动作不经过 `window.open`，开新标签页后本页永远等不到跳转证据
   // （判 `not_opened` 并留下孤儿标签页）。点击前统一改成同标签页打开。
   const anchor = (element.closest('a[href]') ??
@@ -560,35 +564,49 @@ export async function openCatalogTask(
   }
 
   let verifyResult = false;
-  const clickError = await withOpenCapture(win, async (capture) => {
-    try {
-      if (options.click) await options.click(element, win);
-      else safeClick(element, win);
-    } catch (error) {
-      emitCatalogLog(
-        logger,
-        `点击任务失败: ${expectedName}（${
-          error instanceof Error ? error.message : String(error)
-        }）`,
-        'warning',
+  const attemptOpen = async (clickEl: Element): Promise<unknown> =>
+    withOpenCapture(win, async (capture) => {
+      try {
+        if (options.click) await options.click(clickEl, win);
+        else safeClick(clickEl, win);
+      } catch (error) {
+        emitCatalogLog(
+          logger,
+          `点击任务失败: ${expectedName}（${
+            error instanceof Error ? error.message : String(error)
+          }）`,
+          'warning',
+        );
+        return error;
+      }
+      verifyResult = await verifyTaskOpened(
+        target,
+        doc,
+        win,
+        hrefBefore,
+        capture,
+        options,
+        poll,
+        anchor,
       );
-      return error;
-    }
-    verifyResult = await verifyTaskOpened(
-      target,
-      doc,
-      win,
-      hrefBefore,
-      capture,
-      options,
-      poll,
-      anchor,
-    );
-    return null;
-  });
+      return null;
+    });
+
+  let clickError = await attemptOpen(element);
   if (clickError) return 'skipped';
   if (!verifyResult) {
-    const classText = String(target.element.getAttribute('class') ?? '').trim();
+    // 刚返回目录页时 SPA 策略/进度数据可能仍在异步初始化，首次点击可能被页面忽略；
+    // 短暂等待后换用具体标题节点或原容器重试一次，避免偶发跳过。
+    const retryWait = 600;
+    const sleepFn = options.sleepFn ?? sleep;
+    await sleepFn(retryWait);
+    const retryTarget =
+      target.nameElement && target.nameElement !== element ? target.nameElement : element;
+    clickError = await attemptOpen(retryTarget);
+    if (clickError) return 'skipped';
+  }
+  if (!verifyResult) {
+    const classText = String(element.getAttribute('class') ?? target.element.getAttribute('class') ?? '').trim();
     const captureNote = win
       ? (win as { __unipusOpenCapture?: OpenCaptureState }).__unipusOpenCapture
         ?.urls.length
