@@ -11,11 +11,14 @@
  * - 提交前必须校验 `答题卡共计 N 题 N/N`。
  */
 
-import type { Question, TaskOutcome, UserConfig } from '../types/models';
+import type { AnswerItem, Question, TaskOutcome, UserConfig } from '../types/models';
 import {
   ANSWER_API_ITEM_KINDS,
   answerApiAlign,
   answerApiConvert,
+  childAnswers,
+  isObjectiveAnswers,
+  isPairedTrueFalseAnswers,
   OfficialAnswerProvider,
 } from '../api/answerApi';
 import { OpenAICompatibleClient, PromptBuilder, VocabularyStore } from '../api/aiClient';
@@ -29,6 +32,7 @@ import {
   parseNumberedMap,
 } from '../core/answerParser';
 import { DEFAULT_CONFIG, isAiConfigured } from '../core/config';
+import { gmRequestPromise } from '../core/gm';
 import { Logger } from '../core/logger';
 import { sleep } from '../core/py';
 import { shouldSkipPublishGroupFast, shouldSkipRecordQuestion } from '../core/recordSkip';
@@ -40,7 +44,15 @@ import {
   resetSubmitMonitor,
   waitForSubmitComplete,
 } from '../browser/navigator';
-import { isReallyVisible, isLayoutAvailable, readPageScore, readSubmittedAverageScore, resolveDocument, safeClick } from '../browser/domUtils';
+import {
+  cleanText,
+  isReallyVisible,
+  isLayoutAvailable,
+  readPageScore,
+  readSubmittedAverageScore,
+  resolveDocument,
+  safeClick,
+} from '../browser/domUtils';
 import { dismissKnownPopups } from '../browser/bootstrap';
 import { findPublishIframe } from '../browser/playerDetect';
 import { isValidOpenId, openIdFromToken, readLiveToken } from '../api/token';
@@ -55,6 +67,7 @@ import { V2AnswerExecutor } from './v2Executor';
 import {
   GROUP_KINDS,
   PublishQuestionParser,
+  topLevelQuestionNodes,
   type PublishGroupKind,
   type PublishGroupRef,
   type PublishQuestion,
@@ -92,6 +105,10 @@ export interface AnswerProviderLike {
   abandon?(reason?: string): void;
   reset?(): void;
   setOpenId?(openId?: string | null): void;
+  fetchGroupAnswers?(
+    externalNodeId: string,
+    urlCandidates?: readonly string[],
+  ): Promise<{ node: string; items: AnswerItem[]; fromCache?: boolean } | null>;
 }
 
 export interface AiClientLike {
@@ -143,6 +160,8 @@ export interface TaskOrchestratorOptions {
   now?: () => number;
   sleepFn?: (ms: number) => Promise<void>;
   signal?: AbortSignal;
+  /** 可选文本拉取器（用于拉取视频内置 `.vtt` 字幕；测试可注入）。 */
+  fetchText?: (url: string) => Promise<string>;
   /** 低分重做时平台给出的答案解析；非空时追加到 AI prompt 并禁用预取。 */
   retryHint?: string;
 }
@@ -218,6 +237,12 @@ export interface SolveV3Result {
   groups?: number;
   reason?: string;
   rejected?: boolean;
+  /**
+   * 仅按当前任务范围内题组自带的「得分：N 分」汇总出的任务得分。
+   * 字段存在（即使为 `null`）表示已按题组读分，调用方不得再回落到整页正则读分，
+   * 否则会读到同一课本页上其它小节（例如之前低分）的分数。
+   */
+  score?: number | null;
 }
 
 export interface SolveQuizOptions {
@@ -267,11 +292,129 @@ const SKIP_ANSWER_API_TYPES: ReadonlySet<string> = new Set([
 
 const RECORD_TYPES: ReadonlySet<string> = new Set(['RECORD', 'ORAL_ALOUD']);
 
-const MEDIA_ELEMENT_SELECTOR =
-  '[data-lexical-node-type="insert-video"] video, [data-lexical-node-type="insert-audio"] audio';
-
 function attrOf(element: Element | null | undefined, name: string): string {
   return String(element?.getAttribute(name) ?? '').trim();
+}
+
+/**
+ * 读取 v3 单个题组自带的得分（标题旁 `answer-container-new_scoreWrap` →
+ * 「得分：」+ `scoreTotal` +「分」）。未提交 / 不计分题组返回 `null`。
+ */
+export function readGroupScore(element: Element | null | undefined): number | null {
+  if (!element) return null;
+  const parse = (text: string): number | null => {
+    const hit = /(\d{1,3}(?:\.\d+)?)/.exec(String(text ?? ''));
+    if (!hit) return null;
+    const value = Number.parseFloat(hit[1]);
+    return Number.isFinite(value) && value >= 0 && value <= 100 ? value : null;
+  };
+  const total = element.querySelector('[class*="scoreTotal"]');
+  if (total) {
+    const value = parse(String(total.textContent ?? ''));
+    if (value !== null) return value;
+  }
+  const wrap = element.querySelector('[class*="scoreWrap"]');
+  const source = String((wrap ?? element).textContent ?? '');
+  const match = /得分\s*[：:]?\s*(\d{1,3}(?:\.\d+)?)/.exec(source);
+  return match ? parse(match[1]) : null;
+}
+
+/** 判断是否处于真实浏览器（排除 JSDOM / happy-dom 单测环境），避免刚挂载 iframe 首帧未回流时把渲染等待预算清零。 */
+function isRealBrowserEnv(win: Window | null | undefined): boolean {
+  if (isLayoutAvailable(win)) return true;
+  try {
+    const ua = String(win?.navigator?.userAgent ?? '');
+    if (ua && !/jsdom|happy-dom/i.test(ua)) return true;
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
+/** 规范化按钮文字：去掉 antd 在两个汉字间插入的空格（「确 定」→「确定」）。 */
+function compactText(element: Element | null | undefined): string {
+  return String(element?.textContent ?? '').replace(/\s+/g, '');
+}
+
+/** 词典 / Word bank 行内生词朗读音频（如 `data-media-inline="true"`）不是任务或题组听力材料。 */
+function isInlineWordAudio(element: Element | null | undefined): boolean {
+  if (!element) return false;
+  const wrapper =
+    element.closest('[data-lexical-node-type="insert-audio"]') ?? element;
+  return attrOf(wrapper, 'data-media-inline').toLowerCase() === 'true';
+}
+
+/** 从 `data-subtitle-array` 中提取官方字幕地址（优先 WebVTT / SRT）。 */
+function extractSubtitleUrl(wrapper: Element): string {
+  const raw =
+    attrOf(wrapper, 'data-subtitle-array') ||
+    attrOf(wrapper.querySelector('[data-subtitle-array]'), 'data-subtitle-array');
+  if (!raw) return '';
+  try {
+    const list = JSON.parse(raw);
+    if (!Array.isArray(list)) return '';
+    const items = list.filter(
+      (item): item is Record<string, unknown> =>
+        Boolean(item) && typeof item === 'object' && typeof (item as Record<string, unknown>).fileUrl === 'string',
+    );
+    if (!items.length) return '';
+    const preferred =
+      items.find((item) => {
+        const suffix = String(item.suffix ?? '').toLowerCase();
+        const type = String(item.fileType ?? '').toLowerCase();
+        const url = String(item.fileUrl ?? '').toLowerCase();
+        return suffix === 'vtt' || type.includes('vtt') || /\.vtt(?:$|[?#])/i.test(url);
+      }) ??
+      items.find((item) => {
+        const suffix = String(item.suffix ?? '').toLowerCase();
+        const url = String(item.fileUrl ?? '').toLowerCase();
+        return suffix === 'srt' || /\.srt(?:$|[?#])/i.test(url);
+      }) ??
+      items[0];
+    return String(preferred.fileUrl ?? '').trim();
+  } catch {
+    return '';
+  }
+}
+
+/** 清洗 WebVTT / SRT 字幕为纯英文文稿（去除时间轴、序号与标签）。 */
+export function parseSubtitleText(raw: string): string {
+  const lines = String(raw ?? '')
+    .replace(/^\uFEFF/, '')
+    .replace(/\r\n?/g, '\n')
+    .split('\n');
+  const out: string[] = [];
+  let inNote = false;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      inNote = false;
+      continue;
+    }
+    if (inNote) continue;
+    if (/^WEBVTT\b/i.test(trimmed)) continue;
+    if (/^(?:NOTE|STYLE|REGION)\b/i.test(trimmed)) {
+      inNote = true;
+      continue;
+    }
+    if (/^(?:Kind|Language)\s*:/i.test(trimmed)) continue;
+    if (/^\d+$/.test(trimmed)) continue;
+    if (/^\d{1,2}:\d{2}(?::\d{2})?[.,]\d{3}\s*-->\s*\d{1,2}:\d{2}/.test(trimmed)) continue;
+    const cleaned = trimmed
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/&amp;/gi, '&')
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;/gi, "'")
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!cleaned) continue;
+    if (out[out.length - 1] === cleaned) continue;
+    out.push(cleaned);
+  }
+  return out.join(' ').replace(/\s+/g, ' ').trim();
 }
 
 function normalizeConfig(config: Partial<UserConfig> | UserConfig | undefined): UserConfig {
@@ -295,6 +438,17 @@ function maskUrlForLog(url: string): string {
   } catch {
     return text.replace(/[?#].*$/, '').slice(0, 120);
   }
+}
+
+interface V2PageTurnSnapshot {
+  progressWidth: string;
+  directions: string;
+  typeList: string;
+  firstEl: Element | null;
+  firstInput: Element | null;
+  hasPrevBtn: boolean;
+  hasSubmitBtn: boolean;
+  stemKey: string;
 }
 
 export class TaskOrchestrator {
@@ -324,6 +478,9 @@ export class TaskOrchestrator {
     level?: 'info' | 'warning' | 'error' | 'success' | 'debug',
   ) => void;
   private readonly _solvesMedia: Required<MediaSolversLike>;
+  private readonly _fetchText?: (url: string) => Promise<string>;
+  private readonly _customV3Parser: boolean;
+  private readonly _customV3Executor: boolean;
   private _providerPrepared = false;
   /** P2-9：同一 SPA 标签页切换任务节点时，材料上下文必须按页面隔离。 */
   private _aiContextKey = '';
@@ -341,6 +498,7 @@ export class TaskOrchestrator {
     this._signal = options.signal;
     this._retryHint = String(options.retryHint ?? '').trim();
     this._logHook = options.log;
+    this._fetchText = options.fetchText;
     this.logger = options.logger ?? new Logger({ config: this.config });
     this.aiClient =
       options.aiClient !== undefined
@@ -385,6 +543,8 @@ export class TaskOrchestrator {
         now: this.now,
         signal: this._signal,
       });
+    this._customV3Parser = Boolean(options.v3Parser);
+    this._customV3Executor = Boolean(options.v3Executor);
     this.v3Parser =
       options.v3Parser ??
       new PublishQuestionParser({
@@ -1065,6 +1225,7 @@ export class TaskOrchestrator {
   private async _solveSpeaking(
     question: Question,
     signal?: AbortSignal,
+    extra?: { officialScripts?: readonly string[]; pageMaterial?: string },
   ): Promise<SpeakingOutcome> {
     if (shouldSkipRecordQuestion(question, this.config.skip_record_mode)) {
       this._log('命中 skip_record_mode，跳过录音题', 'warning');
@@ -1072,6 +1233,8 @@ export class TaskOrchestrator {
     }
     const outcome = await this._solvesMedia.solveRecordQuestion(question, {
       ...this._mediaDeps(),
+      ...(extra?.officialScripts?.length ? { officialScripts: extra.officialScripts } : {}),
+      ...(extra?.pageMaterial ? { pageMaterial: extra.pageMaterial } : {}),
       signal,
     });
     if (outcome !== 'done') {
@@ -1160,7 +1323,11 @@ export class TaskOrchestrator {
         );
       } else {
         const reason = String(provider.reason ?? '').trim() || '未知原因';
-        this._log(`官方答案接口未命中：${reason}`, 'warning');
+        if (reason.includes('按题组 ID 匹配')) {
+          this._log(`官方答案接口：${reason}`, 'info');
+        } else {
+          this._log(`官方答案接口未命中：${reason}`, 'warning');
+        }
         if (this.config.debug_mode) {
           this._log(
             `官方答案候选地址（已脱敏）：${candidates.map(maskUrlForLog).join(' | ') || '(空)'}`,
@@ -1579,20 +1746,193 @@ export class TaskOrchestrator {
     }
   }
 
-  private async _revealGroup(element: Element): Promise<void> {
-    const reveal = (this.v3Executor as unknown as { revealGroup?: (el: Element) => Promise<number> })
+  private async _revealGroup(
+    element: Element,
+    executor: PublishAnswerExecutor = this.v3Executor,
+  ): Promise<void> {
+    const reveal = (executor as unknown as { revealGroup?: (el: Element) => Promise<number> })
       .revealGroup;
     if (typeof reveal !== 'function') return;
     try {
-      await reveal.call(this.v3Executor, element);
+      await reveal.call(executor, element);
     } catch {
       // 展开失败不阻断后续解析/作答
     }
   }
 
+  /** 拉取纯文本资源（例如视频内置 `.vtt` 字幕），优先走 GM 跨域请求。 */
+  private async _loadTextUrl(url: string): Promise<string> {
+    if (this._fetchText) {
+      try {
+        return String((await this._fetchText(url)) ?? '');
+      } catch {
+        return '';
+      }
+    }
+    try {
+      const response = await gmRequestPromise({
+        method: 'GET',
+        url,
+        headers: { Referer: 'https://ucontent.unipus.cn/' },
+        responseType: 'text',
+        timeout: 15000,
+      });
+      if (response.status >= 200 && response.status < 300) {
+        return String(response.text ?? '');
+      }
+    } catch {
+      // 降级到原生 fetch（例如无 GM API 的环境）
+    }
+    if (typeof fetch === 'function') {
+      try {
+        const res = await fetch(url);
+        if (res.ok) return await res.text();
+      } catch {
+        // ignore
+      }
+    }
+    return '';
+  }
+
+  /** 若视频容器尚未挂载 `<video>`（如懒加载封面 `<img>`），滚动并点击封面触发挂载。 */
+  private async _ensureMediaElement(
+    wrapper: Element,
+    isVideo: boolean,
+    signal?: AbortSignal,
+    timeoutMs = 8000,
+  ): Promise<HTMLMediaElement | null> {
+    const tag = isVideo ? 'video' : 'audio';
+    const existing = wrapper.querySelector(tag) as HTMLMediaElement | null;
+    if (existing) return existing;
+    if (!isVideo) return null;
+    const findPoster = (): Element | null =>
+      wrapper.querySelector(
+        '[class*="i-adaptive-video_container"], [class*="videoNodeView"], [class*="poster"], ' +
+          '.vjs-big-play-button, [class*="play"], img, button',
+      );
+    const poster = findPoster();
+    if (!poster) return null;
+    const win = wrapper.ownerDocument.defaultView ?? this._win;
+    try {
+      wrapper.scrollIntoView?.({ block: 'center' });
+    } catch {
+      // ignore
+    }
+    safeClick(poster, win);
+    const start = this.now();
+    const pollMs = 200;
+    const maxAttempts = Math.max(1, Math.ceil(timeoutMs / pollMs) + 1);
+    let retriedClick = false;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      if (this._stop(signal)) return null;
+      const mounted = wrapper.querySelector('video') as HTMLMediaElement | null;
+      if (mounted) return mounted;
+      if (!retriedClick && this.now() - start >= 2500) {
+        retriedClick = true;
+        const again = findPoster();
+        if (again) safeClick(again, win);
+      }
+      if (this.now() - start >= timeoutMs) break;
+      try {
+        await this.sleepFn(pollMs);
+      } catch {
+        return null;
+      }
+    }
+    return wrapper.querySelector('video') as HTMLMediaElement | null;
+  }
+
   /**
-   * `_publish_play_task_media`：播放任务内 `insert-video` / `insert-audio` 媒体，
-   * 跳过已提交题组，等到 `ended === true` 才算完成；任一媒体失败返回 `null`。
+   * 题组前置材料试播（对齐 Python `play_material`）：播满 ≥ 3 秒或自然结束即暂停放行，
+   * 避免含题组的视频听写任务在作答前干等整段数分钟视频放完。
+   */
+  private async _playMaterialBrief(
+    wrapper: Element,
+    element: HTMLMediaElement,
+    signal?: AbortSignal,
+    options: { mediaTimeoutMs?: number; mediaPollMs?: number } = {},
+  ): Promise<boolean> {
+    const pollMs = Math.max(20, Math.trunc(options.mediaPollMs ?? 250));
+    const timeout = Math.max(1000, Math.min(options.mediaTimeoutMs ?? 20000, 60000));
+    const win = wrapper.ownerDocument.defaultView ?? this._win;
+    try {
+      element.scrollIntoView?.({ block: 'center' });
+    } catch {
+      // ignore
+    }
+    let startTime = 0;
+    try {
+      startTime = Number((element as unknown as { currentTime?: unknown }).currentTime) || 0;
+      element.muted = true;
+      element.playbackRate = Number(this.config.video_playback_rate) || 2;
+      const playing = element.play();
+      if (playing && typeof (playing as Promise<void>).then === 'function') {
+        (playing as Promise<void>).catch(() => {
+          this._log('   题组媒体试播启动被拒，尝试点击播放器重试', 'warning');
+        });
+      }
+    } catch {
+      this._log('   题组媒体试播启动被拒，尝试点击播放器重试', 'warning');
+    }
+    const start = this.now();
+    let clickedRetry = false;
+    let attempts = 0;
+    let ok = false;
+    for (;;) {
+      attempts += 1;
+      if (this._stop(signal)) break;
+      if ((element as unknown as { error?: unknown }).error) {
+        this._log('   题组媒体播放出错，停止当前任务', 'error');
+        break;
+      }
+      const current = Number((element as unknown as { currentTime?: unknown }).currentTime) || 0;
+      const ended = (element as unknown as { ended?: unknown }).ended === true;
+      const elapsed = current - startTime;
+      if (ended || elapsed >= 3) {
+        ok = true;
+        break;
+      }
+      if (!clickedRetry && this.now() - start >= 2000 && elapsed <= 0.05) {
+        clickedRetry = true;
+        const trigger =
+          wrapper.querySelector('[class*="i-adaptive-video_container"], [class*="play"], button') ??
+          element;
+        safeClick(trigger, win);
+        try {
+          element.muted = true;
+          const retry = element.play();
+          if (retry && typeof (retry as Promise<void>).then === 'function') {
+            (retry as Promise<void>).catch(() => undefined);
+          }
+        } catch {
+          // ignore
+        }
+      }
+      if (
+        attempts > 10000 ||
+        this.now() - start >= timeout ||
+        attempts * pollMs > timeout + pollMs
+      ) {
+        break;
+      }
+      try {
+        await this.sleepFn(pollMs);
+      } catch {
+        break;
+      }
+    }
+    try {
+      element.pause();
+    } catch {
+      // ignore
+    }
+    return ok;
+  }
+
+  /**
+   * `_publish_play_task_media`：播放纯媒体任务内的 `insert-video` / `insert-audio` 媒体，
+   * 跳过已提交题组与 `Word bank` 行内生词音频，等到 `ended === true` 才算完成；
+   * 若任务范围包含未提交的可作答题组，则题组外视频交由 `_prepareGroupMedia` 试播与读字幕。
    */
   private async _playTaskMedia(
     doc: Document,
@@ -1600,12 +1940,23 @@ export class TaskOrchestrator {
     signal?: AbortSignal,
     options: { mediaTimeoutMs?: number; mediaPollMs?: number } = {},
   ): Promise<number | null> {
-    const media = [...doc.querySelectorAll(MEDIA_ELEMENT_SELECTOR)] as HTMLMediaElement[];
+    const scopedGroups = scope
+      ? scope.select<PublishGroupRef>(doc, this.v3Parser.collectGroups(doc)) ?? []
+      : this.v3Parser.collectGroups(doc);
+    const hasPendingQuestionGroup = scopedGroups.some(
+      (group) => group.kind !== 'skip' && !this.v3Parser.groupSubmitted(group.element),
+    );
+    const wrappers = [
+      ...doc.querySelectorAll(
+        '[data-lexical-node-type="insert-video"], [data-lexical-node-type="insert-audio"]',
+      ),
+    ];
     let played = 0;
-    for (const element of media) {
+    for (const wrapper of wrappers) {
       if (this._stop(signal)) return null;
-      if (this._playedMediaElements.has(element)) continue;
-      const group = element.closest('[data-ipublish-question-group-type]');
+      if (isInlineWordAudio(wrapper)) continue;
+      const isVideo = attrOf(wrapper, 'data-lexical-node-type') === 'insert-video';
+      const group = wrapper.closest('[data-ipublish-question-group-type]');
       if (group) {
         const key = this.v3Parser.groupKey(group);
         if (
@@ -1616,47 +1967,91 @@ export class TaskOrchestrator {
         ) {
           continue;
         }
+      } else {
+        if (scope && (scope.select(doc, [wrapper]) ?? []).length === 0) {
+          continue;
+        }
+        // 有未提交题组的任务（如视频听写填空）由题组 `_prepareGroupMedia` 统一试播并提取字幕
+        if (hasPendingQuestionGroup) {
+          continue;
+        }
       }
-      if (!(await this._playMediaElement(element, signal, options))) return null;
+      try {
+        wrapper.scrollIntoView?.({ block: 'center' });
+      } catch {
+        // ignore
+      }
+      const element = await this._ensureMediaElement(wrapper, isVideo, signal);
+      if (!element) continue;
+      if (this._playedMediaElements.has(element)) continue;
+      if (!(await this._playMediaElement(element, signal, options, wrapper))) return null;
       this._playedMediaElements.add(element);
       played += 1;
     }
     return played;
   }
 
-  /** 单个任务媒体元素：play → 轮询 ended → pause。 */
+  /**
+   * 单个任务媒体元素：play → 轮询 ended → pause。
+   * - 元数据异步加载出 `duration` 后动态扩展超时，避免长视频（2–5 分钟）在 60s 时被误杀；
+   * - 监测 `paused` 与 `currentTime` 停滞并自动点击播放器控件 + 重试 `play()`。
+   */
   private async _playMediaElement(
     element: HTMLMediaElement,
     signal?: AbortSignal,
     options: { mediaTimeoutMs?: number; mediaPollMs?: number } = {},
+    wrapper?: Element | null,
   ): Promise<boolean> {
     const pollMs = Math.max(20, Math.trunc(options.mediaPollMs ?? 500));
+    const rate = Math.max(0.5, Number(this.config.video_playback_rate) || 2);
+    const win = (wrapper ?? element).ownerDocument?.defaultView ?? this._win;
     try {
       element.scrollIntoView?.({ block: 'center' });
     } catch {
       // ignore
     }
-    try {
-      element.muted = true;
-      element.playbackRate = Number(this.config.video_playback_rate) || 2;
-      // P2-4：首次 `play()` 被拒（自动播放策略 / `AbortError`）不上抛，
-      // 降级为 warning 后进入下方停滞重试循环（靠 `ended` / timeout 收口）。
-      const playing = element.play();
-      if (playing && typeof (playing as Promise<void>).then === 'function') {
-        (playing as Promise<void>).catch(() => {
-          this._log('   任务媒体播放启动被拒，进入停滞重试', 'warning');
-        });
+    const kickPlay = (clickTrigger = false): void => {
+      if (clickTrigger && wrapper) {
+        const trigger =
+          wrapper.querySelector(
+            '.vjs-big-play-button, [class*="playBtn"], [class*="play-btn"], ' +
+              '[class*="i-adaptive-video_container"], [class*="play"], button',
+          ) ?? element;
+        safeClick(trigger, win);
       }
-    } catch {
-      this._log('   任务媒体播放启动被拒，进入停滞重试', 'warning');
-    }
-    const duration = Number((element as unknown as { duration?: unknown }).duration);
-    const timeout = Math.max(
-      1000,
-      options.mediaTimeoutMs ??
-        (Number.isFinite(duration) && duration > 0 ? duration * 1000 + 60000 : 60000),
-    );
+      try {
+        element.muted = true;
+        element.playbackRate = rate;
+        const playing = element.play();
+        if (playing && typeof (playing as Promise<void>).then === 'function') {
+          (playing as Promise<void>).catch(() => {
+            if (!clickTrigger) {
+              this._log('   任务媒体播放启动被拒，进入停滞重试', 'warning');
+            }
+          });
+        }
+      } catch {
+        if (!clickTrigger) {
+          this._log('   任务媒体播放启动被拒，进入停滞重试', 'warning');
+        }
+      }
+    };
+    kickPlay(false);
+
+    const hasExplicitTimeout = typeof options.mediaTimeoutMs === 'number';
+    const computeTimeout = (): number => {
+      if (hasExplicitTimeout) return Math.max(1000, options.mediaTimeoutMs!);
+      const dur = Number((element as unknown as { duration?: unknown }).duration);
+      if (Number.isFinite(dur) && dur > 0) {
+        return Math.max(60000, Math.ceil((dur / rate) * 1000) + 90000);
+      }
+      return 120000;
+    };
     const start = this.now();
+    let lastCurrent = Number((element as unknown as { currentTime?: unknown }).currentTime) || 0;
+    const startCurrentTime = lastCurrent;
+    let lastProgressAt = start;
+    let lastKickAt = start;
     let attempts = 0;
     let finished = false;
     for (;;) {
@@ -1666,14 +2061,34 @@ export class TaskOrchestrator {
         this._log('   任务媒体播放出错，停止当前任务', 'error');
         return false;
       }
-      if ((element as unknown as { ended?: unknown }).ended === true) {
+      const ended = (element as unknown as { ended?: unknown }).ended === true;
+      const curTime = Number((element as unknown as { currentTime?: unknown }).currentTime) || 0;
+      const dur = Number((element as unknown as { duration?: unknown }).duration);
+      if (ended || (Number.isFinite(dur) && dur > 1 && curTime >= dur - 0.5)) {
         finished = true;
         break;
       }
+      const now = this.now();
+      if (curTime > lastCurrent + 0.05) {
+        lastCurrent = curTime;
+        lastProgressAt = now;
+      } else if (now - lastProgressAt >= 2500 && now - lastKickAt >= 3000) {
+        // 播放暂停或进度停滞时主动点击播放器并再次拉起 play()
+        lastKickAt = now;
+        kickPlay(true);
+      }
+      const timeout = computeTimeout();
+      const stallLimit = hasExplicitTimeout ? timeout : 30000;
+      const stalledTooLong =
+        !hasExplicitTimeout &&
+        isLayoutAvailable(win) &&
+        now - lastProgressAt >= stallLimit &&
+        curTime <= 0.1;
       if (
         attempts > 100000 ||
-        this.now() - start >= timeout ||
-        attempts * pollMs > timeout + pollMs
+        now - start >= timeout ||
+        attempts * pollMs > timeout + pollMs ||
+        stalledTooLong
       ) {
         break;
       }
@@ -1689,27 +2104,39 @@ export class TaskOrchestrator {
       // ignore
     }
     if (!finished) {
-      this._log('   任务音视频未播完，停止当前任务', 'error');
+      const cur = Number((element as unknown as { currentTime?: unknown }).currentTime) || 0;
+      const dur = Number((element as unknown as { duration?: unknown }).duration);
+      const durText = Number.isFinite(dur) && dur > 0 ? dur.toFixed(1) : '未知';
+      this._log(
+        `   任务音视频未播完（进度 ${cur.toFixed(1)}s/${durText}s），停止当前任务`,
+        'error',
+      );
       return false;
     }
     return true;
   }
 
-  /** 题组内（含任务级）的 `insert-audio` / `insert-video` 包装元素。 */
-  private _groupMediaWrappers(groupEl: Element): Element[] {
+  /** 题组内（含当前任务范围内）的 `insert-audio` / `insert-video` 包装元素（排除行内生词发音）。 */
+  private _groupMediaWrappers(groupEl: Element, scope?: PublishTaskScope | null): Element[] {
     const wrappers = [
       ...groupEl.querySelectorAll(
         '[data-lexical-node-type="insert-audio"], [data-lexical-node-type="insert-video"]',
       ),
-    ];
+    ].filter((wrapper) => !isInlineWordAudio(wrapper));
     const seen = new Set(wrappers);
+    const externalCandidates: Element[] = [];
     for (const wrapper of groupEl.ownerDocument.querySelectorAll(
       '[data-lexical-node-type="insert-audio"], [data-lexical-node-type="insert-video"]',
     )) {
       if (seen.has(wrapper)) continue;
+      if (isInlineWordAudio(wrapper)) continue;
       if (wrapper.closest('[data-ipublish-question-group-type]')) continue;
-      wrappers.push(wrapper);
+      externalCandidates.push(wrapper);
     }
+    const scopedExternal = scope
+      ? scope.select(groupEl.ownerDocument, externalCandidates) ?? []
+      : externalCandidates;
+    wrappers.push(...scopedExternal);
     return wrappers;
   }
 
@@ -1734,6 +2161,7 @@ export class TaskOrchestrator {
   private async _prepareGroupMedia(
     groupEl: Element,
     options: {
+      scope?: PublishTaskScope | null;
       skipTranscription?: boolean;
       signal?: AbortSignal;
       mediaTimeoutMs?: number;
@@ -1741,18 +2169,17 @@ export class TaskOrchestrator {
     } = {},
   ): Promise<string | null> {
     const signal = options.signal;
-    for (const wrapper of this._groupMediaWrappers(groupEl)) {
+    for (const wrapper of this._groupMediaWrappers(groupEl, options.scope)) {
       if (this._stop(signal)) return '已停止';
       const isVideo = attrOf(wrapper, 'data-lexical-node-type') === 'insert-video';
-      const media = wrapper.querySelector(
-        isVideo ? 'video' : 'audio',
-      ) as HTMLMediaElement | null;
+      const media = await this._ensureMediaElement(wrapper, isVideo, signal);
       if (!media) {
         this._log('   音视频播放器未加载，不提交', 'error');
         return '音视频播放器未加载';
       }
       if (!this._playedMediaElements.has(media)) {
-        const played = await this._playMediaElement(media, signal, {
+        this._log(`   准备题组${isVideo ? '视频' : '音频'}材料（试播确认）...`);
+        const played = await this._playMaterialBrief(wrapper, media, signal, {
           mediaTimeoutMs: options.mediaTimeoutMs,
           mediaPollMs: options.mediaPollMs,
         });
@@ -1767,6 +2194,20 @@ export class TaskOrchestrator {
       }
       const cleanUrl = url.split('#')[0];
       if (!cleanUrl || this._transcribedMediaUrls.has(cleanUrl)) continue;
+      // 优先读取视频节点内置官方字幕（data-subtitle-array 的 .vtt/.srt），免 STT 且原文最准
+      if (isVideo) {
+        const subtitleUrl = extractSubtitleUrl(wrapper);
+        if (subtitleUrl) {
+          const rawSubtitle = await this._loadTextUrl(subtitleUrl);
+          const subtitleText = parseSubtitleText(rawSubtitle);
+          if (subtitleText.length >= 20) {
+            this._transcribedMediaUrls.add(cleanUrl);
+            this._log(`   已读取视频内置字幕（${subtitleText.length} 字），跳过在线转写`);
+            this.aiClient?.addVideoTranscriptIfNew?.(subtitleText);
+            continue;
+          }
+        }
+      }
       const transcriber = this.transcriber;
       if (
         !transcriber ||
@@ -1796,14 +2237,15 @@ export class TaskOrchestrator {
   private async _peekDropdownInto(
     questions: readonly PublishQuestion[],
     groupEl: Element,
+    executor: PublishAnswerExecutor = this.v3Executor,
   ): Promise<void> {
     const peek = (
-      this.v3Executor as unknown as {
+      executor as unknown as {
         peekDropdownOptions?: (el: Element) => Promise<string[][]>;
       }
     ).peekDropdownOptions;
     if (!peek) return;
-    const peeked = await peek.call(this.v3Executor, groupEl);
+    const peeked = await peek.call(executor, groupEl);
     let offset = 0;
     for (const question of questions) {
       const blanks = question.banked_blanks ?? [];
@@ -1812,7 +2254,7 @@ export class TaskOrchestrator {
       let scoped: string[][] = [];
       if (element && element !== groupEl) {
         try {
-          scoped = await peek.call(this.v3Executor, element);
+          scoped = await peek.call(executor, element);
         } catch {
           scoped = [];
         }
@@ -1842,11 +2284,20 @@ export class TaskOrchestrator {
     const quizLinks = [
       ...doc.querySelectorAll('[data-lexical-node-type="quiz-paper-link"]'),
     ];
+    const openQuizIframe = this._quizIframe(doc);
+    const hasOpenQuizIframe = Boolean(
+      openQuizIframe && isReallyVisible(openQuizIframe, doc.defaultView ?? this._win),
+    );
     const scope = this._scopeFor(doc, options);
     const scopedQuizLinks = scope
       ? scope.select(doc, quizLinks.map((element) => ({ element }))) ?? []
       : [];
-    if (options.publishQuiz || (!scope && quizLinks.length) || scopedQuizLinks.length) {
+    if (
+      options.publishQuiz ||
+      hasOpenQuizIframe ||
+      (!scope && quizLinks.length) ||
+      scopedQuizLinks.length
+    ) {
       const quiz = await this.solvePublishQuizInDocument({
         doc,
         win: options.win,
@@ -1871,7 +2322,7 @@ export class TaskOrchestrator {
     this._transcribedMediaUrls.clear();
     const groupRenderTimeoutMs = Math.max(
       0,
-      options.groupRenderTimeoutMs ?? (isLayoutAvailable(doc.defaultView) ? 3000 : 0),
+      options.groupRenderTimeoutMs ?? (isRealBrowserEnv(doc.defaultView ?? this._win) ? 3000 : 0),
     );
     let mediaCompleted = false;
     if (options.playMedia) {
@@ -1887,9 +2338,65 @@ export class TaskOrchestrator {
       mediaCompleted = played > 0;
     }
 
+    // 批量模式下（anchor 模式）外壳在标题 <h2> 出现时即放行，此时底下的 question-block
+    // 往往还在异步加载或等待滚动进入视口才会挂载 [data-ipublish-question-group-type]。
+    // 主动将锚点与区间内题块占位滚入视口，并在发现占位/加载态时轮询等待题组真正挂载。
+    const scrollScopePlaceholders = (): number => {
+      if (scope.startAnchor) {
+        const anchorEl =
+          doc.getElementById(scope.startAnchor) ??
+          [...doc.querySelectorAll('[data-lexical-node-anchor]')].find(
+            (el) => attrOf(el, 'data-lexical-node-anchor') === scope.startAnchor,
+          );
+        try {
+          anchorEl?.scrollIntoView?.({ block: 'start' });
+        } catch {
+          // ignore
+        }
+      }
+      const blocks = [...doc.querySelectorAll('[data-lexical-node-type="question-block"]')];
+      const scopedBlocks = scope.select(
+        doc,
+        blocks.map((element) => ({ element })),
+      );
+      if (scopedBlocks?.length) {
+        for (const item of scopedBlocks) {
+          try {
+            item.element.scrollIntoView?.({ block: 'center' });
+          } catch {
+            // ignore
+          }
+        }
+      }
+      return scopedBlocks?.length ?? 0;
+    };
+
+    let placeholderCount = scrollScopePlaceholders();
     let groups = this.v3Parser.collectGroups(doc);
-    const scoped = scope.select<PublishGroupRef>(doc, groups);
+    let scoped = scope.select<PublishGroupRef>(doc, groups);
     if (scoped === null) return { outcome: 'error', reason: '任务范围越界' };
+    if (!scoped.length && groupRenderTimeoutMs > 0) {
+      const hasLoading = (): boolean =>
+        placeholderCount > 0 ||
+        Boolean(
+          doc.querySelector(
+            '[data-lexical-node-status="loading"], .ant-spin-spinning',
+          ),
+        );
+      let waitBudget = hasLoading()
+        ? Math.max(groupRenderTimeoutMs, 10000)
+        : Math.max(groupRenderTimeoutMs, 4000);
+      const waitStart = this.now();
+      while (!this._stop(signal) && this.now() - waitStart < waitBudget) {
+        await this.sleepFn(250);
+        placeholderCount = scrollScopePlaceholders();
+        if (hasLoading()) waitBudget = Math.max(waitBudget, 10000);
+        groups = this.v3Parser.collectGroups(doc);
+        scoped = scope.select<PublishGroupRef>(doc, groups);
+        if (scoped === null) return { outcome: 'error', reason: '任务范围越界' };
+        if (scoped.length) break;
+      }
+    }
     groups = scoped;
     const passages = this.v3Parser.collectPassages(groups);
     for (const passage of passages) this.aiClient?.addPassageIfNew?.(passage);
@@ -1900,6 +2407,12 @@ export class TaskOrchestrator {
     let recordSkippedGroups = 0;
     let unparsedGroups = 0;
     let idleReveals = 0;
+    const retriedSubmitted = new Set<string>();
+    // 已提交且得分达标、无需重做的题组数；点击「重新作答」后仍未恢复可作答的题组数
+    let alreadyMetGroups = 0;
+    let reopenFailedGroups = 0;
+    // 记录点击「重新作答」前的旧得分，提交后防止立刻读到未刷新的旧分
+    const reopenedPreviousScores = new Map<string, number>();
     const maxGroups = Math.max(1, Math.min(80, options.maxGroups ?? 80));
 
     while (groupsProcessed < maxGroups && idleReveals < 25) {
@@ -1952,38 +2465,88 @@ export class TaskOrchestrator {
         }
 
         pending += 1;
+        try {
+          group.element.scrollIntoView?.({ block: 'center' });
+        } catch {
+          // ignore
+        }
         await this._revealGroup(group.element);
         let questions = this.v3Parser.parseGroup(group);
-        // C-24：滚动后题组仍未渲染（正文为空）时短轮询等待懒渲染，避免误判为未解析
-        if (
-          !questions.length &&
-          !String((group.element as HTMLElement).textContent ?? '').trim() &&
-          groupRenderTimeoutMs > 0
-        ) {
+        let effectiveKey = key;
+        const groupId = group.element.id || attrOf(group.element, 'data-group-id');
+        const relocateGroup = (): Element | null => {
+          const candidates = this.v3Parser.collectGroups(doc);
+          return (
+            candidates.find(
+              (candidate) =>
+                this.v3Parser.groupKey(candidate.element, candidate.type) === effectiveKey,
+            )?.element ??
+            (groupId
+              ? candidates.find(
+                  (candidate) =>
+                    candidate.type === group.type &&
+                    (candidate.element.id || attrOf(candidate.element, 'data-group-id')) ===
+                      groupId,
+                )?.element ?? null
+              : null)
+          );
+        };
+        const needsLazyWait = (): boolean => {
+          if (groupRenderTimeoutMs <= 0) return false;
+          if (!questions.length) {
+            return (
+              !String((group.element as HTMLElement).textContent ?? '').trim() ||
+              Boolean(
+                group.element.querySelector('.ant-spin-spinning') ||
+                  group.element.closest('[data-lexical-node-status="loading"]'),
+              )
+            );
+          }
+          if (group.kind === 'record') {
+            const hasQuestionId = questions.some((question) =>
+              Boolean(String(question.question_id ?? '').trim()),
+            );
+            const hasRecordControls = Boolean(
+              group.element.querySelector(
+                '[class*="i-record_record-wave-wrapper"], [class*="result_re-record-wrapper"], ' +
+                  '[class*="i-oral-reply_oral-base-re-record-wrapper"], .button-record',
+              ),
+            );
+            return !hasQuestionId && !hasRecordControls;
+          }
+          return false;
+        };
+        // C-24：滚动/切入章节后题组外框先挂载但小题卡片尚未懒渲染时，短轮询等待渲染就绪
+        if (needsLazyWait()) {
           const renderStart = this.now();
           while (!this._stop(signal) && this.now() - renderStart < groupRenderTimeoutMs) {
             await this.sleepFn(50);
-            const relocated = this.v3Parser
-              .collectGroups(doc)
-              .find(
-                (candidate) =>
-                  this.v3Parser.groupKey(candidate.element, candidate.type) === key,
-              );
-            if (relocated) group.element = relocated.element;
-            if (!String((group.element as HTMLElement).textContent ?? '').trim()) continue;
+            if (!group.element.isConnected) {
+              const relocated = relocateGroup();
+              if (relocated) group.element = relocated;
+            }
             questions = this.v3Parser.parseGroup(group);
-            if (questions.length) break;
+            if (!needsLazyWait()) break;
+          }
+          effectiveKey = this.v3Parser.groupKey(group.element, group.type);
+          if (
+            effectiveKey !== key &&
+            (this._processedGroups.has(effectiveKey) || this.v3Parser.groupSubmitted(group.element))
+          ) {
+            this._processedGroups.add(key);
+            this._processedGroups.add(effectiveKey);
+            continue;
           }
         }
         if (!questions.length) {
           this._log(`题组没有解析出题目：${group.type}`, 'warning');
           unparsedGroups += 1;
-          this._processedGroups.add(key);
+          this._processedGroups.add(effectiveKey);
           continue;
         }
-        // C-10：小题数不符（半解析）绝不提交
+        // C-10：小题数不符（半解析）绝不提交；只统计顶层小题节点，排除词库芯片与嵌套子项
         if (group.kind !== 'link_match') {
-          const nodes = group.element.querySelectorAll('[data-question-id]');
+          const nodes = topLevelQuestionNodes(group.element);
           if (nodes.length && questions.length !== nodes.length) {
             this._log(
               `小题数不符：${group.type}（${questions.length}/${nodes.length}），不提交`,
@@ -2025,25 +2588,75 @@ export class TaskOrchestrator {
 
         let answers: string[] = [];
         let exactOfficialMode = false;
-        const provider =
-          group.kind === 'record'
-            ? null
-            : await this._prepareProvider(doc, undefined, options.urlCandidates, options.openId);
-        if (provider && !provider.abandoned) {
-          const aligned = answerApiAlign(provider, questions, answerIndex);
-          if (aligned) {
-            const [index, converted] = aligned;
-            answers = converted;
-            exactOfficialMode = true;
-            provider.consume?.(index);
-          } else {
-            provider.markFallback?.();
+        const skipOfficialForKind =
+          group.kind === 'record' || group.kind === 'discussion';
+        // course-v3 书本内无缝切任务时，外层壳 URL 停留在最早打开的小节，
+        // 必须优先按题组自身唯一 externalNodeId（group.element.id）查课程树获取专属官方答案，
+        // 绝不能先用过时的外层 URL 对齐到其他小节的答案导致张冠李戴拿 0 分。
+        const groupExternalId = !skipOfficialForKind
+          ? String(group.element.id || attrOf(group.element, 'data-group-id') || '').trim()
+          : '';
+        let groupResolvedInTree = false;
+        if (
+          groupExternalId &&
+          this.answerProvider &&
+          this.answerProvider.enabled !== false &&
+          !this.answerProvider.abandoned &&
+          typeof this.answerProvider.fetchGroupAnswers === 'function'
+        ) {
+          this._applyProviderOpenId(this.answerProvider, options.openId);
+          const urlCandidates = this._answerCandidates(
+            doc,
+            this._documentHref(doc),
+            options.urlCandidates,
+          );
+          const groupAnswer = await this.answerProvider.fetchGroupAnswers(
+            groupExternalId,
+            urlCandidates,
+          );
+          if (groupAnswer) {
+            groupResolvedInTree = true;
+            for (const item of groupAnswer.items) {
+              const values = childAnswers(item);
+              if (!isObjectiveAnswers(values) && !isPairedTrueFalseAnswers(values)) continue;
+              const converted = answerApiConvert(questions, values!);
+              if (converted) {
+                answers = converted;
+                exactOfficialMode = true;
+                this._log(
+                  `官方答案按题组 ID 命中：${groupAnswer.node}（${converted.length} 题），跳过 AI`,
+                  'success',
+                );
+                break;
+              }
+            }
+          }
+        }
+        // 仅当课程树未识别该题组 ID（如旧版 v3 或测试桩）时，才回退到外层 URL 级 provider 对齐
+        if (!answers.length && !groupResolvedInTree && !skipOfficialForKind) {
+          const provider = await this._prepareProvider(
+            doc,
+            undefined,
+            options.urlCandidates,
+            options.openId,
+          );
+          if (provider && !provider.abandoned) {
+            const aligned = answerApiAlign(provider, questions, answerIndex);
+            if (aligned) {
+              const [index, converted] = aligned;
+              answers = converted;
+              exactOfficialMode = true;
+              provider.consume?.(index);
+            } else {
+              provider.markFallback?.();
+            }
           }
         }
 
         if (!answers.length && group.kind === 'record') {
           // C-01：先播放题组内音视频（录音题一般无转写需要，但可能带材料）
           const mediaError = await this._prepareGroupMedia(group.element, {
+            scope,
             skipTranscription: false,
             signal,
             mediaTimeoutMs: options.mediaTimeoutMs,
@@ -2093,6 +2706,7 @@ export class TaskOrchestrator {
           }
           // C-01：播放并转写题组内音视频，把转写注入 AI 上下文后再提问
           const mediaError = await this._prepareGroupMedia(group.element, {
+            scope,
             skipTranscription: options.skipTranscription === true,
             signal,
             mediaTimeoutMs: options.mediaTimeoutMs,
@@ -2120,6 +2734,7 @@ export class TaskOrchestrator {
         } else if (group.kind !== 'record') {
           // 官方答案命中：只播放题组音视频，跳过转写
           const mediaError = await this._prepareGroupMedia(group.element, {
+            scope,
             skipTranscription: true,
             signal,
             mediaTimeoutMs: options.mediaTimeoutMs,
@@ -2130,13 +2745,51 @@ export class TaskOrchestrator {
           }
         }
 
-        if (this.accuracy.enabled && answers.length) {
+        if (this.accuracy.enabled && answers.length && group.kind !== 'discussion') {
           const applied = this.accuracy.applyToItems(
             questions.map((question, index) => [question, answers[index] ?? ''] as const),
             { enforceSubmitFloor: true },
           );
           answers = applied[0];
         }
+
+        if (!group.element.isConnected) {
+          const relocated = relocateGroup();
+          if (relocated) {
+            group.element = relocated;
+            effectiveKey = this.v3Parser.groupKey(group.element, group.type);
+          }
+        }
+        const liveQuestionNodes = [...group.element.querySelectorAll('[data-question-id]')].filter(
+          (node) =>
+            Boolean(attrOf(node, 'data-question-id')) &&
+            !node.hasAttribute('data-option-value') &&
+            !node.closest('[data-question-id]:not([data-option-value]) [data-question-id]'),
+        );
+        questions.forEach((question, index) => {
+          const element = question.element as Element | null | undefined;
+          const qid = String(question.question_id ?? '').trim();
+          const needsRebind =
+            !element ||
+            !element.isConnected ||
+            (group.kind === 'record' &&
+              !qid &&
+              liveQuestionNodes.length === questions.length &&
+              element === group.element);
+          if (!needsRebind) return;
+          const matched =
+            (qid
+              ? liveQuestionNodes.find((node) => attrOf(node, 'data-question-id') === qid)
+              : null) ??
+            (liveQuestionNodes.length === questions.length ? liveQuestionNodes[index] : null);
+          if (matched) {
+            question.element = matched;
+            const liveId = attrOf(matched, 'data-question-id');
+            if (liveId) question.question_id = liveId;
+          } else if (!element || !element.isConnected) {
+            question.element = group.element;
+          }
+        });
 
         const ok = await this.v3Executor.executeGroup(group, questions, answers, {
           exactOfficialMode,
@@ -2147,17 +2800,13 @@ export class TaskOrchestrator {
         }
 
         const autoSubmit = options.autoSubmit ?? this.config.auto_submit !== false;
-        if (autoSubmit) {
+        // discussion_group 在 executeGroup 内已点击「发布」并校验完成，没有外层题组「提交」按钮
+        if (autoSubmit && group.kind !== 'discussion') {
           // C-23：提交前关闭已知弹窗，并按 key 重新定位可能被重渲染的题组
           const dismissed = dismissKnownPopups(doc);
           if (dismissed) this._log('提交前已关闭已知弹窗');
-          const relocated = this.v3Parser
-            .collectGroups(doc)
-            .find(
-              (candidate) =>
-                this.v3Parser.groupKey(candidate.element, candidate.type) === key,
-            );
-          if (relocated) group.element = relocated.element;
+          const relocated = relocateGroup();
+          if (relocated) group.element = relocated;
           const findSubmit = (
             this.v3Executor as unknown as {
               findSubmitButton?: (el: Element) => Element | null;
@@ -2190,20 +2839,13 @@ export class TaskOrchestrator {
               doc,
               {
                 signal,
-                resolver: () => {
-                  const refreshed = this.v3Parser.collectGroups(doc);
-                  return (
-                    refreshed.find(
-                      (candidate) =>
-                        this.v3Parser.groupKey(candidate.element, candidate.type) === key,
-                    )?.element ?? null
-                  );
-                },
+                resolver: () => relocateGroup(),
               },
             );
             if (status === 'rejected') {
               sawRejected = true;
               this._processedGroups.add(key);
+              this._processedGroups.add(effectiveKey);
               continue;
             }
             if (status === 'failed') {
@@ -2213,11 +2855,177 @@ export class TaskOrchestrator {
         }
 
         this._processedGroups.add(key);
+        this._processedGroups.add(effectiveKey);
         groupsProcessed += 1;
         madeProgress = true;
       }
 
       if (pending === 0) {
+        // 若本任务尚未处理任何题组，但存在带「重新作答」按钮的低分已提交题组（例如低分重做），
+        // 自动点击「重新作答」使其恢复为可作答状态，而不是直接报「未找到可处理的题目组」。
+        if (groupsProcessed === 0) {
+          const targetRange = parseTargetAccuracy(this.config.target_accuracy);
+          let reopenedAny = false;
+          for (const group of selected) {
+            if (
+              group.kind === 'skip' ||
+              group.kind === 'unknown' ||
+              group.kind === 'upload' ||
+              group.kind === 'ai_oral' ||
+              group.kind === 'discussion'
+            ) {
+              continue;
+            }
+            if (!this.v3Parser.groupSubmitted(group.element)) continue;
+            const redoKey = this.v3Parser.groupKey(group.element, group.type);
+            if (retriedSubmitted.has(redoKey)) continue;
+            const findRedoIn = (root: Element): Element | null => {
+              const direct = [
+                ...root.querySelectorAll(
+                  '[data-ipublish-event-type="question-submit"], button, [role="button"], [class*="submit"], [class*="btn"]',
+                ),
+              ].find((btn) => compactText(btn).includes('重新作答'));
+              if (direct) return direct;
+              return (
+                [...root.querySelectorAll('span, div, a')].find(
+                  (el) => el.children.length <= 2 && compactText(el) === '重新作答',
+                ) ?? null
+              );
+            };
+            const relocateSubmitted = (): Element =>
+              this.v3Parser
+                .collectGroups(doc)
+                .find((item) => this.v3Parser.groupKey(item.element, item.type) === redoKey)
+                ?.element ?? group.element;
+            let liveGroupEl = group.element;
+            let redoBtn = findRedoIn(liveGroupEl);
+            // 批量刚进页时，已提交题组可能先出现「查看答案/已提交」或转圈态，
+            // 「重新作答」按钮与得分延迟 1–3 秒才挂载。不能在第 0ms 静默跳过。
+            if (
+              (!redoBtn ||
+                Boolean(liveGroupEl.querySelector('.ant-spin-spinning')) ||
+                readGroupScore(liveGroupEl) === null) &&
+              groupRenderTimeoutMs > 0
+            ) {
+              try {
+                liveGroupEl.scrollIntoView?.({ block: 'center' });
+              } catch {
+                // ignore
+              }
+              const readyStart = this.now();
+              const readyBudget = Math.max(groupRenderTimeoutMs, 6000);
+              while (!this._stop(signal) && this.now() - readyStart < readyBudget) {
+                if (redoBtn && !liveGroupEl.querySelector('.ant-spin-spinning')) break;
+                await this.sleepFn(250);
+                liveGroupEl = relocateSubmitted();
+                if (!this.v3Parser.groupSubmitted(liveGroupEl)) {
+                  this._processedGroups.delete(redoKey);
+                  reopenedAny = true;
+                  break;
+                }
+                redoBtn = findRedoIn(liveGroupEl);
+              }
+              if (reopenedAny && !this.v3Parser.groupSubmitted(liveGroupEl)) {
+                group.element = liveGroupEl;
+                continue;
+              }
+            }
+            group.element = liveGroupEl;
+            const minThreshold = effectiveScoreThreshold(
+              this.config.score_threshold ?? 80,
+              [targetRange[0], targetRange[1]],
+              {
+                isRecordOrSubjective: group.kind === 'record' || group.kind === 'text',
+                recordScoreThreshold: this.config.record_score_threshold ?? 60,
+              },
+            );
+            // 只读本题组自己的得分。分数已达标的题组一律不重做（即使处于低分重做流程），
+            // 避免把已经 100 分的题组重置。
+            const existingScore = readGroupScore(group.element);
+            retriedSubmitted.add(redoKey);
+            if (existingScore !== null && existingScore >= minThreshold) {
+              this._log(
+                `题组得分 ${existingScore} 已达目标阈值 ${minThreshold}，跳过重新作答：${group.type}`,
+                'info',
+              );
+              alreadyMetGroups += 1;
+              continue;
+            }
+            if (!redoBtn) {
+              this._log(
+                `题组已提交${existingScore !== null ? `（当前得分 ${existingScore}）` : ''}但未找到「重新作答」按钮，无法重做：${group.type}`,
+                'warning',
+              );
+              continue;
+            }
+            this._log(
+              `题组已提交${existingScore !== null ? `（当前得分 ${existingScore}）` : ''}，自动点击「重新作答」：${group.type}`,
+              'info',
+            );
+            const docWin = doc.defaultView ?? this._win ?? null;
+            const clickRedo = (target: Element): void => {
+              try {
+                target.scrollIntoView?.({ block: 'center' });
+              } catch {
+                // ignore
+              }
+              safeClick(target, docWin);
+            };
+            clickRedo(redoBtn);
+            let reclicked = false;
+            let reopened = false;
+            const waitStart = this.now();
+            const reopenBudget = Math.max(groupRenderTimeoutMs, 0) > 0 ? 8000 : 5000;
+            while (!this._stop(signal) && this.now() - waitStart < reopenBudget) {
+              await this.sleepFn(200);
+              // 重做确认弹窗：antd 会把两个汉字渲染成「确 定」，必须去空格后再匹配
+              const confirmBtn = [
+                ...doc.querySelectorAll(
+                  '.ant-modal-confirm-btns button, .ant-modal-footer button, ' +
+                    '.ant-popover-buttons button, .ant-popconfirm-buttons button, [role="dialog"] button',
+                ),
+              ].find(
+                (btn) =>
+                  /^(?:确定|确认|重新作答|继续|确定重做|重做)$/.test(compactText(btn)) &&
+                  !(btn as HTMLButtonElement).disabled,
+              );
+              if (confirmBtn) safeClick(confirmBtn, docWin);
+              const latest =
+                this.v3Parser
+                  .collectGroups(doc)
+                  .find((item) => this.v3Parser.groupKey(item.element, item.type) === redoKey)
+                  ?.element ?? group.element;
+              if (!this.v3Parser.groupSubmitted(latest)) {
+                if (latest !== group.element) group.element = latest;
+                reopened = true;
+                break;
+              }
+              // 点击后 2.5s 仍无弹窗、仍是已提交状态：重新定位按钮再点一次
+              if (!reclicked && !confirmBtn && this.now() - waitStart >= 2500) {
+                reclicked = true;
+                const again = findRedoIn(latest);
+                if (again) clickRedo(again);
+              }
+            }
+            if (reopened) {
+              if (existingScore !== null) {
+                reopenedPreviousScores.set(redoKey, existingScore);
+              }
+              this._processedGroups.delete(redoKey);
+              reopenedAny = true;
+            } else {
+              reopenFailedGroups += 1;
+              this._log(
+                `点击「重新作答」后题组仍为已提交状态：${group.type}`,
+                'warning',
+              );
+            }
+          }
+          if (reopenedAny) {
+            idleReveals = 0;
+            continue;
+          }
+        }
         const beforeCount = currentGroups.length;
         const last = [...selected].at(-1);
         try {
@@ -2257,7 +3065,30 @@ export class TaskOrchestrator {
     }
     if (groupsProcessed === 0) {
       // 纯媒体任务（视频/音频播放完毕）算完成；否则绝不返回 done
-      if (mediaCompleted && uncompleted === 0) return { outcome: 'done', groups: 0 };
+      if (mediaCompleted && uncompleted === 0 && alreadyMetGroups === 0) {
+        return { outcome: 'done', groups: 0 };
+      }
+      // 范围内题组都已提交且得分达标：视为已完成，而不是报「未找到可处理的题目组」
+      if (alreadyMetGroups > 0 && reopenFailedGroups === 0 && uncompleted === 0) {
+        this._log('当前任务题组均已提交且得分达标，无需重做', 'success');
+        return {
+          outcome: 'done',
+          groups: 0,
+          score: await this._scopedTaskScore(doc, scope, signal, 0),
+        };
+      }
+      if (reopenFailedGroups > 0) {
+        return {
+          outcome: 'error',
+          groups: 0,
+          reason: '点击「重新作答」后题组未恢复为可作答状态',
+        };
+      }
+      const currentScoped = scope.select<PublishGroupRef>(doc, this.v3Parser.collectGroups(doc)) ?? [];
+      this._log(
+        `当前任务未找到可处理题组（scope="${scope.title}", anchor=${scope.startAnchor || '(无)'}, scoped=${currentScoped.length}, placeholders=${placeholderCount}, wait=${groupRenderTimeoutMs}ms）`,
+        'warning',
+      );
       return {
         outcome: 'error',
         groups: 0,
@@ -2274,7 +3105,89 @@ export class TaskOrchestrator {
         reason: `另有 ${uncompleted} 个题目组未自动完成，保留未完成`,
       };
     }
-    return { outcome: 'done', groups: groupsProcessed };
+    return {
+      outcome: 'done',
+      groups: groupsProcessed,
+      score: await this._scopedTaskScore(
+        doc,
+        scope,
+        signal,
+        groupRenderTimeoutMs,
+        reopenedPreviousScores,
+      ),
+    };
+  }
+
+  /**
+   * 只汇总当前任务范围内题组自带的得分（多题组取平均）。
+   * 提交后分数可能延迟渲染（口语题 AI 评分更慢），真实浏览器中短轮询等待。
+   * 重做场景下若读到的得分与重做前旧分完全一致，短等确认 DOM 已刷新为新分。
+   * 范围内没有任何带分题组时返回 `null`（调用方不得再整页读分）。
+   */
+  private async _scopedTaskScore(
+    doc: Document,
+    scope: PublishTaskScope,
+    signal: AbortSignal | undefined,
+    waitMs: number,
+    previousScores?: ReadonlyMap<string, number>,
+  ): Promise<number | null> {
+    const collect = (): {
+      scores: number[];
+      expected: number;
+      hasRecord: boolean;
+      staleCount: number;
+    } => {
+      const selected = scope.select<PublishGroupRef>(doc, this.v3Parser.collectGroups(doc)) ?? [];
+      const scores: number[] = [];
+      let expected = 0;
+      let hasRecord = false;
+      let staleCount = 0;
+      for (const group of selected) {
+        if (
+          group.kind === 'skip' ||
+          group.kind === 'unknown' ||
+          group.kind === 'upload' ||
+          group.kind === 'ai_oral' ||
+          group.kind === 'discussion'
+        ) {
+          continue;
+        }
+        const score = readGroupScore(group.element);
+        if (score !== null) {
+          const key = this.v3Parser.groupKey(group.element, group.type);
+          if (previousScores?.has(key) && previousScores.get(key) === score) {
+            staleCount += 1;
+          }
+          scores.push(score);
+          continue;
+        }
+        // 已提交且标注「计分」（非「不计分」）的题组应当会出现分数
+        const tags = compactText(group.element.querySelector('[class*="titleTag"]'));
+        const scored = tags ? tags.includes('计分') && !tags.includes('不计分') : true;
+        if (scored && this.v3Parser.groupSubmitted(group.element)) {
+          expected += 1;
+          if (group.kind === 'record') hasRecord = true;
+        }
+      }
+      return { scores, expected: expected + scores.length, hasRecord, staleCount };
+    };
+    let state = collect();
+    if (waitMs > 0) {
+      const budget = state.hasRecord ? 20000 : 4000;
+      const staleBudget = 2500;
+      const start = this.now();
+      while (
+        !this._stop(signal) &&
+        ((state.scores.length < state.expected && this.now() - start < budget) ||
+          (state.staleCount > 0 && this.now() - start < staleBudget))
+      ) {
+        await this.sleepFn(300);
+        state = collect();
+      }
+    }
+    if (!state.scores.length) return null;
+    const average = state.scores.reduce((sum, value) => sum + value, 0) / state.scores.length;
+    return Math.round(average * 10) / 10;
   }
 
   // ----------------------------------------------------------------------- //
@@ -2293,7 +3206,7 @@ export class TaskOrchestrator {
   /** 三阶段打开单元测试 iframe：acknowledge → iframe → 题组渲染（15s / 15s / 20s）。 */
   private async _openQuizDocument(
     doc: Document,
-    link: Element,
+    link: Element | null,
     options: SolveQuizOptions,
   ): Promise<Document | null> {
     if (options.quizDocument) return options.quizDocument;
@@ -2302,60 +3215,112 @@ export class TaskOrchestrator {
     const ackTimeout = Math.max(0, options.ackTimeoutMs ?? 15000);
     const iframeTimeout = Math.max(0, options.iframeTimeoutMs ?? 15000);
     const groupsTimeout = Math.max(0, options.groupsTimeoutMs ?? 20000);
-    const cover = link.querySelector('[class*="coverContainer"]');
-    if (cover) safeClick(cover, this._win);
+    const docWin = doc.defaultView ?? this._win;
+    const existingIframe = this._quizIframe(doc);
+    const alreadyOpen = Boolean(existingIframe && isReallyVisible(existingIframe, docWin));
+    let iframe: HTMLIFrameElement | null = alreadyOpen ? existingIframe : null;
 
-    // 阶段 1：每轮尝试点击 acknowledge，直到消失或出现 iframe。
-    const ackStart = this.now();
-    const ackAttempts = Math.max(1, Math.ceil(ackTimeout / pollMs) + 1);
-    for (let attempt = 0; ; attempt += 1) {
-      if (this._stop(signal)) return null;
-      const acknowledge = doc.querySelector('[class*="acknowledge_btn__"]');
-      const iframe = this._quizIframe(doc);
-      if (!acknowledge || iframe) break;
-      safeClick(acknowledge, this._win);
-      if (attempt >= ackAttempts || this.now() - ackStart >= ackTimeout) break;
-      try {
-        await this.sleepFn(pollMs);
-      } catch {
-        return null;
-      }
-    }
-
-    // 阶段 2：等待 iframe 出现。
-    const iframeStart = this.now();
-    const iframeAttempts = Math.max(1, Math.ceil(iframeTimeout / pollMs) + 1);
-    let iframe: HTMLIFrameElement | null = null;
-    for (let attempt = 0; ; attempt += 1) {
-      if (this._stop(signal)) return null;
-      iframe = this._quizIframe(doc);
-      if (iframe) break;
-      if (attempt >= iframeAttempts || this.now() - iframeStart >= iframeTimeout) break;
-      try {
-        await this.sleepFn(pollMs);
-      } catch {
-        return null;
-      }
-    }
     if (!iframe) {
-      this._log('单元测试 iframe 未在预期时间内出现，保留未完成', 'error');
-      return null;
+      if (!link) return null;
+      const clickCover = (): void => {
+        const target = link.querySelector('[class*="coverContainer"]') ?? link;
+        try {
+          target.scrollIntoView?.({ block: 'center' });
+        } catch {
+          // ignore
+        }
+        safeClick(target, docWin);
+      };
+      clickCover();
+      let coverClicks = 1;
+      let lastCoverClickAt = this.now();
+
+      // 阶段 1（对齐 Python WebDriverWait）：先等 acknowledge 弹窗或测试 iframe 两者之一出现，
+      // 绝不在第 0ms 弹窗尚未渲染时提前跳出；见到 acknowledge 后点击它。
+      // 批量刚进页时封面可能刚挂载尚未绑定点击事件，若 2.5s 无反应自动重试点击封面。
+      const ackStart = this.now();
+      const ackAttempts = Math.max(1, Math.ceil(ackTimeout / pollMs) + 1);
+      let lastAckClickAt = -Infinity;
+      let ackClicked = false;
+      for (let attempt = 0; ; attempt += 1) {
+        if (this._stop(signal)) return null;
+        const foundIframe = this._quizIframe(doc);
+        if (foundIframe) break;
+        const acknowledge = doc.querySelector('[class*="acknowledge_btn__"]');
+        if (acknowledge) {
+          const now = this.now();
+          if (!ackClicked || now - lastAckClickAt >= 500) {
+            safeClick(acknowledge, docWin);
+            ackClicked = true;
+            lastAckClickAt = now;
+          }
+          // 已点击测试须知确认按钮，进入阶段 2 等待测试 iframe 挂载
+          break;
+        }
+        if (!ackClicked && coverClicks < 5 && this.now() - lastCoverClickAt >= 2500) {
+          clickCover();
+          coverClicks += 1;
+          lastCoverClickAt = this.now();
+        }
+        if (attempt >= ackAttempts || this.now() - ackStart >= ackTimeout) break;
+        try {
+          await this.sleepFn(pollMs);
+        } catch {
+          return null;
+        }
+      }
+
+      // 阶段 2：等待 iframe 出现；若弹窗晚到或需二次确认，期间继续兜底点击 acknowledge / 封面。
+      const iframeStart = this.now();
+      const iframeAttempts = Math.max(1, Math.ceil(iframeTimeout / pollMs) + 1);
+      for (let attempt = 0; ; attempt += 1) {
+        if (this._stop(signal)) return null;
+        iframe = this._quizIframe(doc);
+        if (iframe) break;
+        const acknowledge = doc.querySelector('[class*="acknowledge_btn__"]');
+        if (acknowledge && this.now() - lastAckClickAt >= 500) {
+          safeClick(acknowledge, docWin);
+          ackClicked = true;
+          lastAckClickAt = this.now();
+        } else if (!ackClicked && coverClicks < 6 && this.now() - lastCoverClickAt >= 2500) {
+          clickCover();
+          coverClicks += 1;
+          lastCoverClickAt = this.now();
+        }
+        if (attempt >= iframeAttempts || this.now() - iframeStart >= iframeTimeout) break;
+        try {
+          await this.sleepFn(pollMs);
+        } catch {
+          return null;
+        }
+      }
+      if (!iframe) {
+        this._log(
+          `单元测试 iframe 未在预期时间内出现（ackClicked=${ackClicked}），保留未完成`,
+          'error',
+        );
+        return null;
+      }
     }
 
-    let frameDoc: Document | null = null;
-    try {
-      frameDoc = iframe.contentDocument;
-    } catch {
-      frameDoc = null;
-    }
-    if (!frameDoc) {
-      // 阶段 2b：跨域 iframe → 通过 FrameBridgeHost 调子 iframe 的 solvePublishQuiz。
-      let frameWin: Window | null = null;
+    const readLiveFrameDoc = (): { doc: Document | null; win: Window | null } => {
+      const liveIframe = this._quizIframe(doc) ?? iframe!;
+      let liveDoc: Document | null = null;
+      let liveWin: Window | null = null;
       try {
-        frameWin = iframe.contentWindow;
+        liveDoc = liveIframe.contentDocument;
       } catch {
-        frameWin = null;
+        liveDoc = null;
       }
+      try {
+        liveWin = liveIframe.contentWindow;
+      } catch {
+        liveWin = null;
+      }
+      return { doc: liveDoc, win: liveWin };
+    };
+
+    const handleCrossOrigin = async (frameWin: Window | null): Promise<null> => {
       if (frameWin && options.onCrossOriginQuizFrame) {
         this._log('单元测试 iframe 跨域，切换到 FrameBridge 通道');
         try {
@@ -2374,20 +3339,67 @@ export class TaskOrchestrator {
       }
       this._log('单元测试 iframe 跨域且未提供桥接通路，保留未完成', 'error');
       return null;
+    };
+
+    const initial = readLiveFrameDoc();
+    if (!initial.doc) {
+      // 阶段 2b：跨域 iframe → 通过 FrameBridgeHost 调子 iframe 的 solvePublishQuiz。
+      return handleCrossOrigin(initial.win);
     }
 
     // 阶段 3：等待题组渲染或已有成绩。
+    // 关键：同源 iframe 刚挂载时 contentDocument 往往是初始空 about:blank，
+    // 待 /learner/testing/ 加载完毕浏览器会替换为全新 Document 实例。
+    // 每次轮询都必须重新读取 iframe.contentDocument，绝不能死守旧引用。
+    let frameDoc: Document = initial.doc;
     const groupsStart = this.now();
     const groupAttempts = Math.max(1, Math.ceil(groupsTimeout / pollMs) + 1);
+    let firstGroupSeenAt = -1;
+    let lastGroupCount = 0;
+    let stableCount = 0;
     for (let attempt = 0; ; attempt += 1) {
       if (this._stop(signal)) return frameDoc;
-      if (
-        frameDoc.querySelector('[data-ipublish-question-group-type]') ||
-        /最终得分|再次作答/.test(this._quizBodyText(frameDoc))
-      ) {
+      const live = readLiveFrameDoc();
+      if (!live.doc) {
+        return handleCrossOrigin(live.win);
+      }
+      frameDoc = live.doc;
+      const bodyText = this._quizBodyText(frameDoc);
+      if (/最终得分|再次作答/.test(bodyText)) {
         return frameDoc;
       }
+      const groupCount = frameDoc.querySelectorAll('[data-ipublish-question-group-type]').length;
+      if (groupCount > 0) {
+        const hasCard = /答题卡共计\s*\d+\s*题/.test(bodyText);
+        if (!isLayoutAvailable(frameDoc.defaultView)) {
+          return frameDoc;
+        }
+        const spinning = Boolean(frameDoc.querySelector('.ant-spin-spinning'));
+        const firstGroup = frameDoc.querySelector(
+          '[data-ipublish-question-group-type]:not([data-ipublish-question-group-type="rich_text_read_group"])',
+        );
+        const firstGroupReady =
+          !spinning &&
+          Boolean(
+            firstGroup?.querySelector(
+              '[data-option-value], [class*="strongItem"], [class*="answer_option"], ' +
+                'input:not([type="hidden"]), textarea, span[data-dig-empty-id], [role="radio"], [role="combobox"]',
+            ),
+          );
+        if (firstGroupSeenAt < 0) firstGroupSeenAt = this.now();
+        if (groupCount === lastGroupCount) {
+          stableCount += 1;
+        } else {
+          lastGroupCount = groupCount;
+          stableCount = 1;
+        }
+        const settleElapsed = this.now() - firstGroupSeenAt;
+        if ((hasCard && firstGroupReady && stableCount >= 2) || settleElapsed >= 4500) {
+          return frameDoc;
+        }
+      }
       if (attempt >= groupAttempts || this.now() - groupsStart >= groupsTimeout) {
+        if (groupCount > 0) return frameDoc;
         this._log('单元测试题组未在预期时间内渲染，继续按当前内容处理', 'warning');
         return frameDoc;
       }
@@ -2433,7 +3445,7 @@ export class TaskOrchestrator {
       for (const candidate of [quizDoc, parentDoc, this._doc]) {
         const button = this._quizConfirmButton(candidate);
         if (!button) continue;
-        safeClick(button, this._win);
+        safeClick(button, candidate?.defaultView ?? this._win);
         try {
           await this.sleepFn(pollMs);
         } catch {
@@ -2483,11 +3495,15 @@ export class TaskOrchestrator {
       if (scoped === null) return [];
       return scoped.map((item) => item.element);
     })();
-    if (!links.length && !options.publishQuiz) {
+    const openQuizIframe = this._quizIframe(doc);
+    const hasOpenQuizIframe = Boolean(
+      openQuizIframe && isReallyVisible(openQuizIframe, doc.defaultView ?? this._win),
+    );
+    if (!links.length && !options.publishQuiz && !hasOpenQuizIframe) {
       this._log('当前任务没有单元测试链接');
       return false;
     }
-    if (links.length > 1) {
+    if (links.length > 1 && !hasOpenQuizIframe) {
       this._log('当前任务包含多个测试，请手动处理', 'warning');
       return false;
     }
@@ -2498,10 +3514,11 @@ export class TaskOrchestrator {
       return false;
     }
 
-    const directQuizDocument = Boolean(options.quizDocument) || (options.publishQuiz && !links.length);
+    const directQuizDocument =
+      Boolean(options.quizDocument) || (options.publishQuiz && !links.length && !hasOpenQuizIframe);
     const quizDoc = directQuizDocument
       ? (options.quizDocument ?? doc)
-      : await this._openQuizDocument(doc, links[0], options);
+      : await this._openQuizDocument(doc, links[0] ?? null, options);
     if (!quizDoc) {
       if (this._quizFrameHandled) {
         this._log('跨域单元测试已由子 iframe 完成', 'success');
@@ -2512,6 +3529,32 @@ export class TaskOrchestrator {
       this.lastQuizOutcome = 'failed';
       return false;
     }
+    const sameDocument = quizDoc === doc;
+    const quizWin = quizDoc.defaultView ?? this._win;
+    const quizParser =
+      !sameDocument && !this._customV3Parser && quizDoc.defaultView
+        ? new PublishQuestionParser({
+            win: quizDoc.defaultView,
+            doc: quizDoc,
+            log: this._log,
+            sleepFn: this.sleepFn,
+            now: this.now,
+          })
+        : this.v3Parser;
+    const quizExecutor =
+      !sameDocument && !this._customV3Executor && quizDoc.defaultView
+        ? new PublishAnswerExecutor({
+            win: quizDoc.defaultView,
+            doc: quizDoc,
+            log: this._log,
+            sleepFn: this.sleepFn,
+            now: this.now,
+            signal: this._signal,
+            config: this.config,
+            synthesizer: this.synthesizer,
+          })
+        : this.v3Executor;
+
     this._populateVocabulary(quizDoc);
     const bodyText = this._quizBodyText(quizDoc);
     if (/最终得分|再次作答/.test(bodyText)) {
@@ -2519,9 +3562,17 @@ export class TaskOrchestrator {
       return true;
     }
 
-    const groups = directQuizDocument
-      ? this.v3Parser.collectGroups(quizDoc)
-      : this._quizGroups(quizDoc, options.scope);
+    // 独立单元测试 iframe 文档与外层课本 URL/锚点无关，绝不用外层章节 scope 过滤试卷题组
+    const groups =
+      directQuizDocument || !sameDocument
+        ? quizParser.collectGroups(quizDoc)
+        : this._quizGroups(quizDoc, options.scope);
+    if (!groups.length) {
+      this._log('单元测试未找到可解析的题组，保留未完成', 'error');
+      this.lastQuizOutcome = 'failed';
+      return false;
+    }
+    this._log(`已进入单元测试，共识别到 ${groups.length} 个题组，开始预扫描与作答…`);
     // ---- 预扫描：任何不支持/空位数不符 → 零 AI、零执行 ----
     for (const group of groups) {
       if (group.kind === 'skip') continue;
@@ -2529,9 +3580,9 @@ export class TaskOrchestrator {
         this._log(`单元测试暂不支持题型：${group.type}`, 'warning');
         return false;
       }
-      const questions = this.v3Parser.parseGroup(group);
+      const questions = quizParser.parseGroup(group);
       if (group.kind !== 'link_match') {
-        const nodes = group.element.querySelectorAll('[data-question-id]').length;
+        const nodes = topLevelQuestionNodes(group.element).length;
         if (nodes && questions.length !== nodes) {
           this._log(`小题数不符：${group.type}（${questions.length}/${nodes}）`, 'warning');
           return false;
@@ -2547,7 +3598,7 @@ export class TaskOrchestrator {
           }
         }
       }
-      if (this.v3Parser.hasExistingAnswer(group.element, group.kind)) {
+      if (quizParser.hasExistingAnswer(group.element, group.kind)) {
         this._log(`单元测试题组已有作答，停止：${group.type}`, 'warning');
         return false;
       }
@@ -2556,39 +3607,45 @@ export class TaskOrchestrator {
     let activePassages: string[] = [];
     const maxGroups = Math.max(1, Math.min(80, options.maxGroups ?? 80));
     let processed = 0;
-    for (const group of groups) {
-      if (this._stop(signal)) return false;
-      if (group.kind === 'skip') {
-        if (group.type === 'translation_group') {
-          activePassages = [];
-        } else {
-          const collected = this.v3Parser.collectPassages([group]);
-          if (collected.length) activePassages = collected;
-        }
-        continue;
+    const answerableGroups: Array<{ group: PublishGroupRef; key: string; passages: string[] }> = [];
+
+    const solveSingleQuizGroup = async (
+      targetGroup: PublishGroupRef,
+      groupKey: string,
+      passages: readonly string[],
+      groupIndex: number,
+    ): Promise<boolean> => {
+      const relocateQuizGroup = (): PublishGroupRef => {
+        const live = quizParser
+          .collectGroups(quizDoc)
+          .find((item) => quizParser.groupKey(item.element, item.type) === groupKey);
+        return live ?? targetGroup;
+      };
+      let currentGroup = targetGroup.element.isConnected ? targetGroup : relocateQuizGroup();
+      try {
+        currentGroup.element.scrollIntoView?.({ block: 'center' });
+      } catch {
+        // ignore
       }
-      if (!ALLOWED_QUIZ_KINDS.has(group.kind)) return false;
-      if (group.type === 'translation_group') activePassages = [];
-      await this._revealGroup(group.element);
-      if (group.kind === 'link_match') {
-        const ready = await this.v3Parser.waitLinkNodes(
-          group.element,
+      await this._revealGroup(currentGroup.element, quizExecutor);
+      if (currentGroup.kind === 'link_match') {
+        const ready = await quizParser.waitLinkNodes(
+          currentGroup.element,
           options.linkNodeTimeoutMs ?? 12000,
           options.linkNodePollMs ?? 300,
           signal,
         );
         if (!ready) this._log('连线题节点文本未在超时内全部渲染，保留空节点占位继续', 'warning');
       }
-      const questions = this.v3Parser.parseGroup(group);
-      if (!questions.length) continue;
-      if (processed >= maxGroups) break;
+      let questions = quizParser.parseGroup(currentGroup);
+      if (!questions.length) return true;
       this.aiClient?.forceReset?.('单元测试题组');
-      for (const passage of activePassages) this.aiClient?.addPassageIfNew?.(passage);
-      const direction = this.v3Parser.groupDirection(group.element);
-      if (group.kind === 'dropdown') {
-        await this._peekDropdownInto(questions, group.element);
+      for (const passage of passages) this.aiClient?.addPassageIfNew?.(passage);
+      const direction = quizParser.groupDirection(currentGroup.element);
+      if (currentGroup.kind === 'dropdown') {
+        await this._peekDropdownInto(questions, currentGroup.element, quizExecutor);
       }
-      const mediaError = await this._prepareGroupMedia(group.element, {
+      const mediaError = await this._prepareGroupMedia(currentGroup.element, {
         skipTranscription: false,
         signal,
       });
@@ -2597,9 +3654,13 @@ export class TaskOrchestrator {
         return false;
       }
       const prompt = this._withRetryHint(
-        this.promptBuilder.buildGroupPrompt(questions, direction, group.type, group.kind, {
-          materialCount: this._materialCount(retryHint),
-        }),
+        this.promptBuilder.buildGroupPrompt(
+          questions,
+          direction,
+          currentGroup.type,
+          currentGroup.kind,
+          { materialCount: this._materialCount(retryHint) },
+        ),
         retryHint,
       );
       const answer = await this.aiClient?.ask(prompt, {
@@ -2615,23 +3676,158 @@ export class TaskOrchestrator {
         );
         answers = applied[0];
       }
-      const ok = await this.v3Executor.executeGroup(group, questions, answers, { signal });
+      let ok = await quizExecutor.executeGroup(currentGroup, questions, answers, { signal });
+      if (!ok && !this._stop(signal)) {
+        // 刚进单元测试时 React 可能正在重渲染首题，短等后重新定位题组并重试一次
+        this._log(
+          `单元测试第 ${groupIndex + 1} 题组（${currentGroup.type}）首次作答未生效，重定位重试…`,
+          'warning',
+        );
+        try {
+          await this.sleepFn(600);
+        } catch {
+          return false;
+        }
+        currentGroup = relocateQuizGroup();
+        try {
+          currentGroup.element.scrollIntoView?.({ block: 'center' });
+        } catch {
+          // ignore
+        }
+        questions = quizParser.parseGroup(currentGroup);
+        if (questions.length) {
+          ok = await quizExecutor.executeGroup(currentGroup, questions, answers, { signal });
+        }
+      }
+      if (!ok) {
+        this._log(
+          `单元测试第 ${groupIndex + 1} 题组作答失败（${currentGroup.type}）`,
+          'error',
+        );
+      }
+      return ok;
+    };
+
+    for (let idx = 0; idx < groups.length; idx += 1) {
+      const group = groups[idx];
+      if (this._stop(signal)) return false;
+      if (group.kind === 'skip') {
+        if (group.type === 'translation_group') {
+          activePassages = [];
+        } else {
+          const collected = quizParser.collectPassages([group]);
+          if (collected.length) activePassages = collected;
+        }
+        continue;
+      }
+      if (!ALLOWED_QUIZ_KINDS.has(group.kind)) return false;
+      if (group.type === 'translation_group') activePassages = [];
+      if (processed >= maxGroups) break;
+      const key = quizParser.groupKey(group.element, group.type);
+      const groupPassages = [...activePassages];
+      answerableGroups.push({ group, key, passages: groupPassages });
+      const ok = await solveSingleQuizGroup(group, key, groupPassages, idx);
       if (!ok) return false;
       processed += 1;
     }
 
-    const cardText = String(quizDoc.body?.innerText ?? quizDoc.body?.textContent ?? '');
-    const card = /答题卡共计\s*(\d+)\s*题\s*(\d+)\s*\/\s*(\d+)/.exec(cardText);
-    if (!card) {
-      this._log('无法确认答题卡完成情况，不提交', 'error');
-      this.lastQuizOutcome = 'failed';
-      return false;
+    // 主动同步所有已填文本框/聚焦元素的 blur/change 事件，促发 React 更新答题卡计数
+    const flushQuizInputs = (): void => {
+      try {
+        (quizDoc.activeElement as HTMLElement | null)?.blur?.();
+      } catch {
+        // ignore
+      }
+      for (const field of quizDoc.querySelectorAll('textarea, input:not([type="hidden"])')) {
+        const value = String((field as HTMLTextAreaElement).value ?? '').trim();
+        if (!value) continue;
+        try {
+          field.dispatchEvent(new Event('input', { bubbles: true }));
+          field.dispatchEvent(new Event('change', { bubbles: true }));
+          field.dispatchEvent(new FocusEvent('blur', { bubbles: true }));
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    const readQuizCard = (): { total: number; done: number; expected: number } | null => {
+      const text = String(quizDoc.body?.innerText ?? quizDoc.body?.textContent ?? '');
+      const strict = /答题卡共计\s*(\d+)\s*题\s*(\d+)\s*\/\s*(\d+)/.exec(text);
+      if (strict) {
+        return {
+          total: Number(strict[1]),
+          done: Number(strict[2]),
+          expected: Number(strict[3]),
+        };
+      }
+      const alt = /(?:答题卡|已答|已做|已完成)[^\d\n]{0,12}(\d+)\s*\/\s*(\d+)/.exec(text);
+      if (alt) {
+        const done = Number(alt[1]);
+        const total = Number(alt[2]);
+        return { total, done, expected: total };
+      }
+      return null;
+    };
+
+    flushQuizInputs();
+    let cardState = readQuizCard();
+    const isCardComplete = (state: { total: number; done: number; expected: number } | null): boolean =>
+      Boolean(state && state.total > 0 && state.total === state.done && state.done === state.expected);
+
+    // 真实浏览器中 React 更新最后一题的答题卡计数可能有 300–2000ms 延迟；短轮询等待同步
+    if (cardState && !isCardComplete(cardState) && isRealBrowserEnv(quizWin)) {
+      const waitPoll = Math.max(100, Math.min(300, Math.trunc(options.quizPollMs ?? 250)));
+      const syncStart = this.now();
+      let repairedMissing = false;
+      while (!this._stop(signal) && this.now() - syncStart < 5000) {
+        await this.sleepFn(waitPoll);
+        cardState = readQuizCard();
+        if (isCardComplete(cardState)) break;
+        if (!repairedMissing && this.now() - syncStart >= 1500) {
+          repairedMissing = true;
+          const liveGroups = quizParser.collectGroups(quizDoc);
+          let retriedAny = false;
+          for (let i = 0; i < answerableGroups.length; i += 1) {
+            const item = answerableGroups[i];
+            const live =
+              liveGroups.find((g) => quizParser.groupKey(g.element, g.type) === item.key) ??
+              item.group;
+            if (!quizParser.hasExistingAnswer(live.element, live.kind)) {
+              this._log(
+                `答题卡显示 ${cardState?.done}/${cardState?.total}，自动补答未生效题组：${live.type}`,
+                'warning',
+              );
+              await solveSingleQuizGroup(live, item.key, item.passages, i);
+              retriedAny = true;
+            }
+          }
+          if (retriedAny) flushQuizInputs();
+        }
+      }
     }
-    const total = Number(card[1]);
-    const done = Number(card[2]);
-    const expected = Number(card[3]);
-    if (!(total > 0 && total === done && done === expected)) {
-      this._log(`答题卡未完成（${done}/${total}），不提交`, 'error');
+
+    if (!cardState) {
+      // 随堂小测验（如 Activating subject knowledge）可能没有右侧「答题卡共计 N 题」栏：
+      // 仅当全部可作答题组都已执行且在 DOM 上均检出已有作答时才允许继续提交。
+      const liveGroups = quizParser.collectGroups(quizDoc);
+      const allAnsweredInDom =
+        processed > 0 &&
+        answerableGroups.length === processed &&
+        answerableGroups.every((item) => {
+          const live =
+            liveGroups.find((g) => quizParser.groupKey(g.element, g.type) === item.key) ??
+            item.group;
+          return quizParser.hasExistingAnswer(live.element, live.kind);
+        });
+      if (!allAnsweredInDom) {
+        this._log('无法确认答题卡完成情况，不提交', 'error');
+        this.lastQuizOutcome = 'failed';
+        return false;
+      }
+      this._log(`未检测到答题卡计数栏，但全部 ${processed} 个题组已确认作答，继续提交`, 'info');
+    } else if (!isCardComplete(cardState)) {
+      this._log(`答题卡未完成（${cardState.done}/${cardState.total}），不提交`, 'error');
       return false;
     }
 
@@ -2643,7 +3839,7 @@ export class TaskOrchestrator {
       this._log('未找到单元测试提交按钮', 'error');
       return false;
     }
-    safeClick(submit, this._win);
+    safeClick(submit, quizWin);
     const confirmed = await this._confirmQuizSubmit(quizDoc, options);
     if (!confirmed && !/最终得分/.test(this._quizBodyText(quizDoc))) {
       this._log('单元测试提交后未找到确认按钮，保留未完成', 'error');

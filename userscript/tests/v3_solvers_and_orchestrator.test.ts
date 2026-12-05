@@ -22,7 +22,12 @@ import {
   PublishAnswerExecutor,
   installPointerCaptureStub,
 } from '../src/solvers/v3Executor';
-import { TaskOrchestrator, type AnswerProviderLike, type AiClientLike } from '../src/solvers/orchestrator';
+import {
+  readGroupScore,
+  TaskOrchestrator,
+  type AnswerProviderLike,
+  type AiClientLike,
+} from '../src/solvers/orchestrator';
 import { PromptBuilder } from '../src/api/aiClient';
 import { V2AnswerExecutor } from '../src/solvers/v2Executor';
 
@@ -2522,5 +2527,1424 @@ describe('v3 batch-2 parity regressions', () => {
       await exec.executeGroup(groupOf(doc, 'g-dropdown-input'), [question], ['1.beta']),
     ).toBe(true);
     expect((doc.querySelector('#dropdown-input') as HTMLInputElement).value).toBe('beta');
+  });
+
+  it('ignores out-of-scope unloaded videos and audio when solving a record group in multi-section document', async () => {
+    const { win, doc } = createWindow(`
+      <h2 id="sec-prev">Setting the scene</h2>
+      <div data-lexical-node-type="insert-video" data-video-url="https://cdn/prev.mp4">
+        <div class="cover"></div>
+      </div>
+      <span data-lexical-node-type="insert-audio">
+        <audio id="prev-word" src="https://cdn/word.mp3"></audio>
+      </span>
+      <h2 id="sec-curr">Cultivating engineering thinking</h2>
+      <div data-ipublish-question-group-type="oral_personal_state_group" id="g-oral-curr">
+        <div data-question-id="o1" data-ipublish-question-type="record">
+          <div class="editor-content">Talk about engineering thinking.</div>
+          <button class="i-record_record-wave-wrapper">record</button>
+        </div>
+      </div>
+      <h2 id="sec-next">Enhancing academic writing</h2>
+    `);
+    const prevAudio = doc.getElementById('prev-word') as HTMLAudioElement;
+    const prevPlay = vi.fn(() => Promise.resolve());
+    prevAudio.play = prevPlay as HTMLMediaElement['play'];
+    prevAudio.pause = vi.fn();
+
+    const transcribe = vi.fn(async () => 'SHOULD NOT TRANSCRIBE');
+    const ask = vi.fn(async () => 'Engineering thinking requires systematic analysis.');
+    const executeGroup = vi.fn(async () => true);
+
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      aiClient: { enabled: true, ask },
+      transcriber: { enabled: true, transcribe },
+      answerProvider: null,
+      v3Executor: { revealGroup: async () => 0, executeGroup } as never,
+      sleepFn: async () => undefined,
+      now: () => Date.now(),
+    });
+
+    const scope = PublishTaskScope.capture(doc, 'sec-curr');
+    const result = await orchestrator.solveV3InDocument({
+      doc,
+      win,
+      scope,
+      autoSubmit: false,
+    });
+
+    expect(result.outcome).toBe('done');
+    expect(prevPlay).not.toHaveBeenCalled();
+    expect(transcribe).not.toHaveBeenCalled();
+    expect(ask).toHaveBeenCalledTimes(1);
+    expect(executeGroup).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'oral_personal_state_group' }),
+      expect.any(Array),
+      ['Engineering thinking requires systematic analysis.'],
+      expect.any(Object),
+    );
+  });
+
+  it('still prepares in-scope external audio while skipping out-of-scope unloaded video', async () => {
+    const { win, doc } = createWindow(`
+      <h2 id="sec-prev">Setting the scene</h2>
+      <div data-lexical-node-type="insert-video" data-video-url="https://cdn/prev.mp4">
+        <div class="cover"></div>
+      </div>
+      <h2 id="sec-curr">Viewing and synthesizing</h2>
+      <div data-lexical-node-type="insert-audio">
+        <audio id="curr-audio" src="https://cdn/in-scope.mp3"></audio>
+      </div>
+      <div data-ipublish-question-group-type="single_choice_group" id="g-choice-curr">
+        <div data-question-id="q1" data-ipublish-question-type="single_choice">
+          <div class="editor-content">1. Pick one</div>
+          <div class="options">
+            <div data-option-value="A" class="answer_option"><span class="option-label">A</span><div class="editor-content">Alpha</div></div>
+            <div data-option-value="B" class="answer_option"><span class="option-label">B</span><div class="editor-content">Beta</div></div>
+          </div>
+        </div>
+      </div>
+      <h2 id="sec-next">Next section</h2>
+    `);
+    stubMediaElements(doc);
+    for (const option of doc.querySelectorAll('#g-choice-curr .answer_option')) {
+      option.addEventListener('click', () => option.classList.add('selected'));
+    }
+
+    const transcribe = vi.fn(async () => 'IN SCOPE TRANSCRIPT');
+    const addAudio = vi.fn(() => true);
+    const ask = vi.fn(async () => 'A');
+
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      aiClient: { enabled: true, ask, addAudioTranscriptIfNew: addAudio },
+      transcriber: { enabled: true, transcribe },
+      answerProvider: null,
+      sleepFn: async () => undefined,
+      now: () => Date.now(),
+    });
+
+    const scope = PublishTaskScope.capture(doc, 'sec-curr');
+    const result = await orchestrator.solveV3InDocument({
+      doc,
+      win,
+      scope,
+      autoSubmit: false,
+      mediaTimeoutMs: 1000,
+      mediaPollMs: 20,
+    });
+
+    expect(result.outcome).toBe('done');
+    expect(transcribe).toHaveBeenCalledWith('https://cdn/in-scope.mp3', 'en');
+    expect(addAudio).toHaveBeenCalledWith('IN SCOPE TRANSCRIPT');
+    expect(ask).toHaveBeenCalledTimes(1);
+  });
+
+  it('allows single-question oral record group when question node has empty clientRects but record button is visible', async () => {
+    const { win, doc } = createWindow(`
+      <div data-ipublish-question-group-type="oral_personal_state_group" id="g-oral-single">
+        <div data-question-id="o-single" data-ipublish-question-type="record">
+          <div class="editor-content">Propose an engineering design.</div>
+          <button class="i-record_record-wave-wrapper">点击开始</button>
+        </div>
+      </div>
+    `);
+    const qNode = doc.querySelector('[data-question-id="o-single"]') as HTMLElement;
+    const recBtn = doc.querySelector('.i-record_record-wave-wrapper') as HTMLElement;
+    // 模拟真实浏览器里外层 wrapper 为 display:contents / 空 clientRects，而内部按钮可见的场景
+    Object.defineProperty(win, 'innerWidth', { configurable: true, value: 1280 });
+    qNode.getClientRects = () => ([] as unknown as DOMRectList);
+    recBtn.getClientRects = () => ([{ width: 80, height: 80 }] as unknown as DOMRectList);
+
+    const mic = {
+      armed: false,
+      calls: 0,
+      dur: 0,
+      srcDur: 0,
+      pad: 0,
+      maxDur: 0,
+      rolePlayQueue: [],
+      loadAudioBytes: async () => ({ ok: true, dur: 1.5, srcDur: 1 }),
+      arm(flag: boolean) {
+        mic.armed = flag;
+        return { armed: flag, hasBuffer: true, calls: mic.calls, dur: mic.dur, srcDur: mic.srcDur, pad: 0, maxDur: 0, queued: 0 };
+      },
+      ctxOf: () => ({ decodeAudioData: () => null }),
+      pushRolePlayBuffers: () => undefined,
+      clearRolePlayQueue: () => undefined,
+      getState: () => ({ armed: mic.armed, hasBuffer: true, calls: mic.calls, dur: mic.dur, srcDur: mic.srcDur, pad: 0, maxDur: 0, queued: 0 }),
+    };
+    (win as unknown as { __ucRec: typeof mic }).__ucRec = mic;
+
+    let clicks = 0;
+    recBtn.addEventListener('click', () => {
+      clicks += 1;
+      mic.calls += 1;
+      if (clicks === 2) {
+        const audio = doc.createElement('audio');
+        audio.setAttribute('src', 'https://cdn/recorded-single.mp3');
+        doc.getElementById('g-oral-single')!.appendChild(audio);
+      }
+    });
+
+    const clock = fakeClock();
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      aiClient: { enabled: true, ask: async () => 'Engineering design proposal script.' },
+      synthesizer: { synthesize: async () => new Uint8Array([1, 2, 3, 4]).buffer },
+      sleepFn: (ms) => clock.sleepFn(ms),
+      now: clock.now,
+    });
+
+    const result = await orchestrator.solveV3InDocument({
+      doc,
+      win,
+      scope: new PublishTaskScope({}),
+      autoSubmit: false,
+    });
+
+    expect(result.outcome).toBe('done');
+    expect(clicks).toBe(2);
+  });
+
+  it('relocates detached group and question elements after slow AI script generation', async () => {
+    const { win, doc } = createWindow(`
+      <div data-ipublish-question-group-type="oral_personal_state_group" id="g-oral-rerender">
+        <div data-question-id="o-rerender" data-ipublish-question-type="record">
+          <div class="editor-content">Describe your design.</div>
+          <button class="i-record_record-wave-wrapper">点击开始</button>
+        </div>
+      </div>
+    `);
+
+    const executeGroup = vi.fn(async (groupRef, questions) => {
+      return Boolean(groupRef.element.isConnected && questions[0].element?.isConnected);
+    });
+
+    const ask = vi.fn(async () => {
+      // 模拟 AI 写稿耗时期间 React 重渲染了整组 DOM
+      doc.body.innerHTML = `
+        <div data-ipublish-question-group-type="oral_personal_state_group" id="g-oral-rerender">
+          <div data-question-id="o-rerender" data-ipublish-question-type="record">
+            <div class="editor-content">Describe your design.</div>
+            <button class="i-record_record-wave-wrapper">点击开始</button>
+          </div>
+        </div>
+      `;
+      return 'Refreshed design script.';
+    });
+
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      aiClient: { enabled: true, ask },
+      answerProvider: null,
+      v3Executor: { revealGroup: async () => 0, executeGroup } as never,
+      sleepFn: async () => undefined,
+      now: () => Date.now(),
+    });
+
+    const result = await orchestrator.solveV3InDocument({
+      doc,
+      win,
+      scope: new PublishTaskScope({}),
+      autoSubmit: false,
+    });
+
+    expect(result.outcome).toBe('done');
+    expect(executeGroup).toHaveBeenCalledTimes(1);
+    await expect(executeGroup.mock.results[0].value).resolves.toBe(true);
+  });
+
+  it('waits for lazy-rendered [data-question-id] card in oral_personal_state_group before asking AI', async () => {
+    const { win, doc } = createWindow(`
+      <div data-ipublish-question-group-type="oral_personal_state_group" id="g-oral-lazy">
+        <div class="q-view-title">AI判题 计分</div>
+        <button data-ipublish-event-type="question-submit">提交</button>
+      </div>
+    `);
+
+    const prompts: string[] = [];
+    const seenIds: Array<string | undefined> = [];
+    let sleeps = 0;
+    const clock = fakeClock();
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      aiClient: {
+        enabled: true,
+        ask: async (prompt: string) => {
+          prompts.push(prompt);
+          return 'Smartphones optimize urban mobility and citizen feedback.';
+        },
+      },
+      answerProvider: null,
+      v3Executor: {
+        revealGroup: async () => 0,
+        executeGroup: async (_group: unknown, questions: readonly PublishQuestion[]) => {
+          seenIds.push(questions[0]?.question_id);
+          return Boolean(questions[0]?.question_id);
+        },
+      } as never,
+      sleepFn: async (ms: number) => {
+        sleeps += 1;
+        await clock.sleepFn(ms);
+        // 模拟进入章节后第 2 次轮询时 React 才挂载出口语题卡与录音控件
+        if (sleeps === 2) {
+          doc.getElementById('g-oral-lazy')!.insertAdjacentHTML(
+            'beforeend',
+            `
+              <div data-question-id="u2-lazy-q1" data-ipublish-question-type="oral_personal_state">
+                <div class="editor-content">1. How are smartphones transforming urban development?</div>
+                <button class="i-record_record-wave-wrapper">点击开始</button>
+              </div>
+            `,
+          );
+        }
+      },
+      now: clock.now,
+    });
+
+    const result = await orchestrator.solveV3InDocument({
+      doc,
+      win,
+      scope: new PublishTaskScope({}),
+      autoSubmit: false,
+      groupRenderTimeoutMs: 500,
+    });
+
+    expect(result.outcome).toBe('done');
+    expect(seenIds).toEqual(['u2-lazy-q1']);
+    expect(prompts[0]).toContain('How are smartphones transforming urban development?');
+  });
+
+  it('recovers single-question record node when question_id was absent at parse time and ignores empty data-question-id', async () => {
+    const { win, doc } = createWindow(`
+      <div data-ipublish-question-group-type="oral_personal_state_group" id="g-oral-late">
+        <div data-question-id=""></div>
+        <div data-question-id="u2-late-q1" data-ipublish-question-type="oral_personal_state">
+          <div class="editor-content">2. Discuss smartphone impacts.</div>
+          <button class="i-record_record-wave-wrapper" id="late-rec-btn">点击开始</button>
+        </div>
+      </div>
+    `);
+    const groupEl = doc.getElementById('g-oral-late')!;
+    const recBtn = doc.getElementById('late-rec-btn')!;
+    const mic = {
+      armed: false,
+      calls: 0,
+      dur: 0,
+      srcDur: 0,
+      pad: 0,
+      maxDur: 0,
+      rolePlayQueue: [],
+      loadAudioBytes: async () => ({ ok: true, dur: 1.5, srcDur: 1 }),
+      arm(flag: boolean) {
+        mic.armed = flag;
+        return {
+          armed: flag,
+          hasBuffer: true,
+          calls: mic.calls,
+          dur: mic.dur,
+          srcDur: mic.srcDur,
+          pad: 0,
+          maxDur: 0,
+          queued: 0,
+        };
+      },
+      ctxOf: () => ({ decodeAudioData: () => null }),
+      pushRolePlayBuffers: () => undefined,
+      clearRolePlayQueue: () => undefined,
+      getState: () => ({
+        armed: mic.armed,
+        hasBuffer: true,
+        calls: mic.calls,
+        dur: mic.dur,
+        srcDur: mic.srcDur,
+        pad: 0,
+        maxDur: 0,
+        queued: 0,
+      }),
+    };
+    (win as unknown as { __ucRec: typeof mic }).__ucRec = mic;
+
+    let clicks = 0;
+    recBtn.addEventListener('click', () => {
+      clicks += 1;
+      mic.calls += 1;
+      if (clicks === 2) {
+        const audio = doc.createElement('audio');
+        audio.setAttribute('src', 'https://cdn/recorded-late.mp3');
+        groupEl.appendChild(audio);
+      }
+    });
+
+    const clock = fakeClock();
+    const exec = new PublishAnswerExecutor({
+      win,
+      doc,
+      synthesizer: { synthesize: async () => new Uint8Array([1, 2, 3, 4]).buffer },
+      sleepFn: (ms) => clock.sleepFn(ms),
+      now: clock.now,
+    });
+    const staleQuestion: PublishQuestion = {
+      number: 1,
+      text: '2. Discuss smartphone impacts.',
+      q_type: QuestionType.RECORD,
+      element: groupEl,
+      record_items: [{ url: '', text: '', group_type: 'oral_personal_state_group' }],
+      blank_count: 1,
+      needs_speech_script: true,
+      group_kind: 'record',
+      group_type: 'oral_personal_state_group',
+      question_id: undefined,
+    };
+
+    const ok = await exec.executeGroup(
+      { element: groupEl, type: 'oral_personal_state_group', kind: 'record', visible: true },
+      [staleQuestion],
+      ['Smartphones bring both convenience and privacy challenges.'],
+    );
+    expect(ok).toBe(true);
+    expect(staleQuestion.question_id).toBe('u2-late-q1');
+    expect(clicks).toBe(2);
+  });
+
+  it('waits for async acknowledge_btn__ modal before opening quiz iframe and ignores outer textbook scope inside iframe', async () => {
+    const outer = createWindow(
+      '<h2 data-lexical-node-type="heading" id="sec-quiz">Activating subject knowledge</h2>' +
+        '<div data-lexical-node-type="quiz-paper-link" id="quiz-link">' +
+        '<div class="decorator_coverContainer__cnWIm" id="quiz-cover">Quiz</div>' +
+        '</div>' +
+        '<h2 data-lexical-node-type="heading" id="sec-next">Viewing through the lens</h2>',
+      'https://ipub.unipus.cn/learner/textbook/book/b1/chapter/c1#sec-quiz',
+    );
+    const quiz = createWindow(
+      choiceGroup +
+        '<div class="card">答题卡共计 1 题 1/1</div><span id="quiz-submit">提交</span>',
+      'https://ipub.unipus.cn/learner/testing/paper/p1',
+    );
+    for (const option of quiz.doc.querySelectorAll('#g-choice .answer_option')) {
+      option.addEventListener('click', () => option.classList.add('selected'));
+    }
+    quiz.doc.querySelector('#quiz-submit')!.addEventListener('click', () => {
+      const score = quiz.doc.createElement('div');
+      score.textContent = '最终得分 100';
+      quiz.doc.body.appendChild(score);
+    });
+
+    let coverClicks = 0;
+    let ackClicks = 0;
+    outer.doc.getElementById('quiz-cover')!.addEventListener('click', () => {
+      coverClicks += 1;
+    });
+
+    const clock = fakeClock();
+    let sleepCalls = 0;
+    const ask = vi.fn(async () => 'A');
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win: outer.win,
+      doc: outer.doc,
+      aiClient: { enabled: true, ask },
+      sleepFn: async (ms: number) => {
+        sleepCalls += 1;
+        await clock.sleepFn(ms);
+        // 模拟点击 cover 后第 2 次轮询才异步弹出测试须知按钮
+        if (coverClicks > 0 && sleepCalls === 2 && !outer.doc.querySelector('.acknowledge_btn__x')) {
+          const btn = outer.doc.createElement('button');
+          btn.className = 'acknowledge_btn__x';
+          btn.textContent = '开始测试';
+          btn.addEventListener('click', () => {
+            ackClicks += 1;
+            btn.remove();
+            const iframe = outer.doc.createElement('iframe');
+            iframe.setAttribute('src', 'https://ipub.unipus.cn/learner/testing/paper/p1');
+            Object.defineProperty(iframe, 'contentDocument', {
+              configurable: true,
+              get: () => quiz.doc,
+            });
+            Object.defineProperty(iframe, 'contentWindow', {
+              configurable: true,
+              get: () => quiz.win,
+            });
+            outer.doc.body.appendChild(iframe);
+          });
+          outer.doc.body.appendChild(btn);
+        }
+      },
+      now: clock.now,
+    });
+
+    // 传入带外层课本 URL 与锚点的 scope，验证进入独立试卷 iframe 后不会被误过滤为空
+    const outerScope = PublishTaskScope.capture(outer.doc, 'sec-quiz');
+    const result = await orchestrator.solveV3InDocument({
+      doc: outer.doc,
+      win: outer.win,
+      scope: outerScope,
+    });
+
+    expect(result.outcome).toBe('done');
+    expect(coverClicks).toBe(1);
+    expect(ackClicks).toBe(1);
+    expect(ask).toHaveBeenCalledTimes(1);
+  });
+
+  it('activates lazy video poster, plays briefly, extracts VTT subtitle, and skips Word bank inline audio', async () => {
+    const subtitleJson = JSON.stringify([
+      {
+        fileName: 'Unit 4',
+        fileType: 'text/vtt',
+        suffix: 'vtt',
+        fileUrl: 'https://cdn/Unit%204.vtt',
+      },
+    ]).replace(/"/g, '&quot;');
+    const { win, doc } = createWindow(`
+      <h2 data-lexical-node-type="heading" id="sec-view">Viewing and synthesizing</h2>
+      <div data-lexical-node-type="insert-video"
+           data-video-url="https://cdn/Unit%204.mp4"
+           data-subtitle-array="${subtitleJson}"
+           id="lazy-video-wrap">
+        <div class="i-adaptive-video_container__n9UiE" id="lazy-video-poster">
+          <img class="i-adaptive-video_poster__Yen5a" src="https://cdn/poster.png" />
+        </div>
+      </div>
+      <span data-lexical-node-type="insert-audio" data-media-inline="true">
+        <audio preload="none" src="https://cdn/viral.mp3" id="inline-word-audio"></audio>
+      </span>
+      <div data-ipublish-question-group-type="fill_blanks_group" id="g-u4-fill">
+        <div data-question-id="u4-f1" data-ipublish-question-type="fill_blanks">
+          <div class="editor-content">Complete: (1) ____ emissions.</div>
+          <span data-dig-empty-id="b1"><input id="u4-input-1"></span>
+        </div>
+      </div>
+    `);
+
+    const inlineAudio = doc.getElementById('inline-word-audio') as HTMLAudioElement;
+    const inlinePlay = vi.fn(() => Promise.resolve());
+    inlineAudio.play = inlinePlay as HTMLAudioElement['play'];
+
+    let posterClicks = 0;
+    let videoPaused = false;
+    let currentTime = 0;
+    let videoPlaying = false;
+    doc.getElementById('lazy-video-poster')!.addEventListener('click', () => {
+      posterClicks += 1;
+      const video = doc.createElement('video') as HTMLVideoElement;
+      Object.defineProperty(video, 'duration', { configurable: true, value: 289 });
+      Object.defineProperty(video, 'ended', { configurable: true, get: () => false });
+      Object.defineProperty(video, 'currentTime', {
+        configurable: true,
+        get: () => currentTime,
+        set: (v: number) => {
+          currentTime = v;
+        },
+      });
+      video.play = (() => {
+        videoPlaying = true;
+        return Promise.resolve();
+      }) as HTMLVideoElement['play'];
+      video.pause = (() => {
+        videoPaused = true;
+        videoPlaying = false;
+      }) as HTMLVideoElement['pause'];
+      doc.getElementById('lazy-video-wrap')!.appendChild(video);
+    });
+
+    const videoTranscripts: string[] = [];
+    const transcribe = vi.fn(async () => 'SHOULD NOT CALL WHISPER');
+    const fetchText = vi.fn(async (url: string) => {
+      expect(url).toBe('https://cdn/Unit%204.vtt');
+      return [
+        'WEBVTT',
+        '',
+        '1',
+        '00:00:01.925 --> 00:00:04.475',
+        'Climate change has a new poster boy.',
+        '',
+        '2',
+        '00:00:04.850 --> 00:00:06.800',
+        'Companies have promised to bring greenhouse gas emissions closer to net zero.',
+      ].join('\n');
+    });
+
+    const clock = fakeClock();
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      doc,
+      aiClient: {
+        enabled: true,
+        ask: async () => '1.greenhouse gas',
+        addVideoTranscriptIfNew: (text: string) => {
+          videoTranscripts.push(text);
+          return true;
+        },
+      },
+      transcriber: { enabled: true, transcribe },
+      answerProvider: null,
+      fetchText,
+      sleepFn: async (ms: number) => {
+        await clock.sleepFn(ms);
+        if (videoPlaying) currentTime += 1.5;
+      },
+      now: clock.now,
+    });
+
+    const result = await orchestrator.solveV3InDocument({
+      doc,
+      win,
+      scope: PublishTaskScope.capture(doc, 'sec-view'),
+      autoSubmit: false,
+    });
+
+    expect(result.outcome).toBe('done');
+    expect(posterClicks).toBe(1);
+    expect(videoPaused).toBe(true);
+    // 289s 视频只需试播 ≥3s 即放行，不会等到 289s 结束
+    expect(currentTime).toBeGreaterThanOrEqual(3);
+    expect(currentTime).toBeLessThan(20);
+    // Word bank 行内生词发音完全不触发播放与转写
+    expect(inlinePlay).not.toHaveBeenCalled();
+    expect(transcribe).not.toHaveBeenCalled();
+    // 官方 .vtt 字幕已清洗并注入 AI 视频文稿上下文
+    expect(fetchText).toHaveBeenCalledTimes(1);
+    expect(videoTranscripts[0]).toContain('Climate change has a new poster boy.');
+    expect(videoTranscripts[0]).toContain('net zero.');
+    expect(videoTranscripts[0]).not.toContain('00:00:01.925');
+  });
+
+  it('ignores word-bank [data-option-value][data-question-id] chips in question-count check', async () => {
+    const { win, doc } = createWindow(`
+      <div class="editor-content">
+        <div data-ipublish-question-group-type="fill_blanks_choice_group" id="g-banked">
+          <div data-question-id="q-banked">
+            <div class="word-bank">
+              <span data-option-value="unbearable" data-question-id="q-banked">unbearable</span>
+              <span data-option-value="humid" data-question-id="q-banked">humid</span>
+              <span data-option-value="buzzing" data-question-id="q-banked">buzzing</span>
+            </div>
+            <p>
+              Heat has reached <span data-dig-empty-id="b1"><input type="text" /></span> levels
+              and the air is <span data-dig-empty-id="b2"><input type="text" /></span>.
+            </p>
+          </div>
+          <button data-ipublish-event-type="question-submit">提交</button>
+        </div>
+      </div>
+    `);
+    const submitBtn = doc.querySelector('#g-banked button')!;
+    submitBtn.addEventListener('click', () => {
+      submitBtn.textContent = '已提交';
+    });
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      aiClient: { enabled: true, ask: async () => '1.unbearable\n2.humid' },
+      answerProvider: null,
+      sleepFn: async () => undefined,
+    });
+    const result = await orchestrator.solveV3InDocument({
+      doc,
+      win,
+      scope: new PublishTaskScope({}),
+    });
+    expect(result.outcome).toBe('done');
+    expect(result.groups).toBe(1);
+    const values = [...doc.querySelectorAll<HTMLInputElement>('#g-banked input')].map(
+      (el) => el.value,
+    );
+    expect(values).toEqual(['unbearable', 'humid']);
+  });
+
+  it('clicks 重新作答 automatically when all groups in task are low-score submitted', async () => {
+    const { win, doc } = createWindow(`
+      <div class="editor-content">
+        <div data-ipublish-question-group-type="fill_blanks_group" id="g-redo">
+          <div class="header"><span>得分: 25</span><button data-ipublish-event-type="question-submit">重新作答</button></div>
+          <div data-question-id="q1">
+            <span data-dig-empty-id="b1"><input type="text" /></span>
+          </div>
+        </div>
+      </div>
+    `);
+    const btn = doc.querySelector('#g-redo button')!;
+    let clicks = 0;
+    btn.addEventListener('click', () => {
+      clicks += 1;
+      if (clicks === 1) {
+        btn.textContent = '提交';
+      } else {
+        btn.textContent = '已提交';
+      }
+    });
+    const clock = fakeClock();
+    const orchestrator = new TaskOrchestrator({
+      config: config({ score_threshold: 80 }),
+      win,
+      aiClient: { enabled: true, ask: async () => 'devastation' },
+      answerProvider: null,
+      sleepFn: clock.sleepFn,
+      now: clock.now,
+    });
+    const result = await orchestrator.solveV3InDocument({
+      doc,
+      win,
+      scope: new PublishTaskScope({}),
+    });
+    expect(result.outcome).toBe('done');
+    expect(result.groups).toBe(1);
+    expect(clicks).toBe(2);
+    expect(doc.querySelector<HTMLInputElement>('#g-redo input')!.value.toLowerCase()).toBe(
+      'devastation',
+    );
+  });
+
+  it('reads score only from groups inside current task scope, not other sections on the page', async () => {
+    const { win, doc } = createWindow(`
+      <div class="editor-content">
+        <h2 data-lexical-node-type="heading" data-lexical-node-anchor="sec-a" id="sec-a">Viewing and synthesizing</h2>
+        <div data-ipublish-question-group-type="fill_blanks_group" id="g-a">
+          <div class="q-view-title_titleTag__x">自动判题 计分</div>
+          <div class="answer-container-new_scoreWrap__x"><div>得分：</div><div class="answer-container-new_scoreTotal__x">25</div><div>分</div></div>
+          <div data-question-id="qa"><span data-dig-empty-id="b1"><input type="text" /></span></div>
+          <div data-ipublish-event-type="question-submit">重新作答</div>
+        </div>
+        <h2 data-lexical-node-type="heading" data-lexical-node-anchor="sec-b" id="sec-b">Technical vocabulary</h2>
+        <div data-ipublish-question-group-type="fill_blanks_group" id="g-b">
+          <div class="q-view-title_titleTag__x">自动判题 计分</div>
+          <div data-question-id="qb"><span data-dig-empty-id="b1"><input type="text" /></span></div>
+          <button data-ipublish-event-type="question-submit">提交</button>
+        </div>
+      </div>
+    `);
+    const btn = doc.querySelector('#g-b button')!;
+    btn.addEventListener('click', () => {
+      btn.textContent = '重新作答';
+      const wrap = doc.createElement('div');
+      wrap.className = 'answer-container-new_scoreWrap__x';
+      wrap.innerHTML = '<div>得分：</div><div class="answer-container-new_scoreTotal__x">100</div><div>分</div>';
+      doc.querySelector('#g-b .q-view-title_titleTag__x')!.after(wrap);
+    });
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      aiClient: { enabled: true, ask: async () => 'emission' },
+      answerProvider: null,
+      sleepFn: async () => undefined,
+    });
+    const result = await orchestrator.solveV3InDocument({
+      doc,
+      win,
+      scope: PublishTaskScope.capture(doc, 'sec-b'),
+    });
+    expect(result.outcome).toBe('done');
+    expect(result.groups).toBe(1);
+    expect(result.score).toBe(100);
+    expect(readGroupScore(doc.getElementById('g-a'))).toBe(25);
+  });
+
+  it('treats already-submitted high-score groups as done even during low-score retry', async () => {
+    const { win, doc } = createWindow(`
+      <div class="editor-content">
+        <div data-ipublish-question-group-type="fill_blanks_group" id="g-high">
+          <div class="answer-container-new_scoreWrap__x"><div>得分：</div><div class="answer-container-new_scoreTotal__x">100</div><div>分</div></div>
+          <div data-question-id="q1"><span data-dig-empty-id="b1"><input type="text" /></span></div>
+          <div data-ipublish-event-type="question-submit">重新作答</div>
+        </div>
+      </div>
+    `);
+    let clicks = 0;
+    doc.querySelector('#g-high [data-ipublish-event-type]')!.addEventListener('click', () => {
+      clicks += 1;
+    });
+    const clock = fakeClock();
+    const orchestrator = new TaskOrchestrator({
+      config: config({ score_threshold: 80 }),
+      win,
+      aiClient: { enabled: true, ask: async () => 'x' },
+      answerProvider: null,
+      sleepFn: clock.sleepFn,
+      now: clock.now,
+    });
+    const result = await orchestrator.solveV3InDocument({
+      doc,
+      win,
+      scope: new PublishTaskScope({}),
+      retryHint: '正确答案：xxx',
+    });
+    expect(clicks).toBe(0);
+    expect(result.outcome).toBe('done');
+    expect(result.score).toBe(100);
+  });
+
+  it('confirms antd redo dialog whose button text is rendered as 「确 定」', async () => {
+    const { win, doc } = createWindow(`
+      <div class="editor-content">
+        <div data-ipublish-question-group-type="fill_blanks_group" id="g-redo2">
+          <div class="answer-container-new_scoreWrap__x"><div>得分：</div><div class="answer-container-new_scoreTotal__x">25</div><div>分</div></div>
+          <div data-question-id="q1"><span data-dig-empty-id="b1"><input type="text" /></span></div>
+          <div data-ipublish-event-type="question-submit" id="act">重新作答</div>
+        </div>
+      </div>
+    `);
+    const act = doc.getElementById('act')!;
+    let confirmed = false;
+    act.addEventListener('click', () => {
+      if (act.textContent === '重新作答' && !confirmed) {
+        if (doc.querySelector('.ant-modal-confirm-btns')) return;
+        const modal = doc.createElement('div');
+        modal.className = 'ant-modal-confirm-btns';
+        modal.innerHTML = '<button>取 消</button><button class="ok">确 定</button>';
+        doc.body.appendChild(modal);
+        modal.querySelector('.ok')!.addEventListener('click', () => {
+          confirmed = true;
+          act.textContent = '提交';
+          modal.remove();
+        });
+        return;
+      }
+      act.textContent = '重新作答';
+      doc.querySelector('#g-redo2 .answer-container-new_scoreTotal__x')!.textContent = '100';
+    });
+    const clock = fakeClock();
+    const orchestrator = new TaskOrchestrator({
+      config: config({ score_threshold: 80 }),
+      win,
+      aiClient: { enabled: true, ask: async () => 'devastation' },
+      answerProvider: null,
+      sleepFn: clock.sleepFn,
+      now: clock.now,
+    });
+    const result = await orchestrator.solveV3InDocument({
+      doc,
+      win,
+      scope: new PublishTaskScope({}),
+    });
+    expect(confirmed).toBe(true);
+    expect(result.outcome).toBe('done');
+    expect(result.groups).toBe(1);
+    expect(result.score).toBe(100);
+  });
+
+  it('waits for lazy question-block placeholder to mount group in anchor scope mode', async () => {
+    const { win, doc } = createWindow(`
+      <div class="editor-content">
+        <h2 data-lexical-node-type="heading" data-lexical-node-anchor="sec-lazy" id="sec-lazy">Viewing and synthesizing</h2>
+        <div data-lexical-node-type="question-block" data-lexical-node-status="loading" id="blk-lazy"></div>
+        <h2 data-lexical-node-type="heading" data-lexical-node-anchor="sec-next" id="sec-next">Next section</h2>
+      </div>
+    `);
+    const clock = fakeClock();
+    let mounted = false;
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      aiClient: { enabled: true, ask: async () => 'climate' },
+      answerProvider: null,
+      sleepFn: async (ms: number) => {
+        await clock.sleepFn(ms);
+        if (!mounted && clock.now() >= 750) {
+          mounted = true;
+          const blk = doc.getElementById('blk-lazy')!;
+          blk.setAttribute('data-lexical-node-status', 'done');
+          blk.innerHTML = `
+            <div data-ipublish-question-group-type="fill_blanks_group" id="g-lazy">
+              <div data-question-id="q-lazy"><span data-dig-empty-id="b1"><input type="text" /></span></div>
+              <button data-ipublish-event-type="question-submit">提交</button>
+            </div>
+          `;
+          const btn = blk.querySelector('button')!;
+          btn.addEventListener('click', () => {
+            btn.textContent = '已提交';
+          });
+        }
+      },
+      now: clock.now,
+    });
+    const result = await orchestrator.solveV3InDocument({
+      doc,
+      win,
+      scope: PublishTaskScope.capture(doc, 'sec-lazy'),
+      groupRenderTimeoutMs: 3000,
+    });
+    expect(result.outcome).toBe('done');
+    expect(result.groups).toBe(1);
+    expect(doc.querySelector<HTMLInputElement>('#g-lazy input')!.value.toLowerCase()).toBe(
+      'climate',
+    );
+  });
+
+  it('reorders table fill blanks by explicit digEmptyIndexIcon numbering (column-first tables)', async () => {
+    const { win, doc } = createWindow(`
+      <div class="editor-content">
+        <div data-ipublish-question-group-type="fill_blanks_group" id="g-table">
+          <div data-question-id="q-tbl">
+            <table>
+              <tr>
+                <td><span data-dig-empty-id="id1"><span class="digEmptyView_digEmptyIndexIcon__x">(1)</span><input type="text" data-slot="1" /></span></td>
+                <td><span data-dig-empty-id="id4"><span class="digEmptyView_digEmptyIndexIcon__x">(4)</span><input type="text" data-slot="4" /></span></td>
+              </tr>
+              <tr>
+                <td><span data-dig-empty-id="id2"><span class="digEmptyView_digEmptyIndexIcon__x">(2)</span><input type="text" data-slot="2" /></span></td>
+                <td><span data-dig-empty-id="id5"><span class="digEmptyView_digEmptyIndexIcon__x">(5)</span><input type="text" data-slot="5" /></span></td>
+              </tr>
+              <tr>
+                <td><span data-dig-empty-id="id3"><span class="digEmptyView_digEmptyIndexIcon__x">(3)</span><input type="text" data-slot="3" /></span></td>
+                <td><span data-dig-empty-id="id6"><span class="digEmptyView_digEmptyIndexIcon__x">(6)</span><input type="text" data-slot="6" /></span></td>
+              </tr>
+            </table>
+          </div>
+          <button data-ipublish-event-type="question-submit">提交</button>
+        </div>
+      </div>
+    `);
+    const parser = new PublishQuestionParser({ win });
+    const groups = parser.collectGroups(doc);
+    const questions = parser.parseGroup(groups[0]);
+    expect(questions).toHaveLength(1);
+    expect(questions[0].blank_ids).toEqual(['id1', 'id2', 'id3', 'id4', 'id5', 'id6']);
+
+    const submitBtn = doc.querySelector('#g-table button')!;
+    submitBtn.addEventListener('click', () => {
+      submitBtn.textContent = '已提交';
+    });
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      aiClient: { enabled: true, ask: async () => '1.alpha\n2.beta\n3.gamma\n4.delta\n5.epsilon\n6.zeta' },
+      answerProvider: null,
+      sleepFn: async () => undefined,
+    });
+    const result = await orchestrator.solveV3InDocument({
+      doc,
+      win,
+      scope: new PublishTaskScope({}),
+    });
+    expect(result.outcome).toBe('done');
+    const bySlot = (slot: string) =>
+      doc.querySelector<HTMLInputElement>(`input[data-slot="${slot}"]`)!.value.toLowerCase();
+    expect([bySlot('1'), bySlot('2'), bySlot('3'), bySlot('4'), bySlot('5'), bySlot('6')]).toEqual([
+      'alpha',
+      'beta',
+      'gamma',
+      'delta',
+      'epsilon',
+      'zeta',
+    ]);
+  });
+
+  it('waits for delayed 重新作答 button on submitted low-score group instead of failing immediately', async () => {
+    const { win, doc } = createWindow(`
+      <div class="editor-content">
+        <h2 data-lexical-node-type="heading" data-lexical-node-anchor="sec-gu" id="sec-gu">Global understanding</h2>
+        <div data-ipublish-question-group-type="fill_blanks_group" id="g-delayed-redo">
+          <div class="header"><button data-ipublish-event-type="question-submit">查看答案</button></div>
+          <div data-question-id="q1"><span data-dig-empty-id="b1"><input type="text" /></span></div>
+        </div>
+        <h2 data-lexical-node-type="heading" data-lexical-node-anchor="sec-end" id="sec-end">Next</h2>
+      </div>
+    `);
+    const clock = fakeClock();
+    let redoMounted = false;
+    const orchestrator = new TaskOrchestrator({
+      config: config({ score_threshold: 80 }),
+      win,
+      aiClient: { enabled: true, ask: async () => 'solar' },
+      answerProvider: null,
+      sleepFn: async (ms: number) => {
+        await clock.sleepFn(ms);
+        if (!redoMounted && clock.now() >= 750) {
+          redoMounted = true;
+          const header = doc.querySelector('#g-delayed-redo .header')!;
+          header.innerHTML =
+            '<div class="answer-container-new_scoreWrap__x"><div>得分：</div><div class="answer-container-new_scoreTotal__x">40</div><div>分</div></div>' +
+            '<div data-ipublish-event-type="question-submit" id="redo-btn">重新作答</div>';
+          const redo = doc.getElementById('redo-btn')!;
+          redo.addEventListener('click', () => {
+            if (redo.textContent === '重新作答') {
+              redo.textContent = '提交';
+            } else {
+              redo.textContent = '重新作答';
+              doc.querySelector('#g-delayed-redo .answer-container-new_scoreTotal__x')!.textContent = '100';
+            }
+          });
+        }
+      },
+      now: clock.now,
+    });
+    const result = await orchestrator.solveV3InDocument({
+      doc,
+      win,
+      scope: PublishTaskScope.capture(doc, 'sec-gu'),
+      groupRenderTimeoutMs: 3000,
+    });
+    expect(redoMounted).toBe(true);
+    expect(result.outcome).toBe('done');
+    expect(result.groups).toBe(1);
+    expect(result.score).toBe(100);
+  });
+
+  it('tracks live quiz iframe contentDocument replacement from about:blank and retries cover click', async () => {
+    const { win, doc } = createWindow(`
+      <div class="editor-content">
+        <h2 data-lexical-node-type="heading" data-lexical-node-anchor="sec-ut" id="sec-ut">Unit test</h2>
+        <div data-lexical-node-type="quiz-paper-link" id="ut-link">
+          <div class="decorator_coverContainer__x">Start test</div>
+        </div>
+      </div>
+    `);
+    const blankDoc = createWindow('<div></div>').doc;
+    const realQuiz = createWindow(
+      `
+      <div class="quiz-body">
+        <div data-ipublish-question-group-type="single_choice_group" id="qz-g1">
+          <div data-question-id="qz-q1">
+            <p>1. Pick A.</p>
+            <div class="answer_option" data-option-value="A">A. Alpha</div>
+            <div class="answer_option" data-option-value="B">B. Beta</div>
+          </div>
+        </div>
+        <div class="card">答题卡共计 1 题 1/1</div>
+        <span class="submit-quiz">提交</span>
+      </div>
+      `,
+      'https://ipub.unipus.cn/learner/testing/paper/4',
+    );
+    for (const option of realQuiz.doc.querySelectorAll('#qz-g1 .answer_option')) {
+      option.addEventListener('click', () => option.classList.add('selected'));
+    }
+    let submitted = false;
+    realQuiz.doc.querySelector('.submit-quiz')!.addEventListener('click', () => {
+      submitted = true;
+      const done = realQuiz.doc.createElement('div');
+      done.textContent = '最终得分 100';
+      realQuiz.doc.body.appendChild(done);
+    });
+
+    const cover = doc.querySelector('.decorator_coverContainer__x')!;
+    let coverClicks = 0;
+    let activeDoc: Document = blankDoc;
+    let iframeInsertedAt = -1;
+    const clock = fakeClock();
+    cover.addEventListener('click', () => {
+      coverClicks += 1;
+      // 模拟第 1 次点击落空，第 2 次点击才弹出 acknowledge 并挂载初始空 about:blank iframe
+      if (coverClicks < 2) return;
+      if (doc.querySelector('.acknowledge_btn__x')) return;
+      const ack = doc.createElement('button');
+      ack.className = 'acknowledge_btn__x';
+      ack.textContent = '开始测试';
+      ack.addEventListener('click', () => {
+        if (doc.querySelector('iframe')) return;
+        const iframe = doc.createElement('iframe');
+        iframe.setAttribute('src', 'https://ipub.unipus.cn/learner/testing/paper/4');
+        Object.defineProperty(iframe, 'contentDocument', {
+          configurable: true,
+          get: () => activeDoc,
+        });
+        Object.defineProperty(iframe, 'contentWindow', {
+          configurable: true,
+          get: () => activeDoc.defaultView,
+        });
+        doc.body.appendChild(iframe);
+        iframeInsertedAt = clock.now();
+      });
+      doc.body.appendChild(ack);
+    });
+
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      aiClient: { enabled: true, ask: async () => '1. A' },
+      answerProvider: null,
+      sleepFn: async (ms: number) => {
+        await clock.sleepFn(ms);
+        if (iframeInsertedAt >= 0 && activeDoc === blankDoc && clock.now() - iframeInsertedAt >= 300) {
+          activeDoc = realQuiz.doc;
+        }
+      },
+      now: clock.now,
+    });
+    const ok = await orchestrator.solvePublishQuizInDocument({
+      doc,
+      win,
+      scope: PublishTaskScope.capture(doc, 'sec-ut'),
+      quizPollMs: 100,
+    });
+    expect(coverClicks).toBeGreaterThanOrEqual(2);
+    expect(ok).toBe(true);
+    expect(submitted).toBe(true);
+  });
+
+  it('ignores blank index icon (1) in hasExistingAnswer and completes Unit test with fill blanks + open iframe reuse', async () => {
+    const { win, doc } = createWindow(`
+      <div class="editor-content">
+        <h2 data-lexical-node-type="heading" data-lexical-node-anchor="sec-ut2" id="sec-ut2">Unit test</h2>
+        <div data-lexical-node-type="quiz-paper-link" id="ut-link2">
+          <div class="decorator_coverContainer__x">Start test</div>
+        </div>
+      </div>
+    `);
+    const quiz = createWindow(
+      `
+      <div class="quiz-body">
+        <div data-ipublish-question-group-type="single_choice_group" id="qz-choice">
+          <div data-question-id="qz-q1">
+            <p>1. Pick B.</p>
+            <div class="answer_option" data-option-value="A">A. Alpha</div>
+            <div class="answer_option" data-option-value="B">B. Beta</div>
+          </div>
+        </div>
+        <div data-ipublish-question-group-type="fill_blanks_group" id="qz-fill">
+          <div data-question-id="qz-q2" data-ipublish-question-type="fill_blanks">
+            <div class="editor-content">Complete the phrase.</div>
+            <span data-dig-empty-id="blank-1">
+              <div class="digEmptyView_blankView__x">
+                <span class="digEmptyView_digEmptyIndexIcon__x">(1)</span>
+                <input id="qz-input-1" value="">
+              </div>
+            </span>
+          </div>
+        </div>
+        <div data-ipublish-question-group-type="fill_blanks_choice_group" id="qz-bank">
+          <div data-question-id="qz-q3" data-ipublish-question-type="fill_blanks_choice">
+            <span data-dig-empty-id="blank-chip-1">
+              <span class="digEmptyView_digEmptyIndexIcon__x">(1)</span>
+              <span class="digEmptyView_digEmptyIndex__x"></span>
+            </span>
+          </div>
+        </div>
+        <div class="card">答题卡共计 2 题 2/2</div>
+        <span class="submit-quiz">提交</span>
+      </div>
+      `,
+      'https://ipub.unipus.cn/learner/testing/paper/4',
+    );
+    const p = parser(quiz.win);
+    // 含 `(1)` 序号角标的空填空位与空选词位绝不可误判为「已有作答」
+    expect(p.hasExistingAnswer(quiz.doc.getElementById('qz-fill')!, 'fill')).toBe(false);
+    expect(p.hasExistingAnswer(quiz.doc.getElementById('qz-bank')!, 'fill')).toBe(false);
+    // 填入真实答案后应检出已有作答
+    (quiz.doc.getElementById('qz-input-1') as HTMLInputElement).value = 'pile in';
+    expect(p.hasExistingAnswer(quiz.doc.getElementById('qz-fill')!, 'fill')).toBe(true);
+    (quiz.doc.getElementById('qz-input-1') as HTMLInputElement).value = '';
+    quiz.doc.querySelector('#qz-bank .digEmptyView_digEmptyIndex__x')!.textContent = 'balance out';
+    expect(p.hasExistingAnswer(quiz.doc.getElementById('qz-bank')!, 'fill')).toBe(true);
+    // 移除第三个测试用空组，验证混合「单选 + 带 (1) 角标填空」完整通过预扫描并提交
+    quiz.doc.getElementById('qz-bank')!.remove();
+
+    for (const option of quiz.doc.querySelectorAll('#qz-choice .answer_option')) {
+      option.addEventListener('click', () => option.classList.add('selected'));
+    }
+    let submitted = false;
+    quiz.doc.querySelector('.submit-quiz')!.addEventListener('click', () => {
+      submitted = true;
+      const done = quiz.doc.createElement('div');
+      done.textContent = '最终得分 100';
+      quiz.doc.body.appendChild(done);
+    });
+
+    // 模拟测试 iframe 已经打开的场景：不应重复点击封面
+    let coverClicks = 0;
+    doc.querySelector('.decorator_coverContainer__x')!.addEventListener('click', () => {
+      coverClicks += 1;
+    });
+    const iframe = doc.createElement('iframe');
+    iframe.setAttribute('src', 'https://ipub.unipus.cn/learner/testing/paper/4');
+    Object.defineProperty(iframe, 'contentDocument', { configurable: true, get: () => quiz.doc });
+    Object.defineProperty(iframe, 'contentWindow', { configurable: true, get: () => quiz.win });
+    doc.body.appendChild(iframe);
+
+    let callIndex = 0;
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      aiClient: {
+        enabled: true,
+        ask: async () => {
+          callIndex += 1;
+          return callIndex === 1 ? '1. B' : '1. pile in';
+        },
+      },
+      answerProvider: null,
+      sleepFn: async () => undefined,
+      now: () => Date.now(),
+    });
+    const result = await orchestrator.solveV3InDocument({
+      doc,
+      win,
+      scope: new PublishTaskScope({}),
+    });
+    expect(coverClicks).toBe(0);
+    expect(result.outcome).toBe('done');
+    expect(submitted).toBe(true);
+    expect((quiz.doc.getElementById('qz-input-1') as HTMLInputElement).value).toBe('Pile in');
+  });
+
+  it('writes exact official text answer verbatim without number-prefix truncation', async () => {
+    const { win, doc } = createWindow(`
+      <div data-ipublish-question-group-type="short_answer_group" id="g-official-text">
+        <div data-question-id="qt-1" data-ipublish-question-type="short_answer">
+          <div class="editor-content">Combine the sentences.</div>
+          <textarea id="ta-1"></textarea>
+        </div>
+      </div>
+    `);
+    const questions = parser(win).parseGroup(groupOf(doc, 'g-official-text'));
+    const exec = new PublishAnswerExecutor({ win });
+    const officialText = 'In step 1.1, temperatures rose by 1.5°C, if left unchecked, causing severe impact.';
+    const ok = await exec.executeGroup(groupOf(doc, 'g-official-text'), questions, [officialText], {
+      exactOfficialMode: true,
+    });
+    expect(ok).toBe(true);
+    expect((doc.getElementById('ta-1') as HTMLTextAreaElement).value).toBe(officialText);
+  });
+
+  it('parses and posts v3 discussion_group comments without requiring outer submit button', async () => {
+    const { win, doc } = createWindow(`
+      <div data-ipublish-question-group-type="discussion_group" id="YrKnQYRLeR0Ztc0D==XD1LpipCZhqLTb93">
+        <div data-question-id="qer0dB4Jqfpc7Trz" data-ipublish-question-type="discussion">
+          <div class="editor-content">1. Which activities contribute the most to your carbon footprint?</div>
+          <div class="answer_discussion-container__tv0hL">
+            <div class="answer_discussion-content__89Fbk">
+              <div class="all">全部评论 (0条)</div>
+              <textarea class="uai-bbs-ant-input" placeholder="撰写评论"></textarea>
+              <button class="ant-btn submit-btn" disabled>发 布</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    `);
+    const textarea = doc.querySelector('textarea') as HTMLTextAreaElement;
+    const button = doc.querySelector('button.submit-btn') as HTMLButtonElement;
+    const countEl = doc.querySelector('.all') as HTMLElement;
+    let postedText = '';
+    textarea.addEventListener('input', () => {
+      button.disabled = !textarea.value.trim();
+    });
+    button.addEventListener('click', () => {
+      postedText = textarea.value;
+      textarea.value = '';
+      countEl.textContent = '全部评论 (1条)';
+    });
+
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      aiClient: {
+        enabled: true,
+        ask: async () => 'Daily commuting by car and frequent electricity use contribute the most to my carbon footprint.',
+      },
+      answerProvider: null,
+      sleepFn: async () => undefined,
+      now: () => Date.now(),
+    });
+    const result = await orchestrator.solveV3InDocument({
+      doc,
+      win,
+      scope: new PublishTaskScope({}),
+    });
+    expect(result.outcome).toBe('done');
+    expect(result.groups).toBe(1);
+    expect(postedText).toContain('carbon footprint');
+    expect(countEl.textContent).toBe('全部评论 (1条)');
+  });
+
+  it('prefers group externalNodeId lookup over stale outer URL cache in v3 book navigation', async () => {
+    const { win, doc } = createWindow(`
+      <h2 id="sec-detail" data-lexical-node-anchor="sec-detail">Detailed understanding</h2>
+      <div data-ipublish-question-group-type="fill_blanks_group" id="SzGCaQt50ptrN3UD==vlTECLIpdmptk95D">
+        <div data-question-id="q-fill-1" data-ipublish-question-type="fill_blanks">
+          <div class="editor-content">
+            Fill <span data-dig-empty-id="b1"><input id="in-1" /></span>
+            and <span data-dig-empty-id="b2"><input id="in-2" /></span>.
+          </div>
+        </div>
+        <button data-ipublish-event-type="question-submit">提交</button>
+      </div>
+    `);
+    const submitBtn = doc.querySelector('button')!;
+    submitBtn.addEventListener('click', () => {
+      submitBtn.textContent = '重新作答';
+    });
+
+    const prepare = vi.fn(async () => true);
+    const fetchGroupAnswers = vi.fn(async (extId: string) => {
+      if (extId === 'SzGCaQt50ptrN3UD==vlTECLIpdmptk95D') {
+        return {
+          node: 'u5g496',
+          items: [
+            {
+              answer: {
+                children: [{ answers: ['graphene'] }, { answers: ['strength'] }],
+              },
+            },
+          ],
+        };
+      }
+      return null;
+    });
+
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      aiClient: { enabled: true, ask: vi.fn(async () => '1. wrong 2. wrong') },
+      answerProvider: {
+        active: true,
+        enabled: true,
+        prepare,
+        answersFor: () => [0, [['stale_1'], ['stale_2']]],
+        peekAligned: () => [0, [['stale_1'], ['stale_2']]],
+        fetchGroupAnswers,
+      },
+      sleepFn: async () => undefined,
+      now: () => Date.now(),
+    });
+    const result = await orchestrator.solveV3InDocument({
+      doc,
+      win,
+      scope: PublishTaskScope.capture(doc, 'sec-detail'),
+      urlCandidates: ['https://ucontent.unipus.cn/publishpc_default/pc.html#/course-v3:x/courseware/u5/u5g479'],
+    });
+    expect(result.outcome).toBe('done');
+    expect(fetchGroupAnswers).toHaveBeenCalledWith(
+      'SzGCaQt50ptrN3UD==vlTECLIpdmptk95D',
+      expect.any(Array),
+    );
+    expect(prepare).not.toHaveBeenCalled();
+    expect((doc.getElementById('in-1') as HTMLInputElement).value).toBe('graphene');
+    expect((doc.getElementById('in-2') as HTMLInputElement).value).toBe('strength');
+  });
+
+  it('dynamically extends pure video timeout when duration loads asynchronously and finishes playback', async () => {
+    const { win, doc } = createWindow(`
+      <h2 id="sec-vid" data-lexical-node-anchor="sec-vid">Learning from industry experts</h2>
+      <div data-lexical-node-type="insert-video" id="vid-wrap">
+        <video id="vid-el" src="https://cdn.example.com/talk.mp4"></video>
+      </div>
+    `);
+    const video = doc.getElementById('vid-el') as HTMLVideoElement;
+    const clock = fakeClock();
+    let duration = Number.NaN;
+    let currentTime = 0;
+    let ended = false;
+    Object.defineProperty(video, 'duration', { get: () => duration, configurable: true });
+    Object.defineProperty(video, 'currentTime', {
+      get: () => currentTime,
+      set: (v: number) => {
+        currentTime = v;
+      },
+      configurable: true,
+    });
+    Object.defineProperty(video, 'ended', { get: () => ended, configurable: true });
+    video.play = vi.fn(() => Promise.resolve()) as unknown as typeof video.play;
+    video.pause = vi.fn() as unknown as typeof video.pause;
+
+    const orchestrator = new TaskOrchestrator({
+      config: config({ video_playback_rate: 2 }),
+      win,
+      sleepFn: async (ms) => {
+        await clock.sleepFn(ms);
+        // 模拟 150 秒长视频在 2 倍速下 75 秒播完（超过旧版 60s 硬超时）
+        const elapsedSec = clock.now() / 1000;
+        if (elapsedSec >= 1) duration = 150;
+        currentTime = Math.min(150, elapsedSec * 2);
+        if (currentTime >= 150) ended = true;
+      },
+      now: clock.now,
+    });
+    const result = await orchestrator.solveV3InDocument({
+      doc,
+      win,
+      scope: PublishTaskScope.capture(doc, 'sec-vid'),
+      mediaPollMs: 5000,
+    });
+    expect(result.outcome).toBe('done');
+    expect(ended).toBe(true);
+  });
+
+  it('submits small in-class quiz without 答题卡 counter when all groups are answered in DOM', async () => {
+    const { win, doc } = createWindow(
+      '<div data-lexical-node-type="quiz-paper-link" id="quiz-link"><div class="coverContainer">Quiz</div></div>',
+    );
+    const quiz = createWindow(`
+      <div data-ipublish-question-group-type="single_choice_group" id="mini-q1">
+        <div data-question-id="mq1" data-ipublish-question-type="single_choice">
+          <div class="editor-content">Pick A</div>
+          <div class="strongListView"><span class="strongItem">A</span><div class="editor-content">Alpha</div></div>
+          <div class="strongListView"><span class="strongItem">B</span><div class="editor-content">Beta</div></div>
+        </div>
+      </div>
+      <span id="mini-submit">提交</span>
+    `);
+    for (const item of quiz.doc.querySelectorAll('.strongItem')) {
+      item.addEventListener('click', () => item.classList.add('selected'));
+    }
+    let submitted = false;
+    quiz.doc.getElementById('mini-submit')!.addEventListener('click', () => {
+      submitted = true;
+      const done = quiz.doc.createElement('div');
+      done.textContent = '最终得分：100';
+      quiz.doc.body.appendChild(done);
+    });
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      aiClient: { enabled: true, ask: async () => 'A' },
+      sleepFn: async () => undefined,
+      now: () => Date.now(),
+    });
+    const ok = await orchestrator.solvePublishQuizInDocument({
+      doc,
+      win,
+      quizDocument: quiz.doc,
+    });
+    expect(ok).toBe(true);
+    expect(submitted).toBe(true);
+  });
+
+  it('answers v3 discussion_group when publish button is rendered as a div', async () => {
+    const { win, doc } = createWindow(`
+      <div data-ipublish-question-group-type="discussion_group" id="disc-div">
+        <div data-question-id="qd-1" data-ipublish-question-type="discussion">
+          <div class="editor-content">Discuss new materials.</div>
+          <div class="answer_discussion-container__tv0hL">
+            <div class="all">全部评论 (0条)</div>
+            <div contenteditable="" class="comment-editor" role="textbox"></div>
+            <div class="comment_publishBtn__abc">发布</div>
+          </div>
+        </div>
+      </div>
+    `);
+    const editor = doc.querySelector('.comment-editor') as HTMLElement;
+    const btn = doc.querySelector('.comment_publishBtn__abc') as HTMLElement;
+    const countEl = doc.querySelector('.all') as HTMLElement;
+    let published = '';
+    btn.addEventListener('click', () => {
+      published = editor.textContent ?? '';
+      editor.textContent = '';
+      countEl.textContent = '全部评论 (1条)';
+    });
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      aiClient: { enabled: true, ask: async () => 'Graphene enables lighter and stronger aerospace structures.' },
+      answerProvider: null,
+      sleepFn: async () => undefined,
+      now: () => Date.now(),
+    });
+    const result = await orchestrator.solveV3InDocument({
+      doc,
+      win,
+      scope: new PublishTaskScope({}),
+    });
+    expect(result.outcome).toBe('done');
+    expect(published).toContain('Graphene');
+    expect(countEl.textContent).toBe('全部评论 (1条)');
   });
 });

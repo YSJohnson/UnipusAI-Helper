@@ -224,7 +224,7 @@ export function preparePublishAnswers(
   if (questions.length === 1) {
     const only = questions[0];
     const name = questionTypeName(only);
-    if (name === 'TEXT') {
+    if (name === 'TEXT' || name === 'DISCUSSION_BOARD') {
       return [[only, cleanDirectTextAnswer(answer)]];
     }
     // C-18：单题填空题也必须做句首大写 + 空号规范化（Python 13610-13645），
@@ -274,7 +274,7 @@ export function preparePublishAnswers(
     const local = values.slice(offset, offset + count);
     offset += count;
     const capitalized = capitalizeSentenceStartIfNeeded(question.text, local);
-    if (questionTypeName(question) === 'TEXT') {
+    if (questionTypeName(question) === 'TEXT' || questionTypeName(question) === 'DISCUSSION_BOARD') {
       out.push([question, cleanDirectTextAnswer(local.join(' '))]);
       continue;
     }
@@ -627,7 +627,9 @@ export class PublishAnswerExecutor {
       case 'dropdown':
         return this._answerDropdown(question, answer, options.signal);
       case 'text':
-        return this._answerText(question, answer, options.signal);
+        return this._answerText(question, answer, options.signal, options.exactOfficialMode === true);
+      case 'discussion':
+        return this._answerDiscussion(groupRef, question, answer, options.signal);
       case 'sorting':
         return this._answerSorting(question, answer, options.signal);
       case 'link_match':
@@ -778,6 +780,7 @@ export class PublishAnswerExecutor {
     question: PublishQuestion,
     answer: string,
     signal?: AbortSignal,
+    exactOfficialMode = false,
   ): boolean {
     const declared = (question.inputs ?? []).filter(
       (item): item is Element =>
@@ -796,21 +799,265 @@ export class PublishAnswerExecutor {
         );
     if (!fields.length) return false;
     const count = fields.length;
-    const numbered = extractAnswerByNumber(answer, question.number);
     let values: string[];
-    if (count === 1) {
-      values = [numbered || cleanDirectTextAnswer(answer)];
+    if (exactOfficialMode && count === 1) {
+      // 官方答案已按小题精确对齐，直接写入原文，避免答案正文中出现 `1.` / `1:` 时被题号正则拦腰截断
+      values = [String(answer ?? '').trim()];
     } else {
-      const source = numbered || answer;
-      values = parseBankedAnswer(source, count).map((value) => cleanDirectTextAnswer(value));
-      if (values.some((value) => !value.trim())) {
-        values = parseBankedAnswer(answer, count).map((value) => cleanDirectTextAnswer(value));
+      const numbered = extractAnswerByNumber(answer, question.number);
+      if (count === 1) {
+        values = [numbered || cleanDirectTextAnswer(answer)];
+      } else {
+        const source = numbered || answer;
+        values = parseBankedAnswer(source, count).map((value) => cleanDirectTextAnswer(value));
+        if (values.some((value) => !value.trim())) {
+          values = parseBankedAnswer(answer, count).map((value) => cleanDirectTextAnswer(value));
+        }
       }
     }
     if (values.length !== count || values.some((value) => !value.trim())) return false;
     for (let index = 0; index < fields.length; index += 1) {
       if (signal?.aborted) return false;
       if (!fillTextInputVerified(fields[index], values[index], this.win)) return false;
+    }
+    return true;
+  }
+
+  /**
+   * v3 讨论板评论题（`discussion_group`）：
+   * 1. 先滚入视口唤醒 `answer_discussion-container` 的懒加载组件；
+   * 2. 同时兼容直挂 DOM 与内嵌同源 iframe 中的评论输入框和「发布」按钮；
+   * 3. 填完内容后等待 React 解除按钮禁用并点击「发布」，以评论数增加或输入框清空作为确认。
+   */
+  private async _answerDiscussion(
+    groupRef: PublishGroupRef,
+    question: PublishQuestion,
+    answer: string,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    const scopeRoot =
+      (question.element as Element | null | undefined) ?? groupRef.element;
+    if (!scopeRoot) return false;
+
+    const numbered = extractAnswerByNumber(answer, question.number);
+    const text = cleanDirectTextAnswer(numbered || answer).slice(0, 1200).trim();
+    if (!text) return false;
+
+    try {
+      (scopeRoot as HTMLElement).scrollIntoView?.({ block: 'center' });
+    } catch {
+      // ignore
+    }
+
+    const inputSelector =
+      'textarea.uai-bbs-ant-input, textarea[placeholder*="评论"], textarea[placeholder*="讨论"], ' +
+      'textarea[placeholder*="说点什么"], [class*="discussion"] textarea, textarea, ' +
+      'input[type="text"][placeholder*="评论"], ' +
+      '[contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"], ' +
+      '[role="textbox"][contenteditable]';
+    const buttonSelector =
+      'button.submit-btn, button.uai-bbs-ant-btn, .submit-btn, .uai-bbs-ant-btn, ' +
+      'button.ant-btn, button, [role="button"], a.btn, [class*="publish"], [class*="submit"], [class*="send"]';
+    const publishLabels = ['发布', '发表', '提交', '回复', '发送', 'submit', 'post'];
+    const normalizeLabel = (el: Element): string =>
+      textOf(el).replace(/\s+/g, '').toLowerCase();
+
+    const collectRoots = (root: ParentNode): ParentNode[] => {
+      const roots: ParentNode[] = [root];
+      const visited = new Set<ParentNode>([root]);
+      for (let idx = 0; idx < roots.length; idx += 1) {
+        const cur = roots[idx];
+        const children = [...cur.querySelectorAll('*')];
+        for (const el of children) {
+          const shadow = (el as HTMLElement).shadowRoot;
+          if (shadow && !visited.has(shadow)) {
+            visited.add(shadow);
+            roots.push(shadow);
+          }
+        }
+      }
+      return roots;
+    };
+
+    const findInRoot = (
+      root: ParentNode,
+      win: Window | null,
+    ): { input: Element; button: Element; container: ParentNode; win: Window | null } | null => {
+      const subRoots = collectRoots(root);
+      let input: Element | null = null;
+      let matchedRoot: ParentNode = root;
+      for (const sub of subRoots) {
+        const inputs = queryAll(sub, inputSelector, win).filter((el) => {
+          if (el.getAttribute('aria-readonly') === 'true') return false;
+          if (el.getAttribute('contenteditable') === 'false') return false;
+          if ((el as HTMLTextAreaElement).readOnly || (el as HTMLTextAreaElement).disabled) {
+            return false;
+          }
+          // 排除只读题目题干编辑器
+          if (el.closest('[class*="q-question-stem"]')) return false;
+          return true;
+        });
+        if (inputs.length) {
+          input = inputs[0];
+          matchedRoot = sub;
+          break;
+        }
+      }
+      if (!input) return null;
+
+      const findPublishButton = (searchRoot: ParentNode): Element | null => {
+        const buttons = queryAll(searchRoot, buttonSelector, win);
+        const exactBtn = buttons.find((btn) => publishLabels.includes(normalizeLabel(btn)));
+        if (exactBtn) return exactBtn;
+        const fuzzyBtn = buttons.find((btn) =>
+          publishLabels.some((label) => normalizeLabel(btn).includes(label)),
+        );
+        if (fuzzyBtn) return fuzzyBtn;
+        // 兼容普通 <div>/<span> 渲染的「发布」按钮
+        const leafCandidates = queryAll(searchRoot, 'div, span, a', win).filter(
+          (el) => el.children.length <= 2 && publishLabels.includes(normalizeLabel(el)),
+        );
+        return leafCandidates.at(-1) ?? null;
+      };
+
+      const button =
+        findPublishButton(matchedRoot) ??
+        (matchedRoot !== root ? findPublishButton(root) : null);
+      if (!button) return null;
+      return { input, button, container: matchedRoot, win };
+    };
+
+    const locate = (): {
+      input: Element;
+      button: Element;
+      container: ParentNode;
+      win: Window | null;
+    } | null => {
+      const direct =
+        findInRoot(scopeRoot, this.win) ??
+        (scopeRoot !== groupRef.element ? findInRoot(groupRef.element, this.win) : null);
+      if (direct) return direct;
+      for (const frame of groupRef.element.querySelectorAll('iframe')) {
+        try {
+          const frameDoc = (frame as HTMLIFrameElement).contentDocument;
+          if (!frameDoc?.body) continue;
+          const hit = findInRoot(frameDoc, frameDoc.defaultView ?? this.win);
+          if (hit) return hit;
+        } catch {
+          // 跨域 iframe 无法直访
+        }
+      }
+      return null;
+    };
+
+    let found = locate();
+    if (!found) {
+      const waitBudget = Math.min(8000, this._submitTimeout);
+      const ready = await this._waitUntil(
+        () => {
+          try {
+            (scopeRoot as HTMLElement).scrollIntoView?.({ block: 'center' });
+          } catch {
+            // ignore
+          }
+          found = locate();
+          return found !== null;
+        },
+        waitBudget,
+        250,
+        signal,
+      );
+      if (!ready || !found) {
+        const frameCount = groupRef.element.querySelectorAll('iframe').length;
+        const taCount = groupRef.element.querySelectorAll('textarea, [contenteditable]').length;
+        this.log(
+          `  讨论板评论框或发布按钮未渲染（iframes=${frameCount}, editors=${taCount}），保留未完成`,
+        );
+        return false;
+      }
+    }
+
+    const { input, button, container, win: targetWin } = found;
+    const countRe = /全部评论\s*[（(]\s*(\d+)\s*条?\s*[）)]/g;
+    const readCommentCount = (): number | null => {
+      const textSource =
+        container instanceof Document
+          ? String(container.body?.innerText ?? container.body?.textContent ?? '')
+          : String((container as HTMLElement).innerText ?? container.textContent ?? '');
+      countRe.lastIndex = 0;
+      let match: RegExpExecArray | null;
+      let last: number | null = null;
+      while ((match = countRe.exec(textSource)) !== null) {
+        last = Number(match[1]);
+      }
+      return last;
+    };
+    const readInputValue = (): string => {
+      if (input.tagName === 'TEXTAREA' || input.tagName === 'INPUT') {
+        return String((input as HTMLTextAreaElement).value ?? '');
+      }
+      return String(input.textContent ?? '');
+    };
+    const fillInput = (): boolean => {
+      if (input.tagName === 'TEXTAREA' || input.tagName === 'INPUT') {
+        return fillTextInputVerified(
+          input as HTMLInputElement | HTMLTextAreaElement,
+          text,
+          targetWin,
+        );
+      }
+      try {
+        (input as HTMLElement).focus?.();
+        input.textContent = text;
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+        return String(input.textContent ?? '').trim().length > 0;
+      } catch {
+        return false;
+      }
+    };
+    const buttonEnabled = (btn: Element): boolean => {
+      if ((btn as HTMLButtonElement).disabled) return false;
+      if (btn.getAttribute('aria-disabled') === 'true') return false;
+      if (/\b(?:disabled|ant-btn-disabled|is-disabled)\b/i.test(String(btn.className ?? ''))) {
+        return false;
+      }
+      return true;
+    };
+
+    const countBefore = readCommentCount();
+    if (!fillInput()) {
+      this.log('  讨论板评论内容写入失败');
+      return false;
+    }
+
+    // 受控组件在输入后异步解除 disabled
+    await this._waitUntil(() => buttonEnabled(button), 2000, 100, signal);
+    if (!safeClick(button, targetWin) && !jsMouseClick(button, targetWin)) {
+      this.log('  讨论板发布按钮点击失败');
+      return false;
+    }
+
+    const confirmBudget = Math.min(6000, this._submitTimeout);
+    const confirmed = await this._waitUntil(
+      () => {
+        const countAfter = readCommentCount();
+        if (countBefore !== null && countAfter !== null && countAfter > countBefore) {
+          return true;
+        }
+        if (!readInputValue().trim()) return true;
+        const ownerDoc = input.ownerDocument;
+        const toast = ownerDoc?.querySelector('.ant-message-success, .ant-message-notice-content');
+        if (toast && /发布成功|发表成功|评论成功/.test(textOf(toast))) return true;
+        return false;
+      },
+      confirmBudget,
+      150,
+      signal,
+    );
+    if (!confirmed) {
+      this.log('  讨论板点击发布后未检测到评论数增加或输入框清空，保留未完成');
+      return false;
     }
     return true;
   }
@@ -860,10 +1107,16 @@ export class PublishAnswerExecutor {
       }
 
       const before = this._answeredTriggerText(trigger);
+      const beforeImgs = [...trigger.querySelectorAll('img')]
+        .map((img) => String(img.getAttribute('src') || (img as HTMLImageElement).src || '').trim())
+        .filter(Boolean);
       if (!isDropdownPlaceholder(before) && normalizeDropdownText(before) === normalizeDropdownText(choice)) {
         continue;
       }
-      safeClick(trigger, this.win);
+      const clickTarget =
+        trigger.querySelector('.ant-dropdown-trigger, .ant-select-selector, [role="combobox"]') ??
+        trigger;
+      safeClick(clickTarget, this.win);
       const popupReady = await this._waitUntil(
         () => this._findPopup(trigger) !== null,
         this._dropdownTimeout,
@@ -873,28 +1126,56 @@ export class PublishAnswerExecutor {
       const popup = popupReady ? this._findPopup(trigger) : null;
       if (popup) {
         const options = queryAll(popup, DROPDOWN_OPTION_SELECTORS.join(', '), this.win);
+        const normalizedChoice = normalizeDropdownText(choice);
         const target =
           options.find(
-            (option) => normalizeDropdownText(textOf(option)) === normalizeDropdownText(choice),
+            (option) =>
+              normalizedChoice && normalizeDropdownText(textOf(option)) === normalizedChoice,
           ) ??
-          (/^[A-Z]$/.test(choice)
-            ? options[choice.charCodeAt(0) - 65] ?? null
+          (/^[A-Za-z]$/.test(choice)
+            ? options.filter((option) => {
+                const label = textOf(option);
+                return !label || !isDropdownPlaceholder(label);
+              })[choice.toUpperCase().charCodeAt(0) - 65] ?? null
             : null) ??
           options.find((option) => {
             const text = normalizeDropdownText(textOf(option));
-            const targetText = normalizeDropdownText(choice);
-            return text.includes(targetText) || targetText.includes(text);
+            return Boolean(text && normalizedChoice && (text.includes(normalizedChoice) || normalizedChoice.includes(text)));
           });
         if (target) {
+          const optionImgs = [...target.querySelectorAll('img')]
+            .map((img) => String(img.getAttribute('src') || (img as HTMLImageElement).src || '').trim())
+            .filter(Boolean);
+          const isMediaOption = optionImgs.length > 0 || (!textOf(target) && Boolean(target.querySelector('img, svg, canvas')));
           safeClick(target, this.win);
           const selected = await this._waitUntil(
-            () =>
-              normalizeDropdownText(this._answeredTriggerText(trigger)) ===
-                normalizeDropdownText(choice) ||
-              (!isDropdownPlaceholder(this._answeredTriggerText(trigger)) &&
-                normalizeDropdownText(this._answeredTriggerText(trigger)).includes(
-                  normalizeDropdownText(choice),
-                )),
+            () => {
+              const curText = this._answeredTriggerText(trigger);
+              if (
+                normalizedChoice &&
+                (normalizeDropdownText(curText) === normalizedChoice ||
+                  (!isDropdownPlaceholder(curText) &&
+                    normalizeDropdownText(curText).includes(normalizedChoice)))
+              ) {
+                return true;
+              }
+              if (isMediaOption) {
+                const afterImgs = [...trigger.querySelectorAll('img')]
+                  .map((img) => String(img.getAttribute('src') || (img as HTMLImageElement).src || '').trim())
+                  .filter(Boolean);
+                if (
+                  optionImgs.some((src) => afterImgs.includes(src)) ||
+                  afterImgs.length !== beforeImgs.length ||
+                  afterImgs.some((src, idx) => src !== beforeImgs[idx])
+                ) {
+                  return true;
+                }
+                if (isDropdownPlaceholder(before) && curText !== before && Boolean(trigger.querySelector('img, svg, canvas'))) {
+                  return true;
+                }
+              }
+              return false;
+            },
             1200,
             50,
             signal,
@@ -1260,10 +1541,17 @@ export class PublishAnswerExecutor {
       synthesized = true;
     }
     const prep = this._prepSeconds(groupEl, question);
-    const button = this._recordButton(question.element as Element);
-    if (!button) return false;
+    const button =
+      this._recordButton(question.element as Element) ?? this._recordButton(groupEl);
+    if (!button) {
+      this.log('  未找到录音开始/重录按钮，无法录音');
+      return false;
+    }
     const mic = virtualMicOf(win);
-    if (!mic) return false;
+    if (!mic) {
+      this.log('  虚拟麦克风钩子未就绪（__ucRec 不存在），无法注入录音');
+      return false;
+    }
     const beforeCalls = mic.calls;
     const beforeUploaded = new Set(
       [...groupEl.querySelectorAll('audio[src]')]
@@ -1274,7 +1562,10 @@ export class PublishAnswerExecutor {
     try {
       // 合成语音可能较长：maxDur = 105s（Python 同步）。
       const loaded = await loadAudioIntoVirtualMic(win, bytes, prep + 0.8, synthesized ? 105 : 0);
-      if (!loaded.ok) return false;
+      if (!loaded.ok) {
+        this.log(`  虚拟麦克风加载音频失败：${loaded.error ?? '未知错误'}`);
+        return false;
+      }
       const clip = loaded.dur ?? 0;
       safeClick(button, win) || jsMouseClick(button, win);
       const started = await this._waitUntil(
@@ -1283,7 +1574,10 @@ export class PublishAnswerExecutor {
         100,
         signal,
       );
-      if (!started) return false;
+      if (!started) {
+        this.log('  点击录音按钮后未检测到页面调用麦克风（getUserMedia）');
+        return false;
+      }
       await this._sleep(Math.max(0, clip + 1) * 1000);
       safeClick(button, win) || jsMouseClick(button, win);
       const timeout = clamp(clip, 30, 120) * 1000;
@@ -1316,12 +1610,52 @@ export class PublishAnswerExecutor {
     question: PublishQuestion,
     signal?: AbortSignal,
   ): Promise<boolean> {
-    const nodes = [...groupEl.querySelectorAll('[data-question-id]')];
+    const nodes = [...groupEl.querySelectorAll('[data-question-id]')].filter(
+      (node) =>
+        Boolean(attr(node, 'data-question-id')) &&
+        !node.hasAttribute('data-option-value') &&
+        !node.closest('[data-question-id]:not([data-option-value]) [data-question-id]'),
+    );
     if (!nodes.length) return true;
-    const targetId = String(
+    let targetId = String(
       question.question_id ?? attr(question.element as Element | null, 'data-question-id'),
     ).trim();
-    if (!targetId) return false;
+    if (!targetId) {
+      if (nodes.length === 1) {
+        // 单题录音组在解析阶段若尚未挂载子节点，执行阶段补齐到唯一的有效题卡节点
+        targetId = attr(nodes[0], 'data-question-id');
+        question.element = nodes[0];
+        if (targetId) question.question_id = targetId;
+      } else {
+        const refNode = nodes.find((node) => node === question.element);
+        if (refNode) {
+          targetId = attr(refNode, 'data-question-id');
+          if (targetId) question.question_id = targetId;
+        }
+      }
+    }
+    if (!targetId) {
+      this.log('  口语小题缺少 data-question-id 标识');
+      return false;
+    }
+    const desiredIndex = nodes.findIndex((node) => attr(node, 'data-question-id') === targetId);
+    if (desiredIndex >= 0) {
+      try {
+        nodes[desiredIndex].scrollIntoView?.({ block: 'center' });
+      } catch {
+        // ignore
+      }
+    }
+    // 单题录音组无需切换「上一个/下一个」；若节点已挂载且本身可见或组内已有可见录音按钮则直接通过
+    if (nodes.length === 1 && desiredIndex === 0 && nodes[0].isConnected) {
+      if (
+        isReallyVisible(nodes[0], this.win) ||
+        Boolean(this._recordButton(nodes[0]) ?? this._recordButton(groupEl))
+      ) {
+        return true;
+      }
+    }
+    let lastVisible: number[] = [];
     for (let attempt = 0; attempt <= nodes.length; attempt += 1) {
       if ((signal ?? this.signal)?.aborted) return false;
       const desired = nodes.findIndex(
@@ -1332,8 +1666,14 @@ export class PublishAnswerExecutor {
         .map((node, index) => ({ node, index }))
         .filter(({ node }) => isReallyVisible(node, this.win))
         .map(({ index }) => index);
+      lastVisible = visible;
       if (visible.includes(desired)) return true;
-      if (visible.length !== 1) return false;
+      if (visible.length !== 1) {
+        this.log(
+          `  口语小题可见状态异常：nodes=${nodes.length}, desired=${desired}, visible=[${visible.join(',')}], connected=${nodes[desired].isConnected}`,
+        );
+        return false;
+      }
       const label = visible[0] < desired ? '下一个' : '上一个';
       const button = queryAll(
         groupEl,
@@ -1356,6 +1696,9 @@ export class PublishAnswerExecutor {
         signal,
       );
     }
+    this.log(
+      `  口语小题切换超时：nodes=${nodes.length}, desired=${desiredIndex}, visible=[${lastVisible.join(',')}]`,
+    );
     return false;
   }
 
@@ -1519,17 +1862,30 @@ export class PublishAnswerExecutor {
       return 'failed';
     }
     this.last_rejection = '';
+    try {
+      (button as HTMLElement).scrollIntoView?.({ block: 'center' });
+    } catch {
+      // ignore
+    }
     safeClick(button, this.win) || jsMouseClick(button, this.win);
     const timeout = Math.max(100, options.timeoutMs ?? this._submitTimeout);
     const start = this._now();
     let attempts = 0;
+    let reclicked = false;
     for (;;) {
       attempts += 1;
       if (signal?.aborted) return 'failed';
       const current = resolveGroup();
       if (!current) return 'failed';
       button = this.findSubmitButton(current);
-      if (this.buttonIsSubmitted(button) || current.querySelector('[class*="answerPreview"]')) {
+      if (
+        this.buttonIsSubmitted(button) ||
+        Boolean(
+          current.querySelector(
+            '[class*="answerPreview"], [class*="q-answer-and-analysis"], [class*="answerAnalysis"], [class*="scoreWrap"]',
+          ),
+        )
+      ) {
         return 'graded';
       }
       if (targetDoc) {
@@ -1539,6 +1895,15 @@ export class PublishAnswerExecutor {
           this.log(`  v3 题组被平台拒绝：${rejection}`);
           return 'rejected';
         }
+      }
+      if (
+        !reclicked &&
+        button &&
+        !(button as HTMLButtonElement).disabled &&
+        this._now() - start >= 3000
+      ) {
+        reclicked = true;
+        safeClick(button, this.win) || jsMouseClick(button, this.win);
       }
       if (attempts > 10000 || this._now() - start >= timeout) {
         this.log('  v3 提交等待评分超时');

@@ -14,8 +14,12 @@
 import { AccuracyController, effectiveScoreThreshold } from '../core/accuracyControl';
 import {
   AnswerCache,
+  fetchCourseNodeIndex,
+  findCourseSectionNode,
   OfficialAnswerProvider,
+  parsePlayerUrl,
   validateAnswerApiHost,
+  type CourseNodeIndex,
 } from '../api/answerApi';
 import {
   OpenAICompatibleClient,
@@ -33,11 +37,12 @@ import {
   type ScanTasksOptions,
 } from '../browser/courseCatalog';
 import {
+  elementText,
+  isReallyVisible,
   readAnswerAnalysis,
   readPageScore,
   readSubmittedAverageScore,
   safeClick,
-  isReallyVisible,
 } from '../browser/domUtils';
 import {
   BRIDGE_CHANNEL,
@@ -229,6 +234,11 @@ export interface AppRunnerOptions {
 interface SolveTaskResult {
   outcome: TaskOutcome;
   score?: number | null;
+  /** 为 `true` 时 `score` 已按当前任务范围内题组读取，禁止再回落整页读分。 */
+  scoreScoped?: boolean;
+  /** 本次作答对应的任务标题与锚点（供「处理当前页」回写任务列表成绩）。 */
+  scopeTitle?: string;
+  scopeAnchor?: string;
   reason?: string;
   question_types?: string[];
   analysis?: string;
@@ -237,6 +247,9 @@ interface SolveTaskResult {
 interface BridgeSolveResult {
   outcome?: TaskOutcome;
   score?: number | null;
+  scoreScoped?: boolean;
+  scopeTitle?: string;
+  scopeAnchor?: string;
   reason?: string;
   question_types?: string[];
   analysis?: string;
@@ -565,15 +578,206 @@ function normalizeTaskTitle(text: string): string {
     .toLocaleLowerCase('en-US');
 }
 
-/** 视口范围：必须能在当前文档里选中至少一个题组，否则报错。 */
-function captureVisibleTaskScope(doc: Document, win: Window | null): PublishTaskScope {
-  const scope = PublishTaskScope.captureVisible(doc);
-  const groups = new PublishQuestionParser({ win }).collectGroups(doc);
-  const selected = scope.select(doc, groups);
-  if (!selected || !selected.length) {
-    throw new Error('当前可见题块尚未加载出题目组');
+interface ResolveAnchorPayload {
+  candidateAnchor?: string;
+  taskTitle?: string;
+  occurrence?: number;
+}
+
+interface ResolveAnchorResult {
+  ok: boolean;
+  anchor: string;
+  title: string;
+  reason?: string;
+}
+
+function sameBookUnit(current: CatalogTask | null, next: CatalogTask | null): boolean {
+  if (!current || !next) return true;
+  const curId = normalizeTaskTitle(current._unit_id ?? '');
+  const nextId = normalizeTaskTitle(next._unit_id ?? '');
+  if (curId && nextId) return curId === nextId;
+  const curLabel = normalizeTaskTitle(current.unit_label ?? '');
+  const nextLabel = normalizeTaskTitle(next.unit_label ?? '');
+  if (curLabel && nextLabel) return curLabel === nextLabel;
+  return true;
+}
+
+function extractUnitIdFromUrl(url: string): string {
+  const hit = /\/courseware\/(u\d+)(?:\/|$|\?|#)/i.exec(String(url ?? ''));
+  return hit ? hit[1] : '';
+}
+
+function buildCoursewareUrl(
+  baseUrl: string,
+  instance: string,
+  pathIds: readonly string[],
+): string {
+  if (!instance || !pathIds.length) return '';
+  const originAndQuery = String(baseUrl ?? '').split('#')[0];
+  if (!originAndQuery) return '';
+  return `${originAndQuery}#/${instance}/courseware/${pathIds.join('/')}`;
+}
+
+function replaceUrlHash(url: string, anchor: string): string {
+  const cleanUrl = String(url ?? '').trim();
+  const cleanAnchor = String(anchor ?? '').trim();
+  if (!cleanUrl || !cleanAnchor) return cleanUrl;
+  const base = cleanUrl.split('#')[0];
+  return `${base}#${encodeURIComponent(cleanAnchor)}`;
+}
+
+function findAnchorElement(doc: Document, anchor: string): Element | null {
+  const clean = String(anchor ?? '').trim();
+  if (!clean) return null;
+  const byId = doc.getElementById(clean);
+  if (byId) return byId;
+  for (const el of doc.querySelectorAll('[data-lexical-node-anchor]')) {
+    if (String(el.getAttribute('data-lexical-node-anchor') ?? '').trim() === clean) return el;
   }
-  return scope;
+  const suffix = `#${clean}`;
+  for (const el of doc.querySelectorAll('[data-marker-id*="#"]')) {
+    if (String(el.getAttribute('data-marker-id') ?? '').trim().endsWith(suffix)) return el;
+  }
+  return null;
+}
+
+function anchorIdOfElement(el: Element): string {
+  const attr = String(el.getAttribute('data-lexical-node-anchor') ?? '').trim();
+  if (attr) return attr;
+  const id = String(el.id ?? '').trim();
+  if (id) return id;
+  const marker = String(el.getAttribute('data-marker-id') ?? '').trim();
+  const hashIdx = marker.lastIndexOf('#');
+  return hashIdx >= 0 ? marker.slice(hashIdx + 1).trim() : '';
+}
+
+/**
+ * 在当前 v3 章节文档中校验或定位下一项任务的锚点，并滚动到对应位置。
+ * 若测验弹窗 iframe 仍覆盖视图，或当前章节未找到匹配标题，则 fail closed 返回 `ok: false`。
+ */
+export function resolveAnchorInDocument(
+  doc: Document | null,
+  payload: unknown,
+): ResolveAnchorResult {
+  if (!doc) return { ok: false, anchor: '', title: '', reason: '无法定位当前文档' };
+  const record = asRecord(payload);
+  const candidateAnchor = String(record?.candidateAnchor ?? '').trim();
+  const taskTitle = String(record?.taskTitle ?? '').trim();
+  const occurrence =
+    typeof record?.occurrence === 'number' && Number.isInteger(record.occurrence)
+      ? record.occurrence
+      : -1;
+
+  // 若单元测试弹窗仍覆盖在当前文档上，则不强行滚动底层课本，交给上层回退目录
+  const activeQuizFrame = doc.querySelector('iframe[src*="/learner/testing/"]');
+  if (activeQuizFrame && isReallyVisible(activeQuizFrame, doc.defaultView)) {
+    return { ok: false, anchor: '', title: '', reason: '单元测试视图仍处于打开状态' };
+  }
+
+  const normalizedTarget = normalizeTaskTitle(taskTitle);
+  const scrollTo = (el: Element): void => {
+    try {
+      el.scrollIntoView?.({ block: 'start' });
+    } catch {
+      // ignore
+    }
+  };
+
+  if (candidateAnchor) {
+    const el = findAnchorElement(doc, candidateAnchor);
+    if (!el) {
+      return { ok: false, anchor: '', title: '', reason: `当前章节未找到锚点 ${candidateAnchor}` };
+    }
+    const text = elementText(el);
+    if (/^H[1-6]$/i.test(el.tagName) && normalizedTarget && text) {
+      if (normalizeTaskTitle(text) !== normalizedTarget) {
+        return {
+          ok: false,
+          anchor: '',
+          title: text,
+          reason: `锚点标题“${text}”与目标“${taskTitle}”不一致`,
+        };
+      }
+    }
+    scrollTo(el);
+    return { ok: true, anchor: candidateAnchor, title: text || taskTitle };
+  }
+
+  if (!normalizedTarget) {
+    return { ok: false, anchor: '', title: '', reason: '缺少目标任务标题与锚点' };
+  }
+
+  const root = doc.querySelector('.editor-content') ?? doc.body;
+  if (!root) return { ok: false, anchor: '', title: '', reason: '当前文档缺少正文容器' };
+  const headings = [...root.querySelectorAll('h1, h2, h3, h4, h5, h6')].filter(
+    (heading) => !heading.closest('[data-ipublish-question-group-type]'),
+  );
+  const matches: Array<{ element: Element; anchor: string; title: string }> = [];
+  for (const heading of headings) {
+    const text = elementText(heading);
+    if (normalizeTaskTitle(text) !== normalizedTarget) continue;
+    const anchor = anchorIdOfElement(heading);
+    if (!anchor) continue;
+    matches.push({ element: heading, anchor, title: text });
+  }
+  if (!matches.length) {
+    return { ok: false, anchor: '', title: '', reason: `当前章节未找到标题“${taskTitle}”` };
+  }
+  const picked =
+    matches.length === 1
+      ? matches[0]
+      : occurrence >= 0 && occurrence < matches.length
+        ? matches[occurrence]
+        : null;
+  if (!picked) {
+    return {
+      ok: false,
+      anchor: '',
+      title: '',
+      reason: `当前章节存在多个同名标题“${taskTitle}”且无法唯一确定`,
+    };
+  }
+  scrollTo(picked.element);
+  return { ok: true, anchor: picked.anchor, title: picked.title };
+}
+
+/** 视口范围：必须能在当前文档里选中至少一个题组（或已打开/可见的单元测试），否则报错。 */
+function captureVisibleTaskScope(doc: Document, win: Window | null): PublishTaskScope {
+  const docUrl = (() => {
+    try {
+      return String(doc.defaultView?.location?.href ?? '').split('#')[0];
+    } catch {
+      return '';
+    }
+  })();
+  // 若当前文档已经打开单元测试 iframe，直接返回文档级范围交给 solvePublishQuizInDocument 复用
+  const activeQuizIframe = doc.querySelector('iframe[src*="/learner/testing/"]');
+  if (activeQuizIframe && isReallyVisible(activeQuizIframe, win ?? doc.defaultView)) {
+    return new PublishTaskScope({ documentUrl: docUrl, title: '单元测试' });
+  }
+  try {
+    const scope = PublishTaskScope.captureVisible(doc);
+    const groups = new PublishQuestionParser({ win }).collectGroups(doc);
+    const selected = scope.select(doc, groups);
+    if (selected && selected.length) {
+      return scope;
+    }
+  } catch (error) {
+    const visibleQuizLinks = [
+      ...doc.querySelectorAll('[data-lexical-node-type="quiz-paper-link"]'),
+    ].filter((el) => isReallyVisible(el, win ?? doc.defaultView));
+    if (visibleQuizLinks.length === 1) {
+      return new PublishTaskScope({ documentUrl: docUrl, title: '单元测试' });
+    }
+    throw error;
+  }
+  const visibleQuizLinks = [
+    ...doc.querySelectorAll('[data-lexical-node-type="quiz-paper-link"]'),
+  ].filter((el) => isReallyVisible(el, win ?? doc.defaultView));
+  if (visibleQuizLinks.length === 1) {
+    return new PublishTaskScope({ documentUrl: docUrl, title: '单元测试' });
+  }
+  throw new Error('当前可见题块尚未加载出题目组');
 }
 
 /** 按锚点构建范围；无锚点时仅允许旧版章节页的文档级范围。 */
@@ -759,6 +963,14 @@ export class AppRunner {
   private _bridgeHost: FrameBridgeHost | null = null;
   private _bridgeLogOff: (() => void) | null = null;
   private _activeFrameWindow: Window | null = null;
+  /** 书本内无缝切换到下一小节时覆写范围锚点与官方答案路由，避免退回目录再进书本。 */
+  private _inBookScopeOverride: {
+    taskId: string;
+    anchor: string;
+    taskName: string;
+    coursewareUrl?: string;
+  } | null = null;
+  private _courseIndexCache = new Map<string, CourseNodeIndex | null>();
 
   constructor(options: AppRunnerOptions = {}) {
     this._win = resolveWin(options.win);
@@ -1319,8 +1531,15 @@ export class AppRunner {
         return { ok: false, error: '已停止' };
       }
       if (result.outcome === 'done') {
+        const score =
+          typeof result.score === 'number' && Number.isFinite(result.score)
+            ? result.score
+            : null;
+        if (score !== null) {
+          this._syncQuickSolveScore(result, score);
+        }
         const suffix =
-          typeof result.score === 'number' ? `，得分 ${result.score}` : '，本次未读到成绩';
+          score !== null ? `，得分 ${score}` : '，本次未读到成绩';
         this._logger.success(`当前页面处理完成${suffix}`);
         this._status = '就绪';
         return { ok: true };
@@ -1331,6 +1550,7 @@ export class AppRunner {
         this._status = '就绪';
         return { ok: true };
       }
+
       if (String(result.outcome).startsWith('skipped')) {
         this._logger.warn(`当前页面已跳过（${result.reason || result.outcome}）`);
         this._status = '就绪';
@@ -1397,7 +1617,34 @@ export class AppRunner {
 
     if (this._pageKind === 'ucloud_directory') {
       await this._resumeFromDirectory();
+    } else if (
+      this._pageKind === 'player_v3_shell' ||
+      this._pageKind === 'player_v3_frame'
+    ) {
+      const first = this._nextBatchTask();
+      const target = first
+        ? await this._resolveInBookTarget(first, this._abort?.signal)
+        : null;
+      if (first && target) {
+        this._inBookScopeOverride = {
+          taskId: String(first.id),
+          anchor: target.anchor,
+          taskName: target.taskName,
+          coursewareUrl: target.coursewareUrl,
+        };
+        this._session.setActiveTask(String(first.id));
+        this._logger.info(
+          `已在当前书本内定位到首项任务：${first.l1_title || first.display}，直接开始处理`,
+        );
+        this.notify();
+        void this._runActiveBatchTask();
+      } else {
+        this._inBookScopeOverride = null;
+        this._logger.info(`返回课程目录继续执行：${directoryUrl}`);
+        this._navigate(directoryUrl);
+      }
     } else {
+      this._inBookScopeOverride = null;
       this._logger.info(`返回课程目录继续执行：${directoryUrl}`);
       this._navigate(directoryUrl);
     }
@@ -1407,6 +1654,7 @@ export class AppRunner {
   stop(): RunnerActionResult {
     if (this._disposed) return { ok: true };
     this._stopRequested = true;
+    this._inBookScopeOverride = null;
     if (this._operation) {
       this._status = '正在停止';
       this.notify();
@@ -1638,9 +1886,10 @@ export class AppRunner {
   }
 
   private async _runActiveBatchTask(): Promise<void> {
-    const task = this._activeTask();
+    let task = this._activeTask();
     if (!task) {
       this._logger.warn('批量会话中的当前任务已不存在，已清理运行态');
+      this._inBookScopeOverride = null;
       this._session.setActiveTask('');
       this._session.stop();
       this.notify();
@@ -1648,6 +1897,7 @@ export class AppRunner {
     }
     if (!this._session.selectedIds.includes(String(task.id))) {
       this._logger.warn('当前任务已完成或未勾选，跳过并继续下一项');
+      this._inBookScopeOverride = null;
       this._session.setActiveTask('');
       this._ensureRunOperation();
       this._continueAfterTask();
@@ -1697,22 +1947,68 @@ export class AppRunner {
     setBackgroundGuardEventAllowance(this._win, false);
 
     const signal = this._abort?.signal;
+    let finishedInBook = false;
     try {
       if (this._playerReadyDelayMs > 0) {
         this._logger.info(`${this._playerReadyDelayMs} ms 后开始处理播放器任务…`);
         await this._sleepFn(this._playerReadyDelayMs);
       }
-      // P0-3：批量任务的任务范围由 `_solveV3*` 根据 `iframe.src` 的 hash 锚点确定
+      // P0-3：批量任务的任务范围由 `_solveV3*` 根据 `iframe.src` 或书本内切换锚点确定
       // （`_session.mode === 'batch'` → `_scopePlanFor`），无锚点则 fail closed。
-      await this._executeAndRecord(task, signal);
-    } catch (error) {
-      if (!signal?.aborted) {
-        this._logger.error(`处理任务异常：${task.l1_title || task.display}`, error);
-        this._session.markTaskFailed(String(task.id));
-        this._session.setActiveTask('');
+      while (task && !signal?.aborted && !this._stopRequested && !this._disposed) {
+        try {
+          await this._executeAndRecord(task, signal);
+        } catch (error) {
+          if (!signal?.aborted) {
+            this._logger.error(`处理任务异常：${task.l1_title || task.display}`, error);
+            this._session.markTaskFailed(String(task.id));
+            this._session.setActiveTask('');
+          }
+        }
+        if (
+          signal?.aborted ||
+          this._stopRequested ||
+          this._disposed ||
+          this._retryNavigationPending ||
+          !this._session.running
+        ) {
+          break;
+        }
+        const next = this._nextBatchTask();
+        if (!next) {
+          this._inBookScopeOverride = null;
+          this._finishBatch('全部已选任务处理完成');
+          finishedInBook = true;
+          break;
+        }
+        // 同单元 v3 书本内：直接滚动定位下一小节锚点继续往下做，不退出到目录再重进书本。
+        const canContinueInBook =
+          (this._pageKind === 'player_v3_shell' || this._pageKind === 'player_v3_frame') &&
+          sameBookUnit(task, next);
+        const nextTarget = canContinueInBook
+          ? await this._resolveInBookTarget(next, signal)
+          : null;
+        if (!nextTarget) {
+          this._inBookScopeOverride = null;
+          break;
+        }
+        this._inBookScopeOverride = {
+          taskId: String(next.id),
+          anchor: nextTarget.anchor,
+          taskName: nextTarget.taskName,
+          coursewareUrl: nextTarget.coursewareUrl,
+        };
+        this._session.setActiveTask(String(next.id));
+        this._logger.info(`书本内继续下一项：${next.l1_title || next.display}`);
+        this.notify();
+        const settleMs = Math.min(300, this._playerReadyDelayMs);
+        if (settleMs > 0) await this._sleepFn(settleMs);
+        task = next;
       }
     } finally {
+      if (finishedInBook) return;
       if (signal?.aborted || this._stopRequested) {
+        this._inBookScopeOverride = null;
         this._operation = null;
         this._status = '已停止';
         this._stopHeartbeat();
@@ -1721,6 +2017,7 @@ export class AppRunner {
       }
       if (this._retryNavigationPending) {
         // 低分重做已经主动跳回目录，不能再触发一次 `_continueAfterTask` 导航。
+        this._inBookScopeOverride = null;
         this._retryNavigationPending = false;
         return;
       }
@@ -1740,22 +2037,25 @@ export class AppRunner {
 
       if (result.outcome === 'done') {
         const types = result.question_types ?? [];
+        const scoreScoped = result.scoreScoped === true;
         let score =
           typeof result.score === 'number' && Number.isFinite(result.score)
             ? result.score
-            : readPageScore(this._analysisDoc());
+            : scoreScoped
+              ? null
+              : readPageScore(this._analysisDoc());
         // P1-6：录音 / 朗读类题目首次读不到分时轮询最多 15 × 2s。
         const recordFromTypes = types.some((type) =>
           ['RECORD', 'ORAL_ALOUD', 'MY_VOICE_TEXT'].includes(String(type).toUpperCase()),
         );
         const recordFromPage =
           types.length === 0 && this._pageHasRecordQuestion(this._analysisDoc());
-        if (score === null && (recordFromTypes || recordFromPage)) {
+        if (!scoreScoped && score === null && (recordFromTypes || recordFromPage)) {
           score = await this._pollRecordScore(signal);
         }
         // #9.2：已过截止期的单元顶部大字是 `0分`，但下方仍有 `提交平均分：100` /
         // `客观题正确 (10/10)`。只信 0 分会把 100% 正确率判成异常并触发无效重做。
-        score = this._effectiveScore(score, this._analysisDoc());
+        if (!scoreScoped) score = this._effectiveScore(score, this._analysisDoc());
         const nonGradedTypes = new Set([
           'VIDEO',
           'AUDIO',
@@ -1773,9 +2073,22 @@ export class AppRunner {
         if (abnormal && retries < 3) {
           const hint =
             result.analysis || readAnswerAnalysis(this._analysisDoc());
-          // P0-7：写回重做次数 + 平台答案解析，并返回课程目录重新点击任务，
-          // 不再原地 continue 重跑成绩页。
           this._session.setActiveTask(taskId, retries + 1, hint);
+          // v3 书本页内已支持自动点击「重新作答」，原地重做无需退出到目录再重进书本。
+          if (
+            this._pageKind === 'player_v3_shell' ||
+            this._pageKind === 'player_v3_frame'
+          ) {
+            this._logger.warn(
+              `得分 ${score ?? '未知'} 低于目标，书本内原地重做（第 ${retries + 1}/3 次）`,
+            );
+            if (hint) this._logger.info(`重做参考：${hint.slice(0, 160)}`);
+            this.notify();
+            const retryWaitMs = Math.min(500, this._playerReadyDelayMs);
+            if (retryWaitMs > 0) await this._sleepFn(retryWaitMs);
+            continue;
+          }
+          // P0-7：v2 成绩页需写回重做次数 + 平台答案解析，并返回课程目录重新点击任务。
           this._logger.warn(
             `得分 ${score ?? '未知'} 低于目标，读取答案解析后重做（第 ${retries + 1}/3 次）`,
           );
@@ -1811,6 +2124,22 @@ export class AppRunner {
         return;
       }
 
+      if (result.outcome === 'already_done') {
+        const existingScore =
+          typeof result.score === 'number' && Number.isFinite(result.score)
+            ? result.score
+            : readPageScore(this._analysisDoc());
+        this._session.markTaskDone(taskId, existingScore, false);
+        this._logger.log(
+          `已完成（原页面已提交）：${task.l1_title || task.display}${
+            typeof existingScore === 'number' ? `，得分 ${existingScore}` : ''
+          }`,
+          'success',
+        );
+        this.notify();
+        return;
+      }
+
       if (String(result.outcome).startsWith('skipped')) {
         this._session.markTaskSkipped(taskId, String(result.outcome));
         this._logger.warn(
@@ -1833,6 +2162,7 @@ export class AppRunner {
   }
 
   private _continueAfterTask(): void {
+    this._inBookScopeOverride = null;
     if (!this._session.running) {
       this._operation = null;
       this._status = '已停止';
@@ -1867,6 +2197,7 @@ export class AppRunner {
     message: string,
     level: 'success' | 'warning' | 'error' = 'success',
   ): void {
+    this._inBookScopeOverride = null;
     this._stopHeartbeat();
     this._stopRelay();
     // P1-3：批次结束恢复页面自身的 blur / visibilitychange 监听。
@@ -2231,7 +2562,7 @@ export class AppRunner {
   }
 
   /**
-   * 任务范围计划：批处理走 iframe.src 锚点（fail closed），
+   * 任务范围计划：批处理优先采用书本内连刷覆写锚点，否则走 iframe.src 锚点（fail closed），
    * 仅「快速处理当前页」允许用视口。
    */
   private _scopePlanFor(frame: Element | null): ScopePlan {
@@ -2239,17 +2570,170 @@ export class AppRunner {
       return { mode: 'visible', anchor: '', taskName: '' };
     }
     const task = this._activeTask();
+    const taskId = task ? String(task.id) : '';
+    if (this._inBookScopeOverride && this._inBookScopeOverride.taskId === taskId) {
+      return {
+        mode: 'anchor',
+        anchor: this._inBookScopeOverride.anchor,
+        taskName: this._inBookScopeOverride.taskName,
+      };
+    }
     const taskName = task ? String(task.l1_title || task.display || '') : '';
     // 批处理只用内容 iframe 的 src hash 作为锚点（外壳 URL 的 hash 是 SPA 路由）
     return { mode: 'anchor', anchor: anchorOfFrame(frame), taskName };
   }
 
   private _v3UrlCandidates(frame: Element | null, frameWin?: Window | null): string[] {
+    const task = this._activeTask();
+    const taskId = task ? String(task.id) : '';
+    const override =
+      this._inBookScopeOverride && this._inBookScopeOverride.taskId === taskId
+        ? this._inBookScopeOverride
+        : null;
+    const rawFrameSrc = String(frame?.getAttribute?.('src') ?? '');
+    const overrideFrameSrc =
+      override && rawFrameSrc ? replaceUrlHash(rawFrameSrc, override.anchor) : '';
     return uniqueUrls([
+      override?.coursewareUrl ?? '',
+      overrideFrameSrc,
       currentHref(this._win),
-      String(frame?.getAttribute?.('src') ?? ''),
+      rawFrameSrc,
       safeFrameHref(frameWin ?? null),
     ]);
+  }
+
+  private async _getCourseNodeIndex(instance: string): Promise<CourseNodeIndex | null> {
+    if (!instance || !instance.startsWith('course-v3:')) {
+      return null;
+    }
+    const cached = this._courseIndexCache.get(instance);
+    if (cached) return cached;
+    try {
+      const configuredHost = String(this._config.answer_api_host ?? '').trim();
+      const configuredSecret = String(this._config.answer_api_secret ?? '').trim();
+      const configuredOpenId = String(this._config.answer_api_open_id ?? '').trim();
+      const openId = liveOpenId(this._win) || configuredOpenId || undefined;
+      const index = await fetchCourseNodeIndex(instance, openId, {
+        host: configuredHost || undefined,
+        secret: configuredSecret || undefined,
+        timeout: 10,
+      });
+      if (index) {
+        this._courseIndexCache.set(instance, index);
+      }
+      return index;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 尝试在当前已打开的 v3 书本章节内定位目标任务的正文锚点与虚拟课程路由。
+   * 优先通过课程树按「单元 + 标题 + 面包屑 / 出现序号」精确获取 `externalNodeId`，
+   * 再到当前章节文档（同源直查或经 FrameBridge RPC）校验锚点确实存在并滚入视口；
+   * 任何环节无法唯一确认时返回 `null`，由调用方安全回退课程目录。
+   */
+  private async _resolveInBookTarget(
+    task: CatalogTask,
+    signal?: AbortSignal,
+  ): Promise<{ anchor: string; taskName: string; coursewareUrl?: string } | null> {
+    if (this._disposed || signal?.aborted) return null;
+    if (this._pageKind !== 'player_v3_shell' && this._pageKind !== 'player_v3_frame') {
+      return null;
+    }
+    const taskTitle = String(task.l1_title || task.display || '').trim();
+    if (!taskTitle) return null;
+
+    const href = currentHref(this._win);
+    const urlUnitId = extractUnitIdFromUrl(href);
+    const taskUnitId = String(task._unit_id ?? '').trim();
+    // 路由里已有明确单元 ID 且与目标任务单元不同：跨单元绝不在当前章节硬找
+    if (
+      urlUnitId &&
+      taskUnitId &&
+      normalizeTaskTitle(urlUnitId) !== normalizeTaskTitle(taskUnitId)
+    ) {
+      return null;
+    }
+    const effectiveUnitId = taskUnitId || urlUnitId;
+
+    let candidateAnchor = '';
+    let coursewareUrl = '';
+    try {
+      const [instance] = parsePlayerUrl(href);
+      if (instance && instance.startsWith('course-v3:')) {
+        const index = await this._getCourseNodeIndex(instance);
+        const matched = findCourseSectionNode(index, {
+          unitId: effectiveUnitId,
+          title: taskTitle,
+          section: String(task.section || task._section_title || ''),
+          occurrence:
+            typeof task._name_occurrence === 'number' ? task._name_occurrence : undefined,
+        });
+        if (matched?.externalNodeId) {
+          candidateAnchor = matched.externalNodeId;
+          coursewareUrl = buildCoursewareUrl(href, instance, matched.pathIds);
+        }
+      }
+    } catch {
+      // 非标准 course-v3 URL 时退回文档内标题精确匹配
+    }
+
+    const payload: ResolveAnchorPayload = {
+      candidateAnchor,
+      taskTitle,
+      occurrence:
+        typeof task._name_occurrence === 'number' ? task._name_occurrence : undefined,
+    };
+
+    let resolved: ResolveAnchorResult | null = null;
+    if (this._pageKind === 'player_v3_frame') {
+      resolved = resolveAnchorInDocument(this._doc, payload);
+    } else {
+      const frame = findPublishIframe(this._doc);
+      if (!frame) {
+        if (this._doc && this._shellHasGroups(this._doc)) {
+          resolved = resolveAnchorInDocument(this._doc, payload);
+        } else {
+          return null;
+        }
+      } else {
+        let frameDoc: Document | null = null;
+        let frameWin: Window | null = null;
+        try {
+          frameDoc = frame.contentDocument;
+          frameWin = frame.contentWindow;
+        } catch {
+          frameDoc = null;
+          frameWin = null;
+        }
+        if (frameDoc && this._isFrameDocReady(frameDoc)) {
+          resolved = resolveAnchorInDocument(frameDoc, payload);
+        } else if (frameWin) {
+          const host = this._ensureBridgeHost();
+          if (!host) return null;
+          const ready = await this._waitBridgeReady(frameWin, signal, 4000);
+          if (!ready) return null;
+          try {
+            resolved = await host.call<ResolveAnchorResult>(
+              frameWin,
+              'resolveTaskAnchor',
+              payload,
+              { timeoutMs: 4000, signal },
+            );
+          } catch {
+            resolved = null;
+          }
+        }
+      }
+    }
+
+    if (!resolved?.ok || !resolved.anchor) return null;
+    return {
+      anchor: resolved.anchor,
+      taskName: taskTitle,
+      ...(coursewareUrl ? { coursewareUrl } : {}),
+    };
   }
 
   /** 新版任务在 `/course-v3:` 下必须有锚点，否则报错不执行。 */
@@ -2462,6 +2946,9 @@ export class AppRunner {
       return {
         outcome: result.outcome ?? 'error',
         score: result.score ?? null,
+        scoreScoped: result.scoreScoped === true,
+        scopeTitle: typeof result.scopeTitle === 'string' ? result.scopeTitle : '',
+        scopeAnchor: typeof result.scopeAnchor === 'string' ? result.scopeAnchor : '',
         reason: result.reason,
         question_types: result.question_types ?? [],
         analysis: result.analysis,
@@ -2569,14 +3056,74 @@ export class AppRunner {
           : this._v3UrlCandidates(extra.frame ?? null),
       openId: extra.openId ?? liveOpenId(this._win),
     });
-    const score = result.outcome === 'done' ? readPageScore(doc) : null;
+    const scoreScoped = result.outcome === 'done' && 'score' in result;
+    const score =
+      result.outcome === 'done'
+        ? scoreScoped
+          ? result.score ?? null
+          : readPageScore(doc)
+        : null;
     return {
       outcome: result.outcome,
       score,
+      scoreScoped,
+      scopeTitle: scope?.title ?? '',
+      scopeAnchor: scope?.startAnchor ?? '',
       reason: result.reason,
       question_types: [],
       analysis: result.outcome === 'done' ? readAnswerAnalysis(doc) : '',
     };
+  }
+
+  /**
+   * 「处理当前页」拿到最新成绩后，按当前单元 + 小节标题/锚点把新分数同步回任务列表，
+   * 避免面板继续显示重做前的旧分数（例如重做拿 100 分后仍显示 40 分）。
+   */
+  private _syncQuickSolveScore(result: SolveTaskResult, score: number): void {
+    const tasks = this._session.tasks;
+    if (!tasks.length) return;
+    const currentUrl = currentHref(this._win);
+    const currentUnitId = normalizeTaskTitle(extractUnitIdFromUrl(currentUrl));
+    const inUnit = currentUnitId
+      ? tasks.filter(
+          (task) => normalizeTaskTitle(task._unit_id ?? '') === currentUnitId,
+        )
+      : tasks;
+    const pool = inUnit.length ? inUnit : tasks;
+
+    const targetTitle = normalizeTaskTitle(result.scopeTitle ?? '');
+    let matched: CatalogTask | null = null;
+
+    if (targetTitle) {
+      const byTitle = pool.filter((task) => {
+        const candidates = [task.l1_title, task.l2_title, task.display]
+          .map((value) => normalizeTaskTitle(value ?? ''))
+          .filter(Boolean);
+        return candidates.includes(targetTitle);
+      });
+      if (byTitle.length === 1) {
+        matched = byTitle[0];
+      } else if (byTitle.length > 1) {
+        // 同名小节优先更新当前分数与新分数不同（或未完成）的那一项
+        matched =
+          byTitle.find(
+            (task) =>
+              (task.session_score ?? task.score) !== score || task.status !== 'done',
+          ) ?? byTitle[0];
+      }
+    }
+    if (!matched) {
+      const activeId = this._session.state.activeTaskId;
+      if (activeId) {
+        matched = tasks.find((task) => String(task.id) === activeId) ?? null;
+      }
+    }
+    if (!matched) return;
+    const abnormal =
+      matched.is_scored === false
+        ? false
+        : this._isScoreAbnormal(score, result.question_types ?? []);
+    this._session.updateTaskScore(String(matched.id), score, abnormal);
   }
 
   private _createOrchestrator(
@@ -2969,10 +3516,19 @@ export function attachIframeWorker(
           : uniqueUrls([currentHref(pageWin)]),
         openId,
       });
+      const scoreScoped = result.outcome === 'done' && 'score' in result;
       return {
         outcome: result.outcome,
         reason: result.reason,
-        score: result.outcome === 'done' ? readPageScore(pageDoc) : null,
+        score:
+          result.outcome === 'done'
+            ? scoreScoped
+              ? result.score ?? null
+              : readPageScore(pageDoc)
+            : null,
+        scoreScoped,
+        scopeTitle: scope?.title ?? '',
+        scopeAnchor: scope?.startAnchor ?? '',
         analysis: result.outcome === 'done' ? readAnswerAnalysis(pageDoc) : '',
       };
     } catch (error) {
@@ -2995,6 +3551,10 @@ export function attachIframeWorker(
     if (!pageDoc) throw new Error('无法定位当前文档');
     return scopePayload(captureTaskScope(pageDoc, pageWin));
   });
+
+  bridge.registerHandler('resolveTaskAnchor', (payload) =>
+    resolveAnchorInDocument(pageDoc, payload),
+  );
 
   // 顶层「导出页面结构快照」：跨域外壳页通过 RPC 取子页面的 v3 结构与 sanitizedHtml
   bridge.registerHandler('dumpPageStructure', () =>
