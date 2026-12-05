@@ -525,6 +525,42 @@ class PublishQuizFlowTests(QuietQuizTests):
         self.assertTrue(result)
         solver.publish_executor.execute.assert_called_once_with(q_link, '1.A')
 
+    def test_tall_link_match_scrolls_handles_into_viewport_and_retries_reversed(self):
+        self.assertIn('ensureVisible(sourceHandle)', PublishAnswerExecutor.LINK_ONCE_JS)
+        self.assertIn('ensureVisible(targetHandle)', PublishAnswerExecutor.LINK_ONCE_JS)
+        self.assertIn('scrollIntoView', PublishAnswerExecutor.LINK_ONCE_JS)
+
+        driver = MagicMock()
+        drag_calls = []
+        edge_counts = iter([0, 0, 0, 1, 1])
+
+        def fake_exec(script, *args):
+            if script == PublishAnswerExecutor.LINK_ONCE_JS:
+                drag_calls.append((args[1], args[2]))
+                return 'ok'
+            if script == PublishAnswerExecutor.LINK_EDGES_JS:
+                return next(edge_counts)
+            return True
+
+        driver.execute_script.side_effect = fake_exec
+        executor = PublishAnswerExecutor(driver, stop_requested=threading.Event())
+        q_link = Question(
+            number=1,
+            text='1. Item',
+            q_type=QuestionType.LINK_MATCH,
+            element=MagicMock(),
+            group=MagicMock(),
+            link_items=[
+                {'side': 'right', 'id': 'p1', 'text': 'Item 1'},
+                {'side': 'left', 'id': 'o1', 'text': 'Opt A'},
+            ],
+        )
+        with patch.object(executor.stop_requested, 'wait', return_value=False):
+            ok = executor._fill_link_match(q_link, '1.A')
+
+        self.assertTrue(ok)
+        self.assertEqual(drag_calls, [('p1', 'o1'), ('p1', 'o1'), ('o1', 'p1')])
+
 
 if __name__ == '__main__':
     unittest.main()
