@@ -12962,26 +12962,469 @@ class AISolver:
             print("    本任务正文已浏览，请以课程目录显示的进度为准")
         return not self._should_stop() and not skipped and not rejected and not record_skipped and not ai_skipped
 
+    _PUBLISH_FINISH_OBSERVER_JS = """
+        if (!window.__fnDoneSet) {
+            window.__fnDoneSet = {};
+            window.__fnFailedSet = {};
+            const origFetch = window.fetch;
+            window.fetch = function(input, init) {
+                const url = typeof input === 'string' ? input : (input && input.url) || '';
+                let bodyProm = Promise.resolve('');
+                if (init && init.body != null) bodyProm = Promise.resolve(String(init.body));
+                else if (input && typeof input === 'object' && typeof input.clone === 'function') {
+                    try { bodyProm = input.clone().text().catch(() => ''); } catch (_) {}
+                }
+                const p = origFetch.apply(this, arguments);
+                if (url.includes('finishNode')) {
+                    Promise.all([bodyProm, p.then(r => r.clone().text().catch(() => '')).catch(() => '')])
+                        .then(([reqB, respB]) => {
+                            try {
+                                const req = JSON.parse(reqB || '{}');
+                                const resp = JSON.parse(respB || '{}');
+                                const nid = req.nodeId || '';
+                                if (!nid) return;
+                                if (resp.data === true) {
+                                    window.__fnDoneSet[nid] = true;
+                                    delete window.__fnFailedSet[nid];
+                                } else {
+                                    window.__fnFailedSet[nid] = true;
+                                }
+                            } catch (_) {}
+                        });
+                }
+                return p;
+            };
+        }
+        return true;
+    """
+
+    _PUBLISH_BATCH_METRICS_JS = """
+        const nodes = arguments[0] || [];
+        const sc = document.querySelector('[class*="pc_center-left"]') || document.scrollingElement;
+        if (!sc || !nodes.length) return null;
+        const sr = sc.getBoundingClientRect();
+        const clientH = Math.round(sr.height || sc.clientHeight || 800);
+        return nodes.map((el, idx) => {
+            const er = el.getBoundingClientRect();
+            const topInSc = Math.round(sc.scrollTop + (er.top - sr.top));
+            const tc = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+            const id = (el.id || el.getAttribute('data-lexical-node-anchor') || '').split('==')[0];
+            return {idx, id, topInSc, h: Math.round(Math.max(er.height, 40)), chars: tc.length, clientH};
+        });
+    """
+
+    _PUBLISH_SCROLL_BATCH_JS = """
+        const els = arguments[0] || [];
+        const mode = arguments[1] || 'center';
+        const sc = document.querySelector('[class*="pc_center-left"]') || document.scrollingElement;
+        if (!sc || !els.length) return false;
+        const sr = sc.getBoundingClientRect();
+        let minTop = Infinity, maxBot = -Infinity;
+        for (const el of els) {
+            if (!el || !el.getBoundingClientRect) continue;
+            const er = el.getBoundingClientRect();
+            const topInSc = sc.scrollTop + (er.top - sr.top);
+            const botInSc = topInSc + Math.max(er.height, 40);
+            if (topInSc < minTop) minTop = topInSc;
+            if (botInSc > maxBot) maxBot = botInSc;
+        }
+        if (!isFinite(minTop)) return false;
+        const maxTop = Math.max(0, sc.scrollHeight - sc.clientHeight);
+        if (mode === 'away') {
+            sc.scrollTop = (maxBot + 180 <= maxTop)
+                ? Math.min(maxTop, maxBot + 260)
+                : Math.max(0, minTop - sc.clientHeight - 260);
+        } else {
+            const mid = (minTop + maxBot) / 2;
+            sc.scrollTop = Math.max(0, Math.min(maxTop, mid - sc.clientHeight / 2));
+        }
+        sc.dispatchEvent(new Event('scroll', {bubbles: true}));
+        return true;
+    """
+
+    @staticmethod
+    def _estimate_publish_read_dwell(max_chars: int, *, is_vocab: bool = False) -> Tuple[int, int]:
+        """按文本长度估算 ipublish finishNode 所需停留时长及失败重试时长（约 22~24 字符/秒）。"""
+        chars = max(0, int(max_chars))
+        if is_vocab or chars > 1800:
+            base = max(185, min(260, chars // 24 + 25))
+            return base, min(340, int(base * 1.45))
+        if chars < 120:
+            base = max(6, chars // 22 + 4)
+            return base, max(16, base * 2)
+        base = max(14, min(60, chars // 22 + 8))
+        return base, max(28, int(base * 1.6))
+
+    @staticmethod
+    def _partition_publish_read_batches(items: List[Dict[str, Any]]) -> List[List[Dict[str, Any]]]:
+        """按纵向位置将可同时展示在同一视口内的节点归为一批，实现折叠词表等节点并行计时。"""
+        ordered = sorted(items, key=lambda x: x.get('topInSc', 0))
+        batches: List[List[Dict[str, Any]]] = []
+        for item in ordered:
+            max_span = max(350, int(item.get('clientH', 800)) - 180)
+            if not batches:
+                batches.append([item])
+                continue
+            cur = batches[-1]
+            span = (item.get('topInSc', 0) + item.get('h', 40)) - cur[0].get('topInSc', 0)
+            if span <= max_span:
+                cur.append(item)
+            else:
+                batches.append([item])
+        return batches
+
+    def _publish_complete_jingdu_mode(self) -> int:
+        """在 Reading in detail（rich_text_read_group）内点击「打开精读模式」完成精读课文节点。"""
+        try:
+            groups = self.driver.find_elements(By.CSS_SELECTOR, '[data-ipublish-question-group-type="rich_text_read_group"]')
+        except Exception:
+            return 0
+        scoped = self._publish_scoped_groups([{'element': g} for g in (groups or [])])
+        completed = 0
+        for state in scoped:
+            grp = state['element']
+            try:
+                if grp.get_attribute('data-ipublish-question-group-type') != 'rich_text_read_group':
+                    continue
+                self.driver.execute_script('arguments[0].scrollIntoView({block:"center"});', grp)
+            except Exception:
+                continue
+            btn = None
+            for attempt in range(4):
+                try:
+                    btn = self.driver.execute_script(
+                        'const grp = arguments[0];'
+                        'return grp.querySelector(\'[data-marker-progress-node="jingdukewen"]\')'
+                        ' || [...grp.querySelectorAll("div, button, span")].find('
+                        '    x => (x.innerText || "").trim() === "打开精读模式");',
+                        grp,
+                    )
+                except Exception:
+                    btn = None
+                if btn is not None:
+                    break
+                if attempt < 3 and self.stop_requested.wait(0.4):
+                    return completed
+            if btn is None:
+                continue
+            try:
+                self.driver.execute_script('arguments[0].scrollIntoView({block:"center"});', btn)
+            except Exception:
+                pass
+            if self.stop_requested.wait(0.4):
+                return completed
+            if not WebDriverHelper.safe_click(self.driver, btn):
+                continue
+            if self.stop_requested.wait(2.5):
+                return completed
+            try:
+                self.driver.execute_script(
+                    'const closeBtn = [...document.querySelectorAll("div, button, span")].find('
+                    '    x => { const t = (x.innerText || "").trim(); return t === "关闭精读模式" || t === "退出精读"; });'
+                    'if (closeBtn) closeBtn.click();'
+                )
+            except Exception:
+                pass
+            self.stop_requested.wait(0.5)
+            print("    已点击「打开精读模式」完成精读课文")
+            completed += 1
+        return completed
+
+    def _draft_publish_discussion_reply(self, prompt_text: str) -> str:
+        if not self._ai_available() or getattr(self, 'ai_client', None) is None:
+            return ''
+        topic = re.sub(r'\s+', ' ', (prompt_text or '')).strip()[:900]
+        if len(topic) < 10:
+            return ''
+        ask_prompt = (
+            "Write a natural, genuine 3-to-4 sentence English response from an undergraduate student "
+            "for the following college English discussion prompt. "
+            "Output ONLY the plain English reply text (no markdown, no numbering, no preamble, no quotes):\n\n"
+            f"{topic}"
+        )
+        try:
+            ans = self.ai_client.ask(
+                ask_prompt, retry_count=2, stop_requested=self.stop_requested, remember=False,
+            )
+        except TypeError:
+            ans = self.ai_client.ask(ask_prompt, stop_requested=self.stop_requested)
+        except Exception:
+            return ''
+        if not ans or not isinstance(ans, str):
+            return ''
+        clean = re.sub(r'^\s*["\'“]+', '', ans.strip())
+        clean = re.sub(r'^(?:Answer|Reply|Response)\s*[:：]\s*["\'“]*', '', clean, flags=re.I)
+        clean = re.sub(r'["\'”]+\s*$', '', clean).strip()
+        clean = re.sub(r'\s+', ' ', clean)
+        return clean if 20 <= len(clean) <= 900 else ''
+
+    def _publish_submit_in_bbs_iframe(self, prompt_txt: str) -> bool:
+        try:
+            already_replied = bool(self.driver.execute_script(
+                'const list = document.querySelector(\'[class*="comment"], [class*="reply-list"], .comment-list\');'
+                'if (!list) return false;'
+                'return [...list.querySelectorAll("button, span, a, div")].some('
+                '    el => (el.innerText || "").trim() === "删除" && el.offsetParent !== null);'
+            ))
+        except Exception:
+            already_replied = False
+        if already_replied:
+            print("    讨论区已有本人回复，跳过重复发帖")
+            return True
+
+        ta = None
+        for _ in range(10):
+            if self._should_stop():
+                return False
+            try:
+                tas = self.driver.find_elements(
+                    By.CSS_SELECTOR, 'textarea.uai-bbs-ant-input, textarea[placeholder*="评论"], textarea'
+                ) or []
+            except Exception:
+                tas = []
+            if tas:
+                ta = tas[0]
+                break
+            if self.stop_requested.wait(0.5):
+                return False
+        if ta is None:
+            return False
+
+        reply_text = self._draft_publish_discussion_reply(prompt_txt)
+        if not reply_text:
+            print("    讨论区未能生成英文回复（未配置 AI 或生成为空），跳过")
+            return False
+
+        try:
+            self.driver.execute_script('arguments[0].scrollIntoView({block:"center"});', ta)
+        except Exception:
+            pass
+        ta.click()
+        if self.stop_requested.wait(0.4):
+            return False
+        ta.clear()
+        ta.send_keys(reply_text)
+        if self.stop_requested.wait(0.8):
+            return False
+
+        sub_btn = None
+        for _ in range(6):
+            try:
+                btns = self.driver.find_elements(By.CSS_SELECTOR, 'button.submit-btn, .btns-submit button') or []
+            except Exception:
+                btns = []
+            sub_btn = next(
+                (b for b in btns if 'disabled' not in str(b.get_attribute('class') or '') and b.is_enabled()),
+                None,
+            )
+            if sub_btn is not None:
+                break
+            if self.stop_requested.wait(0.4):
+                return False
+        if sub_btn is None:
+            print("    讨论区发布按钮仍不可点击，跳过")
+            return False
+        if not WebDriverHelper.safe_click(self.driver, sub_btn):
+            return False
+        self.stop_requested.wait(2.5)
+        print(f"    已提交讨论区回复（{len(reply_text)} 字符）")
+        return True
+
+    def _publish_complete_discussion_groups(self, fallback_topic: str = '') -> int:
+        """完成 course-v3 discussion_group（如 Pre-viewing）：切入嵌套 bbs.unipus.cn iframe 提交英文回复。"""
+        try:
+            groups = self.driver.find_elements(By.CSS_SELECTOR, '[data-ipublish-question-group-type="discussion_group"]')
+        except Exception:
+            return 0
+        scoped = self._publish_scoped_groups([{'element': g} for g in (groups or [])])
+        completed = 0
+        for state in scoped:
+            grp = state['element']
+            try:
+                if grp.get_attribute('data-ipublish-question-group-type') != 'discussion_group':
+                    continue
+                self.driver.execute_script('arguments[0].scrollIntoView({block:"center"});', grp)
+            except Exception:
+                continue
+
+            bbs_iframe = None
+            for _ in range(10):
+                if self._should_stop():
+                    return completed
+                try:
+                    found = grp.find_elements(By.CSS_SELECTOR, 'iframe[src*="bbs.unipus.cn"]') or []
+                except Exception:
+                    found = []
+                if found:
+                    bbs_iframe = found[0]
+                    break
+                if self.stop_requested.wait(0.6):
+                    return completed
+            if bbs_iframe is None:
+                continue
+
+            try:
+                prompt_txt = self.driver.execute_script(
+                    'return (arguments[0].innerText || arguments[0].textContent || "").replace(/\\s+/g, " ").trim().slice(0, 800);',
+                    grp,
+                ) or ''
+            except Exception:
+                prompt_txt = ''
+            if len(prompt_txt) < 20 and fallback_topic:
+                prompt_txt = fallback_topic
+
+            try:
+                self.driver.switch_to.frame(bbs_iframe)
+            except Exception:
+                continue
+            try:
+                if self._publish_submit_in_bbs_iframe(prompt_txt):
+                    completed += 1
+            finally:
+                try:
+                    self.driver.switch_to.parent_frame()
+                except Exception:
+                    pass
+        return completed
+
+    def _publish_quick_scroll_nodes(self, nodes: List[Any]) -> Optional[int]:
+        max_stops = 12
+        if len(nodes) > max_stops:
+            step = len(nodes) / max_stops
+            targets = [nodes[min(len(nodes) - 1, int(i * step))] for i in range(max_stops)]
+            if targets[-1] is not nodes[-1]:
+                targets[-1] = nodes[-1]
+            wait_sec = 0.8
+        else:
+            targets = nodes
+            wait_sec = 3.0 if len(targets) <= 6 else 1.2
+        for node in targets:
+            self.driver.execute_script('arguments[0].scrollIntoView({block:"center"});', node)
+            if self.stop_requested.wait(wait_sec):
+                return None
+        return len(targets)
+
+    def _publish_dwell_and_exit_batch(self, elements: List[Any], node_ids: List[str], dwell_sec: float) -> bool:
+        self.driver.execute_script(self._PUBLISH_SCROLL_BATCH_JS, elements, 'center')
+        if self.stop_requested.wait(0.4):
+            return False
+
+        deadline = time.monotonic() + max(0.0, dwell_sec)
+        while True:
+            if self._should_stop():
+                return False
+            if node_ids:
+                try:
+                    all_ok = self.driver.execute_script(
+                        'return arguments[0].every(id => !!(window.__fnDoneSet && window.__fnDoneSet[id]));',
+                        node_ids,
+                    )
+                    if all_ok is True:
+                        break
+                except Exception:
+                    pass
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            if self.stop_requested.wait(min(10.0, rem)):
+                return False
+            try:
+                self.driver.execute_script(
+                    'document.dispatchEvent(new MouseEvent("mousemove", {bubbles:true, clientX:520, clientY:380}));'
+                )
+            except Exception:
+                pass
+
+        self.driver.execute_script(self._PUBLISH_SCROLL_BATCH_JS, elements, 'away')
+        if self.stop_requested.wait(2.5):
+            return False
+        return True
+
     def _publish_read_task(self):
         with PublishFrameContext(self.driver) as context:
             if not context.entered:
                 return None
+            jingdu_done = self._publish_complete_jingdu_mode()
+            if self._should_stop():
+                return None
             nodes = self.driver.find_elements(
-                By.CSS_SELECTOR, '.editor-content > [data-lexical-node-type="base-paragraph"], '
-                                 '.editor-content > [data-lexical-node-type="highlight-block"]')
+                By.CSS_SELECTOR,
+                '.editor-content > [data-lexical-node-type="base-paragraph"], '
+                '.editor-content > [data-lexical-node-type="highlight-block"], '
+                '.editor-content > [data-lexical-node-type="collapsible-block"], '
+                '.editor-content > ul, '
+                '.editor-content > ol, '
+                '[data-ipublish-question-group-type="rich_text_read_group"] [data-lexical-node-type="base-paragraph"]',
+            )
             scoped = self._publish_scoped_groups([{'element': node} for node in nodes])
-            count = 0
+            readable_nodes = []
+            topic_snippets = []
             for state in scoped:
                 node = state['element']
-                if not (node.get_attribute('textContent') or '').strip():
+                raw_text = (node.get_attribute('textContent') or '').strip()
+                if not raw_text:
                     continue
-                if self.driver.execute_script('return !!arguments[0].closest("[data-ipublish-question-group-type]")', node):
+                if self.driver.execute_script(
+                        'const grp = arguments[0].closest("[data-ipublish-question-group-type]"); '
+                        'const gtype = grp ? grp.getAttribute("data-ipublish-question-group-type") : ""; '
+                        'if (!grp) return false; '
+                        'if (gtype === "rich_text_read_group") return !!arguments[1]; '
+                        'return true;',
+                        node, bool(jingdu_done)):
                     continue
-                self.driver.execute_script('arguments[0].scrollIntoView({block:"center"});', node)
-                if self.stop_requested.wait(3):
+                readable_nodes.append(node)
+                if len(topic_snippets) < 3:
+                    topic_snippets.append(raw_text[:250])
+
+            discussions_done = self._publish_complete_discussion_groups(' '.join(topic_snippets))
+            if not readable_nodes:
+                return jingdu_done + discussions_done
+
+            metrics = None
+            try:
+                raw_metrics = self.driver.execute_script(self._PUBLISH_BATCH_METRICS_JS, readable_nodes)
+                if isinstance(raw_metrics, list) and len(raw_metrics) == len(readable_nodes):
+                    metrics = raw_metrics
+            except Exception:
+                metrics = None
+
+            if not metrics:
+                scrolled = self._publish_quick_scroll_nodes(readable_nodes)
+                return None if scrolled is None else (jingdu_done + discussions_done + scrolled)
+
+            try:
+                self.driver.execute_script(self._PUBLISH_FINISH_OBSERVER_JS)
+            except Exception:
+                pass
+            scope_title = str(getattr(getattr(self, '_publish_scope', None), 'title', '') or '').strip().lower()
+            is_vocab = scope_title == 'vocabulary'
+            batches = self._partition_publish_read_batches(metrics)
+            for batch in batches:
+                batch_els = [readable_nodes[m['idx']] for m in batch]
+                node_ids = [m['id'] for m in batch if m.get('id')]
+                max_chars = max(m.get('chars', 0) for m in batch)
+                base_dwell, retry_dwell = self._estimate_publish_read_dwell(max_chars, is_vocab=is_vocab)
+                if len(batches) > 1 or base_dwell >= 30:
+                    print(f"    正文阅读批次（{len(batch_els)} 节点，最长 {max_chars} 字符，驻留约 {base_dwell}s）...")
+                self.driver.execute_script(self._PUBLISH_SCROLL_BATCH_JS, batch_els, 'away')
+                if self.stop_requested.wait(0.8):
                     return None
-                count += 1
-            return count
+                if not self._publish_dwell_and_exit_batch(batch_els, node_ids, base_dwell):
+                    return None
+                if node_ids:
+                    try:
+                        failed_ids = self.driver.execute_script(
+                            'return arguments[0].filter(id => !!(window.__fnFailedSet && window.__fnFailedSet[id])'
+                            ' && !(window.__fnDoneSet && window.__fnDoneSet[id]));',
+                            node_ids,
+                        )
+                    except Exception:
+                        failed_ids = []
+                    if isinstance(failed_ids, list) and failed_ids:
+                        print(f"    有 {len(failed_ids)} 个正文节点停留时长不足，补偿驻留 {retry_dwell}s 重试...")
+                        if not self._publish_dwell_and_exit_batch(batch_els, failed_ids, retry_dwell):
+                            return None
+            return jingdu_done + discussions_done + len(readable_nodes)
 
     def _publish_play_task_media(self):
         with PublishFrameContext(self.driver) as context:
