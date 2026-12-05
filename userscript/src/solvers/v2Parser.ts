@@ -983,7 +983,8 @@ export class V2QuestionParser {
     //    对齐 Python `1422-1440`；单个 reply 内嵌多 choice 时退回 choice 列表）
     const allChoiceNodes = queryAll(
       target,
-      '.question-common-abs-reply > .question-common-abs-choice',
+      '.question-common-abs-reply > .question-common-abs-choice, ' +
+        '.question-common-abs-reply > .question-common-abs-banked-cloze',
       this.win,
     );
     if (allChoiceNodes.length >= 2) {
@@ -1018,19 +1019,25 @@ export class V2QuestionParser {
           /got it/i.test(textOf(element)),
       ),
     );
-    // 12. 纯视频（必须排除作答控件：视频 + 选择/填空页不能被当成纯视频吞掉）
+    // 12. 纯视频（必须排除作答控件：视频 + 选择/填空页不能被当成纯视频吞掉；
+    //     注意 `.question-video-player` / `.video-js` 是内层节点，必须往上查到
+    //     `.layout-container` / `.layoutBody-container` 整页作用域内是否含作答控件）
+    const VIDEO_WIDGET_EXCLUDE =
+      '.question-common-abs-choice, .question-common-abs-banked-cloze, .question-inputbox, ' +
+      '.option, .fe-scoop, textarea, input[type="text"], .scoop-select-wrapper, [role="combobox"]';
     const videoTier = queryAll(
       target,
       '.layoutBody-container, .question-video-point-read, .video-box, .video-js, ' +
         '.question-video-player',
       this.win,
-    ).filter(
-      (element) =>
-        Boolean(element.querySelector('video, .video-js, .question-video-player')) &&
-        !element.querySelector(
-          '.question-common-abs-choice, .question-inputbox, .option, .fe-scoop',
-        ),
-    );
+    ).filter((element) => {
+      if (!element.querySelector('video, .video-js, .question-video-player')) return false;
+      const scope = element.closest('.layout-container, .layoutBody-container') ?? element;
+      const widgets = [...scope.querySelectorAll(VIDEO_WIDGET_EXCLUDE)].filter(
+        (widget) => !widget.closest('.popupBox, .questionReplyBox, .video-popup'),
+      );
+      return widgets.length === 0;
+    });
     // 只保留最外层容器（`.video-box` 嵌在 `.layoutBody-container` 时不要重复解析）
     containers.push(
       videoTier.filter(
@@ -1329,9 +1336,19 @@ export class V2QuestionParser {
         element.tagName !== 'VIDEO',
     );
     if (controls.length) return null;
+    const video = container.querySelector('video');
+    const rawSrc =
+      String(video?.getAttribute('src') ?? '') ||
+      String((video as unknown as { currentSrc?: unknown } | null)?.currentSrc ?? '');
+    const normalizedSrc = rawSrc.split('#')[0].trim();
+    const label =
+      textOf(container.querySelector('.text-material-wrapper')) ||
+      directionTextOf(container.ownerDocument) ||
+      '视频观看页面';
+    const text = (normalizedSrc ? `${label} | ${normalizedSrc}` : label).slice(0, 900);
     return {
       number: 0,
-      text: textOf(container).slice(0, 900),
+      text,
       q_type: QuestionType.VIDEO,
       element: container,
       blank_count: 0,
@@ -1898,9 +1915,9 @@ export class V2QuestionParser {
   }
 
   private _parseStandardChoice(container: Element, directions: string): ParseResult {
-    const roots = [...container.querySelectorAll('.question-common-abs-choice')].filter(
-      (element) => isReallyVisible(element, this.win),
-    );
+    const roots = [
+      ...container.querySelectorAll('.question-common-abs-choice, .question-common-abs-banked-cloze'),
+    ].filter((element) => isReallyVisible(element, this.win));
     // P1-5：多个 `.question-common-abs-choice` 一律拆分为独立题；任何一个不足 2 个
     // 选项就放弃（不能把多个题目的选项合并成一道题）。
     const chosenRoots = roots.length > 1 ? roots : [container];
@@ -2078,22 +2095,28 @@ export class V2QuestionParser {
   }
 
   private _parseFillIn(container: Element): ParseResult {
-    if (container.querySelector('.layout-material-container, textarea.question-textarea-content')) {
-      return null;
-    }
+    if (container.querySelector('.option-wrapper .option, .banked-options .option')) return null;
     // B-9：按 Python `safe_find_elements` 的顺序取第一个命中的选择器家族，
-    // 不再把无关的 `<input>`（如 checkbox）全量合并进来。
+    // 不再把无关的 `<input>`（如 checkbox）全量合并进来；
+    // 若页内存在 `.fe-scoop` 空位（如左侧视频+右侧填空），不因 `.layout-material-container` 误拦截。
+    const scoops = queryAll(container, '.fe-scoop input:not([type="hidden"])', this.win);
     let inputs: Element[] = [];
-    for (const selector of FILL_INPUT_FAMILIES) {
-      const found = queryAll(container, selector, this.win);
-      if (found.length) {
-        inputs = found;
-        break;
+    if (scoops.length) {
+      inputs = scoops;
+    } else {
+      if (container.querySelector('.layout-material-container, textarea.question-textarea-content')) {
+        return null;
+      }
+      for (const selector of FILL_INPUT_FAMILIES) {
+        const found = queryAll(container, selector, this.win);
+        if (found.length) {
+          inputs = found;
+          break;
+        }
       }
     }
     inputs = sortInputs(inputs);
     if (!inputs.length) return null;
-    if (container.querySelector('.option-wrapper .option, .banked-options .option')) return null;
     if (inputs.length === 1) {
       const placeholder = attr(inputs[0], 'placeholder').toLowerCase();
       if (placeholder.includes('word') || placeholder.includes('不少于')) return null;
@@ -2303,7 +2326,7 @@ export class V2QuestionParser {
     if (
       target.querySelector(
         '.sequence-view, .sortable-list-wrapper, .question-common-abs-fill, ' +
-          '.question-common-abs-choice, .question-common-abs-dropdown',
+          '.question-common-abs-choice, .question-common-abs-banked-cloze, .question-common-abs-dropdown',
       )
     ) {
       return false;

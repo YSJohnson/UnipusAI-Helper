@@ -1005,7 +1005,7 @@ function isNextText(element: Element): boolean {
   const text = String(
     elementText(element) || element.getAttribute('aria-label') || '',
   ).toLowerCase();
-  if (!['下一题', 'next', '下一页', 'next question'].some((keyword) => text.includes(keyword))) {
+  if (!['下一题', '下一步', 'next', '下一页', 'next question'].some((keyword) => text.includes(keyword))) {
     return false;
   }
   return !text.includes('submit') && !text.includes('提交');
@@ -1062,7 +1062,8 @@ export function generateQuestionsSignature(
       .slice(0, 4)
       .map((option) => String(option.text ?? '').slice(0, 30))
       .join('|');
-    const progress = type === QuestionType.RECORD ? pageProgress : '';
+    const progress =
+      type === QuestionType.RECORD || type === QuestionType.VIDEO ? pageProgress : '';
     return `${question.number}:${type}:${textPreview}:${optionPreview}:${progress}`;
   });
   return md5Hex(parts.join('|')).slice(0, 16);

@@ -460,7 +460,7 @@ export class TaskOrchestrator {
     const start = this.now();
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       if (this._stop(signal)) return false;
-      const signature = generateQuestionsSignature(this.v2Parser.parseAll(doc));
+      const signature = generateQuestionsSignature(this.v2Parser.parseAll(doc), doc);
       if (signature !== prevSignature && signature !== 'empty') return true;
       if (this.now() - start >= timeout) return false;
       try {
@@ -596,7 +596,7 @@ export class TaskOrchestrator {
         }
       }
 
-      const signature = generateQuestionsSignature(questions);
+      const signature = generateQuestionsSignature(questions, doc);
       if (lastSignature && signature === lastSignature) {
         this._log('翻页后题目未变化，停止并保留未完成', 'warning');
         return { outcome: 'error', reason: '翻页未生效' };
@@ -620,15 +620,27 @@ export class TaskOrchestrator {
         (question) => !RECORD_TYPES.has(questionTypeName(question)),
       );
 
-      // 纯媒体页：播放完即完成。
+      // 纯媒体页：播放完即完成（如有翻页按钮则继续翻页做后续题目）。
       if (!answerable.length) {
         let mediaDone = true;
         for (const question of questions) {
-          const outcome =
-            questionTypeName(question) === 'VIDEO'
-              ? await this._solvesMedia.solveVideoQuestion(question, this._mediaDeps())
-              : await this._solvesMedia.solveAudioQuestion(question, this._mediaDeps());
-          if (!outcome) mediaDone = false;
+          if (questionTypeName(question) === 'VIDEO') {
+            const outcome = await this._solvesMedia.solveVideoQuestion(question, this._mediaDeps());
+            if (!outcome) {
+              mediaDone = false;
+            } else {
+              const videoEl =
+                question.element?.querySelector?.('video') ?? doc.querySelector('video');
+              const rawSrc =
+                String(videoEl?.getAttribute('src') ?? '') ||
+                String((videoEl as unknown as { currentSrc?: unknown })?.currentSrc ?? '');
+              const normalized = rawSrc.split('#')[0];
+              if (normalized) this._processedVideos.add(normalized);
+            }
+          } else {
+            const outcome = await this._solvesMedia.solveAudioQuestion(question, this._mediaDeps());
+            if (!outcome) mediaDone = false;
+          }
         }
         if (!mediaDone) return { outcome: 'error', reason: '音视频播放失败' };
         const next = page === maxPages - 1 ? null : findNextPageButton(doc);
@@ -656,10 +668,11 @@ export class TaskOrchestrator {
           }
           break;
         }
+        const preClickSignature = generateQuestionsSignature(this.v2Parser.parseAll(doc), doc);
         safeClick(next, win);
         const changed = await this.waitForContentChange(
           doc,
-          generateQuestionsSignature(questions),
+          preClickSignature,
           pageChangeTimeoutMs,
           pageChangePollMs,
           signal,
@@ -674,10 +687,11 @@ export class TaskOrchestrator {
       // P1-5：混合页（视频 + 题目）先播放视频并处理弹窗，再进入文字题作答。
       const hybridVideo = doc.querySelector('video');
       if (hybridVideo && answerable.length > 0) {
-        const key =
+        const rawKey =
           String(hybridVideo.getAttribute('src') ?? '') ||
           String((hybridVideo as unknown as { currentSrc?: unknown }).currentSrc ?? '') ||
           'inline-video';
+        const key = rawKey.split('#')[0] || 'inline-video';
         if (!this._processedVideos.has(key)) {
           this._processedVideos.add(key);
           this._log('检测到混合页视频，先播放视频并处理弹窗，再作答文字题');

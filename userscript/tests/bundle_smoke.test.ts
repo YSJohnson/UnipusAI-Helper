@@ -256,8 +256,7 @@ describe('dist/unipus-ai-helper.user.js · UserScript Header', () => {
     expect(BUNDLE_CODE.startsWith('// ==UserScript==')).toBe(true);
     expect(BUNDLE_CODE).toContain('// ==/UserScript==');
     expect(BUNDLE_CODE).toMatch(/^\/\/ @name\s+\S+/m);
-    expect(BUNDLE_CODE).toMatch(/^\/\/ @version\s+\d+\.\d+(?:\.\d+)?/m);
-    expect(BUNDLE_CODE).toMatch(/^\/\/ @version\s+0\.1\.1\s*$/m);
+    expect(BUNDLE_CODE).toMatch(/^\/\/ @version\s+\d+\.\d+(?:\.\d+)?\s*$/m);
     expect(BUNDLE_CODE).toMatch(/^\/\/ @run-at\s+document-start\s*$/m);
   });
 

@@ -4,6 +4,20 @@
 
 ---
 
+## Userscript v0.1.2 / 桌面版同步修复（2026-12-05）
+
+修复视频多步任务跳过后续题目及选择式 `Banked cloze` 解析卡死的问题（issue #82）。
+
+- **选择式 `Banked cloze` 解析与卡死修复**：
+  - 将 `.question-common-abs-reply > .question-common-abs-banked-cloze` 纳入独立选择题容器识别与 `StandardChoiceStrategy` / `v2Parser` 解析，把 10 个带 A–O 选项的选词填空块拆分为 10 道独立 `SINGLE_CHOICE` 题目以对齐官方答案接口，并在 `DiscussionBoardStrategy`、`VideoStrategy` 及 `isAudioOnlyPage` 中同步排除。
+  - 将 Python 桌面端 `WebDriverHelper.safe_find_element` 默认改为即时查找（`timeout=0`，仅显式传参时等待），消除 150 个选项逐一触发 5 秒隐式等待导致的 37.5 分钟界面卡死问题；同时让 `QuestionParser` 在 `_parse_all_once` 与 `_parse_single` 迭代中响应 `stop_requested` 停止信号。
+- **视频后接翻页题目多步流程修复**：
+  - Python 端 `_process_current_tab_content` 遇到 `VIDEO` 页时不再无条件提前结束，而是检测是否存在 `下一题` / `下一步` 翻页按钮（`_find_next_question_button` 同步支持「下一步」），存在时继续翻页完成后续填空/简答题并提交；`_generate_questions_signature` 将 `VIDEO` 页纳入进度条签名防止连续视频页签名碰撞。
+  - 油猴脚本端修复 `v2Parser` 纯视频作用域误吞混合页（`videoTier` 改为向上查至 `.layout-container` / `.layoutBody-container` 整页作用域排除 `.fe-scoop` 等作答控件，`_parseFillIn` 对含 `.fe-scoop` 输入框的页面放行）、稳定 `VIDEO` 题目签名以屏蔽 `.vjs-control-bar` 计时器波动，并在 `orchestrator` 中去重记录已播视频 URL 避免第 2 步重复播放。
+- **致谢**：感谢 [@Rin10X](https://github.com/Rin10X) 提供详细日志线索与测试环境协助复现验证（issue #82）。
+
+---
+
 ## Userscript v0.1.1（2026-12-04）
 
 补齐新题型适配并集中修复作答、交卷、媒体播放与批量流程问题。

@@ -3351,3 +3351,257 @@ describe('v2 orchestration · multi-blank matching answers (A-P0-2)', () => {
     ]);
   });
 });
+
+// --------------------------------------------------------------------------- //
+// Issue #82 回归：banked-cloze 选项块拆分 & 视频页后接下一步题目
+// --------------------------------------------------------------------------- //
+
+describe('Issue #82 · banked-cloze block splitting and video-to-next-page tasks', () => {
+  it('splits 10 .question-common-abs-banked-cloze blocks with 15 options (A..O) into 10 SINGLE_CHOICE questions', () => {
+    const blocks = Array.from({ length: 10 }, (_, idx) => {
+      const options = Array.from({ length: 15 }, (__, optIdx) => {
+        const letter = String.fromCharCode(65 + optIdx);
+        return `<div class="option"><div class="caption">${letter}</div><div class="content"><p>word_${letter}</p></div></div>`;
+      }).join('');
+      return `
+        <div class="question-common-abs-reply">
+          <div class="question-common-abs-banked-cloze">
+            <div class="component-htmlview ques-title"><p>(${idx + 1})</p></div>
+            <div class="option-wrap">${options}</div>
+          </div>
+        </div>
+      `;
+    }).join('');
+    const { win, doc } = createWindow(`
+      <div class="layout-container">
+        <div class="layoutBody-container has-material has-reply">
+          <div class="layout-material-container"><p>Passage text</p></div>
+          <div class="layout-reply-container"><div class="reply-wrap">${blocks}</div></div>
+        </div>
+      </div>
+    `);
+
+    const questions = new V2QuestionParser({ win }).parseAll(doc);
+    expect(questions).toHaveLength(10);
+    questions.forEach((question, index) => {
+      expect(question.q_type).toBe(QuestionType.SINGLE_CHOICE);
+      expect(question.text).toBe(`(${index + 1})`);
+      expect(question.options).toHaveLength(15);
+      expect(question.options?.map((o) => o.letter)).toEqual(
+        Array.from({ length: 15 }, (_, k) => String.fromCharCode(65 + k)),
+      );
+    });
+  });
+
+  it('parses video + .layout-material-container + 4 .fe-scoop inputs as FILL_IN', () => {
+    const { win, doc } = createWindow(`
+      <div class="layout-container">
+        <div class="layout-direction-container">
+          <div class="abs-direction"><div class="component-htmlview content"><p>Decide if the following statements are True (T) or False (F).</p></div></div>
+        </div>
+        <div class="layoutBody-container has-material has-reply">
+          <div class="layout-material-container">
+            <div class="video-material-wrapper"><video src="https://cdn.example.com/v1.mp4#duration=74.2"></video></div>
+          </div>
+          <div class="layout-reply-container">
+            <div class="question-common-abs-reply">
+              <div class="question-common-abs-scoop">
+                <p>1. Statement one <span class="fe-scoop"><input type="text" id="tf-1"></span></p>
+                <p>2. Statement two <span class="fe-scoop"><input type="text" id="tf-2"></span></p>
+                <p>3. Statement three <span class="fe-scoop"><input type="text" id="tf-3"></span></p>
+                <p>4. Statement four <span class="fe-scoop"><input type="text" id="tf-4"></span></p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    `);
+
+    const questions = new V2QuestionParser({ win }).parseAll(doc);
+    expect(questions).toHaveLength(1);
+    expect(questions[0].q_type).toBe(QuestionType.FILL_IN);
+    expect(questions[0].blank_count).toBe(4);
+    expect(questions[0].inputs).toHaveLength(4);
+  });
+
+  it('advances from pure VIDEO page via 下一步, avoids replaying same video on Step 2, and submits', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layout-container">
+        <div class="layout-direction-container">
+          <div class="abs-direction"><div class="component-htmlview content"><p>Watch a video clip.</p></div></div>
+        </div>
+        <div class="layoutBody-container has-material">
+          <div class="layout-material-container">
+            <video src="https://cdn.example.com/clip.mp4#duration=74.2"></video>
+          </div>
+        </div>
+      </div>
+      <footer id="pc-foot"><div class="question-common-course-page"><a class="btn" id="next-step">下一步</a></div></footer>
+    `);
+
+    doc.getElementById('next-step')!.addEventListener('click', () => {
+      doc.body.innerHTML = `
+        <div class="layout-container">
+          <div class="layout-direction-container">
+            <div class="abs-direction"><div class="component-htmlview content"><p>Decide True (T) or False (F).</p></div></div>
+          </div>
+          <div class="layoutBody-container has-material has-reply">
+            <div class="layout-material-container">
+              <video src="https://cdn.example.com/clip.mp4#duration=74.2"></video>
+            </div>
+            <div class="layout-reply-container">
+              <div class="question-common-abs-reply">
+                <p>1. First <span class="fe-scoop"><input type="text" id="s2-1"></span></p>
+                <p>2. Second <span class="fe-scoop"><input type="text" id="s2-2"></span></p>
+              </div>
+            </div>
+          </div>
+        </div>
+        <footer id="pc-foot"><div class="question-common-course-page"><a class="btn submit-btn" id="submit-step">提 交</a></div></footer>
+      `;
+      doc.getElementById('submit-step')!.addEventListener('click', (event) => {
+        (event.currentTarget as Element).remove();
+      });
+    });
+
+    const solveVideoQuestion = vi.fn(async () => true);
+    const ask = vi.fn(async () => '1.T 2.F');
+    const clock = fakeClock();
+    const orchestrator = new TaskOrchestrator({
+      config: baseConfig({ api_key: 'k', base_url: 'https://api.test/v1', model: 'm' }),
+      win,
+      aiClient: { enabled: true, ask },
+      answerProvider: null,
+      media: { solveVideoQuestion },
+      sleepFn: (ms) => clock.sleepFn(ms),
+      now: clock.now,
+    });
+
+    const result = await orchestrator.solveV2Task({
+      doc,
+      win,
+      readyTimeoutMs: 0,
+      pageChangeTimeoutMs: 1000,
+      pageChangePollMs: 10,
+    });
+
+    expect(result.outcome).toBe('done');
+    expect(result.pages).toBe(2);
+    expect(solveVideoQuestion).toHaveBeenCalledTimes(1);
+    expect(['#s2-1', '#s2-2'].map((id) => textInputValue(doc.querySelector(id)))).toEqual(['T', 'F']);
+    expect(doc.getElementById('submit-step')).toBeNull();
+  });
+
+  it('does not match inner .question-video-player/.video-js as pure VIDEO when sibling .fe-scoop exists (u4g34 Step 2)', () => {
+    const { win, doc } = createWindow(`
+      <div class="layout-container">
+        <div class="layout-direction-container">
+          <div class="abs-direction"><div class="component-htmlview content"><p>Decide True (T) or False (F).</p></div></div>
+        </div>
+        <div class="layoutBody-container has-material has-reply">
+          <div class="layout-material-container">
+            <div class="question-common-abs-material">
+              <div class="video-material-wrapper">
+                <div class="question-video-player">
+                  <div class="video-js">
+                    <video src="https://cdn.example.com/clip.mp4#duration=74.2"></video>
+                    <div class="vjs-control-bar">00:00 / 01:14</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="layout-reply-container">
+            <div class="question-common-abs-reply">
+              <div class="question-common-abs-scoop">
+                <p>1. One <span class="fe-scoop"><input type="text" id="b1"></span></p>
+                <p>2. Two <span class="fe-scoop"><input type="text" id="b2"></span></p>
+                <p>3. Three <span class="fe-scoop"><input type="text" id="b3"></span></p>
+                <p>4. Four <span class="fe-scoop"><input type="text" id="b4"></span></p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    `);
+
+    const questions = new V2QuestionParser({ win }).parseAll(doc);
+    expect(questions).toHaveLength(1);
+    expect(questions[0].q_type).toBe(QuestionType.FILL_IN);
+    expect(questions[0].blank_count).toBe(4);
+  });
+
+  it('keeps VIDEO question signature stable across playback timer updates so waitForContentChange waits for Step 2', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layout-container">
+        <div class="layout-progress-container"><div class="comp-question-progress"><div class="percent" style="width: 33.3333%;"></div></div></div>
+        <div class="layout-direction-container">
+          <div class="abs-direction"><div class="component-htmlview content"><p>Watch a video clip.</p></div></div>
+        </div>
+        <div class="layoutBody-container has-material">
+          <div class="layout-material-container">
+            <div class="text-material-wrapper"><p>Watch a video clip.</p></div>
+            <div class="question-video-player">
+              <div class="video-js">
+                <video src="https://cdn.example.com/clip.mp4#duration=74.2"></video>
+                <div class="vjs-control-bar" id="timer">00:00 / 01:14</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <footer id="pc-foot"><div class="question-common-course-page"><a class="btn" id="next-step">下一题</a></div></footer>
+    `);
+
+    const parser = new V2QuestionParser({ win });
+    const solveVideoQuestion = vi.fn(async () => {
+      // Simulate live video.js timer text changing during playback
+      doc.getElementById('timer')!.textContent = '01:14 / 01:14';
+      return true;
+    });
+    let flipTicks = 0;
+    const clock = fakeClock();
+    const orchestrator = new TaskOrchestrator({
+      config: baseConfig({ api_key: 'k', base_url: 'https://api.test/v1', model: 'm' }),
+      win,
+      aiClient: { enabled: true, ask: vi.fn(async () => '1.T') },
+      answerProvider: null,
+      media: { solveVideoQuestion },
+      sleepFn: async (ms) => {
+        flipTicks += 1;
+        await clock.sleepFn(ms);
+        if (flipTicks === 2) {
+          // Simulate React async render of Step 2 after 2 polling ticks
+          doc.body.innerHTML = `
+            <div class="layout-container">
+              <div class="layout-progress-container"><div class="comp-question-progress"><div class="percent" style="width: 66.6667%;"></div></div></div>
+              <div class="layoutBody-container has-material has-reply">
+                <div class="layout-material-container"><div class="question-video-player"><video src="https://cdn.example.com/clip.mp4#duration=74.2"></video></div></div>
+                <div class="layout-reply-container"><p>1. Check <span class="fe-scoop"><input type="text" id="s2-one"></span></p></div>
+              </div>
+            </div>
+            <footer id="pc-foot"><div class="question-common-course-page"><a class="btn submit-btn" id="submit-step">提 交</a></div></footer>
+          `;
+          doc.getElementById('submit-step')!.addEventListener('click', (event) => {
+            (event.currentTarget as Element).remove();
+          });
+        }
+      },
+      now: clock.now,
+    });
+
+    expect(parser.parseAll(doc)[0].q_type).toBe(QuestionType.VIDEO);
+    const result = await orchestrator.solveV2Task({
+      doc,
+      win,
+      readyTimeoutMs: 0,
+      pageChangeTimeoutMs: 5000,
+      pageChangePollMs: 100,
+    });
+
+    expect(result.outcome).toBe('done');
+    expect(result.pages).toBe(2);
+    expect(solveVideoQuestion).toHaveBeenCalledTimes(1);
+    expect(textInputValue(doc.getElementById('s2-one'))).toBe('T');
+  });
+});

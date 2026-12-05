@@ -667,9 +667,18 @@ class Selectors:
 class WebDriverHelper:
 
     @staticmethod
-    def safe_find_element(driver, selectors: List[str], parent=None) -> Optional[Any]:
+    def safe_find_element(driver, selectors: List[str], parent=None, timeout: float = 0) -> Optional[Any]:
         search_context = parent if parent else driver
-        wait = WebDriverWait(search_context, 5)
+        if timeout <= 0:
+            for selector in selectors:
+                try:
+                    for element in search_context.find_elements(By.CSS_SELECTOR, selector):
+                        if element.is_displayed():
+                            return element
+                except Exception:
+                    continue
+            return None
+        wait = WebDriverWait(search_context, timeout)
         for selector in selectors:
             try:
                 element = wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, selector)))
@@ -1128,8 +1137,9 @@ class QuestionParserStrategy(ABC):
 
 class QuestionParser:
 
-    def __init__(self, driver):
+    def __init__(self, driver, stop_requested: Optional[threading.Event] = None):
         self.driver = driver
+        self.stop_requested = stop_requested
         self.incomplete = False
         self.non_answer_containers = 0
         self.strategies: List[QuestionParserStrategy] = [
@@ -1278,6 +1288,8 @@ class QuestionParser:
         print(f"     找到 {len(containers)} 个题目容器")
 
         for idx, container in enumerate(containers, 1):
+            if self.stop_requested is not None and self.stop_requested.is_set():
+                return [], directions
             try:
                 if not self._is_really_visible(container):
                     print(f"      容器 {idx} 不可见，跳过")
@@ -1421,7 +1433,8 @@ class QuestionParser:
 
         choice_containers = self.driver.find_elements(
             By.CSS_SELECTOR,
-            '.question-common-abs-reply > .question-common-abs-choice'
+            '.question-common-abs-reply > .question-common-abs-choice, '
+            '.question-common-abs-reply > .question-common-abs-banked-cloze'
         )
 
         if len(choice_containers) >= 2:
@@ -1435,9 +1448,11 @@ class QuestionParser:
                 except:
                     pass
 
-            if reply_containers:
+            if len(reply_containers) >= 2:
                 print(f"     找到 {len(reply_containers)} 道独立选择题")
                 return reply_containers
+            print(f"     找到 {len(choice_containers)} 道独立选择题")
+            return choice_containers
 
         banked_containers = WebDriverHelper.safe_find_elements(
             self.driver,
@@ -1474,8 +1489,20 @@ class QuestionParser:
         )
         if video_containers:
             for container in video_containers:
-                has_questions = container.find_elements(By.CSS_SELECTOR,
-                                                        '.question-common-abs-choice, .question-inputbox, .option, .fe-scoop')
+                scope = container
+                try:
+                    scope = container.find_element(
+                        By.XPATH,
+                        'ancestor-or-self::*[contains(@class, "layout-container") or contains(@class, "layoutBody-container")][1]',
+                    )
+                except Exception:
+                    scope = container
+                has_questions = scope.find_elements(
+                    By.CSS_SELECTOR,
+                    '.question-common-abs-choice, .question-common-abs-banked-cloze, '
+                    '.question-inputbox, .option, .fe-scoop, textarea, input[type="text"], '
+                    '.scoop-select-wrapper',
+                )
                 if not has_questions:
                     print(f"     找到纯视频容器")
                     return [container]
@@ -1581,6 +1608,8 @@ class QuestionParser:
 
     def _parse_single(self, container, number: int, directions: str = "") -> Optional[Question]:
         for strategy in self.strategies:
+            if self.stop_requested is not None and self.stop_requested.is_set():
+                return None
             try:
                 if strategy.can_parse(container, self.driver):
                     print(f"      使用策略: {strategy.__class__.__name__}")
@@ -1632,6 +1661,7 @@ class DiscussionBoardStrategy(QuestionParserStrategy):
 
         banked_features = [
             '.question-material-banked-cloze-reply',
+            '.question-common-abs-banked-cloze',
             '.banked-options',
             '.fe-scoop[data-scoop-index]',
         ]
@@ -1982,6 +2012,8 @@ class BankedClozeStrategy(QuestionParserStrategy):
 
 
 class StandardChoiceStrategy(QuestionParserStrategy):
+    CHOICE_BLOCK_SELECTOR = '.question-common-abs-choice, .question-common-abs-banked-cloze'
+
     def _is_listening_choice_page(self, driver, directions: str = "") -> bool:
         direction_text = (directions or "").lower()
         if not direction_text:
@@ -2009,10 +2041,12 @@ class StandardChoiceStrategy(QuestionParserStrategy):
         return has_video_hint and has_choice_hint
 
     def can_parse(self, container, driver) -> bool:
-        if container.tag_name == 'div' and 'question-common-abs-choice' in (container.get_attribute('class') or ''):
+        cls = container.get_attribute('class') or ''
+        if container.tag_name == 'div' and (
+                'question-common-abs-choice' in cls or 'question-common-abs-banked-cloze' in cls):
             options = container.find_elements(By.CSS_SELECTOR, '.option-wrap .option, .option.isNotReview')
         else:
-            choices = container.find_elements(By.CSS_SELECTOR, '.question-common-abs-choice')
+            choices = container.find_elements(By.CSS_SELECTOR, self.CHOICE_BLOCK_SELECTOR)
             if choices:
                 if len(choices) > 1:
                     return False
@@ -2023,10 +2057,11 @@ class StandardChoiceStrategy(QuestionParserStrategy):
         return len(options) >= 2
 
     def parse(self, container, driver, question_number: int, directions: str = "") -> Optional[Question]:
-        if 'question-common-abs-choice' in (container.get_attribute('class') or ''):
+        cls = container.get_attribute('class') or ''
+        if 'question-common-abs-choice' in cls or 'question-common-abs-banked-cloze' in cls:
             choice_container = container
         else:
-            choices = container.find_elements(By.CSS_SELECTOR, '.question-common-abs-choice')
+            choices = container.find_elements(By.CSS_SELECTOR, self.CHOICE_BLOCK_SELECTOR)
             choice_container = choices[0] if choices else container
 
         try:
@@ -2036,7 +2071,7 @@ class StandardChoiceStrategy(QuestionParserStrategy):
         text = title_elem.text.strip() if title_elem else ""
 
         vocab_strategy = VocabularyTestStrategy()
-        options = vocab_strategy._extract_options(container, driver)
+        options = vocab_strategy._extract_options(choice_container, driver)
 
         is_listening_choice = self._is_listening_choice_page(driver, directions)
         is_video_choice = self._is_video_choice_page(driver, directions)
@@ -3832,6 +3867,7 @@ class VideoStrategy(QuestionParserStrategy):
         has_real_questions = (
                 container.find_elements(By.CSS_SELECTOR,
                                         '.question-common-abs-choice:not(.popupBox *), '
+                                        '.question-common-abs-banked-cloze:not(.popupBox *), '
                                         '.question-inputbox:not(.popupBox *), '
                                         '.option-wrap:not(.popupBox *), '
                                         '.fe-scoop') or
@@ -10607,7 +10643,7 @@ class AISolver:
         self.config = config
         self.stop_requested = threading.Event()
         self.ai_client = OpenAICompatibleClient(self.config)
-        self.parser = QuestionParser(driver)
+        self.parser = QuestionParser(driver, stop_requested=self.stop_requested)
         self.vocab_store = VocabularyStore()
         self.tts_engine = TTSEngine(
             getattr(config, 'tts_engine', 'auto') or 'auto',
@@ -12433,10 +12469,17 @@ class AISolver:
                         special_handled = True
                         if q.q_type == QuestionType.SELF_CHECK:
                             self_check_handled = True
-                        if q.q_type in [QuestionType.VOCABULARY_FLASHCARD, QuestionType.VIDEO]:
+                        if q.q_type == QuestionType.VOCABULARY_FLASHCARD:
                             print(f"    特殊内容处理完成")
                             self.processed_hashes.add(content_hash)
                             return True
+                        if q.q_type == QuestionType.VIDEO:
+                            if not self._find_next_question_button():
+                                print(f"    特殊内容处理完成")
+                                self.processed_hashes.add(content_hash)
+                                return True
+                            print("    视频播放完成，检测到后续题目，继续翻页作答")
+                            break
                         if q.q_type == QuestionType.DISCUSSION_BOARD:
                             print(f"    讨论区已处理")
                             self.processed_hashes.add(content_hash)
@@ -13864,7 +13907,7 @@ class AISolver:
                 text_preview = '|'.join(stable)
             option_preview = "|".join(opt.text[:30] for opt in q.options[:4])
             page_progress = ""
-            if q.q_type == QuestionType.RECORD:
+            if q.q_type in (QuestionType.RECORD, QuestionType.VIDEO):
                 try:
                     page_progress = self.driver.execute_script("""
                         const progress = document.querySelector('.comp-question-progress .percent');
@@ -13946,7 +13989,7 @@ class AISolver:
                     if btn.is_displayed() and btn.is_enabled():
                         text = btn.text.lower()
                         aria_label = (btn.get_attribute('aria-label') or '').lower()
-                        if any(k in text or k in aria_label for k in ['下一题', 'next', '下一页', 'next question']):
+                        if any(k in text or k in aria_label for k in ['下一题', '下一步', 'next', '下一页', 'next question']):
                             return btn
             except Exception as e:
                 error_msg = str(e)
@@ -13960,7 +14003,7 @@ class AISolver:
                 if not btn.is_displayed():
                     continue
                 text = btn.text.lower()
-                if any(k in text for k in ['下一题', 'next question', '下一页', 'next']):
+                if any(k in text for k in ['下一题', '下一步', 'next question', '下一页', 'next']):
                     if 'submit' not in text and '提交' not in text:
                         return btn
         except:
