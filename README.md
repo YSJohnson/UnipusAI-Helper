@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <img alt="Userscript" src="https://img.shields.io/badge/userscript-v0.1.1%20Beta-007AFF">
+  <img alt="Userscript" src="https://img.shields.io/badge/userscript-v0.1.2%20Beta-007AFF">
   <img alt="Desktop" src="https://img.shields.io/badge/desktop-v3.9.20-2561C7">
   <img alt="Manager" src="https://img.shields.io/badge/manager-Tampermonkey%20%7C%20ScriptCat-43B02A">
   <img alt="AI" src="https://img.shields.io/badge/api-OpenAI%20Compatible-111111">
@@ -28,9 +28,9 @@
 ## 版本选型
 
 > [!IMPORTANT]
-> **油猴脚本版（`v0.1.1`）** 是后续主线版本，零环境依赖、装好即用；目前仍处于早期迭代阶段，与 Python 桌面版同步维护，后期将全面转向油猴脚本版。欢迎提前使用并通过 Issue 反馈问题。
+> **油猴脚本版（`v0.1.2`）** 是后续主线版本，零环境依赖、装好即用；目前仍处于早期迭代阶段，与 Python 桌面版同步维护，后期将全面转向油猴脚本版。欢迎提前使用并通过 Issue 反馈问题。
 
-| 对比项 | 油猴脚本版（`v0.1.1`） | Python 桌面版（`v3.9.20`） |
+| 对比项 | 油猴脚本版（`v0.1.2`） | Python 桌面版（`v3.9.20`） |
 | --- | --- | --- |
 | **适用场景** | **推荐首选**，开箱即用 | 需要本地离线 Whisper 转写或本地 TTS |
 | **运行依赖** | 浏览器 + Tampermonkey / ScriptCat | Python 3.9+、Selenium、FFmpeg、浏览器驱动 |
@@ -369,40 +369,19 @@ UnipusAI-Helper/
 
 近期版本摘要（完整记录见 [CHANGELOG.md](CHANGELOG.md)）：
 
+### Userscript v0.1.2（2026-12-05）
+
+- `[fix]` 修复视频播放完成后后续翻页题目被跳过的问题（[#82](https://github.com/YSJohnson/UnipusAI-Helper/issues/82)）
+- `[fix]` 修复选择式选词填空（Banked cloze）卡死或无法作答的问题（[#82](https://github.com/YSJohnson/UnipusAI-Helper/issues/82)）
+- `[fix]` 修复含小数、数字或时间的填空答案被误删前缀及官方答案拆分异常的问题（[#92](https://github.com/YSJohnson/UnipusAI-Helper/issues/92)）
+
 ### Userscript v0.1.1（2026-12-04）
 
-- `[feat]` 新增量表滑块评估题（`pc-question-evaluation`）解析与自动提交
-- `[feat]` 自动跳过多文件 / 附件上传题（`question-multi-file-upload`）与已提交解析视图
-- `[fix]` 修复 `react-sortable-hoc` 拖拽排序题 0 分交卷问题，补充实时顺序校验
-- `[fix]` 修复弹窗答题视频漏点「提 交」问题，弹窗题改为官方答案 / AI 优先作答
-- `[fix]` 修复新版 UAI BBS 讨论区（`uai-bbs-ant-*`）发帖失败问题
-- `[fix]` 修复 `uai.unipus.cn` 目录批量跳转误报无反应及播放器重复初始化问题
-- `[fix]` 修复音频精读页日志缺失、进度归零与切页延迟报错问题
-- `[fix]` 修复跨题上下文累加、过期单元 0 分误重做、词汇跟读取消文案与 `unload` 监听问题
-
-### Userscript v0.1（2026-12-01 · 早期测试）
-
-- `[feat]` 推出零依赖单文件油猴脚本版，内置 Shadow DOM 磨砂悬浮工作台
-- `[feat]` 适配 `course-v2` / `course-v3` 双代播放器，支持官方答案接口、虚拟麦克风注入与目标正确率控分
-- `[feat]` 支持跨页断点续跑与脱敏日志 / 页面结构一键导出
-
-### Desktop v3.9.20（2026-11-30）
-
-- `[fix]` 解决浏览器切后台 / 最小化节流与断联问题（[#79](https://github.com/YSJohnson/UnipusAI-Helper/issues/79)、[PR #81](https://github.com/YSJohnson/UnipusAI-Helper/pull/81)）
-- `[fix]` 修复多教材扫描、分数误判、词汇跟读翻页与内嵌下拉多空作答（[PR #76](https://github.com/YSJohnson/UnipusAI-Helper/pull/76)、[#77](https://github.com/YSJohnson/UnipusAI-Helper/pull/77)、[#80](https://github.com/YSJohnson/UnipusAI-Helper/pull/80)）
-
-### Desktop v3.9.19（2026-11-27）
-
-- `[fix]` 修复长文本框聚焦输入与视频重复播放问题（[#75](https://github.com/YSJohnson/UnipusAI-Helper/issues/75)）
-- `[feat]` 补齐新版单元测试选词填空与翻译题型适配（[#74](https://github.com/YSJohnson/UnipusAI-Helper/issues/74)）
-
-### Desktop v3.9.18（2026-11-26）
-
-- `[fix]` 修复批量切换 Unit 超时与长文本提交确认超时（[#73](https://github.com/YSJohnson/UnipusAI-Helper/issues/73)）
-
-### Desktop v3.9.17（2026-11-26）
-
-- `[feat]` 新增实验性官方答案接口（`answer_api_enabled`），客观题优先直填并支持零 AI 配置运行客观题
+- `[feat]` 新增量表滑块评估题自动作答与提交
+- `[feat]` 新增多文件 / 附件上传题与已提交解析视图自动识别并跳过
+- `[fix]` 修复拖拽排序题 0 分交卷与弹窗答题视频漏点提交问题
+- `[fix]` 修复新版 UAI BBS 讨论区发帖失败及音频精读页播放异常问题
+- `[fix]` 修复目录页批量跳转误报无反应、播放器重复初始化、跨页上下文残留与过期单元误判重做问题
 
 ---
 
