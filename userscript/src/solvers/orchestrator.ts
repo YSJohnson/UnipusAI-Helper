@@ -64,6 +64,7 @@ import {
   preprocessAudioTranscriptIfNeeded as defaultPreprocessAudio,
   solveAudioQuestion as defaultSolveAudio,
   solveVideoQuestion as defaultSolveVideo,
+  tryFastSkipMedia,
 } from './mediaSolvers';
 import {
   solveRecordQuestion as defaultSolveRecord,
@@ -1044,6 +1045,7 @@ export class TaskOrchestrator {
       parser: this.v2Parser,
       // #6：`video_playback_rate` 同时作用于 <audio>（上限 2x 由 mediaSolvers 兜底）。
       playbackRate: Number(this.config.video_playback_rate ?? 2),
+      fastSkip: Boolean(this.config.media_fast_skip),
       // #2：视频弹窗题优先用官方答案（只 peek，不推进游标），失败再走 AI。
       officialAnswer: (popup: { options: { letter?: string }[] }): string | null => {
         const provider = this.answerProvider;
@@ -1657,6 +1659,8 @@ export class TaskOrchestrator {
         (Number.isFinite(duration) && duration > 0 ? duration * 1000 + 60000 : 60000),
     );
     const start = this.now();
+    const startCurrentTime =
+      Number((element as unknown as { currentTime?: unknown }).currentTime) || 0;
     let attempts = 0;
     let finished = false;
     for (;;) {
@@ -1669,6 +1673,13 @@ export class TaskOrchestrator {
       if ((element as unknown as { ended?: unknown }).ended === true) {
         finished = true;
         break;
+      }
+      if (this.config.media_fast_skip) {
+        tryFastSkipMedia(
+          element,
+          { startedAtMs: start, startCurrentTime, nowMs: this.now() },
+          (msg) => this._log(msg),
+        );
       }
       if (
         attempts > 100000 ||

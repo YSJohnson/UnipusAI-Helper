@@ -1356,6 +1356,13 @@ export class WorkbenchUI {
       '逐词跟读录音',
       '开启时逐词跟读录音；关闭时直接翻到最后一词（不录音）',
     );
+    this._switchRow(
+      group,
+      '音视频快进',
+      'media_fast_skip',
+      '播放 2 秒后跳到结尾前 2 秒',
+      '开启后检测到音视频播放满 2 秒自动拖到最后 2 秒（适用于不考核时长的任务）',
+    );
     this._field(
       group,
       '跳过录音模式',
