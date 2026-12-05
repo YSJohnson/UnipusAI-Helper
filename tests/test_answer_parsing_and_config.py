@@ -541,6 +541,65 @@ class AnswerApiAlignmentTests(unittest.TestCase):
             {1: "14.5 million", 2: "9:30 am"},
         )
 
+    def test_single_line_digit_leading_fill_reformatting_avoids_decimal_collision(self):
+        from unipus_helper.accuracy_control import _format_numbered
+
+        solver = object.__new__(m.AISolver)
+        cases = [
+            (
+                "Putting on a (1), only about (2) and (3) remain an (4).",
+                "1. suggested playlist\n2. 60%\n3. 90%\n4. umbrella term",
+                "1.suggested playlist 2. 60% 3. 90% 4.umbrella term",
+                ["suggested playlist", "60%", "90%", "umbrella term"],
+            ),
+            (
+                "Need (1) to capture (2) tons (3).",
+                "1. direct air capture (DAC) plants\n2. 40 billion to 80 billion\n3. dramatically",
+                "1.direct air capture (DAC) plants 2. 40 billion to 80 billion 3.dramatically",
+                ["direct air capture (DAC) plants", "40 billion to 80 billion", "dramatically"],
+            ),
+            (
+                "Ratio is (1) and value is (2).",
+                "1. 3.14\n2. 2.5",
+                "1. 3.14 2. 2.5",
+                ["3.14", "2.5"],
+            ),
+        ]
+        for stem, raw, expected_formatted, expected_values in cases:
+            with self.subTest(expected=expected_values):
+                q = m.Question(
+                    number=1,
+                    text=stem,
+                    q_type=m.QuestionType.FILL_IN,
+                    element=None,
+                    blank_count=len(expected_values),
+                )
+                normalized = solver._normalize_fill_answer_capitalization(q, raw)
+                self.assertEqual(normalized, expected_formatted)
+                self.assertEqual(
+                    m.AnswerExecutor._parse_banked_answer(normalized, len(expected_values)),
+                    expected_values,
+                )
+
+        shifted = m.AISolver._shift_blank_answer(
+            "1. visibility\n2. 13 billion\n3. intelligent",
+            offset=1,
+            count=2,
+            total_blanks=3,
+        )
+        self.assertEqual(shifted, "1. 13 billion 2.intelligent")
+        self.assertEqual(
+            m.AnswerExecutor._parse_banked_answer(shifted, 2),
+            ["13 billion", "intelligent"],
+        )
+
+        formatted = _format_numbered(["suggested playlist", "60%", "14.5 million", "umbrella term"])
+        self.assertEqual(formatted, "1.suggested playlist 2. 60% 3. 14.5 million 4.umbrella term")
+        self.assertEqual(
+            m.AnswerExecutor._parse_banked_answer(formatted, 4),
+            ["suggested playlist", "60%", "14.5 million", "umbrella term"],
+        )
+
 
 
 if __name__ == "__main__":  # pragma: no cover
