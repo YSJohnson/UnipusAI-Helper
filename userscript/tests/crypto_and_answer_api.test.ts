@@ -19,13 +19,17 @@ import {
   AnswerApiError,
   ANSWER_API_ITEM_KINDS,
   ANSWER_API_SUPPORTED_TYPES,
+  buildCourseNodeIndex,
   buildToken,
   childAnswers,
   CODE_MESSAGES,
   decryptAnswers,
   DEFAULT_HOST,
   DEFAULT_SECRET,
+  extractLexicalPlainText,
   fetchAnswers,
+  fetchCourseNodeIndex,
+  findCourseSectionNode,
   flattenItems,
   gmAnswerTransport,
   isObjectiveAnswers,
@@ -1356,6 +1360,161 @@ describe('OfficialAnswerProvider', () => {
     expect(provider.stats.used).toBe(0);
     expect(provider.stats.fallback).toBe(0);
   });
+
+  it('drills down from course-v3 parent or text-sibling node via course tree', async () => {
+    const v3Instance = 'course-v3:8088a2f9300fbc5+xgkdxyy+20250620101631';
+    const courseTree = {
+      units: [
+        {
+          id: 'u4',
+          url: 'u4',
+          role: 'unit',
+          children: [
+            {
+              id: 'u4g644',
+              url: 'u4g644',
+              role: 'node',
+              name: 'Synonyms',
+              externalNodeId: 'kobeUMDpwQJTaMt2',
+              children: [
+                {
+                  id: 'u4g645',
+                  url: 'u4g645',
+                  role: 'group',
+                  tab_type: 'text',
+                  externalNodeId: 'mdtRZEFLAZY9j4R2',
+                },
+                {
+                  id: 'u4g646',
+                  url: 'u4g646',
+                  role: 'group',
+                  tab_type: 'task',
+                  externalNodeId: 'NdffvozfBlOULLK0==DISFdDN66cQFhn4t',
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    const items = [{ answer: JSON.stringify({ children: [{ answers: ['devastation'] }, { answers: ['palpable'] }] }) }];
+    const calls: string[] = [];
+    const transport: AnswerTransport = async (request) => {
+      calls.push(request.url);
+      if (request.url.includes('/course/api/course/')) {
+        return { status: 200, text: JSON.stringify({ code: 0, course: JSON.stringify(courseTree) }) };
+      }
+      if (request.url.includes('/u4g644/default')) {
+        return { status: 200, text: JSON.stringify({ code: 2, message: 'No record in db' }) };
+      }
+      if (request.url.includes('/u4g645/default')) {
+        return { status: 200, text: JSON.stringify({ code: 2, message: 'question instance not exist!' }) };
+      }
+      if (request.url.includes('/u4g646/default')) {
+        return {
+          status: 200,
+          text: JSON.stringify({ code: 0, k: K, data: encryptItems(items, K), publish_version: 1 }),
+        };
+      }
+      return { status: 404, text: '{}' };
+    };
+    const provider = freshProvider(
+      { answer_api_enabled: true, answer_api_cache: true },
+      { transport, sleep: async () => {} },
+    );
+
+    // 场景 1：外壳 URL 落在父节点 u4g644（No record in db）→ 自动下钻到 u4g646
+    const parentUrl = `https://ucontent.unipus.cn/_ipublishpc_default/pc.html#/${v3Instance}/courseware/u4/u4g644`;
+    await expect(provider.prepare(parentUrl)).resolves.toBe(true);
+    expect(provider.node).toBe('u4g646');
+    expect(provider.flat).toEqual(['devastation', 'palpable']);
+
+    // 场景 2：外壳 URL 落在首段题干文字节点 u4g645 → 通过父节点 u4g644 定位到唯一兄弟题组 u4g646（命中缓存）
+    const siblingUrl = `https://ucontent.unipus.cn/_ipublishpc_default/pc.html#/${v3Instance}/courseware/u4/u4g644/u4g645`;
+    await expect(provider.prepare(siblingUrl)).resolves.toBe(true);
+    expect(provider.node).toBe('u4g646');
+    expect(provider.flat).toEqual(['devastation', 'palpable']);
+    // 课程树只请求一次，且 u4g646 第二次命中缓存不再发网络请求
+    expect(calls.filter((u) => u.includes('/course/api/course/'))).toHaveLength(1);
+    expect(calls.filter((u) => u.includes('/u4g646/default'))).toHaveLength(1);
+  });
+
+  it('resolves multi-group course-v3 sections by group externalNodeId', async () => {
+    const v3Instance = 'course-v3:8088a2f9300fbc5+xgkdxyy+20250620101631';
+    const courseTree = {
+      units: [
+        {
+          id: 'u2g241',
+          url: 'u2g241',
+          role: 'node',
+          children: [
+            { id: 'u2g262', url: 'u2g262', role: 'group', tab_type: 'task', externalNodeId: 'ext-group-1' },
+            { id: 'u2g263', url: 'u2g263', role: 'group', tab_type: 'task', externalNodeId: 'ext-group-2' },
+          ],
+        },
+      ],
+    };
+    const items1 = [{ answer: JSON.stringify({ children: [{ answers: ['alpha'] }] }) }];
+    const items2 = [{ answer: JSON.stringify({ children: [{ answers: ['beta'] }] }) }];
+    const transport: AnswerTransport = async (request) => {
+      if (request.url.includes('/course/api/course/')) {
+        return { status: 200, text: JSON.stringify({ code: 0, course: JSON.stringify(courseTree) }) };
+      }
+      if (request.url.includes('/u2g241/default')) {
+        return { status: 200, text: JSON.stringify({ code: 2, message: 'No record in db' }) };
+      }
+      if (request.url.includes('/u2g262/default')) {
+        return { status: 200, text: JSON.stringify({ code: 0, k: K, data: encryptItems(items1, K) }) };
+      }
+      if (request.url.includes('/u2g263/default')) {
+        return { status: 200, text: JSON.stringify({ code: 0, k: K, data: encryptItems(items2, K) }) };
+      }
+      return { status: 404, text: '{}' };
+    };
+    const provider = freshProvider(
+      { answer_api_enabled: true, answer_api_cache: true },
+      { transport, sleep: async () => {} },
+    );
+
+    const url = `https://ucontent.unipus.cn/_ipublishpc_default/pc.html#/${v3Instance}/courseware/u2/u2g241`;
+    await expect(provider.prepare(url)).resolves.toBe(false);
+    expect(provider.reason).toContain('多题组小节');
+
+    const first = await provider.fetchGroupAnswers('ext-group-1');
+    const second = await provider.fetchGroupAnswers('ext-group-2');
+    expect(first?.node).toBe('u2g262');
+    expect(second?.node).toBe('u2g263');
+    expect(flattenItems(first?.items)).toEqual(['alpha']);
+    expect(flattenItems(second?.items)).toEqual(['beta']);
+  });
+
+  it('aligns paired TRUE_FALSE + correction official answers (2 children per question)', () => {
+    const tfQuestions = [
+      question({ q_type: QuestionType.TRUE_FALSE }),
+      question({ q_type: QuestionType.TRUE_FALSE }),
+      question({ q_type: QuestionType.TRUE_FALSE }),
+    ];
+    const pairedValues = [
+      ['F'],
+      ['Correction for Q1'],
+      ['T'],
+      [],
+      ['F'],
+      ['Correction for Q3'],
+    ];
+    expect(answerApiConvert(tfQuestions, pairedValues)).toEqual(['F', 'T', 'F']);
+
+    const provider = freshProvider({ answer_api_enabled: true });
+    provider.active = true;
+    provider.items = [
+      {
+        answer: JSON.stringify({
+          children: pairedValues.map((answers) => ({ answers })),
+        }),
+      },
+    ];
+    expect(answerApiAlign(provider, tfQuestions, 0)).toEqual([0, ['F', 'T', 'F']]);
+  });
 });
 
 // --------------------------------------------------------------------------- //
@@ -1534,5 +1693,197 @@ describe('answerApiQuestionSlots / answerApiQuestionAnswer / answerApiConvert', 
         '7. 9.6 million',
       ].join('\n'),
     );
+  });
+
+  it('indexes section nodes and disambiguates duplicate titles by breadcrumb and occurrence', () => {
+    const course = {
+      units: [
+        {
+          id: 'u4',
+          role: 'unit',
+          name: 'Toward a sustainable future',
+          externalNodeId: 'chap-u4',
+          children: [
+            {
+              id: 'u4g604',
+              role: 'node',
+              name: 'Exploring the frontier',
+              children: [
+                {
+                  id: 'u4g605',
+                  role: 'node',
+                  name: 'Reading 1',
+                  children: [
+                    {
+                      id: 'u4g608',
+                      role: 'node',
+                      name: 'Reading and synthesizing',
+                      children: [
+                        {
+                          id: 'u4g609',
+                          role: 'node',
+                          name: 'Global understanding',
+                          externalNodeId: 'anc-r1-gu',
+                          children: [{ id: 'u4g611', role: 'group', tab_type: 'task', externalNodeId: 'grp-r1-gu' }],
+                        },
+                      ],
+                    },
+                  ],
+                },
+                {
+                  id: 'u4g653',
+                  role: 'node',
+                  name: 'Reading 2',
+                  children: [
+                    {
+                      id: 'u4g656',
+                      role: 'node',
+                      name: 'Reading and synthesizing',
+                      children: [
+                        {
+                          id: 'u4g657',
+                          role: 'node',
+                          name: 'Global understanding',
+                          externalNodeId: 'anc-r2-gu',
+                          children: [{ id: 'u4g659', role: 'group', tab_type: 'task', externalNodeId: 'grp-r2-gu' }],
+                        },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+        {
+          id: 'u5',
+          role: 'unit',
+          name: 'Seeking wonder materials',
+          externalNodeId: 'chap-u5',
+          children: [
+            {
+              id: 'u5g100',
+              role: 'node',
+              name: 'Global understanding',
+              externalNodeId: 'anc-u5-gu',
+            },
+          ],
+        },
+      ],
+    };
+    const index = buildCourseNodeIndex(course);
+    // 按面包屑精准区分 Reading 1 与 Reading 2 的同名小节
+    const r1 = findCourseSectionNode(index, {
+      unitId: 'u4',
+      title: 'Global understanding',
+      section: 'Exploring the frontier / Reading 1 / Reading and synthesizing',
+    });
+    expect(r1?.nodeId).toBe('u4g609');
+    expect(r1?.externalNodeId).toBe('anc-r1-gu');
+    expect(r1?.pathIds).toEqual(['u4', 'u4g604', 'u4g605', 'u4g608', 'u4g609']);
+
+    const r2 = findCourseSectionNode(index, {
+      unitId: 'u4',
+      title: 'Global understanding',
+      section: 'Exploring the frontier / Reading 2 / Reading and synthesizing',
+    });
+    expect(r2?.nodeId).toBe('u4g657');
+    expect(r2?.externalNodeId).toBe('anc-r2-gu');
+
+    // 无面包屑时按 occurrence 兜底，且不跨单元串题
+    const byOcc = findCourseSectionNode(index, {
+      unitId: 'u4',
+      title: 'Global understanding',
+      occurrence: 1,
+    });
+    expect(byOcc?.externalNodeId).toBe('anc-r2-gu');
+
+    const u5 = findCourseSectionNode(index, {
+      unitId: 'u5',
+      title: 'Global understanding',
+    });
+    expect(u5?.externalNodeId).toBe('anc-u5-gu');
+
+    expect(
+      findCourseSectionNode(index, { unitId: 'u6', title: 'Global understanding' }),
+    ).toBeNull();
+  });
+
+  it('extracts plain text from course-v3 Lexical rich-text JSON answers', () => {
+    const lexicalSingle = JSON.stringify({
+      root: {
+        children: [
+          {
+            type: 'base-paragraph',
+            children: [
+              {
+                detail: 0,
+                format: 0,
+                mode: 'normal',
+                style: 'font-family: CrimsonText;font-size: calc(1.1 * var(--editor-base-font-size));',
+                text: 'They are talking about audacious infrastructure projects, but could',
+                type: 'text',
+                version: 1,
+              },
+              {
+                detail: 0,
+                format: 8,
+                mode: 'normal',
+                style: 'font-family: CrimsonText;font-size: calc(1.1 * var(--editor-base-font-size));',
+                text: ', if they work out,',
+                type: 'text',
+                version: 1,
+              },
+              {
+                detail: 0,
+                format: 0,
+                mode: 'normal',
+                style: 'font-family: CrimsonText;font-size: calc(1.1 * var(--editor-base-font-size));',
+                text: ' have a truly transformative impact.',
+                type: 'text',
+                version: 1,
+              },
+            ],
+          },
+        ],
+        type: 'root',
+        version: 1,
+      },
+    });
+    const lexicalMulti = JSON.stringify({
+      root: {
+        type: 'root',
+        children: [
+          { type: 'base-paragraph', children: [{ type: 'text', text: 'Title line' }] },
+          {
+            type: 'base-paragraph',
+            children: [
+              { type: 'text', text: 'First line' },
+              { type: 'linebreak' },
+              { type: 'text', text: 'Second line' },
+            ],
+          },
+        ],
+      },
+    });
+
+    expect(extractLexicalPlainText(lexicalSingle)).toBe(
+      'They are talking about audacious infrastructure projects, but could, if they work out, have a truly transformative impact.',
+    );
+    expect(extractLexicalPlainText(lexicalMulti)).toBe('Title line\nFirst line\nSecond line');
+    expect(extractLexicalPlainText('plain answer')).toBeNull();
+    expect(extractLexicalPlainText('{"foo":"bar"}')).toBeNull();
+
+    const parsed = childAnswers({
+      answer: JSON.stringify({
+        children: [{ answers: [lexicalSingle] }, { answers: [lexicalMulti] }],
+      }),
+    });
+    expect(parsed).toEqual([
+      [
+        'They are talking about audacious infrastructure projects, but could, if they work out, have a truly transformative impact.',
+      ],
+      ['Title line\nFirst line\nSecond line'],
+    ]);
   });
 });

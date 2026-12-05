@@ -25,7 +25,7 @@ import type {
   RunnerActionResult,
   RunnerOrchestratorLike,
 } from '../src/engine/runner';
-import { AppRunner, attachIframeWorker } from '../src/engine/runner';
+import { AppRunner, attachIframeWorker, resolveAnchorInDocument } from '../src/engine/runner';
 import {
   SESSION_STORAGE_KEY,
   SessionStore,
@@ -3577,6 +3577,77 @@ describe('AppRunner', () => {
     runner.dispose();
     again.dispose();
   });
+
+  it('updates task list score when redoing a low-score task via markTaskDone or quickSolve', async () => {
+    const session = new SessionStore({ now: () => 2000 });
+    session.setTasks([
+      makeTask({
+        id: 'task-redo',
+        _unit_id: 'u4',
+        l1_title: 'Detailed understanding',
+        display: 'Detailed understanding · 已有 40 分',
+        status: 'done',
+        score: 40,
+        session_score: 40,
+        score_abnormal: true,
+      }),
+    ]);
+
+    // 1. 即使任务已是 done 且未勾选，markTaskDone 收到新分数 100 仍应更新 score/session_score 且不重复累加 completedCount
+    const prevCompleted = session.state.completedCount;
+    session.markTaskDone('task-redo', 100, false);
+    expect(session.state.completedCount).toBe(prevCompleted);
+    expect(session.tasks[0].score).toBe(100);
+    expect(session.tasks[0].session_score).toBe(100);
+    expect(session.tasks[0].score_abnormal).toBe(false);
+
+    // 2. 「处理当前页」（quickSolve）重做把 40 分刷到 100 分后，应自动同步回任务列表
+    session.updateTaskScore('task-redo', 40, true);
+    expect(session.tasks[0].score).toBe(40);
+    expect(session.tasks[0].score_abnormal).toBe(true);
+
+    const { win, doc } = createWindow(
+      '<!doctype html><html><body>' +
+        '<h2 id="anchor-detail" data-lexical-node-anchor="anchor-detail">Detailed understanding</h2>' +
+        '<div data-ipublish-question-group-type="fill_blanks_group" id="g1"></div>' +
+        '</body></html>',
+      'https://ucontent.unipus.cn/publishpc_default/pc.html#/course-v3:abc/courseware/u4#anchor-detail',
+    );
+    const orchestrator = {
+      async solveV2Task() {
+        return { outcome: 'done' as const };
+      },
+      async solveV3InDocument() {
+        return { outcome: 'done' as const, groups: 1, score: 100 };
+      },
+      async solvePublishQuizInDocument() {
+        return true;
+      },
+      isScoreAbnormal(score: number | null | undefined) {
+        return typeof score === 'number' && score < 80;
+      },
+    } as unknown as RunnerOrchestratorLike;
+
+    const runner = new AppRunner({
+      win,
+      doc,
+      config: makeConfig({ score_threshold: 80 }),
+      session,
+      orchestratorFactory: () => orchestrator,
+      sleepFn: async () => undefined,
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+      iframeWaitMs: 0,
+      iframePollMs: 1,
+    });
+    const res = await runner.quickSolve();
+    expect(res.ok).toBe(true);
+    expect(session.tasks[0].score).toBe(100);
+    expect(session.tasks[0].session_score).toBe(100);
+    expect(session.tasks[0].score_abnormal).toBe(false);
+    runner.dispose();
+  });
 });
 
 // --------------------------------------------------------------------------- //
@@ -3914,5 +3985,204 @@ describe('AppRunner · v3 content iframe readiness', () => {
     await expect(waitIframe(runner, 2000)).resolves.toBe(frame);
     expect(polls).toBe(0);
     runner.dispose();
+  });
+});
+
+describe('in-book v3 continuation without returning to directory', () => {
+  function mountBookShell(bookBodyHtml: string, hashAnchor: string) {
+    const host = createWindow(
+      '<!doctype html><html><body></body></html>',
+      'https://ucontent.unipus.cn/_ipublishpc_default/pc.html?courseResourceId=20001387765#/course-v3:demo+book+2025/courseware/u4/u4g1',
+    );
+    const book = createWindow(
+      `<!doctype html><html><body><div class="editor-content">${bookBodyHtml}</div></body></html>`,
+      `https://ipub.unipus.cn/learner/textbook/book/b1/chapter/c1#${hashAnchor}`,
+    );
+    const frame = host.doc.createElement('iframe');
+    frame.id = 'ipublish-pc-book-easy-iframe';
+    frame.setAttribute(
+      'src',
+      `https://ipub.unipus.cn/learner/textbook/book/b1/chapter/c1#${hashAnchor}`,
+    );
+    Object.defineProperty(frame, 'contentDocument', {
+      configurable: true,
+      get: () => book.doc,
+    });
+    Object.defineProperty(frame, 'contentWindow', {
+      configurable: true,
+      get: () => book.win,
+    });
+    host.doc.body.appendChild(frame);
+    return { host, book, frame };
+  }
+
+  it('continues directly to next tasks inside the same v3 book chapter without navigating back to directory', async () => {
+    const { host } = mountBookShell(
+      `
+        <h2 data-lexical-node-type="heading" data-lexical-node-anchor="anc-1" id="anc-1">Viewing and synthesizing</h2>
+        <div data-ipublish-question-group-type="fill_blanks_group" id="g1"></div>
+        <h2 data-lexical-node-type="heading" data-lexical-node-anchor="anc-2" id="anc-2">Global understanding</h2>
+        <div data-ipublish-question-group-type="fill_blanks_group" id="g2"></div>
+        <h2 data-lexical-node-type="heading" data-lexical-node-anchor="anc-3" id="anc-3">Detailed understanding</h2>
+        <div data-ipublish-question-group-type="true_false_group" id="g3"></div>
+      `,
+      'anc-1',
+    );
+
+    let now = 1000;
+    const session = new SessionStore({ now: () => now });
+    session.setTasks([
+      makeTask({ id: 'task-0', l1_title: 'Viewing and synthesizing', _unit_id: 'u4', status: 'todo' }),
+      makeTask({ id: 'task-1', l1_title: 'Global understanding', _unit_id: 'u4', status: 'todo' }),
+      makeTask({ id: 'task-2', l1_title: 'Detailed understanding', _unit_id: 'u4', status: 'todo' }),
+    ]);
+    session.startBatch('https://uai.unipus.cn/app/cmgt/resource-detail/20001387765#&u4');
+    session.setActiveTask('task-0', 0, '');
+    session.save();
+
+    const visited: string[] = [];
+    const seenAnchors: string[] = [];
+    const fake: RunnerOrchestratorLike = {
+      solveV2Task: async () => ({ outcome: 'done', score: 100 }),
+      solveV3InDocument: async (opts) => {
+        seenAnchors.push(opts.scope?.startAnchor ?? '');
+        return { outcome: 'done', groups: 1, score: 100 };
+      },
+      solvePublishQuizInDocument: async () => true,
+      isScoreAbnormal: () => false,
+    };
+
+    const runner = new AppRunner({
+      win: host.win,
+      doc: host.doc,
+      config: makeConfig({ answer_api_enabled: false }),
+      session,
+      tabId: 'tab-book',
+      navigate: (url) => visited.push(url),
+      orchestratorFactory: () => fake,
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+      sleepFn: async () => undefined,
+    });
+
+    await runner.onPageReady();
+    // 3 道同单元题全部在书本内连续完成，0 次退出到目录页
+    expect(visited).toEqual([]);
+    expect(seenAnchors).toEqual(['anc-1', 'anc-2', 'anc-3']);
+    expect(runner.snapshot().tasks.every((t) => t.status === 'done')).toBe(true);
+    expect(session.running).toBe(false);
+    runner.dispose();
+  });
+
+  it('falls back to directory navigation when the next task is in a different unit', async () => {
+    const { host } = mountBookShell(
+      `
+        <h2 data-lexical-node-type="heading" data-lexical-node-anchor="anc-1" id="anc-1">Viewing and synthesizing</h2>
+        <div data-ipublish-question-group-type="fill_blanks_group" id="g1"></div>
+      `,
+      'anc-1',
+    );
+
+    const session = new SessionStore({ now: () => 2000 });
+    session.setTasks([
+      makeTask({ id: 'task-0', l1_title: 'Viewing and synthesizing', _unit_id: 'u4', status: 'todo' }),
+      makeTask({ id: 'task-1', l1_title: 'Setting the scene', _unit_id: 'u5', status: 'todo' }),
+    ]);
+    session.startBatch('https://uai.unipus.cn/app/cmgt/resource-detail/20001387765#&u4');
+    session.setActiveTask('task-0', 0, '');
+    session.save();
+
+    const visited: string[] = [];
+    const fake: RunnerOrchestratorLike = {
+      solveV2Task: async () => ({ outcome: 'done', score: 100 }),
+      solveV3InDocument: async () => ({ outcome: 'done', groups: 1, score: 100 }),
+      solvePublishQuizInDocument: async () => true,
+      isScoreAbnormal: () => false,
+    };
+
+    const runner = new AppRunner({
+      win: host.win,
+      doc: host.doc,
+      config: makeConfig({ answer_api_enabled: false }),
+      session,
+      tabId: 'tab-book-cross',
+      navigate: (url) => visited.push(url),
+      orchestratorFactory: () => fake,
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+      sleepFn: async () => undefined,
+    });
+
+    await runner.onPageReady();
+    expect(visited).toEqual(['https://uai.unipus.cn/app/cmgt/resource-detail/20001387765#&u4']);
+    runner.dispose();
+  });
+
+  it('retries low-score v3 tasks in-place inside the book without returning to directory', async () => {
+    const { host } = mountBookShell(
+      `
+        <h2 data-lexical-node-type="heading" data-lexical-node-anchor="anc-1" id="anc-1">Detailed understanding</h2>
+        <div data-ipublish-question-group-type="fill_blanks_group" id="g1"></div>
+      `,
+      'anc-1',
+    );
+
+    const session = new SessionStore({ now: () => 3000 });
+    session.setTasks([
+      makeTask({ id: 'task-0', l1_title: 'Detailed understanding', _unit_id: 'u4', status: 'todo', is_scored: true }),
+    ]);
+    session.startBatch('https://uai.unipus.cn/app/cmgt/resource-detail/20001387765#&u4');
+    session.setActiveTask('task-0', 0, '');
+    session.save();
+
+    const visited: string[] = [];
+    let attempt = 0;
+    const fake: RunnerOrchestratorLike = {
+      solveV2Task: async () => ({ outcome: 'done', score: 100 }),
+      solveV3InDocument: async () => {
+        attempt += 1;
+        return { outcome: 'done', groups: 1, score: attempt === 1 ? 40 : 100 };
+      },
+      solvePublishQuizInDocument: async () => true,
+      isScoreAbnormal: (s) => typeof s === 'number' && s < 80,
+    };
+
+    const runner = new AppRunner({
+      win: host.win,
+      doc: host.doc,
+      config: makeConfig({ answer_api_enabled: false, score_threshold: 80 }),
+      session,
+      tabId: 'tab-book-retry',
+      navigate: (url) => visited.push(url),
+      orchestratorFactory: () => fake,
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+      sleepFn: async () => undefined,
+    });
+
+    await runner.onPageReady();
+    expect(attempt).toBe(2);
+    expect(visited).toEqual([]);
+    expect(runner.snapshot().tasks[0].status).toBe('done');
+    expect(runner.snapshot().tasks[0].session_score).toBe(100);
+    runner.dispose();
+  });
+
+  it('refuses in-book anchor jump when an open unit-test iframe overlays the textbook', () => {
+    const { doc } = createWindow(`
+      <div class="editor-content">
+        <h2 data-lexical-node-type="heading" data-lexical-node-anchor="anc-next" id="anc-next">Next section</h2>
+      </div>
+      <iframe src="https://ipub.unipus.cn/learner/testing/paper/4"></iframe>
+    `);
+    const result = resolveAnchorInDocument(doc, {
+      candidateAnchor: 'anc-next',
+      taskTitle: 'Next section',
+    });
+    expect(result.ok).toBe(false);
+    expect(result.reason).toContain('单元测试');
   });
 });

@@ -492,6 +492,13 @@ export class SessionStore {
     });
   }
 
+  private _syncDoneStatusText(task: CatalogTask): void {
+    const current = String(task.status_text ?? '').trim();
+    if (!current || /^(?:未完成|未开始|进行中|待完成|未作答|未知)$/.test(current)) {
+      task.status_text = '已完成';
+    }
+  }
+
   /**
    * 完成：取消勾选、status='done'、completed++。
    *
@@ -504,15 +511,40 @@ export class SessionStore {
     abnormal?: boolean,
   ): PersistedSessionState {
     const id = String(taskId ?? '');
+    const hasNumericScore =
+      typeof score === 'number' && Number.isFinite(score);
     return this._mutate((state) => {
       const task = state.tasks.find((item) => String(item.id) === id);
       if (!task) return state;
       const stillSelected = state.selectedIds.includes(id);
-      if (!stillSelected && task.status === 'done') return state;
+      if (!stillSelected && task.status === 'done') {
+        this._syncDoneStatusText(task);
+        // 幂等保护：不重复递增 completedCount，也不允许迟到的低分上报回滚已拿到的高分（P1-9）；
+        // 但重做后若拿到更高成绩（如 40 → 100），仍同步回任务列表。
+        if (hasNumericScore) {
+          const prev =
+            typeof task.session_score === 'number' && Number.isFinite(task.session_score)
+              ? task.session_score
+              : typeof task.score === 'number' && Number.isFinite(task.score)
+                ? task.score
+                : null;
+          if (prev === null || score > prev) {
+            task.session_score = score;
+            task.score = score;
+            task.score_abnormal = Boolean(abnormal);
+          }
+        }
+        return state;
+      }
       state.selectedIds = state.selectedIds.filter((selected) => selected !== id);
       task.status = 'done';
-      if (score !== undefined) {
+      this._syncDoneStatusText(task);
+      if (hasNumericScore) {
         task.session_score = score;
+        task.score = score;
+        task.score_abnormal = Boolean(abnormal);
+      } else if (score !== undefined) {
+        if (task.session_score === undefined) task.session_score = score;
         task.score_abnormal = Boolean(abnormal);
       } else if (abnormal) {
         task.score_abnormal = true;
@@ -524,6 +556,31 @@ export class SessionStore {
         state.activeTaskRetries = 0;
         state.activeTaskRetryHint = '';
       }
+      return state;
+    });
+  }
+
+  /**
+   * 同步更新指定任务的最新成绩与完成状态（专供「处理当前页」重做或单页作答后回写面板）。
+   * 不递增批处理 `completedCount`，确保重做拿到新分数后任务列表立刻刷新。
+   */
+  updateTaskScore(
+    taskId: string,
+    score: number,
+    abnormal = false,
+  ): PersistedSessionState {
+    const id = String(taskId ?? '');
+    if (!Number.isFinite(score)) return this._state;
+    return this._mutate((state) => {
+      const task = state.tasks.find((item) => String(item.id) === id);
+      if (!task) return state;
+      task.status = 'done';
+      this._syncDoneStatusText(task);
+      task.session_score = score;
+      task.score = score;
+      task.score_abnormal = Boolean(abnormal);
+      state.selectedIds = state.selectedIds.filter((selected) => selected !== id);
+      state.failedIds = state.failedIds.filter((item) => item !== id);
       return state;
     });
   }
