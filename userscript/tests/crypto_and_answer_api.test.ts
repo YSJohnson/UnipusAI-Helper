@@ -39,6 +39,10 @@ import {
   answerApiConvert,
   answerApiQuestionAnswer,
   answerApiQuestionSlots,
+  buildCourseNodeIndex,
+  buildV2TargetHash,
+  fetchCourseNodeIndex,
+  findV2TaskNode,
   type AnswerTransport,
   type AnswerTransportRequest,
 } from '../src/api/answerApi';
@@ -1534,5 +1538,221 @@ describe('answerApiQuestionSlots / answerApiQuestionAnswer / answerApiConvert', 
         '7. 9.6 million',
       ].join('\n'),
     );
+  });
+
+  it('indexes course-v2 leaf tasks, disambiguates by section, and builds adaptive SPA hashes', () => {
+    const v2Course = {
+      units: [
+        { id: 'u1hex0000000001', url: 'u1hex0000000001', name: 'Knowing yourself', children: [] },
+        {
+          id: '6f9180b58a82d9d',
+          url: '6f9180b58a82d9d',
+          name: 'Beyond the horizon',
+          children: [
+            {
+              id: '6f9180b58a92d9d',
+              url: null,
+              name: 'Inside view',
+              children: [
+                {
+                  id: '6f9180b58cc2d9d',
+                  url: '6f9180b58cc2d9d',
+                  name: 'Everyday English',
+                  children: [
+                    {
+                      id: '6f9180b57522d9d',
+                      url: '6f9180b57522d9d',
+                      name: 'Everyday English',
+                      children: [
+                        { id: '6f9180b57532d9d', url: '6f9180b57532d9d', name: 'Oral practice 1' },
+                        { id: '73ea7cc91002c50', url: '73ea7cc91002c50', name: 'Oral practice 2' },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            },
+            {
+              id: '6f9180b58f12d9d',
+              url: null,
+              name: 'Listening across cultures',
+              children: [
+                {
+                  id: '6f9180b58ac2d9d',
+                  url: '6f9180b58ac2d9d',
+                  name: 'Interview',
+                  children: [
+                    {
+                      id: '73ea90926002750',
+                      url: '73ea90926002750',
+                      name: 'Interview',
+                      children: [
+                        { id: '73ea90f6b002c50', url: '73ea90f6b002c50', name: 'Exercise 1' },
+                        { id: '73ea9210d002750', url: '73ea9210d002750', name: 'Exercise 2' },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            },
+            {
+              id: '73eaae8de002750',
+              url: null,
+              name: 'Expansion and review',
+              children: [
+                {
+                  id: '73eaaec45002c50',
+                  url: '73eaaec45002c50',
+                  name: 'Pronunciation',
+                  children: [
+                    {
+                      id: '73eaaf6a4002750',
+                      url: '73eaaf6a4002750',
+                      name: 'Oral practice',
+                      children: [
+                        { id: '73eaafaef002750', url: '73eaafaef002750', name: 'Oral practice 1' },
+                        { id: '73eab0b6b002c50', url: '73eab0b6b002c50', name: 'Oral practice 2' },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    const index = buildCourseNodeIndex(v2Course);
+    expect(index.leafNodes?.length).toBe(6);
+
+    const op2Everyday = findV2TaskNode(index, {
+      title: 'Oral practice 2',
+      section: 'Inside view / Everyday English',
+      unitIndex: 1,
+      currentNodeId: '6f9180b57532d9d',
+    });
+    expect(op2Everyday?.nodeId).toBe('73ea7cc91002c50');
+
+    const op2Pron = findV2TaskNode(index, {
+      title: 'Oral practice 2',
+      section: 'Expansion and review / Pronunciation',
+      unitLabel: 'Unit 2 Beyond the horizon',
+    });
+    expect(op2Pron?.nodeId).toBe('73eab0b6b002c50');
+
+    // 无 section 且无 currentNodeId / occurrence 歧义时 fail closed
+    expect(
+      findV2TaskNode(index, { title: 'Oral practice 2', unitIndex: 1 }),
+    ).toBeNull();
+
+    const curNode = index.nodeById?.get('6f9180b57532d9d');
+    const targetEx2 = index.nodeById?.get('73ea9210d002750')!;
+    // 2 段式 courseware/<unit>/<node>
+    expect(
+      buildV2TargetHash(
+        'https://ucontent.unipus.cn/_explorationpc_default/pc.html?cid=1#/course-v2:inst/courseware/6f9180b58a82d9d/6f9180b57532d9d',
+        'course-v2:inst',
+        curNode,
+        targetEx2,
+      ),
+    ).toBe('#/course-v2:inst/courseware/6f9180b58a82d9d/73ea9210d002750');
+    // 4 段式 courseware/<unit>/<sec>/<grp>/<node>
+    expect(
+      buildV2TargetHash(
+        'https://ucontent.unipus.cn/_explorationpc_default/pc.html?cid=1#/course-v2:inst/courseware/6f9180b58a82d9d/6f9180b58cc2d9d/6f9180b57522d9d/6f9180b57532d9d',
+        'course-v2:inst',
+        curNode,
+        targetEx2,
+      ),
+    ).toBe('#/course-v2:inst/courseware/6f9180b58a82d9d/6f9180b58ac2d9d/73ea90926002750/73ea9210d002750');
+    // 3 段式 courseware/<unit>/<sec>/<node>（按 currentNode.urlPathIds 逐位下标映射）
+    expect(
+      buildV2TargetHash(
+        'https://ucontent.unipus.cn/_explorationpc_default/pc.html?cid=1#/course-v2:inst/courseware/6f9180b58a82d9d/6f9180b58cc2d9d/6f9180b57532d9d',
+        'course-v2:inst',
+        curNode,
+        targetEx2,
+      ),
+    ).toBe('#/course-v2:inst/courseware/6f9180b58a82d9d/6f9180b58ac2d9d/73ea9210d002750');
+    // 「扫描本单元」时 _unit_idx 可能是相对序号 0，但 sameUnit=true 时应优先锁在 currentNode 所属真实单元
+    const sameUnitEx2 = findV2TaskNode(index, {
+      title: 'Exercise 2',
+      section: 'Listening across cultures / Interview',
+      unitLabel: '当前单元',
+      unitIndex: 0,
+      currentNodeId: '6f9180b57532d9d',
+      sameUnit: true,
+    });
+    expect(sameUnitEx2?.nodeId).toBe('73ea9210d002750');
+  });
+
+  it('answerApiAlign skips incompatible same-length item in lookahead to match choice group on page 2', () => {
+    const items = [
+      [['biggest phenomena'], ['I think'], ["It's true that"], ["I don't think"], ['in fact']],
+      [['A'], ['B'], ['A'], ['B'], ['A']],
+    ];
+    const provider = {
+      active: true,
+      abandoned: false,
+      cursor: 0,
+      itemCount: 2,
+      answersAt: (index: number) => items[index] ?? null,
+      peekAligned: (count: number): [number, string[][]] | null =>
+        items[0].length === count ? [0, items[0]] : null,
+      answersFor: (_idx: number | null | undefined, count: number): [number, string[][]] | null =>
+        items[0].length === count ? [0, items[0]] : null,
+    };
+    const choiceQuestions: Question[] = Array.from({ length: 5 }, (_, i) => ({
+      number: i + 1,
+      text: `Statement ${i + 1}`,
+      q_type: QuestionType.LISTENING_CHOICE,
+      options: [
+        { letter: 'A', text: 'Fact.' },
+        { letter: 'B', text: 'Opinion.' },
+      ],
+    }));
+
+    const aligned = answerApiAlign(provider, choiceQuestions, null);
+    expect(aligned).toEqual([1, ['A', 'B', 'A', 'B', 'A']]);
+  });
+
+  it('fetchCourseNodeIndex falls back to DEFAULT_HOST / DEFAULT_SECRET when given empty strings', async () => {
+    const requestedUrls: string[] = [];
+    const index = await fetchCourseNodeIndex('course-v2:75a716cec0028c4+nsce_3_vls_3+20240227', '', {
+      host: '',
+      secret: '',
+      transport: async (req) => {
+        requestedUrls.push(req.url);
+        return {
+          status: 200,
+          finalUrl: req.url,
+          text: JSON.stringify({
+            code: 0,
+            course: {
+              units: [
+                {
+                  url: '6f9180b58a82d9d',
+                  name: 'Beyond the horizon',
+                  role: 'unit',
+                  children: [
+                    {
+                      url: '73eab352f002c50',
+                      name: 'News report 1',
+                      role: 'node',
+                    },
+                  ],
+                },
+              ],
+            },
+          }),
+        };
+      },
+    });
+    expect(requestedUrls).toEqual([
+      `${DEFAULT_HOST}/course/api/course/course-v2:75a716cec0028c4+nsce_3_vls_3+20240227/default`,
+    ]);
+    expect(index).not.toBeNull();
+    expect(index?.leafNodes?.map((n) => n.name)).toEqual(['News report 1']);
   });
 });

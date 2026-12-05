@@ -14,8 +14,13 @@
 import { AccuracyController, effectiveScoreThreshold } from '../core/accuracyControl';
 import {
   AnswerCache,
+  buildV2TargetHash,
+  fetchCourseNodeIndex,
+  findV2TaskNode,
   OfficialAnswerProvider,
+  parsePlayerUrl,
   validateAnswerApiHost,
+  type CourseNodeIndex,
 } from '../api/answerApi';
 import {
   OpenAICompatibleClient,
@@ -33,6 +38,7 @@ import {
   type ScanTasksOptions,
 } from '../browser/courseCatalog';
 import {
+  elementText,
   readAnswerAnalysis,
   readPageScore,
   readSubmittedAverageScore,
@@ -45,6 +51,7 @@ import {
   FrameBridgeHost,
 } from '../browser/frameBridge';
 import {
+  generateQuestionsSignature,
   openCatalogTask,
   PublishTaskScope,
   type OpenTaskResult,
@@ -67,6 +74,7 @@ import {
   type SolveV2Result,
   type SolveV3Result,
 } from '../solvers/orchestrator';
+import { V2QuestionParser } from '../solvers/v2Parser';
 import { PublishQuestionParser } from '../solvers/v3Parser';
 import type {
   CatalogTask,
@@ -558,6 +566,17 @@ function anchorOfFrame(frame: Element | null | undefined): string {
   return hashAnchorOf(src);
 }
 
+function sameBookUnit(current: CatalogTask | null, next: CatalogTask | null): boolean {
+  if (!current || !next) return true;
+  const curId = normalizeTaskTitle(current._unit_id ?? '');
+  const nextId = normalizeTaskTitle(next._unit_id ?? '');
+  if (curId && nextId) return curId === nextId;
+  const curLabel = normalizeTaskTitle(current.unit_label ?? '');
+  const nextLabel = normalizeTaskTitle(next.unit_label ?? '');
+  if (curLabel && nextLabel) return curLabel === nextLabel;
+  return true;
+}
+
 function normalizeTaskTitle(text: string): string {
   return String(text ?? '')
     .replace(/\s+/g, ' ')
@@ -759,6 +778,7 @@ export class AppRunner {
   private _bridgeHost: FrameBridgeHost | null = null;
   private _bridgeLogOff: (() => void) | null = null;
   private _activeFrameWindow: Window | null = null;
+  private _courseIndexCache = new Map<string, CourseNodeIndex | null>();
 
   constructor(options: AppRunnerOptions = {}) {
     this._win = resolveWin(options.win);
@@ -1216,6 +1236,7 @@ export class AppRunner {
       return { ok: false, error: '当前操作进行中' };
     }
     const signal = this._abort?.signal;
+    let finishedInPlayer = false;
     try {
       if (this._pageKind === 'sso') {
         throw new Error('当前页面需要先登录，请完成登录后再扫描课程目录');
@@ -1638,7 +1659,7 @@ export class AppRunner {
   }
 
   private async _runActiveBatchTask(): Promise<void> {
-    const task = this._activeTask();
+    let task = this._activeTask();
     if (!task) {
       this._logger.warn('批量会话中的当前任务已不存在，已清理运行态');
       this._session.setActiveTask('');
@@ -1697,6 +1718,7 @@ export class AppRunner {
     setBackgroundGuardEventAllowance(this._win, false);
 
     const signal = this._abort?.signal;
+    let finishedInPlayer = false;
     try {
       if (this._playerReadyDelayMs > 0) {
         this._logger.info(`${this._playerReadyDelayMs} ms 后开始处理播放器任务…`);
@@ -1704,14 +1726,43 @@ export class AppRunner {
       }
       // P0-3：批量任务的任务范围由 `_solveV3*` 根据 `iframe.src` 的 hash 锚点确定
       // （`_session.mode === 'batch'` → `_scopePlanFor`），无锚点则 fail closed。
-      await this._executeAndRecord(task, signal);
-    } catch (error) {
-      if (!signal?.aborted) {
-        this._logger.error(`处理任务异常：${task.l1_title || task.display}`, error);
-        this._session.markTaskFailed(String(task.id));
-        this._session.setActiveTask('');
+      while (task && !signal?.aborted && !this._stopRequested && !this._disposed) {
+        try {
+          await this._executeAndRecord(task, signal);
+        } catch (error) {
+          if (!signal?.aborted) {
+            this._logger.error(`处理任务异常：${task.l1_title || task.display}`, error);
+            this._session.markTaskFailed(String(task.id));
+            this._session.setActiveTask('');
+          }
+        }
+        if (
+          signal?.aborted ||
+          this._stopRequested ||
+          this._disposed ||
+          this._retryNavigationPending ||
+          !this._session.running
+        ) {
+          break;
+        }
+        if (this._pageKind !== 'player_v2') break;
+        const next = this._nextBatchTask();
+        if (!next) {
+          this._finishBatch('全部已选任务处理完成');
+          finishedInPlayer = true;
+          break;
+        }
+        const switched = await this._switchV2TaskInPlayer(task, next, signal);
+        if (!switched) break;
+        this._session.setActiveTask(String(next.id));
+        this._logger.info(`播放器内切换至下一项：${next.l1_title || next.display}`);
+        this.notify();
+        const settleMs = Math.min(400, this._playerReadyDelayMs);
+        if (settleMs > 0) await this._sleepFn(settleMs);
+        task = next;
       }
     } finally {
+      if (finishedInPlayer) return;
       if (signal?.aborted || this._stopRequested) {
         this._operation = null;
         this._status = '已停止';
@@ -1806,6 +1857,20 @@ export class AppRunner {
         this._logger.log(
           `已完成：${task.l1_title || task.display}${scoreText}${abnormal ? '（红标：得分异常）' : ''}`,
           abnormal ? 'warning' : 'success',
+        );
+        this.notify();
+        return;
+      }
+
+      if (result.outcome === 'already_done') {
+        const existingScore =
+          typeof result.score === 'number' && Number.isFinite(result.score)
+            ? result.score
+            : readPageScore(this._analysisDoc());
+        this._session.markTaskDone(taskId, existingScore, false);
+        this._logger.log(
+          `已完成（原页面已提交）：${task.l1_title || task.display}${typeof existingScore === 'number' ? `，得分 ${existingScore}` : ''}`,
+          'success',
         );
         this.notify();
         return;
@@ -2261,6 +2326,473 @@ export class AppRunner {
       return '新版任务没有明确的正文锚点';
     }
     return '';
+  }
+
+  private async _getCourseNodeIndex(instance: string): Promise<CourseNodeIndex | null> {
+    if (!instance || !instance.startsWith('course-v2:')) {
+      return null;
+    }
+    const cached = this._courseIndexCache.get(instance);
+    if (cached) return cached;
+    try {
+      const configuredHost = String(this._config.answer_api_host ?? '').trim();
+      const configuredSecret = String(this._config.answer_api_secret ?? '').trim();
+      const configuredOpenId = String(this._config.answer_api_open_id ?? '').trim();
+      const openId = liveOpenId(this._win) || configuredOpenId || undefined;
+      const index = await fetchCourseNodeIndex(instance, openId, {
+        host: configuredHost || undefined,
+        secret: configuredSecret || undefined,
+        timeout: 10,
+      });
+      if (index) {
+        this._courseIndexCache.set(instance, index);
+      }
+      return index;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 尝试在当前已打开的 v2 播放器内直接切换到下一项任务（不退回课程目录页）：
+   * 1. 若当前停在「答题小结」且下一项紧邻当前任务，优先点击右下角「继续学习」离开小结直达下一项；
+   * 2. 同单元优先点击顶部未激活的精确同名 Tab（覆盖白条子 Tab 与蓝条大 Tab，如 `Exercise 2` / `Passage`）；
+   * 3. 否则通过 `course-v2` 课程树唯一定位目标叶子节点，直接改写 `location.hash` 触发 SPA 切页；
+   * 4. 等待路由与页面内容真正切换完成（绝不对未卸载的旧「答题小结」误判成功），任何不确定均 fail closed 返回 `false` 回退目录。
+   */
+  private async _switchV2TaskInPlayer(
+    currentTask: CatalogTask,
+    nextTask: CatalogTask,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    if (this._disposed || signal?.aborted) return false;
+    const win = this._win;
+    const doc = this._doc;
+    if (!win || !doc) return false;
+
+    const nextTitle = String(nextTask.l1_title || nextTask.display || '').trim();
+    if (!nextTitle) return false;
+
+    const parser = new V2QuestionParser({ win });
+    const parseSnapshot = (): { sig: string; pureMediaOnly: boolean } => {
+      try {
+        const questions = parser.parseAll(doc);
+        const sig = generateQuestionsSignature(questions, doc);
+        const pureMediaOnly =
+          questions.length > 0 &&
+          questions.every((q) => {
+            const name = String(q.q_type ?? '').toUpperCase();
+            return name === 'VIDEO' || name === 'AUDIO';
+          });
+        return { sig, pureMediaOnly };
+      } catch {
+        return { sig: 'empty', pureMediaOnly: false };
+      }
+    };
+    const readMediaSnapshot = (): { el: Element | null; src: string } => {
+      const el = doc.querySelector('.layoutBody-container video, .layoutBody-container audio');
+      const src =
+        String(el?.getAttribute('src') ?? '') ||
+        String((el as HTMLMediaElement | null)?.currentSrc ?? '');
+      return { el, src };
+    };
+    const findContinueLearningButton = (): Element | null => {
+      const raw = [
+        ...doc.querySelectorAll('button, a, [role="button"], [class*="btn"], [class*="button"], span, div'),
+      ].filter((el) => {
+        if (!isReallyVisible(el, win)) return false;
+        if (el.closest('#unipus-ai-workbench, .unipus-ai-workbench')) return false;
+        const label = elementText(el).replace(/\s+/g, '');
+        return label === '继续学习';
+      });
+      if (!raw.length) return null;
+      const innermost = raw.filter(
+        (el) => !raw.some((other) => other !== el && el.contains(other)),
+      );
+      const picked = innermost[innermost.length - 1];
+      if (!picked) return null;
+      const clickable = picked.closest('button, a, [role="button"], [class*="btn"], [class*="button"]');
+      return clickable && !clickable.closest('#unipus-ai-workbench, .unipus-ai-workbench')
+        ? clickable
+        : picked;
+    };
+    const isSummaryView = (): boolean => {
+      if (parser.isSubmittedAnalysisView?.(doc)) return true;
+      const bodyText = elementText(doc.body);
+      return Boolean(
+        findContinueLearningButton() && (bodyText.includes('答题小结') || bodyText.includes('答题情况')),
+      );
+    };
+    const readActiveTabLabels = (): string[] =>
+      [
+        ...doc.querySelectorAll(
+          '[role="tab"][aria-selected="true"], .ant-tabs-tab-active, [class*="tab"][class*="active"], [class*="header"] [class*="active"]',
+        ),
+      ]
+        .filter(
+          (el) =>
+            !el.closest('#unipus-ai-workbench, .unipus-ai-workbench') &&
+            !el.closest('.layoutBody-container') &&
+            isReallyVisible(el, win),
+        )
+        .map((el) => elementText(el))
+        .filter(Boolean);
+    const findVisibleDisplayContainer = (): Element | null => {
+      const selectors = [
+        '.layoutBody-container',
+        '.component-htmlview',
+        '.question-common-course-page',
+        '.layout-container',
+      ];
+      for (const selector of selectors) {
+        const hit = [...doc.querySelectorAll(selector)].find((el) => isReallyVisible(el, win));
+        if (hit) return hit;
+      }
+      return null;
+    };
+    const readPageFingerprint = (): string => {
+      const activeTabs = readActiveTabLabels().slice(0, 4).join('|');
+      const direction = elementText(doc.querySelector('.direction-box, .directions')).slice(0, 120);
+      const bodySample = elementText(findVisibleDisplayContainer() ?? doc.body).slice(0, 240);
+      const media = readMediaSnapshot().src;
+      const summaryFlag = isSummaryView() ? 'summary' : 'quiz';
+      return `${summaryFlag}::${activeTabs}::${direction}::${bodySample}::${media}`;
+    };
+
+    const initialHref = currentHref(win);
+    let prevHref = initialHref;
+    let prevParsed = parseSnapshot();
+    let prevSig = prevParsed.sig;
+    let prevFingerprint = readPageFingerprint();
+    let prevSummary = isSummaryView();
+    let { el: prevMediaEl, src: prevMediaSrc } = readMediaSnapshot();
+
+    const refreshBaseline = (): void => {
+      prevHref = currentHref(win);
+      prevParsed = parseSnapshot();
+      prevSig = prevParsed.sig;
+      prevFingerprint = readPageFingerprint();
+      prevSummary = isSummaryView();
+      const media = readMediaSnapshot();
+      prevMediaEl = media.el;
+      prevMediaSrc = media.src;
+    };
+
+    const nowMs = (): number => this._session.now;
+    const isLoading = (): boolean =>
+      [...doc.querySelectorAll('.ant-spin-spinning, [aria-busy="true"], #root-loading')].some(
+        (el) => isReallyVisible(el, win),
+      );
+    const hasDisplayContainer = (): boolean => Boolean(findVisibleDisplayContainer());
+
+    type SwitchSettleOutcome = 'settled' | 'no_response' | 'timeout';
+
+    /**
+     * 等待 SPA 路由与题面真实完成切换，绝不对未卸载的旧「答题小结」误判成功；
+     * 若持续 1.5s 以上页面既未出现 loading 也无任何 DOM/指纹变化，则快速判定无响应并止损。
+     */
+    const waitSwitchSettled = async (
+      expectedNodeId: string,
+      timeoutMs: number,
+      allowSameUrlChange = false,
+      countUrlChangeAsActivity = true,
+    ): Promise<SwitchSettleOutcome> => {
+      const realEnv = this._playerReadyDelayMs > 0;
+      const pollMs = realEnv ? 200 : 20;
+      const settleDelayMs = realEnv ? 300 : 0;
+      const noResponseMs = realEnv ? Math.min(timeoutMs, 1500) : 0;
+      if (settleDelayMs > 0) await this._sleepFn(settleDelayMs);
+      const start = nowMs();
+      const deadline = start + timeoutMs;
+      let emptyDisplaySince = -1;
+      let sawActivity = false;
+      let iterations = 0;
+
+      while (!this._disposed && !signal?.aborted) {
+        iterations += 1;
+        if (iterations > 500) break;
+        const now = nowMs();
+        const nowHref = currentHref(win);
+        const urlChanged = nowHref !== prevHref;
+        const hashMatched = !expectedNodeId || nowHref.includes(expectedNodeId);
+        const loading = isLoading();
+        const nowParsed = parseSnapshot();
+        const nowSig = nowParsed.sig;
+        const nowFingerprint = readPageFingerprint();
+        const nowSummary = isSummaryView();
+        const { el: nowMediaEl, src: nowMediaSrc } = readMediaSnapshot();
+        const prevMediaDetached = Boolean(prevMediaEl) && prevMediaEl?.isConnected === false;
+        const staleSameMedia =
+          Boolean(prevMediaEl) &&
+          prevMediaEl?.isConnected === true &&
+          nowMediaEl === prevMediaEl &&
+          Boolean(prevMediaSrc) &&
+          nowMediaSrc === prevMediaSrc;
+        if (
+          loading ||
+          (countUrlChangeAsActivity && urlChanged) ||
+          nowFingerprint !== prevFingerprint ||
+          nowSig !== prevSig ||
+          nowSummary !== prevSummary ||
+          prevMediaDetached
+        ) {
+          sawActivity = true;
+        }
+        // 若仍在同一张旧「答题小结」页面上，绝不能放行（即使 hash 文本被改写）
+        const stillOnSameSummary = prevSummary && nowSummary && nowFingerprint === prevFingerprint;
+        // 仅在纯媒体页或题面未变化时拦截未卸载旧媒体；共享同一音视频但右侧题目已换（Exercise 1 -> Exercise 2）应放行
+        const blockedByStaleMedia = staleSameMedia && (nowParsed.pureMediaOnly || nowSig === prevSig);
+        const contentChanged =
+          !stillOnSameSummary && nowSig !== prevSig && nowSig !== 'empty' && !blockedByStaleMedia;
+        const fingerprintChanged =
+          !stillOnSameSummary &&
+          (urlChanged || allowSameUrlChange || (prevSummary && !nowSummary)) &&
+          nowFingerprint !== prevFingerprint &&
+          !blockedByStaleMedia;
+        const displayReady = !loading && hasDisplayContainer();
+
+        if (!loading && hashMatched && !stillOnSameSummary) {
+          if (contentChanged) {
+            return 'settled';
+          }
+          if (fingerprintChanged && (displayReady || (prevSummary && !nowSummary))) {
+            return 'settled';
+          }
+          // 若上一题是纯展示页（非旧答题小结），或新页已切换到纯展示页（内容指纹确实变化且稳定出现展示容器）
+          if (urlChanged && displayReady && nowSig === 'empty' && nowFingerprint !== prevFingerprint) {
+            if (prevSig === 'empty') {
+              if (!realEnv || now - start >= 400) return 'settled';
+            } else {
+              if (emptyDisplaySince < 0) emptyDisplaySince = now;
+              if (!realEnv || now - emptyDisplaySince >= 800) return 'settled';
+            }
+          } else {
+            emptyDisplaySince = -1;
+          }
+        } else {
+          emptyDisplaySince = -1;
+        }
+        if (noResponseMs > 0 && !sawActivity && now - start >= noResponseMs) {
+          return 'no_response';
+        }
+        if (now >= deadline) break;
+        await this._sleepFn(pollMs);
+      }
+      return sawActivity ? 'timeout' : 'no_response';
+    };
+
+    const findTopTabByLabel = (label: string): Element | null => {
+      const targetNorm = normalizeTaskTitle(label);
+      if (!targetNorm) return null;
+      const rawTabs = [
+        ...doc.querySelectorAll(
+          '[role="tab"], .ant-tabs-tab, [class*="tab-item"], [class*="tabItem"], ' +
+            '[class*="sub-tab"], [class*="tab"] li, [class*="tab"] a, [class*="tab"] span, ' +
+            '[class*="tab"] div, [class*="tab"] button, [class*="header"] button, ' +
+            '[class*="header"] li, [class*="header"] a, [class*="header"] span, ' +
+            '[class*="header"] div, nav a, nav li, nav span, nav div',
+        ),
+      ].filter((el) => {
+        if (!isReallyVisible(el, win)) return false;
+        if (el.closest('#unipus-ai-workbench, .unipus-ai-workbench')) return false;
+        if (el.closest('.layoutBody-container')) return false;
+        // 排除右侧边栏目录里的同名项（顶部 Tab 一般位于视口上方）
+        try {
+          const rect = el.getBoundingClientRect();
+          if (rect.top > 260 && (rect.width > 0 || rect.height > 0)) return false;
+        } catch {
+          // JSDOM 忽略布局异常
+        }
+        if (normalizeTaskTitle(elementText(el)) !== targetNorm) return false;
+        const cls = String(el.getAttribute('class') ?? '').toLowerCase();
+        const active =
+          el.getAttribute('aria-selected') === 'true' ||
+          /\b(?:active|selected|current)\b/.test(cls) ||
+          cls.includes('tab-active');
+        return !active;
+      });
+      // 同一 Tab 内外层嵌套时先去重，再优先返回可点击项
+      const innermost = rawTabs.filter(
+        (el) => !rawTabs.some((other) => other !== el && el.contains(other)),
+      );
+      if (innermost.length !== 1) return null;
+      const picked = innermost[0];
+      const clickable = picked.closest('[role="tab"], .ant-tabs-tab, li, a, button');
+      if (
+        clickable &&
+        !clickable.closest('#unipus-ai-workbench, .unipus-ai-workbench') &&
+        normalizeTaskTitle(elementText(clickable)) === targetNorm
+      ) {
+        return clickable;
+      }
+      return picked;
+    };
+
+    const waitMs = this._playerReadyDelayMs > 0 ? 8000 : 1200;
+    const sameUnit = sameBookUnit(currentTask, nextTask);
+    const curSection = normalizeTaskTitle(currentTask.section || currentTask._section_title || '');
+    const nextSection = normalizeTaskTitle(nextTask.section || nextTask._section_title || '');
+    const sameSection =
+      sameUnit && (!curSection || !nextSection || curSection === nextSection);
+
+    // 预先解析一次 course-v2 课程树目标节点，供所有策略共享校验
+    let instance = '';
+    let curNodeId = '';
+    let courseIndex: CourseNodeIndex | null = null;
+    let matched: ReturnType<typeof findV2TaskNode> = null;
+    let indexFetchFailed = false;
+    try {
+      [instance, curNodeId] = parsePlayerUrl(prevHref);
+      if (instance && instance.startsWith('course-v2:')) {
+        courseIndex = await this._getCourseNodeIndex(instance);
+        if (!courseIndex) {
+          indexFetchFailed = true;
+        } else {
+          matched = findV2TaskNode(courseIndex, {
+            title: nextTitle,
+            section: String(nextTask.section || nextTask._section_title || ''),
+            unitId: String(nextTask._unit_id ?? ''),
+            unitLabel: String(nextTask.unit_label ?? ''),
+            unitIndex: typeof nextTask._unit_idx === 'number' ? nextTask._unit_idx : undefined,
+            currentNodeId: curNodeId,
+            sameUnit,
+            occurrence:
+              typeof nextTask._name_occurrence === 'number' ? nextTask._name_occurrence : undefined,
+          });
+        }
+      }
+    } catch {
+      courseIndex = null;
+    }
+
+    const leaves = courseIndex?.leafNodes ?? [];
+    const curLeafIdx = curNodeId ? leaves.findIndex((node) => node.nodeId === curNodeId) : -1;
+    const isNextSequentialLeaf = Boolean(
+      matched && curLeafIdx >= 0 && leaves[curLeafIdx + 1]?.nodeId === matched.nodeId,
+    );
+    const allTasks = this._session.tasks;
+    const curTaskIdx = allTasks.findIndex((item) => String(item.id) === String(currentTask.id));
+    const nextTaskIdx = allTasks.findIndex((item) => String(item.id) === String(nextTask.id));
+    const isAdjacentInCatalog =
+      sameUnit && curTaskIdx >= 0 && nextTaskIdx === curTaskIdx + 1;
+
+    // 策略 1：当前停在「答题小结」且存在右下角「继续学习」按钮时，优先走平台原生「继续学习」
+    const continueBtn = findContinueLearningButton();
+    if (continueBtn && (isNextSequentialLeaf || (!matched && isAdjacentInCatalog))) {
+      this._logger.info(`答题小结页点击「继续学习」进入下一项：${nextTitle}`);
+      if (safeClick(continueBtn, win)) {
+        const leftSummary =
+          (await waitSwitchSettled('', Math.min(waitMs, 5000), true, true)) === 'settled';
+        if (leftSummary) {
+          const landedHref = currentHref(win);
+          const activeLabels = readActiveTabLabels().map((label) => normalizeTaskTitle(label));
+          const hitByNode = Boolean(matched?.nodeId && landedHref.includes(matched.nodeId));
+          const hitByTab = activeLabels.includes(normalizeTaskTitle(nextTitle));
+          if (hitByNode || hitByTab || !matched) {
+            return true;
+          }
+          // 已成功离开「答题小结」但落到中间项，刷新基线后继续走精准定位
+          refreshBaseline();
+        }
+      }
+    }
+
+    // 策略 2：同单元顶部 Tab 点击（覆盖同小节白条子 Tab 与同模块蓝条大 Tab，如 Exercise 2 / Passage）
+    if (sameUnit) {
+      const directTab = findTopTabByLabel(nextTitle);
+      if (directTab && (sameSection || matched?.nodeId || isAdjacentInCatalog)) {
+        if (safeClick(directTab, win)) {
+          if ((await waitSwitchSettled('', Math.min(waitMs, 4000), true, true)) === 'settled') {
+            const landedHref = currentHref(win);
+            if (!matched?.nodeId || landedHref.includes(matched.nodeId) || landedHref === prevHref) {
+              return true;
+            }
+            refreshBaseline();
+          }
+        }
+      }
+      // 跨一级蓝条大 Tab（例如 Conversation 1 -> Conversation 2 / Listening skill -> Interview）
+      const nextSecParts = String(nextTask.section || nextTask._section_title || '')
+        .split('/')
+        .map((part) => part.trim())
+        .filter(Boolean);
+      const curSecParts = String(currentTask.section || currentTask._section_title || '')
+        .split('/')
+        .map((part) => part.trim())
+        .filter(Boolean);
+      const nextLeafSec = nextSecParts[nextSecParts.length - 1] ?? '';
+      const curLeafSec = curSecParts[curSecParts.length - 1] ?? '';
+      if (
+        nextLeafSec &&
+        normalizeTaskTitle(nextLeafSec) !== normalizeTaskTitle(curLeafSec) &&
+        normalizeTaskTitle(nextLeafSec) !== normalizeTaskTitle(nextTitle)
+      ) {
+        const groupTab = findTopTabByLabel(nextLeafSec);
+        if (groupTab && safeClick(groupTab, win)) {
+          const switchedGroup =
+            (await waitSwitchSettled('', Math.min(waitMs, 4000), true, true)) === 'settled';
+          if (switchedGroup) {
+            const landedHref = currentHref(win);
+            const activeLabels = readActiveTabLabels().map((label) => normalizeTaskTitle(label));
+            if (
+              (matched?.nodeId && landedHref.includes(matched.nodeId)) ||
+              activeLabels.includes(normalizeTaskTitle(nextTitle))
+            ) {
+              return true;
+            }
+            refreshBaseline();
+            const subTab = findTopTabByLabel(nextTitle);
+            if (subTab && safeClick(subTab, win)) {
+              if ((await waitSwitchSettled('', Math.min(waitMs, 4000), true, true)) === 'settled') {
+                return true;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // 策略 3：通过 course-v2 课程树精准定位目标叶子节点并改写 SPA hash 路由
+    let failReason = '当前页 URL 未包含 course-v2 路由';
+    if (instance && instance.startsWith('course-v2:')) {
+      if (indexFetchFailed || !courseIndex) {
+        failReason = `课程树拉取失败（${instance}）`;
+      } else if (!matched || !matched.nodeId) {
+        failReason = `课程树未唯一匹配「${nextTitle}」（section=${nextTask.section || '无'}）`;
+      } else if (matched.nodeId === curNodeId) {
+        failReason = `目标节点与当前节点相同（${curNodeId}）`;
+      } else {
+        const currentNode = curNodeId ? courseIndex.nodeById?.get(curNodeId) ?? null : null;
+        const targetHash = buildV2TargetHash(prevHref, instance, currentNode, matched);
+        const alreadyNavigatedToTarget =
+          Boolean(targetHash) &&
+          win.location.hash === targetHash &&
+          currentHref(win) !== initialHref;
+        if (!targetHash || (targetHash === win.location.hash && !alreadyNavigatedToTarget)) {
+          failReason = `目标 hash 无变化（${targetHash || '空'}）`;
+        } else {
+          if (!alreadyNavigatedToTarget) {
+            win.location.hash = targetHash;
+          }
+          const settleOutcome = await waitSwitchSettled(
+            matched.nodeId,
+            waitMs,
+            alreadyNavigatedToTarget,
+            false,
+          );
+          if (settleOutcome === 'settled') {
+            return true;
+          }
+          failReason =
+            settleOutcome === 'no_response'
+              ? `路由已切至 ${matched.nodeId} 但页面未响应 hash 变更（已快速回退）`
+              : `路由已切至 ${matched.nodeId} 但等待新题面超时`;
+        }
+      }
+    }
+
+    this._logger.info(`播放器内直切未生效（${failReason}），将回退课程目录`);
+    return false;
   }
 
   private async _solveV3Shell(signal?: AbortSignal): Promise<SolveTaskResult> {

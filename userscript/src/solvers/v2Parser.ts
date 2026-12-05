@@ -618,30 +618,33 @@ function replaceTriggerWithBlank(root: Element, trigger: Element): string {
  * `DropdownSelectStrategy._peek_dropdown_options`：没有静态候选时点开弹层读一次。
  *
  * 解析器是同步的，这里只能做同步尽力而为：点击 trigger → 读已渲染的可见候选 →
- * Escape 关闭。测试 / 同步渲染的组件可以完整验证这条路径。
+ * Escape（必要时二次点击）关闭。测试 / 同步渲染的组件可以完整验证这条路径。
  */
 export function peekDropdownOptions(trigger: Element, win?: Window | null): string[] {
   if (!trigger) return [];
   const doc = trigger.ownerDocument;
-  const read = (): string[] =>
-    dedupeStrings(
-      queryAll(
-        doc,
-        '.ant-select-item-option, .ant-dropdown-menu-item, [role="option"], li[class*="option"]',
-        win,
-      ).map((node) => textOf(node)),
+  const clickTarget =
+    trigger.querySelector('.ant-dropdown-trigger, .ant-select-selector, [role="combobox"]') ??
+    trigger;
+  const optionNodes = (): Element[] =>
+    queryAll(
+      doc,
+      '.ant-select-item-option, .ant-dropdown-menu-item, [role="option"], li[class*="option"]',
+      win,
     );
+  const read = (): string[] => dedupeStrings(optionNodes().map((node) => textOf(node)));
   try {
     const existing = read();
     if (existing.length) return existing;
-    const clickTarget = trigger.querySelector('.ant-dropdown-trigger') ?? trigger;
+    const beforeCount = optionNodes().length;
     if (!safeClick(clickTarget, win)) jsMouseClick(clickTarget, win);
-    const options = read();
+    const nodesAfter = optionNodes();
+    const options = dedupeStrings(nodesAfter.map((node) => textOf(node)));
     try {
       const view = doc.defaultView;
       const KeyboardEventCtor = view?.KeyboardEvent ?? KeyboardEvent;
       if (typeof KeyboardEventCtor === 'function') {
-        trigger.dispatchEvent(
+        clickTarget.dispatchEvent(
           new KeyboardEventCtor('keydown', {
             key: 'Escape',
             code: 'Escape',
@@ -651,6 +654,10 @@ export function peekDropdownOptions(trigger: Element, win?: Window | null): stri
       }
     } catch {
       // Escape 只用于关闭弹层，失败不影响候选读取
+    }
+    // Ant Design Dropdown 等组件可能不响应派发在 trigger 上的 Escape；若本次打开了新弹层且仍可见，再点一次收起
+    if (nodesAfter.length > beforeCount && optionNodes().length > beforeCount) {
+      if (!safeClick(clickTarget, win)) jsMouseClick(clickTarget, win);
     }
     return options;
   } catch {
@@ -1660,15 +1667,20 @@ export class V2QuestionParser {
         context: this._dropdownBlankContext(trigger, container),
       };
     });
-    // B-12：没有任何静态候选时，点开弹层同步读一次可见选项
+    // B-12：没有任何静态候选时，点开弹层同步读一次可见选项；
+    // 若首个空点开后仍无文本候选（如纯图片选项或异步挂载弹层），不再重复点击其余空位干扰页面状态
+    let emptyPeekCount = 0;
     for (const [index, trigger] of triggers.entries()) {
       if (blanks[index].options?.length) continue;
       if (trigger.tagName === 'SELECT') continue;
       if (this._peekedDropdownTriggers.has(trigger)) continue;
+      if (emptyPeekCount >= 1) break;
       const peeked = peekDropdownOptions(trigger, this.win);
+      this._peekedDropdownTriggers.add(trigger);
       if (peeked.length) {
         blanks[index].options = peeked;
-        this._peekedDropdownTriggers.add(trigger);
+      } else {
+        emptyPeekCount += 1;
       }
     }
     const bankedOptions = dedupeStrings(blanks.flatMap((blank) => blank.options ?? []));
@@ -1702,10 +1714,11 @@ export class V2QuestionParser {
     const seen = new Set<Element>();
     const selector =
       '.scoop-select-wrapper, .ant-select, .ant-select-selector, .ant-dropdown-trigger, [role="combobox"], select';
-    for (const element of queryAll(container, selector, this.win)) {
-      // 一个空只保留外层容器，内部按钮与输入框属于同一个选择控件。
-      const wrapper = element.closest('.scoop-select-wrapper, .ant-select');
-      if (wrapper && wrapper !== element) continue;
+    const matched = queryAll(container, selector, this.win);
+    for (const element of matched) {
+      // 通用祖先去重：只保留最外层触发器容器（如 .scoop-select-wrapper 内含 .ant-dropdown-trigger、
+      // .ant-select 内含 .ant-select-selector / [role="combobox"] 时绝不重复计成 2 个空位）
+      if (matched.some((other) => other !== element && other.contains(element))) continue;
       if (seen.has(element)) continue;
       seen.add(element);
       out.push(element);
@@ -1902,20 +1915,113 @@ export class V2QuestionParser {
   }
 
   /**
-   * P1-9 题干回退顺序：`.ques-title` → 选项子树之外的第一个 `.component-htmlview`
-   * → `directions` → 容器全文。
+   * 提取单个选择题节点中的干净题干（剥离选项、解析及媒体噪音，并将空位/下划线还原为 `____`）。
+   */
+  private _choiceStemTextWithBlanks(node: Element | null | undefined, stripOptions = false): string {
+    if (!node) return '';
+    try {
+      const clone = node.cloneNode(true) as Element;
+      const noiseSelector = stripOptions
+        ? '.option, .option-wrap, .option-wrapper, .answer_option, [data-option-value], ' +
+          '.options, .choice-list, ul[class*="single-choice"], .MultipleChoice--checkbox-item-34A_-, ' +
+          'audio, video, script, style, .component-analysis, .audio-replay'
+        : 'audio, video, script, style, .component-analysis, .audio-replay';
+      for (const noise of clone.querySelectorAll(noiseSelector)) {
+        noise.remove();
+      }
+      for (const el of clone.querySelectorAll('input, hr, u, ins, [class*="blank"], [class*="underline"], [class*="scoop"], [style*="border-bottom"]')) {
+        if (!el.parentNode) continue;
+        const inner = (el.textContent ?? '').replace(/[\s\u00a0_\uFF3F\u2581\u2582]+/g, '');
+        if (el.tagName === 'INPUT' || el.tagName === 'HR' || inner.length === 0) {
+          el.replaceWith(' ____ ');
+        }
+      }
+      const raw = cleanText(clone.textContent ?? '').replace(/[_\uFF3F\u2581\u2582]{2,}/g, ' ____ ');
+      return cleanText(raw);
+    } catch {
+      return textOf(node);
+    }
+  }
+
+  /** 判断是否为实质性题干（排除仅剩题号如 `1.`、`2)` 的空壳）。 */
+  private _isSubstantiveChoiceStem(text: string): boolean {
+    const cleaned = cleanText(text);
+    if (!cleaned) return false;
+    const withoutNum = cleaned.replace(/^\d+\s*[.、)）\]:：]?\s*/, '').trim();
+    return withoutNum.length >= 2;
+  }
+
+  /**
+   * P1-9 题干回退顺序：`.ques-title` → 选项子树之外的 `.component-htmlview`（合并全部）
+   * → 常见题干容器 → 剥离选项后的 `root` 正文 → 紧邻前兄弟题干 → `directions` → 容器全文。
    */
   private _choiceStem(root: Element, container: Element, directions: string): string {
+    const optionScopeSelector =
+      '.option, .option-wrap, .option-wrapper, .answer_option, [data-option-value], .MultipleChoice--checkbox-item-34A_-';
+
     const titles = [...root.querySelectorAll('.ques-title')]
-      .map((node) => textOf(node))
+      .filter((node) => !node.closest(optionScopeSelector))
+      .map((node) => this._choiceStemTextWithBlanks(node, false))
       .filter(Boolean);
-    if (titles.length) return cleanText(titles.join(' '));
-    const htmlview = [...root.querySelectorAll('.component-htmlview')].find(
-      (node) =>
-        !node.closest('.option, .option-wrap, .answer_option, [data-option-value]'),
+    if (titles.length) {
+      const joined = cleanText(titles.join(' '));
+      if (this._isSubstantiveChoiceStem(joined)) return joined;
+    }
+
+    // 合并所有最外层非选项 `.component-htmlview`，避免题号与正文拆分或只取到第一段时丢句。
+    const rawHtmlViews = [...root.querySelectorAll('.component-htmlview')].filter(
+      (node) => !node.closest(optionScopeSelector),
     );
-    const stem = textOf(htmlview);
-    if (stem) return stem;
+    const outerHtmlViews = rawHtmlViews.filter(
+      (node) => !rawHtmlViews.some((other) => other !== node && other.contains(node)),
+    );
+    const htmlTexts = outerHtmlViews
+      .map((node) => this._choiceStemTextWithBlanks(node, false))
+      .filter(Boolean);
+    if (htmlTexts.length) {
+      const joined = cleanText(htmlTexts.join(' '));
+      if (this._isSubstantiveChoiceStem(joined)) return joined;
+    }
+
+    // 剥离选项后的 `root` 正文（兼容直接用 <p>/<div>/纯文本渲染题干的 v2 单选题）
+    const strippedRoot = this._choiceStemTextWithBlanks(root, true);
+    if (this._isSubstantiveChoiceStem(strippedRoot)) return strippedRoot;
+
+    // 若 `root` 仅包裹了选项，在单题作用域内（仅含 1 个选项组）向上最多 2 层检查父容器正文与紧邻前兄弟题干
+    let scopeCursor: Element | null = root;
+    for (let up = 0; up < 3 && scopeCursor; up += 1) {
+      if (up > 0) {
+        const parentStem = this._choiceStemTextWithBlanks(scopeCursor, true);
+        if (this._isSubstantiveChoiceStem(parentStem)) return parentStem;
+      }
+      let prev = scopeCursor.previousElementSibling;
+      let steps = 0;
+      const siblingParts: string[] = [];
+      while (prev && steps < 3) {
+        if (
+          matchesAny(prev, '.question-common-abs-choice, .question-common-abs-banked-cloze') ||
+          prev.querySelector(optionScopeSelector)
+        ) {
+          break;
+        }
+        const part = this._choiceStemTextWithBlanks(prev, true);
+        if (part) siblingParts.unshift(part);
+        const joined = cleanText(siblingParts.join(' '));
+        if (this._isSubstantiveChoiceStem(joined)) return joined;
+        prev = prev.previousElementSibling;
+        steps += 1;
+      }
+      const parent: Element | null = scopeCursor.parentElement;
+      if (!parent || parent === container) break;
+      const choiceCount = parent.querySelectorAll(
+        '.question-common-abs-choice, .question-common-abs-banked-cloze',
+      ).length;
+      if (choiceCount !== 1) break;
+      scopeCursor = parent;
+    }
+
+    if (titles.length) return cleanText(titles.join(' '));
+    if (htmlTexts.length) return cleanText(htmlTexts.join(' '));
     if (directions) return cleanText(directions);
     return containerText(container);
   }

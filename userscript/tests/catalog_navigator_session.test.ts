@@ -1145,6 +1145,39 @@ describe('navigator submit safety', () => {
     expect(messages.some((message) => message.includes('页面无反应'))).toBe(true);
   });
 
+  it('prefers nodeNameContainer and retries once when first click is ignored', async () => {
+    const { win, doc } = createWindow(`
+      <div class="courses-unit_nodeItemInnerLayout__73Vcw">
+        <div class="courses-unit_nodeNameContainer__fdh+r">
+          <span class="courses-unit_nodeTypeName__5x5vf">Technical vocabulary</span>
+        </div>
+        <span class="courses-unit_nodePassStateTip__O3coH">未开始</span>
+      </div>
+    `);
+    const clock = makeClock();
+    const container = doc.querySelector('.courses-unit_nodeNameContainer__fdh\\+r')!;
+    let containerClicks = 0;
+    container.addEventListener('click', () => {
+      containerClicks += 1;
+      // 模拟首次点击时目录 SPA 尚未初始化完成被忽略，第二次点击才触发跳转
+      if (containerClicks >= 2) {
+        win.location.hash = '#/course-v3:demo/courseware/u4/u4g641';
+      }
+    });
+    const task = makeTask({ l1_title: 'Technical vocabulary' });
+    await expect(
+      openCatalogTask(task, {
+        doc,
+        win,
+        verifyOpenMs: 500,
+        nowFn: clock.nowFn,
+        sleepFn: clock.sleepFn,
+      }),
+    ).resolves.toBe('opened');
+    expect(containerClicks).toBe(2);
+    expect(win.location.hash).toContain('u4g641');
+  });
+
   it('treats a pagehide event as a confirmed open even if the signal aborts', async () => {
     // 同标签页跳转：浏览器先发 `pagehide`（runner.dispose 随后 abort），
     // 这必须优先于 `signal.aborted` 判定为已打开，否则 `activeTaskId` 会被误清空。

@@ -164,10 +164,15 @@ const STATUS_GLYPHS: Record<string, string> = {
   unknown: '?',
 };
 
-/** 状态胶囊文案：`status_text` 已带字形前缀时不重复添加。 */
+const STALE_PENDING_STATUS_TEXT_RE = /^(?:未完成|未开始|进行中|待完成|未作答|未知)$/;
+
+/** 状态胶囊文案：`status_text` 已带字形前缀时不重复添加；已完成态过滤历史未完成旧文案。 */
 function statusPillText(task: CatalogTask, status: string): string {
   const glyph = STATUS_GLYPHS[status] ?? '?';
-  const base = String(task.status_text || statusLabel(String(task.status ?? 'unknown'))).trim();
+  let base = String(task.status_text || statusLabel(String(task.status ?? 'unknown'))).trim();
+  if (status === 'done' && STALE_PENDING_STATUS_TEXT_RE.test(base)) {
+    base = '已完成';
+  }
   return base.startsWith(glyph) ? base : `${glyph} ${base}`;
 }
 
@@ -2000,6 +2005,12 @@ export class WorkbenchUI {
       );
       scoreEl.title = abnormal ? '得分异常（低于目标正确率）' : '得分';
       side.appendChild(scoreEl);
+      return side;
+    }
+    if (task.score_abnormal) {
+      const abnormalEl = this._el('span', 'uph-task-status is-abnormal', '⚠ 成绩异常');
+      abnormalEl.title = '得分异常（未确认通过目标正确率）';
+      side.appendChild(abnormalEl);
       return side;
     }
     side.appendChild(

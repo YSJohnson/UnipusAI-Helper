@@ -297,6 +297,100 @@ function maskUrlForLog(url: string): string {
   }
 }
 
+function isRealBrowserEnv(win: Window | null | undefined): boolean {
+  if (!win) return false;
+  try {
+    const ua = String(win.navigator?.userAgent ?? '');
+    if (/jsdom|happy-dom/i.test(ua)) return false;
+  } catch {
+    // ignore
+  }
+  return isLayoutAvailable(win);
+}
+
+function compactText(element: Element | null | undefined): string {
+  return String(element?.textContent ?? '').replace(/\s+/g, ' ').trim();
+}
+
+interface V2PageTurnSnapshot {
+  progressWidth: string;
+  directions: string;
+  typeList: string;
+  firstEl: Element | null;
+  firstInput: Element | null;
+  hasPrevBtn: boolean;
+  hasSubmitBtn: boolean;
+  stemKey: string;
+}
+
+function captureV2PageSnapshot(
+  doc: Document,
+  questions: readonly Question[],
+): V2PageTurnSnapshot {
+  const progressEl = doc.querySelector('.comp-question-progress .percent') as HTMLElement | null;
+  const progressWidth = String(progressEl?.style?.width ?? '').trim();
+  const directions = extractDirectionsFromPage(doc);
+  const typeList = questions.map((question) => questionTypeName(question)).join(',');
+  const firstEl = (questions[0]?.element as Element | null) ?? null;
+  const firstInput =
+    firstEl?.querySelector?.('input, textarea') ??
+    doc.querySelector('.layoutBody-container input, .layoutBody-container textarea') ??
+    null;
+  const hasPrevBtn = Array.from(doc.querySelectorAll('button, a')).some((node) => {
+    if (!isReallyVisible(node, doc.defaultView)) return false;
+    const label = compactText(node);
+    return label === '上一题' || label === '上一页';
+  });
+  const hasSubmitBtn = Boolean(findVisibleSubmitButton(doc));
+  const stemKey = questions
+    .slice(0, 3)
+    .map((question) =>
+      String(question.text ?? '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 48),
+    )
+    .join('|');
+  return {
+    progressWidth,
+    directions,
+    typeList,
+    firstEl,
+    firstInput,
+    hasPrevBtn,
+    hasSubmitBtn,
+    stemKey,
+  };
+}
+
+function hasSubstantialPageTurn(
+  prev: V2PageTurnSnapshot,
+  now: V2PageTurnSnapshot,
+): boolean {
+  if (prev.progressWidth && now.progressWidth && prev.progressWidth !== now.progressWidth) {
+    return true;
+  }
+  if (prev.firstEl && !prev.firstEl.isConnected) return true;
+  if (prev.firstInput && !prev.firstInput.isConnected) return true;
+  if (prev.typeList !== now.typeList) return true;
+  if (prev.directions && now.directions && prev.directions !== now.directions) return true;
+  if (prev.hasSubmitBtn !== now.hasSubmitBtn || prev.hasPrevBtn !== now.hasPrevBtn) return true;
+  // 若旧 DOM / 进度条 / 题型 / Directions / 导航按钮全未变化，仅允许「核心题干前缀整体替换」
+  // 才视为翻页（兼容离线单测原地改写 textContent），过滤掉 blur 校验角标或输入值抖动。
+  if (prev.stemKey && now.stemKey && prev.stemKey !== now.stemKey) {
+    const prevParts = prev.stemKey.split('|');
+    const nowParts = now.stemKey.split('|');
+    const unchangedPrefix = prevParts.filter((part, idx) => {
+      const other = nowParts[idx] ?? '';
+      if (!part || !other) return false;
+      const headLen = Math.min(18, part.length, other.length);
+      return headLen >= 8 && part.slice(0, headLen) === other.slice(0, headLen);
+    }).length;
+    if (unchangedPrefix === 0) return true;
+  }
+  return false;
+}
+
 export class TaskOrchestrator {
   readonly config: UserConfig;
   readonly logger: Logger;
@@ -454,15 +548,33 @@ export class TaskOrchestrator {
     timeoutMs = 30000,
     pollMs = 500,
     signal?: AbortSignal,
+    ignoreSignatures?: ReadonlySet<string>,
+    initialDelayMs = 0,
+    prevSnapshot?: V2PageTurnSnapshot | null,
   ): Promise<boolean> {
     const timeout = Math.max(0, timeoutMs);
     const interval = Math.max(1, Math.trunc(pollMs));
     const maxAttempts = Math.max(1, Math.ceil(timeout / interval) + 1);
     const start = this.now();
+    const ignored = new Set<string>(ignoreSignatures ?? []);
+    if (prevSignature) ignored.add(prevSignature);
+    if (initialDelayMs > 0) {
+      if (this._stop(signal)) return false;
+      try {
+        await this.sleepFn(initialDelayMs);
+      } catch {
+        return false;
+      }
+    }
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       if (this._stop(signal)) return false;
-      const signature = generateQuestionsSignature(this.v2Parser.parseAll(doc), doc);
-      if (signature !== prevSignature && signature !== 'empty') return true;
+      const parsed = this.v2Parser.parseAll(doc);
+      const signature = generateQuestionsSignature(parsed, doc);
+      if (!ignored.has(signature) && signature !== 'empty') {
+        if (!prevSnapshot) return true;
+        const nowSnapshot = captureV2PageSnapshot(doc, parsed);
+        if (hasSubstantialPageTurn(prevSnapshot, nowSnapshot)) return true;
+      }
       if (this.now() - start >= timeout) return false;
       try {
         await this.sleepFn(interval);
@@ -520,6 +632,7 @@ export class TaskOrchestrator {
     const questionTypes: string[] = [];
     let pages = 0;
     let answered = 0;
+    let mediaHandled = 0;
     let lastSignature = String(options.pageSignature ?? '');
     let finalScore: number | null = null;
     let sawSkippedRecord = false;
@@ -645,6 +758,7 @@ export class TaskOrchestrator {
           }
         }
         if (!mediaDone) return { outcome: 'error', reason: '音视频播放失败' };
+        mediaHandled += questions.length;
         const next = page === maxPages - 1 ? null : findNextPageButton(doc);
         if (!next) {
           // 视频弹窗页 / 纯媒体页播完后平台仍需点「提 交」才计分：
@@ -917,7 +1031,24 @@ export class TaskOrchestrator {
       if (this._stop(signal)) return { outcome: 'error', reason: '已停止' };
       const next = selfSubmittingPage ? null : findNextPageButton(doc);
       if (next) {
-        const preClickSignature = generateQuestionsSignature(this.v2Parser.parseAll(doc), doc);
+        // 先让当前聚焦的输入框主动 blur，使任何失焦校验/DOM 微调在点击「下一页」前完成，
+        // 再采样点击前签名与页面结构快照，杜绝点击瞬间 DOM 抖动触发假翻页覆写旧页。
+        try {
+          (doc.activeElement as HTMLElement | null)?.blur?.();
+        } catch {
+          // ignore
+        }
+        if (isRealBrowserEnv(win)) {
+          try {
+            await this.sleepFn(50);
+          } catch {
+            return { outcome: 'error', reason: '已停止' };
+          }
+        }
+        const preClickQuestions = this.v2Parser.parseAll(doc);
+        const preClickSignature = generateQuestionsSignature(preClickQuestions, doc);
+        const preClickSnapshot = captureV2PageSnapshot(doc, preClickQuestions);
+        const ignoredSignatures = new Set<string>([signature, preClickSignature]);
         safeClick(next, win);
         const changed = await this.waitForContentChange(
           doc,
@@ -925,6 +1056,9 @@ export class TaskOrchestrator {
           pageChangeTimeoutMs,
           pageChangePollMs,
           signal,
+          ignoredSignatures,
+          isRealBrowserEnv(win) ? Math.min(200, pageChangePollMs) : 0,
+          preClickSnapshot,
         );
         if (!changed) {
           this._log('存在下一页按钮但内容未变化，停止翻页', 'warning');
@@ -983,6 +1117,16 @@ export class TaskOrchestrator {
 
     if (answered === 0 && sawSkippedRecord) {
       return { outcome: 'skipped_record', reason: '录音题已跳过', pages, question_types: questionTypes };
+    }
+    if (answered === 0 && mediaHandled === 0) {
+      this._log('v2 任务未完成任何题目或媒体，保留任务为未完成', 'warning');
+      return {
+        outcome: 'error',
+        reason: '未确认完成任何题目，保留任务为未完成',
+        pages,
+        question_types: questionTypes,
+        answered,
+      };
     }
     this._log(
       `v2 任务完成：${answered === 0 && questionTypes.every((type) => ['VIDEO', 'AUDIO'].includes(type)) ? '媒体内容已完成' : `${answered} 题`}${finalScore !== null ? `，得分 ${finalScore}` : ''}`,
