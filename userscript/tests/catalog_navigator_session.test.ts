@@ -775,6 +775,53 @@ describe('navigator submit safety', () => {
     }
   });
 
+  it.each(['600001', '600002'])('rejects business failure %s after the submit button disappears', async (code) => {
+    const { win, doc } = createWindow('<div>共0道题</div><button>返回修改</button>');
+    (win as unknown as { __unipusSubmitMonitor: object }).__unipusSubmitMonitor = {
+      reqCount: 2, inFlight: 0, gradingPending: false, submitSucceeded: false,
+      lastError: `提交失败（${code}）：操作过于频繁`, reset() {},
+    };
+    const clock = makeClock();
+    const logger = vi.fn();
+    expect(await waitForSubmitComplete({ doc, win, logger,
+      nowFn: clock.nowFn, sleepFn: clock.sleepFn })).toBe(false);
+    expect(logger.mock.calls.flat().join(' ')).toContain(code);
+  });
+
+  it('requires the final submit result when only grading has finished', async () => {
+    const { win, doc } = createWindow('<div>智能评测得分100</div>');
+    (win as unknown as { __unipusSubmitMonitor: object }).__unipusSubmitMonitor = {
+      reqCount: 1, inFlight: 0, gradingPending: false, submitSucceeded: false,
+      lastError: '', reset() {},
+    };
+    const clock = makeClock();
+    expect(await waitForSubmitComplete({ doc, win, timeoutMs: 1000,
+      nowFn: clock.nowFn, sleepFn: clock.sleepFn })).toBe(false);
+  });
+
+  it('does not accept an empty answer summary as submit confirmation', async () => {
+    const { win, doc } = createWindow('<div>共0道题</div><button>返回修改</button>');
+    const clock = makeClock();
+    expect(await waitForSubmitComplete({ doc, win,
+      nowFn: clock.nowFn, sleepFn: clock.sleepFn })).toBe(false);
+  });
+
+  it('waits for the refreshed summary after network success', async () => {
+    const { win, doc } = createWindow('<button class="submit-btn">提交</button><div>提交平均分：100</div>');
+    (win as unknown as { __unipusSubmitMonitor: object }).__unipusSubmitMonitor = {
+      reqCount: 1, inFlight: 0, gradingPending: false, submitSucceeded: true,
+      lastError: '', reset() {},
+    };
+    const clock = makeClock();
+    let sleeps = 0;
+    expect(await waitForSubmitComplete({ doc, win,
+      nowFn: clock.nowFn, sleepFn: async (ms) => {
+        await clock.sleepFn(ms);
+        if (++sleeps === 2) doc.body.innerHTML = '<div>答题小结</div><div>提交平均分：50</div>';
+      } })).toBe(true);
+    expect(doc.body.textContent).toContain('提交平均分：50');
+  });
+
   it('extends the timeout while iCorrect grading is pending without resubmitting', async () => {
     const { win, doc } = createWindow('<button class="submit-btn">提交</button><div>iCorrect 智能评测中</div>');
     const monitor = {

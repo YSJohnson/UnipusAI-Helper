@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <img alt="Userscript" src="https://img.shields.io/badge/userscript-v0.1.2%20Beta-007AFF">
+  <img alt="Userscript" src="https://img.shields.io/badge/userscript-v0.1.3%20Beta-007AFF">
   <img alt="Desktop" src="https://img.shields.io/badge/desktop-v3.9.20-2561C7">
   <img alt="Manager" src="https://img.shields.io/badge/manager-Tampermonkey%20%7C%20ScriptCat-43B02A">
   <img alt="AI" src="https://img.shields.io/badge/api-OpenAI%20Compatible-111111">
@@ -28,9 +28,9 @@
 ## 版本选型
 
 > [!IMPORTANT]
-> **油猴脚本版（`v0.1.2`）** 是后续主线版本，零环境依赖、装好即用；目前仍处于早期迭代阶段，与 Python 桌面版同步维护，后期将全面转向油猴脚本版。欢迎提前使用并通过 Issue 反馈问题。
+> **油猴脚本版（`v0.1.3`）** 是后续主线版本，零环境依赖、装好即用；目前仍处于早期迭代阶段，与 Python 桌面版同步维护，后期将全面转向油猴脚本版。欢迎提前使用并通过 Issue 反馈问题。
 
-| 对比项 | 油猴脚本版（`v0.1.2`） | Python 桌面版（`v3.9.20`） |
+| 对比项 | 油猴脚本版（`v0.1.3`） | Python 桌面版（`v3.9.20`） |
 | --- | --- | --- |
 | **适用场景** | **推荐首选**，开箱即用 | 需要本地离线 Whisper 转写或本地 TTS |
 | **运行依赖** | 浏览器 + Tampermonkey / ScriptCat | Python 3.9+、Selenium、FFmpeg、浏览器驱动 |
@@ -368,6 +368,14 @@ UnipusAI-Helper/
 ## 更新日志
 
 近期版本摘要（完整记录见 [CHANGELOG.md](CHANGELOG.md)）：
+
+### Userscript v0.1.3（2026-12-05）
+
+- `[fix]` 完善《新视野大学英语（第四版）读写教程1、3》的下拉填空、含中文注释词库及多页词库作答
+- `[fix]` 修复音频播放器覆盖静音与倍速设置的问题
+- `[fix]` 提交确认识别平台业务错误，并等待本次答题小结刷新后读取成绩
+- `[fix]` 修复视频弹题成绩读取与媒体任务完成日志
+- `[fix]` 修复《新视野大学英语（第四版）视听说教程2》词汇跟读已有录音时反复重录第一条的问题，并补齐录音页自动提交（[#95](https://github.com/YSJohnson/UnipusAI-Helper/issues/95)）
 
 ### Userscript v0.1.2（2026-12-05）
 

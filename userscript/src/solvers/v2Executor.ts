@@ -181,8 +181,27 @@ function functionProp(
   return null;
 }
 
-/** 在 React fiber 上调用 `onChange`；调用成功即代表受控状态已被同步。 */
+/** 在 React fiber 上调用 `onChange`，由调用方确认选中状态。 */
 function triggerReactChange(element: Element, value: string): boolean {
+  if (element.matches('.scoop-select-wrapper')) {
+    for (const fiber of walkFibers(element, { includeChildren: true })) {
+      const props = fiber.memoizedProps as Record<string, unknown> | undefined;
+      if (typeof props?.onChange !== 'function' || !Array.isArray(props.options)) continue;
+      const option = (props.options as Array<{ value: unknown; text?: string }>).find((item) => {
+        const label = element.ownerDocument.createElement('div');
+        label.innerHTML = String(item.text ?? '');
+        return normalizeComparable(textOf(label)) === normalizeComparable(value);
+      });
+      if (!option) return false;
+      try {
+        props.onChange(option.value);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
   const handler = functionProp(element, 'onChange', { includeChildren: true });
   if (!handler) return false;
   try {
@@ -744,7 +763,10 @@ export class V2AnswerExecutor {
         '.scoop-select-wrapper, .ant-select, .ant-select-selector, .ant-dropdown-trigger, [role="combobox"], select',
         this.win,
       ),
-    ).filter((element) => element.closest('.ant-select') === element || !element.closest('.ant-select'));
+    ).filter((element) => {
+      const wrapper = element.closest('.scoop-select-wrapper, .ant-select');
+      return !wrapper || wrapper === element;
+    });
   }
 
   private _selectedText(trigger: Element): string {
@@ -800,17 +822,22 @@ export class V2AnswerExecutor {
 
   private _findDropdownPopup(trigger: Element): Element | null {
     const doc = trigger.ownerDocument;
-    const candidates = queryAll(
-      doc,
+    const selector =
       '.ant-dropdown:not(.ant-dropdown-hidden) .ant-dropdown-menu, ' +
         '.ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item, ' +
         '[role="listbox"], [class*="dropdown"] li, [class*="dropdownContent"], ' +
-        '[class*="dropdown"]',
-      this.win,
-    );
+        '[class*="dropdown"]';
+    const scope = trigger.closest('.scoop-select-wrapper') ?? trigger;
+    const candidates = uniqueElements([
+      ...queryAll(scope, selector, this.win),
+      ...queryAll(doc, selector, this.win),
+    ]);
     for (const candidate of candidates) {
+      // 教材容器也可能带 dropdown 类名；只读当前控件的菜单，跳过退出动画。
+      if (candidate.contains(trigger)) continue;
       if (candidate.closest('.ant-select-dropdown, .ant-dropdown')) {
         const wrapper = candidate.closest('.ant-select-dropdown, .ant-dropdown') ?? candidate;
+        if (wrapper.matches('.ant-dropdown-hidden, .ant-select-dropdown-hidden, [class*="-leave"]')) continue;
         if (isReallyVisible(wrapper, this.win)) {
           if (wrapper.querySelector('.ant-select-item-option, .ant-dropdown-menu-item, [role="option"], li')) {
             return wrapper;
@@ -868,7 +895,7 @@ export class V2AnswerExecutor {
         return false;
       }
 
-      safeClick(trigger, this.win);
+      safeClick(trigger.querySelector('.ant-dropdown-trigger') ?? trigger, this.win);
       const popup = await this._pollPopup(trigger, signal);
       if (popup) {
         let option = this._findDropdownOption(popup, choice);
@@ -882,7 +909,7 @@ export class V2AnswerExecutor {
       }
 
       // 真实点击失败 → React `onChange` 回落（只认 onChange，不认 DOM 改写）。
-      if (triggerReactChange(trigger, choice)) {
+      if (triggerReactChange(trigger, choice) && await this._pollSelected(trigger, choice, signal)) {
         this.log(`  下拉空 ${index + 1} 通过 React onChange 同步`);
         continue;
       }

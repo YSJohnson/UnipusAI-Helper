@@ -1189,8 +1189,9 @@ function rowState(row: Element): RecordRowState {
 function recordRowOf(button: Element): Element {
   return (
     button.closest(
-      '.oral-study-sentence, .oral-paragraph-container, .record-button-group, .question-video-dub-pc .question-common-abs-reply > .item',
+      '.oral-study-sentence, .oral-paragraph-container, .question-video-dub-pc .question-common-abs-reply > .item',
     ) ??
+    button.closest('.record-button-group') ??
     button.parentElement ??
     button
   );

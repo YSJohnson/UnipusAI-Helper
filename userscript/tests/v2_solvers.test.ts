@@ -29,6 +29,7 @@ import {
 } from '../src/solvers/mediaSolvers';
 import { DEFAULT_CONFIG } from '../src/core/config';
 import { isLayoutAvailable } from '../src/browser/domUtils';
+import { installSubmitNetworkHook } from '../src/browser/bootstrap';
 
 // --------------------------------------------------------------------------- //
 // helpers
@@ -341,6 +342,27 @@ describe('V2QuestionParser', () => {
     expect(listening.question.q_type).toBe(QuestionType.LISTENING_FILL_IN);
     expect(listening.question.banked_blanks?.[0].left_context).toContain("I'm");
     expect(listening.question.banked_blanks?.[0].label).toBe('Age');
+  });
+
+  it.each([7, 10])('keeps %i banked blanks when the passage contains Chinese annotations', async (count) => {
+    const { question } = await parsedQuestion(`
+      <div class="layoutBody-container">
+        <div class="question-material-banked-cloze-reply">
+          ${Array.from({ length: count === 7 ? 7 : 15 }, (_, i) => `
+            <div class="option-wrapper"><div class="option">word${i}</div><div class="option-placeholder">word${i}</div></div>
+          `).join('')}
+        </div>
+        <div class="question-material-banked-cloze-scoop">
+          ${Array.from({ length: count }, (_, i) => `
+            <p>${i + 1}. Soil degradation (退化)
+              <span class="fe-scoop" data-scoop-index="${i}"><input></span>.</p>
+          `).join('')}
+        </div>
+      </div>
+    `);
+    expect(question.q_type).toBe(QuestionType.BANKED_CLOZE);
+    expect(question.blank_count).toBe(count);
+    expect(question.inputs).toHaveLength(count);
   });
 
   it('parses matching and paragraph matching', async () => {
@@ -1208,6 +1230,96 @@ describe('media and speaking solvers', () => {
     expect(clickCount.value).toBeGreaterThan(0);
   });
 
+  it('parses sentence recording rows with scores and text outside the button group', () => {
+    const { win, doc } = createWindow(`
+      <div class="layoutBody-container">
+        ${['Confucian classics', 'play a substantial role'].map((text, index) => `
+          <div class="oral-study-sentence"><div class="sentence-container">
+            <span class="score_layout">95</span>
+            <div class="sentence-html-container"><div class="component-htmlview">${text}</div></div>
+            <div class="record-button-group">
+              <div class="record-button-wrap"><div class="audio-origin"><audio src="https://cdn/sample-${index}.mp3"></audio></div></div>
+              <div class="record-button-wrap"><button class="button-record"></button></div>
+              <div class="record-button-wrap"><div class="audio-replay"><audio src="https://cdn/replay-${index}.mp3"></audio></div></div>
+            </div>
+          </div></div>`).join('')}
+      </div>
+    `);
+    const questions = new V2QuestionParser({ win }).parseAll(doc);
+    expect(questions).toHaveLength(2);
+    expect(questions.map((question) => question.element?.className)).toEqual([
+      'oral-study-sentence', 'oral-study-sentence',
+    ]);
+    expect(questions.map((question) => question.record_items?.[0].text)).toEqual([
+      'Confucian classics', 'play a substantial role',
+    ]);
+    expect(questions.map((question) => question.record_items?.[0].url)).toEqual([
+      'https://cdn/sample-0.mp3', 'https://cdn/sample-1.mp3',
+    ]);
+  });
+
+  it.each(['oral-study-sentence', 'oral-paragraph-container'])(
+    'accepts replacement recordings from the outer %s score and continues to the next row',
+    async (rowClass) => {
+      const { win, doc } = createWindow(`
+        <div class="layoutBody-container">
+          ${['Confucian classics', 'play a substantial role'].map((text, index) => `
+            <div class="${rowClass}">
+              <span class="score_layout">95</span>
+              <div class="component-htmlview">${text}</div>
+              <div class="record-button-group">
+                <div class="record-button-wrap"><div class="audio-origin"><audio src="https://cdn/sample-${index}.mp3"></audio></div></div>
+                <div class="record-button-wrap"><button class="button-record"></button></div>
+                <div class="record-button-wrap"><div class="audio-replay"><audio src="https://cdn/previous-${index}.mp3"></audio></div></div>
+              </div>
+            </div>`).join('')}
+        </div>
+      `);
+      const clock = fakeClock();
+      const clicks = [0, 0];
+      const pending = new Map<Element, number>();
+      const fetchAudio = vi.fn(async () => new Uint8Array([1]).buffer);
+      const logs: string[] = [];
+      (win as unknown as { __ucRec: unknown }).__ucRec = fakeVirtualMic(1.2);
+      const rows = [...doc.querySelectorAll(`.${rowClass}`)];
+      rows.forEach((row, index) => {
+        row.querySelector('.button-record')!.addEventListener('click', () => {
+          clicks[index] += 1;
+          row.querySelector('.score_layout')!.textContent = '';
+          pending.set(row, clock.now() + 5000);
+        });
+      });
+      const question: Question = {
+        number: 1,
+        text: '',
+        q_type: QuestionType.RECORD,
+        element: doc.querySelector('.layoutBody-container'),
+        record_items: rows.map((_, index) => ({ url: `https://cdn/sample-${index}.mp3`, row_index: index })),
+      };
+      expect(await solveRecordQuestion(question, {
+        win,
+        config: baseConfig({ target_accuracy: '85' }),
+        now: clock.now,
+        sleepFn: async (ms) => {
+          await clock.sleepFn(ms);
+          for (const [row, readyAt] of pending) {
+            if (clock.now() < readyAt) continue;
+            row.querySelector('.score_layout')!.textContent = '95';
+            row.querySelector('.audio-replay audio')!.setAttribute('src', `https://cdn/new-${rows.indexOf(row)}.mp3`);
+            pending.delete(row);
+          }
+        },
+        fetchAudio,
+        recordFinishTimeoutMs: 6000,
+        log: (message) => logs.push(message),
+      })).toBe('done');
+      expect(clicks).toEqual([1, 1]);
+      expect(fetchAudio).toHaveBeenCalledTimes(2);
+      expect(logs.some((message) => /重试|补录/.test(message))).toBe(false);
+      expect((win as unknown as { __ucRec: { armed: boolean } }).__ucRec.armed).toBe(false);
+    },
+  );
+
   it('processes audio transcripts with the empty-failure contract', async () => {
     const { doc } = createWindow(
       '<div class="layoutBody-container"><audio src="https://cdn/listen.mp3"></audio><input type="text" id="scratch"></div>',
@@ -1670,6 +1782,35 @@ describe('v2 orchestration regressions', () => {
     expect(result.reason).toBe('录音题未完成');
   });
 
+  it.each([
+    { mode: 'normal', autoSubmit: true, clicks: 1 },
+    { mode: 'normal', autoSubmit: false, clicks: 0 },
+    { mode: 'skip', autoSubmit: true, clicks: 0 },
+    { mode: 'vocabulary', autoSubmit: true, clicks: 0 },
+  ])('submits completed recording pages according to $mode / autoSubmit=$autoSubmit', async ({ mode, autoSubmit, clicks }) => {
+    const { win, doc } = createWindow(`
+      ${mode === 'vocabulary' ? vocabularyCardsHtml(['word']) : `
+        <div class="layoutBody-container"><div class="oral-study-sentence">
+          <div class="component-htmlview">Confucian classics</div>
+          <div class="record-button-group"><button class="record-icon button-record"></button></div>
+        </div></div>`}
+      <button class="submit-btn">提交</button>
+    `);
+    const submit = vi.fn(() => {
+      doc.querySelector('.submit-btn')!.remove();
+      doc.body.insertAdjacentHTML('beforeend', '<p>答题小结 共1道题，已作答1道</p><footer>提交平均分：95</footer>');
+    });
+    doc.querySelector('.submit-btn')!.addEventListener('click', submit);
+    const runner = orchestrator(win, {
+      config: baseConfig({ auto_submit: autoSubmit, skip_record_mode: mode === 'skip' ? 'all' : 'off' }),
+      media: { solveRecordQuestion: async () => 'done' },
+    });
+    const result = await runner.solveV2Task({ doc, win, readyTimeoutMs: 0 });
+    expect(result.outcome).toBe(mode === 'skip' ? 'skipped_record' : 'done');
+    expect(submit).toHaveBeenCalledTimes(clicks);
+    if (clicks) expect(result.score).toBe(95);
+  });
+
   it('never caches a failed layout probe when innerWidth is zero', () => {
     const { win } = createWindow('');
     const original = win.HTMLElement.prototype.getBoundingClientRect;
@@ -1849,6 +1990,152 @@ describe('v2 round-2 regressions', () => {
     expect(result.outcome).toBe('done');
     expect(harness.pageNow()).toBe(2);
     expect(harness.submitPages).toEqual([2]);
+  });
+
+  it('consumes each official banked group once while filled placeholders change before async navigation', async () => {
+    const answers = [
+      ['alpha', 'beta', 'gamma'], ['delta', 'epsilon', 'zeta'],
+      ['eta', 'theta', 'iota'], ['kappa', 'lambda', 'mu'],
+    ];
+    const { win, doc } = createWindow('');
+    const saved: string[][] = [];
+    let page = 0;
+    let cursor = 0;
+    let pendingPolls = 0;
+    const values = (): string[] => [...doc.querySelectorAll('input')].map(textInputValue);
+    const render = (): void => {
+      doc.body.innerHTML = `
+        <div class="layoutBody-container">
+          <div class="option-wrapper">${answers[page].map((word) => `<div class="option-placeholder">${word}</div>`).join('')}</div>
+          ${answers[page].map((_, i) => `<p>Group ${page + 1}, blank ${i + 1}
+            <span class="fe-scoop"><span class="placeholder"></span><input></span>.</p>`).join('')}
+        </div>
+        ${page < 3 ? '<button id="next-page">下一题</button>' : ''}
+        <button class="submit-btn">提交</button>
+      `;
+      for (const input of doc.querySelectorAll('input')) {
+        input.addEventListener('input', () => {
+          input.previousElementSibling!.textContent = input.value;
+        });
+      }
+      doc.getElementById('next-page')?.addEventListener('click', () => {
+        saved.push(values());
+        pendingPolls = 2;
+      });
+      doc.querySelector('.submit-btn')!.addEventListener('click', (event) => {
+        saved.push(values());
+        (event.currentTarget as Element).remove();
+      });
+    };
+    render();
+    const clock = fakeClock();
+    const consume = vi.fn((index: number) => { cursor = index + 1; });
+    const ask = vi.fn(async () => '');
+    const orchestrator = new TaskOrchestrator({
+      config: baseConfig(), win,
+      aiClient: { enabled: true, ask },
+      answerProvider: {
+        active: true, enabled: true, prepare: async () => true,
+        answersFor: () => null,
+        peekAligned: () => cursor < answers.length
+          ? [cursor, answers[cursor].map((word) => [word])] : null,
+        consume,
+      },
+      sleepFn: async (ms) => {
+        await clock.sleepFn(ms);
+        if (pendingPolls && --pendingPolls === 0) { page += 1; render(); }
+      },
+      now: clock.now,
+    });
+    const result = await orchestrator.solveV2Task({ doc, win, readyTimeoutMs: 0, pageChangePollMs: 100 });
+    expect(result.outcome).toBe('done');
+    expect(result.pages).toBe(4);
+    expect(saved).toEqual(answers);
+    expect(consume.mock.calls.map(([index]) => index)).toEqual([0, 1, 2, 3]);
+    expect(ask).not.toHaveBeenCalled();
+  });
+
+  it('reports the submitted average for a completed popup video', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layoutBody-container"><div class="question-video-player"><video></video></div></div>
+      <button class="submit-btn">提交</button>
+    `);
+    doc.querySelector('button')!.addEventListener('click', () => {
+      doc.body.innerHTML = '<div>0分</div><div>提交平均分：100</div><div>客观题正确 (1/1)</div>';
+    });
+    const logs: string[] = [];
+    const clock = fakeClock();
+    const orchestrator = new TaskOrchestrator({
+      config: baseConfig(), win, answerProvider: null,
+      media: { solveVideoQuestion: async () => true },
+      sleepFn: (ms) => clock.sleepFn(ms), now: clock.now,
+      log: (message) => logs.push(message),
+    });
+    const result = await orchestrator.solveV2Task({ doc, win, readyTimeoutMs: 0 });
+    expect(result.outcome).toBe('done');
+    expect(result.score).toBe(100);
+    expect(logs.at(-1)).toContain('媒体');
+    expect(logs.at(-1)).toContain('得分 100');
+  });
+
+  it('reads the new media score after the submit response arrives before the summary', async () => {
+    const { win, doc } = createWindow(`
+      <div>提交平均分：100</div>
+      <div class="layoutBody-container"><div class="question-video-player"><video></video></div></div>
+      <button class="submit-btn">提交</button>
+    `);
+    win.fetch = (async () => ({ status: 200, clone: () => ({ text: async () => '{"code":0}' }) })) as unknown as typeof fetch;
+    installSubmitNetworkHook(win);
+    let submitted = false;
+    doc.querySelector('button')!.addEventListener('click', () => {
+      submitted = true;
+      void win.fetch('/api/newExploration/submit');
+    });
+    const clock = fakeClock();
+    const orchestrator = new TaskOrchestrator({
+      config: baseConfig(), win, answerProvider: null,
+      media: { solveVideoQuestion: async () => true },
+      sleepFn: async (ms) => {
+        await clock.sleepFn(ms);
+        if (submitted && clock.now() >= 1700) doc.body.innerHTML = '<div>答题小结</div><div>提交平均分：50</div>';
+      },
+      now: clock.now,
+    });
+    const result = await orchestrator.solveV2Task({ doc, win, readyTimeoutMs: 0 });
+    expect(result.outcome).toBe('done');
+    expect(result.score).toBe(50);
+  });
+
+  it('rejects a failed media submit and starts the next task with a fresh monitor', async () => {
+    const { win, doc } = createWindow('');
+    let code = 600002;
+    win.fetch = (async () => ({ status: 200, clone: () => ({
+      text: async () => JSON.stringify({ code, msg: '操作过于频繁' }),
+    }) })) as unknown as typeof fetch;
+    const monitor = installSubmitNetworkHook(win)!;
+    const render = (): void => {
+      doc.body.innerHTML = '<div class="layoutBody-container"><div class="question-video-player"><video></video></div></div><button class="submit-btn">提交</button>';
+      doc.querySelector('button')!.addEventListener('click', () => {
+        void win.fetch('/api/newExploration/submit');
+        doc.body.innerHTML = code === 0 ? '<div>提交平均分：100</div>' : '<div>共0道题</div>';
+      });
+    };
+    const clock = fakeClock();
+    const orchestrator = new TaskOrchestrator({
+      config: baseConfig(), win, answerProvider: null,
+      media: { solveVideoQuestion: async () => true },
+      sleepFn: (ms) => clock.sleepFn(ms), now: clock.now,
+    });
+    render();
+    expect((await orchestrator.solveV2Task({ doc, win, readyTimeoutMs: 0 })).outcome).toBe('error');
+    expect(monitor.lastError).toContain('600002');
+    code = 0;
+    render();
+    const result = await orchestrator.solveV2Task({ doc, win, readyTimeoutMs: 0 });
+    expect(result.outcome).toBe('done');
+    expect(result.score).toBe(100);
+    expect(monitor.reqCount).toBe(1);
+    expect(monitor.lastError).toBe('');
   });
 });
 
@@ -3002,6 +3289,79 @@ describe('v2 question-type parity · batch 1', () => {
     expect(await exec.execute(question, 'B')).toBe(true);
     expect(select.selectedIndex).toBe(2);
     expect(select.options[select.selectedIndex].textContent).toBe('beta');
+  });
+
+  it.each([false, true])('counts and fills six nested scoop dropdowns (DOM fallback: %s)', async (fallback) => {
+    const { win, doc } = createWindow(`
+      <div class="layoutBody-container"><div class="question-common-abs-reply comp-scoop-reply-dropdown-selection-overflow">
+        ${Array.from({ length: 6 }, (_, index) => `<div>Blank ${index + 1}
+          <span class="scoop-select-wrapper">
+            <span class="ant-dropdown-trigger user-answer"><span class="user-answer-text">点击选择</span></span>
+            <div style="visibility: hidden"><i>do</i><i>make</i></div>
+          </span></div>`).join('')}
+        <ol><li>Choose do or make for each blank.</li></ol>
+      </div></div>
+    `);
+    const triggers = [...doc.querySelectorAll('.ant-dropdown-trigger')];
+    const selected: string[] = [];
+    triggers.forEach((trigger, index) => trigger.addEventListener('click', () => {
+      const panel = doc.createElement('ul');
+      panel.className = 'ant-dropdown-menu';
+      const popup = doc.createElement('div');
+      popup.className = 'ant-dropdown';
+      for (const choice of ['do', 'make']) {
+        const item = doc.createElement('li');
+        item.className = 'ant-dropdown-menu-item';
+        item.textContent = choice;
+        item.addEventListener('click', () => {
+          selected[index] = choice;
+          trigger.querySelector('.user-answer-text')!.textContent = choice;
+          popup.classList.add('ant-slide-up-leave');
+        });
+        panel.appendChild(item);
+      }
+      popup.appendChild(panel);
+      trigger.parentElement!.appendChild(popup);
+    }));
+    doc.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') doc.querySelectorAll('.ant-dropdown').forEach((popup) => popup.remove());
+    });
+    const question = new V2QuestionParser({ win }).parseAll(doc)[0];
+    expect(question.q_type).toBe(QuestionType.DROPDOWN_SELECT);
+    expect(question.blank_count).toBe(6);
+    expect(question.inputs).toHaveLength(6);
+    expect(question.banked_blanks?.map((blank) => blank.options)).toEqual(
+      Array.from({ length: 6 }, () => ['do', 'make']),
+    );
+    if (fallback) question.inputs = [];
+    const clock = fakeClock();
+    const exec = new V2AnswerExecutor({ win, now: clock.now, sleepFn: clock.sleepFn });
+    expect(await exec.execute(question, '1. do\n2. make\n3. do\n4. make\n5. do\n6. make', { exactOfficialMode: true })).toBe(true);
+    expect(selected).toEqual(['do', 'make', 'do', 'make', 'do', 'make']);
+  });
+
+  it.each([true, false])('passes the scoop option value to React and verifies selection (updates: %s)', async (updates) => {
+    const { win, doc, question } = await parsedQuestion(`
+      <div class="layoutBody-container"><div class="scoop-select-wrapper">
+        <span class="ant-dropdown-trigger"><span class="user-answer-text">点击选择</span></span>
+        <div style="visibility: hidden"><i>do</i><i>make</i></div>
+      </div></div>
+    `);
+    const trigger = doc.querySelector('.scoop-select-wrapper')!;
+    const onChange = vi.fn((value: unknown) => {
+      if (updates && value === 'B') trigger.querySelector('.user-answer-text')!.textContent = 'make';
+    });
+    (trigger as unknown as Record<string, unknown>).__reactFiber$scoop = {
+      memoizedProps: {
+        options: [{ value: 'A', text: '<p>do</p>' }, { value: 'B', text: '<p>make</p>' }],
+        onChange,
+      },
+    };
+    const clock = fakeClock();
+    const exec = new V2AnswerExecutor({ win, now: clock.now, sleepFn: clock.sleepFn, dropdownTimeoutMs: 100 });
+    expect(await exec.execute(question, 'make')).toBe(updates);
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledWith('B');
   });
 
   it('DROPDOWN_SELECT builds per-blank context and lazily peeks menus (B-12 / P2-15)', async () => {

@@ -772,6 +772,10 @@ function readMonitor(win: Window | null): SubmitMonitor | null {
   return from(win) ?? from(getPageWindow() as Window | null);
 }
 
+export function resetSubmitMonitor(win: Window | null): void {
+  readMonitor(win)?.reset();
+}
+
 const SUBMIT_SUCCESS_RE =
   /(?<!未)(?:提交成功|保存成功|已提交)|\b(?:successfully\s+(?:submitted|saved)|(?:submitted|saved)\s+successfully)\b/;
 
@@ -797,7 +801,8 @@ export interface WaitForSubmitCompleteOptions {
 /**
  * `_wait_for_submit_complete` 的 1:1 移植。
  *
- * - 成功文案 / 提交按钮消失 → true；
+ * - 本次提交业务失败优先；已监控请求须确认最终提交成功；
+ * - 未监控到请求时兼容成功文案 / 提交按钮消失；空答题小结不作为成功；
  * - `未提交成功` / `Not submitted` 等失败文案绝不误判；
  * - `gradingPending` / inFlight / toast 关键词 → 延长到 `gradingTimeoutMs`；
  * - 网络层无请求且距上次点击 ≥4s → 最多补点 2 次提交。
@@ -881,6 +886,11 @@ export async function waitForSubmitComplete(
     iterations += 1;
     if (iterations > 6000) break;
     const elapsed = nowFn() - start;
+    const monitor = readMonitor(win);
+    if (monitor?.lastError) {
+      emitCatalogLog(logger, monitor.lastError, 'warning');
+      return false;
+    }
 
     if (elapsed >= effectiveTimeout) {
       if (!graceUsed && !signal?.aborted) {
@@ -923,23 +933,32 @@ export async function waitForSubmitComplete(
     }
 
     const submitButton = findVisibleSubmitButton(doc);
-    if (!submitButton) {
-      emitCatalogLog(logger, '提交按钮已消失，提交完成', 'success');
-      return true;
-    }
-
     const bodyText = String(
       doc.body?.innerText ?? doc.body?.textContent ?? '',
     ).toLowerCase();
-    if (SUBMIT_SUCCESS_RE.test(bodyText)) {
-      emitCatalogLog(logger, '检测到成功提示', 'success');
-      return true;
-    }
-
-    const monitor = readMonitor(win);
     const gradingActive =
       Boolean(monitor && (monitor.gradingPending || monitor.inFlight > 0)) ||
       GRADING_KEYWORDS.some((keyword) => bodyText.includes(keyword));
+    if (!gradingActive) {
+      if (!submitButton && /共\s*0\s*道题/.test(bodyText)) {
+        emitCatalogLog(logger, '答题小结为空，提交未被确认', 'warning');
+        return false;
+      }
+      if (monitor?.submitSucceeded && (!submitButton || SUBMIT_SUCCESS_RE.test(bodyText))) {
+        emitCatalogLog(logger, '平台已确认提交成功', 'success');
+        return true;
+      }
+      if (!monitor || monitor.reqCount === 0) {
+        if (!submitButton) {
+          emitCatalogLog(logger, '提交按钮已消失，提交完成', 'success');
+          return true;
+        }
+        if (SUBMIT_SUCCESS_RE.test(bodyText)) {
+          emitCatalogLog(logger, '检测到成功提示', 'success');
+          return true;
+        }
+      }
+    }
     if (gradingActive) {
       if (effectiveTimeout < gradingTimeoutMs) {
         effectiveTimeout = gradingTimeoutMs;

@@ -538,6 +538,38 @@ function audioElementsOf(question: Question): HTMLAudioElement[] {
   );
 }
 
+function syncAudioPlayerSettings(audio: HTMLAudioElement, rate: number): void {
+  const record = audio as unknown as Record<string, unknown>;
+  const key = Object.keys(record).find(
+    (name) => name.startsWith('__reactFiber$') || name.startsWith('__reactInternalInstance$'),
+  );
+  if (!key) return;
+  type AudioPlayer = {
+    state?: { speed?: number; muted?: boolean };
+    speed?: (rate: number) => void;
+    mute?: (muted: boolean) => void;
+  };
+  type Fiber = { stateNode?: AudioPlayer; return?: Fiber };
+  let fiber = record[key] as Fiber | undefined;
+  for (let depth = 0; fiber && depth < 12; depth += 1, fiber = fiber.return) {
+    const player = fiber.stateNode;
+    if (
+      typeof player?.state?.speed !== 'number' ||
+      typeof player.state.muted !== 'boolean' ||
+      typeof player.speed !== 'function' ||
+      typeof player.mute !== 'function'
+    ) continue;
+    // 同步播放器公开接口的受控状态，避免 componentDidUpdate 覆盖原生属性。
+    try {
+      if (player.state.speed !== rate) player.speed(rate);
+      if (player.state.muted !== true) player.mute(true);
+    } catch {
+      // 组件不可用时仍由原生音频属性和轮询维持播放。
+    }
+    return;
+  }
+}
+
 /** `AudioHandler.handle`：逐条播放，`ended && currentTime > 0` 才算完成。 */
 export async function solveAudioQuestion(
   question: Question,
@@ -568,6 +600,7 @@ export async function solveAudioQuestion(
     const existing = mediaValue(audio, 'currentTime');
     // 平台可能已经听了一部分：只要不是「没开始 / 已到末尾」，绝不归零重来。
     const resume = existing > 1 && (duration <= 0 || existing < duration - 2);
+    syncAudioPlayerSettings(audio, rate);
     setMediaProps(audio, {
       loop: false,
       muted: true,
@@ -607,9 +640,9 @@ export async function solveAudioQuestion(
         log('   音频播放出错');
         return false;
       }
-      // 真机：平台 `unipus-audio-h5` 播放器会在 play() 启动瞬间把 playbackRate 改回 1、
-      // muted 改回 false（与视频一致），必须每轮检查并重新拉回。
+      // 设置变化时同时恢复组件状态和原生属性。
       if (audio.muted !== true || Math.abs(mediaValue(audio, 'playbackRate') - rate) > 0.01) {
+        syncAudioPlayerSettings(audio, rate);
         setMediaProps(audio, { muted: true, playbackRate: rate });
       }
       const tick = now();

@@ -980,6 +980,50 @@ describe('#4b 量表评估真实坐标点击', () => {
 });
 
 describe('#8b 音频倍速被平台重置', () => {
+  it.each([1.5, 2])('同步受控播放器的 %sx 和静音设置，使每次重渲染都保持生效', async (rate) => {
+    const { win, doc } = createWindow('<div class="question-audio"><audio src="https://cdn/a.mp3"></audio></div>');
+    const state = { current: 12, ended: false, duration: 60 };
+    const audio = fakeAudio(doc, state);
+    const player = {
+      state: { speed: 1, muted: false },
+      speed: vi.fn((value: number) => { player.state.speed = value; }),
+      mute: vi.fn((value: boolean) => { player.state.muted = value; }),
+    };
+    const rawPlayer = { state: null, speed: vi.fn(), mute: vi.fn() };
+    (audio as unknown as Record<string, unknown>).__reactFiber$audio = {
+      stateNode: audio,
+      return: { stateNode: rawPlayer, return: { stateNode: player } },
+    };
+    const render = () => {
+      audio.playbackRate = player.state.speed;
+      audio.muted = player.state.muted;
+    };
+    audio.play = async () => { render(); };
+    const clock = fakeClock();
+    const samples: Array<{ rate: number; muted: boolean }> = [];
+    const ok = await solveAudioQuestion(
+      { number: 1, text: '', q_type: QuestionType.AUDIO, element: doc.body },
+      {
+        win,
+        playbackRate: rate,
+        now: clock.now,
+        sleepFn: async (ms) => {
+          render();
+          samples.push({ rate: audio.playbackRate, muted: audio.muted });
+          state.current += audio.playbackRate * ms / 1000;
+          if (samples.length === 5) state.ended = true;
+          await clock.sleepFn(ms);
+        },
+      },
+    );
+    expect(ok).toBe(true);
+    expect(samples).toEqual(Array.from({ length: 5 }, () => ({ rate, muted: true })));
+    expect(player.speed).toHaveBeenCalledWith(rate);
+    expect(player.mute).toHaveBeenCalledWith(true);
+    expect(rawPlayer.speed).not.toHaveBeenCalled();
+    expect(rawPlayer.mute).not.toHaveBeenCalled();
+  });
+
   it('平台中途把 playbackRate 改回 1 / 取消静音后，轮询里重新拉回 2x', async () => {
     const { win, doc } = createWindow(
       '<div class="layoutBody-container"><audio id="a" src="https://cdn/a.mp3"></audio></div>',

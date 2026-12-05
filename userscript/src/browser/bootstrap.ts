@@ -852,9 +852,25 @@ function inspectSubmitResponse(
   const target = String(url ?? '');
   const body = String(bodyText ?? '');
   if (status >= 400) {
-    state.lastError = `HTTP ${status} ${target.slice(-60)}`;
+    state.lastError = `HTTP ${status}`;
     state.gradingPending = false;
+    state.submitSucceeded = false;
     return;
+  }
+  if (/\/submit(?:[/?#]|$)/i.test(target)) {
+    try {
+      const result = JSON.parse(body) as { code?: unknown; msg?: unknown; message?: unknown };
+      const code = Number(result.code);
+      if (result.code !== undefined && Number.isFinite(code)) {
+        state.gradingPending = false;
+        state.submitSucceeded = code === 0;
+        state.lastError = code === 0 ? ''
+          : `提交失败（${code}）：${String(result.msg ?? result.message ?? '平台拒绝提交').slice(0, 160)}`;
+        return;
+      }
+    } catch {
+      // 非 JSON 响应继续按评测状态检查。
+    }
   }
   if (/icorrectId/i.test(body) || /\\?"GradeStatus\\?"\s*:\s*0/.test(body)) {
     state.gradingPending = true;
@@ -862,11 +878,6 @@ function inspectSubmitResponse(
   }
   if (/\\?"GradeStatus\\?"\s*:\s*1/.test(body)) {
     state.gradingPending = false;
-    return;
-  }
-  if (/\/submit(?:[/?#]|$)/i.test(target) && /"code"\s*:\s*0/.test(body)) {
-    state.gradingPending = false;
-    state.submitSucceeded = true;
     return;
   }
   if (/\/grade\/content/i.test(target) && /"code"\s*:\s*10/.test(body)) {
@@ -883,6 +894,7 @@ export function installSubmitNetworkHook(win?: Window | null): SubmitMonitor | n
     return page.__unipusSubmitMonitor;
   }
 
+  let generation = 0;
   const state: SubmitMonitor = {
     reqCount: 0,
     inFlight: 0,
@@ -890,6 +902,7 @@ export function installSubmitNetworkHook(win?: Window | null): SubmitMonitor | n
     submitSucceeded: false,
     lastError: '',
     reset(): void {
+      generation += 1;
       state.reqCount = 0;
       state.inFlight = 0;
       state.gradingPending = false;
@@ -918,25 +931,33 @@ export function installSubmitNetworkHook(win?: Window | null): SubmitMonitor | n
       }
       state.reqCount += 1;
       state.inFlight += 1;
+      const requestGeneration = generation;
+      const finish = (): void => {
+        if (requestGeneration === generation) state.inFlight = Math.max(0, state.inFlight - 1);
+      };
       return originalFetch.apply(this, args).then(
         (response) => {
           try {
             response
               .clone()
               .text()
-              .then((text) => inspectSubmitResponse(state, url, response.status, text))
-              .catch(() => {});
+              .then((text) => {
+                if (requestGeneration === generation) inspectSubmitResponse(state, url, response.status, text);
+              })
+              .catch(() => {})
+              .finally(finish);
           } catch {
-            // ignore
+            finish();
           }
-          state.inFlight = Math.max(0, state.inFlight - 1);
           return response;
         },
         (error: unknown) => {
-          state.inFlight = Math.max(0, state.inFlight - 1);
-          state.lastError = String(
-            (error as { message?: unknown } | null)?.message ?? error ?? 'fetch error',
-          ).slice(0, 80);
+          finish();
+          if (requestGeneration === generation) {
+            state.lastError = String(
+              (error as { message?: unknown } | null)?.message ?? error ?? 'fetch error',
+            ).slice(0, 80);
+          }
           throw error;
         },
       ) as ReturnType<typeof fetch>;
@@ -972,7 +993,9 @@ export function installSubmitNetworkHook(win?: Window | null): SubmitMonitor | n
       if (isTarget(url)) {
         state.reqCount += 1;
         state.inFlight += 1;
+        const requestGeneration = generation;
         this.addEventListener('loadend', () => {
+          if (requestGeneration !== generation) return;
           state.inFlight = Math.max(0, state.inFlight - 1);
           let responseText = '';
           try {

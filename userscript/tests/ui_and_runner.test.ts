@@ -2161,6 +2161,26 @@ describe('AppRunner', () => {
     runner.dispose();
   });
 
+  it('uses the submitted average in single-page v2 completion logs', async () => {
+    const { win, doc } = createWindow(
+      '<!doctype html><html><body><div>0分</div><div>提交平均分：100</div></body></html>',
+      'https://ucontent.unipus.cn/pc.html#/course-v2:abc',
+    );
+    const runner = new AppRunner({
+      win, doc, config: makeConfig(),
+      orchestratorFactory: () => new FakeOrchestrator({
+        v2: [{ outcome: 'done', score: 0, question_types: ['VIDEO'] }],
+      }),
+      heartbeatMs: 0, relayPollMs: 0, playerReadyDelayMs: 0,
+    });
+    try {
+      expect((await runner.quickSolve()).ok).toBe(true);
+      expect(runner.snapshot().logs.some((entry) => entry.message.includes('当前页面处理完成，得分 100'))).toBe(true);
+    } finally {
+      runner.dispose();
+    }
+  });
+
   it('exports the child v3 structure through FrameBridge for cross-origin shells', async () => {
     const host = createWindow(
       '<!doctype html><html><body><iframe id="ipublish-pc-book-easy-iframe" src="https://ipub.unipus.cn/learner/course-v3/abc"></iframe><div class="shell-only">shell</div></body></html>',

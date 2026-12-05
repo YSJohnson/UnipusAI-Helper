@@ -2219,7 +2219,7 @@ export class AppRunner {
     });
     const score =
       result.outcome === 'done'
-        ? result.score ?? readPageScore(doc)
+        ? this._effectiveScore(result.score ?? readPageScore(doc), doc)
         : result.score ?? null;
     return {
       outcome: result.outcome,

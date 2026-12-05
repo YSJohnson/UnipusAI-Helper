@@ -634,7 +634,8 @@ export function peekDropdownOptions(trigger: Element, win?: Window | null): stri
   try {
     const existing = read();
     if (existing.length) return existing;
-    if (!safeClick(trigger, win)) jsMouseClick(trigger, win);
+    const clickTarget = trigger.querySelector('.ant-dropdown-trigger') ?? trigger;
+    if (!safeClick(clickTarget, win)) jsMouseClick(clickTarget, win);
     const options = read();
     try {
       const view = doc.defaultView;
@@ -1082,7 +1083,9 @@ export class V2QuestionParser {
     const out: Element[] = [];
     const seen = new Set<Element>();
     for (const button of queryAll(doc, RECORD_BUTTON_SELECTOR, this.win)) {
-      let node: Element | null = button;
+      let node: Element | null = button.closest(
+        '.oral-study-sentence, .oral-paragraph-container, .question-video-dub-pc .question-common-abs-reply > .item',
+      ) ?? button;
       let depth = 0;
       while (node && depth < 10) {
         const cls = classOf(node);
@@ -1456,8 +1459,9 @@ export class V2QuestionParser {
     for (const [buttonIndex, button] of buttons.entries()) {
       const row =
         button.closest(
-          '.oral-study-sentence, .oral-paragraph-container, .record-button-group, .question-video-dub-pc .question-common-abs-reply > .item',
+          '.oral-study-sentence, .oral-paragraph-container, .question-video-dub-pc .question-common-abs-reply > .item',
         ) ??
+        button.closest('.record-button-group') ??
         button.parentElement ??
         button;
       if (seenRows.has(row)) continue;
@@ -1611,6 +1615,7 @@ export class V2QuestionParser {
 
   private _parseVocabularyTest(container: Element, options: OptionItem[]): ParseResult | null {
     if (options.length < 2) return null;
+    if (queryAll(container, FILL_INPUT_SELECTOR, this.win).length) return null;
     if (isMultipleChoice(container, '', '')) return null;
     const title = cleanText(
       textOf(container.querySelector('.ques-title') ?? container).replace(/^\d+[.、)\]]\s*/, ''),
@@ -1698,8 +1703,9 @@ export class V2QuestionParser {
     const selector =
       '.scoop-select-wrapper, .ant-select, .ant-select-selector, .ant-dropdown-trigger, [role="combobox"], select';
     for (const element of queryAll(container, selector, this.win)) {
-      // 只保留最外层 trigger（.ant-select 内部还有 .ant-select-selector）
-      if (element.closest('.ant-select') !== element && element.closest('.ant-select')) continue;
+      // 一个空只保留外层容器，内部按钮与输入框属于同一个选择控件。
+      const wrapper = element.closest('.scoop-select-wrapper, .ant-select');
+      if (wrapper && wrapper !== element) continue;
       if (seen.has(element)) continue;
       seen.add(element);
       out.push(element);

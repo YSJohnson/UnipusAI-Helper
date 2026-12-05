@@ -361,6 +361,39 @@ describe('installSubmitNetworkHook', () => {
     expect(monitor.gradingPending).toBe(false);
   });
 
+  it.each([600001, 600002])('records submit business error %i with HTTP 200', async (code) => {
+    const { win, monitor } = fetchWindow(() => JSON.stringify({ code, msg: '您的操作过于频繁，请休息几分钟后再继续学习吧!' }));
+    await win.fetch('/api/newExploration/submit', { method: 'POST' });
+    await flushMicrotasks();
+    expect(monitor.lastError).toContain(String(code));
+    expect(monitor.lastError).toContain('操作过于频繁');
+    expect(monitor.submitSucceeded).toBe(false);
+    expect(monitor.gradingPending).toBe(false);
+  });
+
+  it('keeps fetch in flight until its submit body is inspected and ignores responses from before reset', async () => {
+    const { win } = createWindow();
+    let finish!: (body: string) => void;
+    let first = true;
+    win.fetch = (async () => ({ status: 200, clone: () => ({
+      text: () => first
+        ? new Promise<string>((resolve) => { finish = resolve; first = false; })
+        : Promise.resolve('{"code":0}'),
+    }) })) as unknown as typeof fetch;
+    const monitor = installSubmitNetworkHook(win)!;
+    await win.fetch('/api/newExploration/submit');
+    expect(monitor.inFlight).toBe(1);
+    monitor.reset();
+    await win.fetch('/api/newExploration/submit');
+    await flushMicrotasks();
+    finish('{"code":600002,"msg":"操作过于频繁"}');
+    await flushMicrotasks();
+    expect(monitor.reqCount).toBe(1);
+    expect(monitor.inFlight).toBe(0);
+    expect(monitor.lastError).toBe('');
+    expect(monitor.submitSucceeded).toBe(true);
+  });
+
   it('tracks GradeStatus / icorrectId / HTTP 500', async () => {
     const { win, doc } = createWindow();
     let status = 200;

@@ -37,9 +37,10 @@ import {
   findVisibleSubmitButton,
   generateQuestionsSignature,
   PublishTaskScope,
+  resetSubmitMonitor,
   waitForSubmitComplete,
 } from '../browser/navigator';
-import { isReallyVisible, isLayoutAvailable, readPageScore, resolveDocument, safeClick } from '../browser/domUtils';
+import { isReallyVisible, isLayoutAvailable, readPageScore, readSubmittedAverageScore, resolveDocument, safeClick } from '../browser/domUtils';
 import { dismissKnownPopups } from '../browser/bootstrap';
 import { findPublishIframe } from '../browser/playerDetect';
 import { isValidOpenId, openIdFromToken, readLiveToken } from '../api/token';
@@ -509,6 +510,7 @@ export class TaskOrchestrator {
     const doc = resolveDocument(options.doc ?? this._doc, options.win ?? this._win);
     if (!doc) return { outcome: 'error', reason: '无法定位当前文档' };
     const win = options.win ?? this._win ?? doc.defaultView;
+    resetSubmitMonitor(win);
     const signal = options.signal ?? this._signal;
     const retryHint = this._retryHintFor(options);
     const pageChangeTimeoutMs = Math.max(0, options.pageChangeTimeoutMs ?? 30000);
@@ -664,7 +666,7 @@ export class TaskOrchestrator {
                 question_types: questionTypes,
               };
             }
-            if (submitted === true) finalScore = readPageScore(doc);
+            if (submitted === true) finalScore = readSubmittedAverageScore(doc) ?? readPageScore(doc);
           }
           break;
         }
@@ -900,6 +902,8 @@ export class TaskOrchestrator {
         textQuestionsToAnswer,
         recordQuestions,
       );
+      const needsRecordSubmit = recordQuestions.length > 0 && !sawSkippedRecord &&
+        !selfSubmittingOnly && Boolean(findVisibleSubmitButton(doc));
       const selfSubmittingPage =
         textQuestionsToAnswer.length > 0 &&
         textQuestionsToAnswer.every((question) =>
@@ -913,10 +917,11 @@ export class TaskOrchestrator {
       if (this._stop(signal)) return { outcome: 'error', reason: '已停止' };
       const next = selfSubmittingPage ? null : findNextPageButton(doc);
       if (next) {
+        const preClickSignature = generateQuestionsSignature(this.v2Parser.parseAll(doc), doc);
         safeClick(next, win);
         const changed = await this.waitForContentChange(
           doc,
-          signature,
+          preClickSignature,
           pageChangeTimeoutMs,
           pageChangePollMs,
           signal,
@@ -934,7 +939,7 @@ export class TaskOrchestrator {
         continue;
       }
 
-      if (autoSubmit && needsSubmit) {
+      if (autoSubmit && (needsSubmit || needsRecordSubmit)) {
         const button = findVisibleSubmitButton(doc);
         if (button) {
           safeClick(button, win);
@@ -963,7 +968,7 @@ export class TaskOrchestrator {
               answered,
             };
           }
-          finalScore = readPageScore(doc);
+          finalScore = readSubmittedAverageScore(doc) ?? readPageScore(doc);
         } else {
           this._log('未找到提交按钮，保留任务为未完成', 'error');
           return { outcome: 'error', reason: '未找到提交按钮', pages, question_types: questionTypes };
@@ -980,7 +985,7 @@ export class TaskOrchestrator {
       return { outcome: 'skipped_record', reason: '录音题已跳过', pages, question_types: questionTypes };
     }
     this._log(
-      `v2 任务完成：${answered} 题${finalScore !== null ? `，得分 ${finalScore}` : ''}`,
+      `v2 任务完成：${answered === 0 && questionTypes.every((type) => ['VIDEO', 'AUDIO'].includes(type)) ? '媒体内容已完成' : `${answered} 题`}${finalScore !== null ? `，得分 ${finalScore}` : ''}`,
       'success',
     );
     return {
