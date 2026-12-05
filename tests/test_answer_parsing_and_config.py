@@ -541,6 +541,52 @@ class AnswerApiAlignmentTests(unittest.TestCase):
             {1: "14.5 million", 2: "9:30 am"},
         )
 
+    def test_requires_image_context_covers_non_choice_group_diagrams_and_iframe_screenshot(self):
+        solver = object.__new__(m.AISolver)
+        solver.config = MagicMock(screenshot=False)
+        solver.driver = MagicMock()
+
+        # Tiny < 40x40 decorative icon must NOT trigger auto-screenshot
+        tiny_img = MagicMock()
+        tiny_img.size = {"width": 18, "height": 18}
+        el_tiny = MagicMock()
+        el_tiny.find_elements.side_effect = lambda by, sel: [tiny_img] if "img" in sel else []
+        q_tiny = m.Question(
+            number=1, text="Fill (1)", q_type=m.QuestionType.FILL_IN, element=el_tiny,
+        )
+        self.assertFalse(solver._requires_image_context([q_tiny]))
+
+        # Non-choice question with real diagram inside question.group triggers auto-screenshot
+        diagram_img = MagicMock()
+        diagram_img.size = {"width": 460, "height": 130}
+        group_el = MagicMock()
+        group_el.find_elements.side_effect = lambda by, sel: [diagram_img] if "img" in sel else []
+        group_el.screenshot_as_png = b"\x89PNG_GROUP_SHOT"
+        q_el = MagicMock()
+        q_el.find_elements.return_value = []
+        q_fill = m.Question(
+            number=1, text="Complete diagram (1)", q_type=m.QuestionType.FILL_IN,
+            element=q_el, group=group_el,
+        )
+        self.assertTrue(solver._requires_image_context([q_fill]))
+
+        # Inside course-v3 iframe, _question_screenshot uses native element screenshot_as_png
+        solver.driver.execute_script.side_effect = [True, None]  # in_iframe=True, scrollIntoView
+        shot = solver._question_screenshot([q_fill])
+        self.assertEqual(shot, b"\x89PNG_GROUP_SHOT")
+        solver.driver.execute_cdp_cmd.assert_not_called()
+
+        # Non-choice question with >= 60x60 <svg>/<canvas> diagram triggers auto-screenshot
+        chart_svg = MagicMock()
+        chart_svg.size = {"width": 320, "height": 180}
+        svg_group = MagicMock()
+        svg_group.find_elements.side_effect = lambda by, sel: [chart_svg] if "svg" in sel else []
+        q_text = m.Question(
+            number=1, text="Explain chart", q_type=m.QuestionType.TEXT,
+            element=q_el, group=svg_group,
+        )
+        self.assertTrue(solver._requires_image_context([q_text]))
+
 
 
 if __name__ == "__main__":  # pragma: no cover

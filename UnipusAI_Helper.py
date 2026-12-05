@@ -14259,40 +14259,156 @@ class AISolver:
             time.sleep(retry)
         return True
 
+    @staticmethod
+    def _img_dimensions(img) -> Optional[Tuple[float, float]]:
+        """读取媒体/图表元素的宽高；若对象无有效数值尺寸（如单测 mock），返回 None。"""
+        for attr in ('size', 'rect'):
+            try:
+                box = getattr(img, attr, None)
+                if isinstance(box, dict):
+                    w = box.get('width')
+                    h = box.get('height')
+                    if (
+                        isinstance(w, (int, float)) and not isinstance(w, bool)
+                        and isinstance(h, (int, float)) and not isinstance(h, bool)
+                        and w == w and h == h
+                        and abs(w) < float('inf') and abs(h) < float('inf')
+                    ):
+                        return (float(w), float(h))
+            except Exception:
+                continue
+        return None
+
     def _requires_image_context(self, questions) -> bool:
-        choice_types = {
-            QuestionType.SINGLE_CHOICE, QuestionType.MULTIPLE_CHOICE,
-            QuestionType.LISTENING_CHOICE, QuestionType.VIDEO_CHOICE,
+        non_answer_types = {
+            QuestionType.VIDEO,
+            QuestionType.AUDIO,
+            QuestionType.VOCABULARY_FLASHCARD,
+            QuestionType.SELF_CHECK,
         }
         for question in questions:
-            if question.q_type not in choice_types:
+            if getattr(question, 'q_type', None) in non_answer_types:
                 continue
-            elements = [getattr(question, 'element', None)]
-            elements.extend(option.element for option in question.options)
+            seen_ids = set()
+            elements = []
+            raw_candidates = [
+                getattr(question, 'element', None),
+                getattr(question, 'group', None),
+                *(getattr(option, 'element', None) for option in (getattr(question, 'options', None) or ())),
+            ]
+            for element in raw_candidates:
+                if element is None or id(element) in seen_ids:
+                    continue
+                seen_ids.add(id(element))
+                elements.append(element)
             for element in elements:
-                if element is None:
-                    continue
                 try:
-                    if element.find_elements(By.CSS_SELECTOR, 'img[src], img[data-src]'):
-                        return True
+                    imgs = element.find_elements(By.CSS_SELECTOR, 'img[src], img[data-src]')
                 except Exception:
-                    continue
+                    imgs = []
+                if imgs:
+                    if not isinstance(imgs, (list, tuple)):
+                        return True
+                    for img in imgs:
+                        dims = self._img_dimensions(img)
+                        if dims is not None and dims[0] < 40 and dims[1] < 40:
+                            continue
+                        return True
+                try:
+                    graphics = element.find_elements(By.CSS_SELECTOR, 'svg, canvas')
+                except Exception:
+                    graphics = []
+                if isinstance(graphics, (list, tuple)):
+                    for graphic in graphics:
+                        dims = self._img_dimensions(graphic)
+                        if dims is not None and dims[0] >= 60 and dims[1] >= 60:
+                            return True
         return False
 
     def _question_screenshot(self, questions) -> Optional[bytes]:
         if (not getattr(self.config, 'screenshot', False)
                 and not self._requires_image_context(questions)):
             return None
+        groups = []
+        q_elements = []
         elements = []
+        seen_group_ids = set()
+        seen_q_ids = set()
+        seen_all_ids = set()
+
+        def _add_unique(bucket, seen, el):
+            if el is None:
+                return
+            el_id = id(el)
+            if el_id not in seen:
+                seen.add(el_id)
+                bucket.append(el)
+
         for question in questions:
+            group = getattr(question, 'group', None)
             element = getattr(question, 'element', None)
-            if element is not None:
-                elements.append(element)
-            elements.extend(option.element for option in question.options
-                            if getattr(option, 'element', None) is not None)
-        elements = [element for element in elements if element is not None]
+            _add_unique(groups, seen_group_ids, group)
+            _add_unique(q_elements, seen_q_ids, element)
+            _add_unique(elements, seen_all_ids, group)
+            _add_unique(elements, seen_all_ids, element)
+            for option in (getattr(question, 'options', None) or ()):
+                _add_unique(elements, seen_all_ids, getattr(option, 'element', None))
         if not elements:
             return None
+
+        in_iframe = False
+        try:
+            in_iframe = self.driver.execute_script('return window !== window.top;') is True
+        except Exception:
+            in_iframe = False
+        if in_iframe:
+            iframe_targets = []
+            seen_target_ids = set()
+            if len(groups) == 1:
+                _add_unique(iframe_targets, seen_target_ids, groups[0])
+            for el in q_elements:
+                _add_unique(iframe_targets, seen_target_ids, el)
+            best_img = None
+            best_area = -1.0
+            seen_img_ids = set()
+            for container in (*groups, *q_elements):
+                try:
+                    imgs = container.find_elements(By.CSS_SELECTOR, 'img[src], img[data-src], svg, canvas')
+                except Exception:
+                    continue
+                if not isinstance(imgs, (list, tuple)):
+                    continue
+                for img in imgs:
+                    if img is None or id(img) in seen_img_ids:
+                        continue
+                    seen_img_ids.add(id(img))
+                    dims = self._img_dimensions(img)
+                    if dims is not None:
+                        w, h = dims
+                        if w < 40 and h < 40:
+                            continue
+                        area = w * h
+                    else:
+                        area = 0.0
+                    if area > best_area:
+                        best_area = area
+                        best_img = img
+            _add_unique(iframe_targets, seen_target_ids, best_img)
+            for target in iframe_targets:
+                try:
+                    try:
+                        self.driver.execute_script(
+                            "arguments[0].scrollIntoView({block: 'center', inline: 'nearest'});",
+                            target,
+                        )
+                    except Exception:
+                        pass
+                    png = getattr(target, 'screenshot_as_png', None)
+                    if isinstance(png, (bytes, bytearray)) and len(png) > 0:
+                        return bytes(png)
+                except Exception:
+                    continue
+
         try:
             size = self.driver.execute_script("return [window.innerWidth, window.innerHeight];")
             self.driver.execute_cdp_cmd('Emulation.setDeviceMetricsOverride', {
