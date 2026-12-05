@@ -525,6 +525,88 @@ class PublishQuizFlowTests(QuietQuizTests):
         self.assertTrue(result)
         solver.publish_executor.execute.assert_called_once_with(q_link, '1.A')
 
+    def test_vtt_subtitle_extraction_and_glossary_inline_audio_skip(self):
+        vtt = (
+            "WEBVTT\n\n"
+            "NOTE comment line\n\n"
+            "1\n"
+            "00:00:01.000 --> 00:00:04.000\n"
+            "<i>Only about 60% of surveyed Americans</i>\n\n"
+            "2\n"
+            "00:00:04.000 --> 00:00:07.000\n"
+            "recognized AI in daily tools.\n"
+        )
+        self.assertEqual(
+            AISolver._parse_vtt_subtitles(vtt),
+            "Only about 60% of surveyed Americans recognized AI in daily tools.",
+        )
+
+        # Vocabulary page skips inline span[data-lexical-node-type="insert-audio"] icons
+        solver = self._build_solver()
+        solver._publish_scope = SimpleNamespace(title='Vocabulary')
+        inline_spans = []
+        for _ in range(8):
+            sp = MagicMock()
+            sp.tag_name = 'span'
+            sp.get_attribute.return_value = 'insert-audio'
+            inline_spans.append(sp)
+        solver.driver.find_elements.return_value = inline_spans
+        solver._publish_scoped_groups = MagicMock(
+            return_value=[{'element': sp} for sp in inline_spans]
+        )
+        with patch('UnipusAI_Helper.PublishFrameContext') as ctx:
+            ctx.return_value.__enter__.return_value = SimpleNamespace(entered=True)
+            played = solver._publish_play_task_media()
+        self.assertEqual(played, 0)
+
+        # Task video extracts official VTT subtitle from data-subtitle-array without Whisper
+        solver2 = self._build_solver()
+        video_wrapper = MagicMock()
+        video_wrapper.tag_name = 'div'
+        video_wrapper.get_attribute.side_effect = lambda attr: (
+            'insert-video' if attr == 'data-lexical-node-type'
+            else '[{"fileUrl":"https://cdn.example.com/u6.vtt"}]' if attr == 'data-subtitle-array'
+            else ''
+        )
+        video_el = MagicMock()
+        video_wrapper.find_elements.side_effect = [[], [video_el]]
+        solver2.driver.find_elements.return_value = [video_wrapper]
+        solver2.publish_parser.collect_groups.return_value = [
+            {'element': MagicMock(), 'kind': 'fill', 'type': 'fill_blanks_group'}
+        ]
+        solver2._publish_scoped_groups = MagicMock(side_effect=lambda items: items)
+        solver2.driver.execute_script.side_effect = [
+            None,  # closest group check -> task-level video
+            None,  # scrollIntoView
+            None,  # lazy cover click
+            None,  # play script
+            {'ended': True, 'paused': False, 'currentTime': 12.0, 'duration': 12.0, 'error': False},
+            None,  # pause finally
+        ]
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, _limit=None):
+                return vtt.encode('utf-8')
+
+        wait_vals = iter([[video_el], 12.0])
+        with patch('UnipusAI_Helper.PublishFrameContext') as ctx, \
+                patch('UnipusAI_Helper.urllib.request.urlopen', return_value=_FakeResp()), \
+                patch('UnipusAI_Helper.WebDriverWait') as wait_cls:
+            ctx.return_value.__enter__.return_value = SimpleNamespace(entered=True)
+            wait_cls.return_value.until.side_effect = lambda pred: next(wait_vals)
+            played2 = solver2._publish_play_task_media()
+
+        self.assertEqual(played2, 1)
+        solver2.ai_client.add_video_transcript_if_new.assert_called_once_with(
+            "Only about 60% of surveyed Americans recognized AI in daily tools."
+        )
+
 
 if __name__ == '__main__':
     unittest.main()
