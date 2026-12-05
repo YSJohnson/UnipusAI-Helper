@@ -40,7 +40,7 @@ import {
   resetSubmitMonitor,
   waitForSubmitComplete,
 } from '../browser/navigator';
-import { isReallyVisible, isLayoutAvailable, readPageScore, readSubmittedAverageScore, resolveDocument, safeClick } from '../browser/domUtils';
+import { cleanText, isReallyVisible, isLayoutAvailable, readPageScore, readSubmittedAverageScore, resolveDocument, safeClick } from '../browser/domUtils';
 import { dismissKnownPopups } from '../browser/bootstrap';
 import { findPublishIframe } from '../browser/playerDetect';
 import { isValidOpenId, openIdFromToken, readLiveToken } from '../api/token';
@@ -66,6 +66,8 @@ import {
   solveVideoQuestion as defaultSolveVideo,
 } from './mediaSolvers';
 import {
+  completeBlankSpeakingLines,
+  hasBlankPlaceholder,
   solveRecordQuestion as defaultSolveRecord,
   type SpeakingDeps,
   type SpeakingOutcome,
@@ -266,6 +268,17 @@ const SKIP_ANSWER_API_TYPES: ReadonlySet<string> = new Set([
 ]);
 
 const RECORD_TYPES: ReadonlySet<string> = new Set(['RECORD', 'ORAL_ALOUD']);
+
+function isRealBrowserEnv(win: Window | null | undefined): boolean {
+  if (!win) return false;
+  try {
+    const ua = String(win.navigator?.userAgent ?? '');
+    if (/jsdom|happy-dom/i.test(ua)) return false;
+  } catch {
+    // ignore
+  }
+  return isLayoutAvailable(win);
+}
 
 const MEDIA_ELEMENT_SELECTOR =
   '[data-lexical-node-type="insert-video"] video, [data-lexical-node-type="insert-audio"] audio';
@@ -864,9 +877,131 @@ export class TaskOrchestrator {
       }
       answered += textQuestionsToAnswer.length;
 
+      // 录音/口语题：优先静默尝试官方答案接口（解决「选词填空 + 朗读」等无原声口语题），
+      // 并将左侧词库材料透传给 speakingSolvers。
+      const pageMaterialNode = doc.querySelector(
+        '.layout-material-container, .material-container, .word-bank',
+      );
+      const pageMaterial = pageMaterialNode
+        ? cleanText(
+            String(
+              (pageMaterialNode as HTMLElement).innerText ?? pageMaterialNode.textContent ?? '',
+            ),
+          ).slice(0, 1500)
+        : '';
+
+      const recordItemCountOf = (question: Question): number =>
+        Array.isArray(question.record_items) && question.record_items.length
+          ? question.record_items.length
+          : 1;
+      const isPlainTextRecordQuestion = (question: Question): boolean => {
+        if (questionTypeName(question) !== 'RECORD') return false;
+        const items = question.record_items ?? [];
+        if (items.some((item) => item.vocab === true || item.role_play === true)) return false;
+        if (question.element?.querySelector?.('.vocabulary-wrapper, .role-play-wrapper')) {
+          return false;
+        }
+        return !items.length || items.some((item) => !String(item.url ?? '').trim());
+      };
+
+      const plainRecordQuestions = recordQuestions.filter(isPlainTextRecordQuestion);
+      let recordOfficialScripts: string[] = [];
+      if (plainRecordQuestions.length) {
+        const totalRecordItems = plainRecordQuestions.reduce(
+          (sum, question) => sum + recordItemCountOf(question),
+          0,
+        );
+        const recordProvider =
+          official ??
+          (await this._prepareProvider(doc, options.url, options.urlCandidates, options.openId));
+        if (recordProvider?.active && totalRecordItems > 0) {
+          try {
+            const aligned = recordProvider.peekAligned(totalRecordItems);
+            if (aligned) {
+              const [idx, rows] = aligned;
+              const flat = rows
+                .map((row) => String(row?.[0] ?? '').trim())
+                .filter(Boolean);
+              if (flat.length === totalRecordItems) {
+                recordOfficialScripts = flat;
+                recordProvider.consume?.(idx);
+                this._log(`口语题命中官方答案（${flat.length} 句），优先按官方参考句合成朗读`);
+              }
+            }
+          } catch {
+            // 静默降级到页面参考句 / AI 补全
+          }
+        }
+      }
+
+      // 若多道独立 RECORD 小题共用左侧词框且未命中官方答案，先整页批量补全一次，避免词库短语重复选用。
+      if (
+        !recordOfficialScripts.length &&
+        plainRecordQuestions.length > 1 &&
+        this._aiEnabled()
+      ) {
+        const blankBatch: Array<{
+          index: number;
+          template: string;
+          context: string;
+          wordBank: string;
+        }> = [];
+        let cursor = 0;
+        for (const question of plainRecordQuestions) {
+          const items = question.record_items ?? [];
+          if (!items.length) {
+            cursor += 1;
+            continue;
+          }
+          for (const item of items) {
+            const tpl = cleanText(String(item.text ?? item.prompt ?? ''));
+            if (!String(item.url ?? '').trim() && hasBlankPlaceholder(tpl)) {
+              blankBatch.push({
+                index: cursor,
+                template: tpl,
+                context: cleanText(String(item.context ?? '') || tpl),
+                wordBank: cleanText(String(item.word_bank ?? '') || pageMaterial),
+              });
+            }
+            cursor += 1;
+          }
+        }
+        if (blankBatch.length > 1) {
+          const completed = await completeBlankSpeakingLines(
+            plainRecordQuestions[0],
+            blankBatch,
+            {
+              aiClient: this.aiClient as never,
+              pageMaterial,
+            },
+          );
+          if (completed.size > 0) {
+            const totalSlots = plainRecordQuestions.reduce(
+              (sum, question) => sum + recordItemCountOf(question),
+              0,
+            );
+            recordOfficialScripts = Array.from(
+              { length: totalSlots },
+              (_, idx) => completed.get(idx) ?? '',
+            );
+            this._log(`口语选词填空题已批量补全 ${completed.size}/${blankBatch.length} 句`);
+          }
+        }
+      }
+
       // 录音/口语题：未被 skip_record_mode 跳过但执行失败 → 保留未完成
+      let officialOffset = 0;
       for (const question of recordQuestions) {
-        const outcome = await this._solveSpeaking(question, signal);
+        let scriptsForQuestion: string[] | undefined;
+        if (recordOfficialScripts.length && isPlainTextRecordQuestion(question)) {
+          const count = recordItemCountOf(question);
+          scriptsForQuestion = recordOfficialScripts.slice(officialOffset, officialOffset + count);
+          officialOffset += count;
+        }
+        const outcome = await this._solveSpeaking(question, signal, {
+          officialScripts: scriptsForQuestion,
+          pageMaterial,
+        });
         if (outcome === 'skipped_no_ai') {
           return { outcome: 'skipped_no_ai', pages, question_types: questionTypes };
         }
@@ -973,6 +1108,44 @@ export class TaskOrchestrator {
           this._log('未找到提交按钮，保留任务为未完成', 'error');
           return { outcome: 'error', reason: '未找到提交按钮', pages, question_types: questionTypes };
         }
+      } else if (
+        autoSubmit &&
+        recordQuestions.length > 0 &&
+        answered > 0 &&
+        (!selfSubmittingOnly ||
+          recordQuestions.some((q) =>
+            (q.record_items ?? []).some((item) => item.role_play === true),
+          ))
+      ) {
+        const isRolePlayPage = recordQuestions.some((q) =>
+          (q.record_items ?? []).some((item) => item.role_play === true),
+        );
+        // 普通录音页（如 Oral practice 1/2）底栏常驻「提交」按钮；
+        // 角色扮演页（Conversation Oral practice）在全部对白完成后会动态在右下角出现「提交」按钮：
+        // 角色扮演额外等待最多 3s 让按钮渲染，若可见则必须点击并等待确认，避免做完不交卷。
+        const submitted = await this._submitPageIfPresent(
+          doc,
+          win,
+          signal,
+          options.submitTimeoutMs,
+          isRolePlayPage ? '角色扮演完成，点击提交' : '录音完成，点击提交',
+          isRolePlayPage && isRealBrowserEnv(win) ? 3000 : 0,
+        );
+        if (submitted === false) {
+          this._log('录音题提交未被确认，保留任务为未完成', 'error');
+          return {
+            outcome: 'error',
+            reason: '提交未被确认',
+            pages,
+            question_types: questionTypes,
+            answered,
+          };
+        }
+        if (submitted === true) {
+          finalScore = readSubmittedAverageScore(doc) ?? readPageScore(doc);
+        } else if (selfSubmittingOnly) {
+          this._log('本页录音已逐条上传/评分，无需点击提交');
+        }
       } else if (selfSubmittingOnly) {
         this._log('本页录音已逐条上传/评分，无需点击提交');
       }
@@ -1007,10 +1180,23 @@ export class TaskOrchestrator {
     win: Window | null,
     signal?: AbortSignal,
     timeoutMs?: number,
+    logMessage = '播放完成，点击提交',
+    waitButtonMs = 0,
   ): Promise<boolean | null> {
-    const button = findVisibleSubmitButton(doc);
+    let button = findVisibleSubmitButton(doc);
+    if (!button && waitButtonMs > 0) {
+      const waitStart = this.now();
+      while (!button && this.now() - waitStart < waitButtonMs && !this._stop(signal)) {
+        try {
+          await this.sleepFn(200);
+        } catch {
+          return false;
+        }
+        button = findVisibleSubmitButton(doc);
+      }
+    }
     if (!button) return null;
-    this._log('播放完成，点击提交');
+    this._log(logMessage);
     safeClick(button, win);
     const completed = await waitForSubmitComplete({
       doc,
@@ -1065,6 +1251,7 @@ export class TaskOrchestrator {
   private async _solveSpeaking(
     question: Question,
     signal?: AbortSignal,
+    extra?: { officialScripts?: readonly string[]; pageMaterial?: string },
   ): Promise<SpeakingOutcome> {
     if (shouldSkipRecordQuestion(question, this.config.skip_record_mode)) {
       this._log('命中 skip_record_mode，跳过录音题', 'warning');
@@ -1072,6 +1259,8 @@ export class TaskOrchestrator {
     }
     const outcome = await this._solvesMedia.solveRecordQuestion(question, {
       ...this._mediaDeps(),
+      ...(extra?.officialScripts?.length ? { officialScripts: extra.officialScripts } : {}),
+      ...(extra?.pageMaterial ? { pageMaterial: extra.pageMaterial } : {}),
       signal,
     });
     if (outcome !== 'done') {

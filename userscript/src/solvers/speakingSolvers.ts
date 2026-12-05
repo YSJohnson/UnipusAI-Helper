@@ -22,7 +22,7 @@ import {
   resolveDocument,
   safeClick,
 } from '../browser/domUtils';
-import { cleanSpeechScript } from '../core/answerParser';
+import { cleanSpeechScript, extractAnswerByNumber } from '../core/answerParser';
 import { getPageWindow, gmRequestPromise } from '../core/gm';
 import { clamp, sleep } from '../core/py';
 import { shouldSkipRecordQuestion } from '../core/recordSkip';
@@ -194,11 +194,37 @@ async function decodeBuffers(
   buffers: ArrayBuffer[],
 ): Promise<AudioBuffer[]> {
   const mic = virtualMicOf(win);
+  const page = (win ?? getPageWindow()) as (Window & typeof globalThis) | null;
+  const PageUint8Array =
+    (page as unknown as { Uint8Array?: typeof Uint8Array } | null)?.Uint8Array ?? Uint8Array;
+  const exportFn = (
+    globalThis as unknown as {
+      exportFunction?: <F extends (...args: never[]) => unknown>(
+        fn: F,
+        targetScope: object,
+        options?: { defineAs?: string },
+      ) => F;
+    }
+  ).exportFunction;
   const out: AudioBuffer[] = [];
   for (const buffer of buffers) {
     try {
+      if (typeof mic?.decodeAudioBytes === 'function') {
+        const decoded = await mic.decodeAudioBytes(buffer);
+        if (decoded) {
+          out.push(decoded);
+          continue;
+        }
+      }
       const ctx = mic?.ctxOf();
       if (!ctx || typeof ctx.decodeAudioData !== 'function') continue;
+      const bytes = new Uint8Array(buffer);
+      const pageBytes = new PageUint8Array(bytes.byteLength);
+      pageBytes.set(bytes);
+      const arrayBuffer = pageBytes.buffer.slice(
+        pageBytes.byteOffset,
+        pageBytes.byteOffset + pageBytes.byteLength,
+      ) as ArrayBuffer;
       const decoded = await new Promise<AudioBuffer | null>((resolve) => {
         let settled = false;
         const done = (value: AudioBuffer | null): void => {
@@ -207,11 +233,27 @@ async function decodeBuffers(
           resolve(value);
         };
         try {
-          const maybe = ctx.decodeAudioData(
-            buffer.slice(0),
-            (value) => done(value),
-            () => done(null),
-          );
+          const maybePromise = ctx.decodeAudioData(arrayBuffer);
+          if (maybePromise && typeof (maybePromise as Promise<AudioBuffer>).then === 'function') {
+            (maybePromise as Promise<AudioBuffer>).then(
+              (value) => done(value),
+              () => done(null),
+            );
+            return;
+          }
+        } catch {
+          // 旧实现或单测 mock 需要回调参数，继续走下方回退路径
+        }
+        try {
+          const safeDone =
+            typeof exportFn === 'function' && page
+              ? exportFn((value: AudioBuffer) => done(value), page)
+              : (value: AudioBuffer) => done(value);
+          const safeFail =
+            typeof exportFn === 'function' && page
+              ? exportFn(() => done(null), page)
+              : () => done(null);
+          const maybe = ctx.decodeAudioData(arrayBuffer, safeDone, safeFail);
           if (maybe && typeof (maybe as Promise<AudioBuffer>).then === 'function') {
             (maybe as Promise<AudioBuffer>).then(
               (value) => done(value),
@@ -281,6 +323,10 @@ export interface SpeakingDeps {
   cardTimeoutMs?: number;
   /** 自由口语的朗读目标秒数（与 RECORD_MAX_SECONDS * 0.85 对齐）。 */
   targetSeconds?: number;
+  /** 官方答案接口返回的标准朗读句或填空答案列表（与 record_items 按顺序对齐）。 */
+  officialScripts?: readonly string[];
+  /** 页面共享词库或左侧材料文本（用于带挖空的口语选词朗读题）。 */
+  pageMaterial?: string;
 }
 
 const RECORD_BUTTON_SELECTOR = [
@@ -914,81 +960,481 @@ interface RolePlayChild {
   roleName?: unknown;
   contents?: unknown;
   content?: unknown;
+  config?: { recordTime?: unknown };
   [key: string]: unknown;
 }
 
-function rolePlayAudioUrls(root: Element, roleName: string, recordTimeMs: number): string[] {
+const ROLE_OPTION_SELECTORS = [
+  '.role-list label.label',
+  '.role-list label',
+  '.role-list input[type="radio"]',
+  '.role-list [class*="role-item"]',
+];
+
+const ROLE_SEAT_SELECTORS = [
+  '.role-reply .record-seat',
+  '.role-play-quiz .record-seat',
+  '.record-seat',
+];
+
+const ROLE_INNER_BUTTON_SELECTORS = [
+  '.button-record',
+  '.record-icon',
+  '[class*="record-btn"]',
+  '[class*="recordBtn"]',
+  '[class*="recorder"] button',
+  '[class*="mic"]',
+  'button',
+  '[role="button"]',
+  '.iconfont',
+  'i',
+  'svg',
+];
+
+function rolePlayClickCandidates(seat: Element, win: Window | null): Element[] {
+  const candidates: Element[] = [];
+  for (const selector of ROLE_INNER_BUTTON_SELECTORS) {
+    for (const inner of queryAll(seat, selector, win)) {
+      candidates.push(inner);
+    }
+  }
+  // 还原真实鼠标 / Selenium 点击容器中心点的命中测试（elementFromPoint）
+  try {
+    const rect = seat.getBoundingClientRect?.();
+    const doc = seat.ownerDocument;
+    if (rect && rect.width > 0 && rect.height > 0 && typeof doc?.elementFromPoint === 'function') {
+      const hit = doc.elementFromPoint(
+        rect.left + rect.width / 2,
+        rect.top + rect.height / 2,
+      );
+      if (hit && seat.contains(hit)) {
+        candidates.unshift(hit);
+        const clickableAncestor = hit.closest('button, [role="button"], .button-record, .record-icon');
+        if (clickableAncestor && seat.contains(clickableAncestor)) {
+          candidates.unshift(clickableAncestor);
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+  // 若 seat 内有可见子元素但未命中上述选择器，逐层补最内层可见容器
+  try {
+    let cursor: Element | null = seat;
+    for (let depth = 0; depth < 6 && cursor; depth += 1) {
+      const visibleChildren: Element[] = Array.from(cursor.children).filter((child) =>
+        isReallyVisible(child, win),
+      );
+      if (visibleChildren.length !== 1) break;
+      const nextChild: Element = visibleChildren[0];
+      cursor = nextChild;
+      candidates.push(nextChild);
+    }
+  } catch {
+    // ignore
+  }
+  candidates.push(seat);
+  return uniqueElements(candidates);
+}
+
+function isRolePlaySessionActive(
+  root: Element,
+  seat: Element,
+  beforeSeatSignature: string,
+  beforeCalls: number,
+  mic: VirtualMicController,
+): boolean {
+  try {
+    if (Number(mic.getState?.().calls ?? 0) > beforeCalls) return true;
+  } catch {
+    // ignore
+  }
+  if (root.querySelector('.role-play-quiz .list-item-review.active, .role-reply .list-item-review.active')) {
+    return true;
+  }
+  const audio = (
+    root.querySelector('.role-reply audio') ??
+    root.querySelector('.role-play-quiz audio')
+  ) as HTMLAudioElement | null;
+  if (audio && !audio.paused && !audio.ended) return true;
+  if (
+    seat.querySelector(
+      '[class*="pause"], [class*="stop"], [class*="recording"], .recording, canvas, progress',
+    )
+  ) {
+    return true;
+  }
+  try {
+    const nowSig = `${seat.className}::${seat.innerHTML.slice(0, 240)}`;
+    if (beforeSeatSignature && nowSig !== beforeSeatSignature) return true;
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
+const ROLE_ROW_STOP_SELECTORS = [
+  '[class*="pause"]',
+  '[class*="stop"]',
+  '[class*="recording"]',
+  '.button-record',
+  '.record-icon',
+  '[class*="record"]',
+  '[class*="progress"]',
+  '[class*="circle"]',
+  'button',
+  '[role="button"]',
+  '.iconfont',
+  'i',
+  'svg',
+  'canvas',
+];
+
+/**
+ * 角色扮演单句提前结束的暂停按钮 `(||)` 位于当前高亮台词行（`.list-item-review.active`）
+ * 最左侧（`.score` 虚线框左边），而不是顶部 `Step 2` 的 `.record-seat` 麦克风图标。
+ * 因此仅在当前高亮行左侧控件区域内收集候选点击节点，绝不误点顶部麦克风导致重开。
+ */
+function rolePlayRowStopCandidates(
+  activeRow: Element | null,
+  win: Window | null,
+): Element[] {
+  if (!activeRow) return [];
+  const candidates: Element[] = [];
+  const scoreEl = activeRow.querySelector('.score');
+  const roleEl = activeRow.querySelector('.role');
+  const anchorEl = scoreEl ?? roleEl;
+
+  const isExcludedInRow = (node: Element): boolean => {
+    if (node === activeRow) return true;
+    if (scoreEl && (node === scoreEl || scoreEl.contains(node))) return true;
+    if (roleEl && (node === roleEl || roleEl.contains(node))) return true;
+    if (node.closest('.component-htmlview')) return true;
+    return false;
+  };
+
+  // 1) 几何位置优先：位于 .score / .role 左侧的控件及其中心命中元素（精准对应最左侧 (||) 图标）
+  try {
+    const anchorRect = anchorEl?.getBoundingClientRect?.();
+    const doc = activeRow.ownerDocument;
+    if (anchorRect && anchorRect.width > 0 && anchorRect.left > 0) {
+      const leftNodes: Array<{ el: Element; area: number; left: number }> = [];
+      for (const node of activeRow.querySelectorAll('*')) {
+        if (isExcludedInRow(node) || !isReallyVisible(node, win)) continue;
+        const rect = node.getBoundingClientRect?.();
+        if (!rect || rect.width < 10 || rect.height < 10 || rect.width > 120 || rect.height > 120) {
+          continue;
+        }
+        const centerX = rect.left + rect.width / 2;
+        if (centerX <= anchorRect.left + 4) {
+          leftNodes.push({ el: node, area: rect.width * rect.height, left: rect.left });
+        }
+      }
+      // 优先点击中心命中元素，再由小到大覆盖图标容器，避免漏掉挂在父层或子层的 React onClick
+      leftNodes.sort((a, b) => a.area - b.area);
+      for (const item of leftNodes) {
+        const rect = item.el.getBoundingClientRect();
+        if (typeof doc?.elementFromPoint === 'function') {
+          const hit = doc.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+          if (hit && activeRow.contains(hit) && !isExcludedInRow(hit)) {
+            candidates.push(hit);
+          }
+        }
+        candidates.push(item.el);
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  // 2) 选择器匹配（兼容离线 JSDOM 无真实布局坐标的场景）
+  for (const selector of ROLE_ROW_STOP_SELECTORS) {
+    for (const node of queryAll(activeRow, selector, win)) {
+      if (isExcludedInRow(node)) continue;
+      candidates.push(node);
+    }
+  }
+
+  // 3) 兜底：行内位于 .score / .role 之前的第一个可见直接子元素（及其子元素）
+  for (const child of Array.from(activeRow.children)) {
+    if (child === scoreEl || child === roleEl) break;
+    if (isExcludedInRow(child) || !isReallyVisible(child, win)) continue;
+    candidates.push(child);
+    for (const sub of child.querySelectorAll('*')) {
+      if (!isExcludedInRow(sub) && isReallyVisible(sub, win)) {
+        candidates.push(sub);
+      }
+    }
+  }
+
+  return uniqueElements(candidates);
+}
+
+function isMyRoleTurnActive(
+  activeRow: Element | null,
+  roleName: string,
+): boolean {
+  if (!activeRow) return true;
+  const activeRoleText = textOf(activeRow.querySelector('.role'));
+  if (roleName && activeRoleText) {
+    return activeRoleText.toLowerCase() === roleName.toLowerCase();
+  }
+  return Boolean(activeRow.querySelector('.score:not(.hide)'));
+}
+
+function hasRolePlayTurnAdvanced(
+  root: Element,
+  beforeActiveRow: Element | null,
+  beforeScoredCount: number,
+  beforeCalls: number,
+  mic: VirtualMicController,
+  win: Window | null,
+): boolean {
+  try {
+    if (Number(mic.getState?.().calls ?? 0) > beforeCalls) return true;
+  } catch {
+    // ignore
+  }
+  const nowActiveRow = root.querySelector(
+    '.role-play-quiz .list-item-review.active, .role-reply .list-item-review.active',
+  );
+  if (beforeActiveRow && nowActiveRow !== beforeActiveRow) return true;
+  const audio = (
+    root.querySelector('.role-reply audio') ??
+    root.querySelector('.role-play-quiz audio')
+  ) as HTMLAudioElement | null;
+  if (audio && !audio.paused && !audio.ended) return true;
+  const scores = uniqueElements([
+    ...queryAll(root, '.role-play-quiz .score:not(.hide)', win),
+    ...queryAll(root, '.role-reply .score:not(.hide)', win),
+  ]);
+  const numericCount = scores
+    .map((score) => scoreOf(score))
+    .filter((value): value is number => value !== null).length;
+  if (numericCount > beforeScoredCount) return true;
+  return false;
+}
+function describeElementBrief(el: Element): string {
+  const cls = String(el.getAttribute('class') ?? '').trim();
+  const children = [...el.children]
+    .slice(0, 4)
+    .map((c) => `${c.tagName.toLowerCase()}${c.className ? `.${String(c.className).trim().replace(/\s+/g, '.')}` : ''}`)
+    .join(', ');
+  return `<${el.tagName.toLowerCase()}${cls ? ` class="${cls}"` : ''}> children=[${children}]`;
+}
+
+function isRealBrowserEnv(win: Window | null | undefined): boolean {
+  try {
+    const ua = String(win?.navigator?.userAgent ?? '');
+    if (ua && !/jsdom|happy-dom/i.test(ua)) return true;
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
+function unwrapDomRecord(element: Element): Record<string, unknown>[] {
+  const candidates: Record<string, unknown>[] = [];
+  const raw = element as unknown as Record<string, unknown> & {
+    wrappedJSObject?: Record<string, unknown>;
+  };
+  try {
+    if (raw.wrappedJSObject && typeof raw.wrappedJSObject === 'object') {
+      candidates.push(raw.wrappedJSObject);
+    }
+  } catch {
+    // ignore
+  }
+  candidates.push(raw);
+  return candidates;
+}
+
+function roleChildLabel(node: RolePlayChild): string {
+  const rawRole = node.role;
+  if (rawRole && typeof rawRole === 'object') {
+    const record = rawRole as Record<string, unknown>;
+    const nested = String(record.name ?? record.roleName ?? record.label ?? '').trim();
+    if (nested) return nested;
+  } else if (typeof rawRole === 'string' && rawRole.trim()) {
+    return rawRole.trim();
+  }
+  const fallback = String(node.roleName ?? node.name ?? '').trim();
+  return fallback;
+}
+
+function parseRoleOptionName(element: Element | null): string {
+  if (!element) return '';
+  const text = textOf(element);
+  if (!text) return '';
+  const cleaned = text.replace(/^[A-Za-z][.、:：]\s*/, '').trim();
+  const parts = cleaned.split(/\s+/).filter(Boolean);
+  if (parts.length >= 2 && /^[A-Za-z]$/.test(parts[0])) {
+    return parts.slice(1).join(' ').trim();
+  }
+  return cleaned;
+}
+
+function rolePlayFiberHosts(root: Element, fallback?: Element | null): Element[] {
+  const rawHosts: Array<Element | null | undefined> = [
+    root.querySelector('.role-reply .list-item-review'),
+    root.querySelector('.role-play-quiz .list-item-review'),
+    root.querySelector('.role-reply'),
+    root.querySelector('.role-play-quiz'),
+    root,
+    fallback,
+  ];
+  const seen = new Set<Element>();
+  const out: Element[] = [];
+  for (const host of rawHosts) {
+    if (!host || seen.has(host)) continue;
+    seen.add(host);
+    out.push(host);
+  }
+  return out;
+}
+
+function rolePlayQuestionChildren(root: Element, fallback?: Element | null): RolePlayChild[] {
+  for (const host of rolePlayFiberHosts(root, fallback)) {
+    for (const fiber of fiberWalk(host)) {
+      try {
+        const props = fiber.memoizedProps as { question?: { children?: unknown } } | undefined;
+        const children = props?.question?.children;
+        if (Array.isArray(children) && children.length > 0) {
+          return children as RolePlayChild[];
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return [];
+}
+
+function rolePlayAudioUrls(
+  root: Element,
+  roleName: string,
+  fallbackHost?: Element | null,
+): string[] {
   const urls: string[] = [];
-  for (const fiber of fiberWalk(root)) {
-    const props = fiber.memoizedProps as { question?: { children?: unknown } } | undefined;
-    const question = props?.question;
-    const children = question?.children;
-    if (!Array.isArray(children)) continue;
-    const nodes = children as RolePlayChild[];
-    const matching = nodes.filter((node) => {
-      const label = String(node.role ?? node.name ?? node.roleName ?? '').toLowerCase();
-      return roleName && label && label.includes(roleName.toLowerCase());
-    });
-    const selected = matching.length ? matching : nodes;
+  const nodes = rolePlayQuestionChildren(root, fallbackHost);
+  if (nodes.length) {
+    const normalizedTarget = roleName.trim().toLowerCase();
+    const exactMatching = normalizedTarget
+      ? nodes.filter((node) => roleChildLabel(node).toLowerCase() === normalizedTarget)
+      : [];
+    const fuzzyMatching =
+      !exactMatching.length && normalizedTarget
+        ? nodes.filter((node) => {
+            const label = roleChildLabel(node).toLowerCase();
+            return (
+              Boolean(label) &&
+              (label.includes(normalizedTarget) || normalizedTarget.includes(label))
+            );
+          })
+        : [];
+    const selected = exactMatching.length
+      ? exactMatching
+      : fuzzyMatching.length
+        ? fuzzyMatching
+        : nodes;
     for (const node of selected) {
       const contents = (node.contents ?? node.content ?? []) as unknown;
       if (!Array.isArray(contents)) continue;
+      let picked = '';
       for (const content of contents) {
         if (!content || typeof content !== 'object') continue;
         const record = content as Record<string, unknown>;
         if (record.type !== 1) continue;
-        const url = String(record.path ?? record.url ?? record.src ?? '').trim();
-        if (/^https?:\/\//i.test(url)) urls.push(url);
+        const url = String(record.path ?? record.url ?? record.src ?? '').trim().split('#')[0];
+        if (/^https?:\/\//i.test(url)) {
+          urls.push(url);
+          picked = url;
+        }
+      }
+      if (!picked) {
+        for (const content of contents) {
+          if (!content || typeof content !== 'object') continue;
+          const record = content as Record<string, unknown>;
+          const url = String(record.path ?? record.url ?? record.src ?? '').trim().split('#')[0];
+          if (/^https?:\/\/.+\.(?:mp3|wav|m4a|ogg|aac)(?:\?.*)?$/i.test(url)) {
+            urls.push(url);
+            break;
+          }
+        }
       }
     }
-    if (urls.length) break;
   }
   // 兜底：页面上可见的原声 URL（仅当 fiber 不可用时）。
   if (!urls.length) {
     for (const audio of root.querySelectorAll('audio[src]')) {
-      const src = String(audio.getAttribute('src') ?? '');
+      if (audio.closest('.audio-replay')) continue;
+      const src = String(audio.getAttribute('src') ?? '').trim().split('#')[0];
       if (/^https?:\/\//i.test(src)) urls.push(src);
     }
   }
-  const limit = recordTimeMs > 0 ? Math.ceil(recordTimeMs / 3000) : urls.length;
-  return urls.slice(0, Math.max(1, limit));
+  return urls;
 }
 
 function* fiberWalk(element: Element): Generator<Record<string, unknown>> {
-  const record = element as unknown as Record<string, unknown>;
   let fiber: unknown = null;
-  for (const key of Object.keys(record)) {
-    if (key.startsWith('__reactFiber$') || key.startsWith('__reactInternalInstance$')) {
-      fiber = record[key];
-      break;
+  for (const record of unwrapDomRecord(element)) {
+    try {
+      for (const key of Object.keys(record)) {
+        if (key.startsWith('__reactFiber$') || key.startsWith('__reactInternalInstance$')) {
+          fiber = record[key];
+          break;
+        }
+      }
+    } catch {
+      // ignore
     }
+    if (fiber) break;
   }
   let depth = 0;
-  while (fiber && typeof fiber === 'object' && depth < 12) {
+  while (fiber && typeof fiber === 'object' && depth < 40) {
     yield fiber as Record<string, unknown>;
-    fiber = (fiber as { return?: unknown }).return;
+    try {
+      fiber = (fiber as { return?: unknown }).return;
+    } catch {
+      break;
+    }
     depth += 1;
   }
 }
 
-function rolePlayRecordTimeMs(root: Element): number {
-  for (const fiber of fiberWalk(root)) {
-    const props = fiber.memoizedProps as { question?: { children?: unknown } } | undefined;
-    const children = props?.question?.children;
-    if (!Array.isArray(children)) continue;
-    let total = 0;
-    for (const child of children) {
-      if (!child || typeof child !== 'object') continue;
-      const config = (child as { config?: { recordTime?: unknown } }).config;
-      const value = Number(config?.recordTime ?? 0);
-      if (Number.isFinite(value) && value > 0) total += value;
-    }
-    if (total > 0) return total;
+function rolePlayRecordTimeMs(root: Element, fallbackHost?: Element | null): number {
+  const children = rolePlayQuestionChildren(root, fallbackHost);
+  if (!children.length) return 0;
+  let total = 0;
+  for (const child of children) {
+    if (!child || typeof child !== 'object') continue;
+    const value = Number(child.config?.recordTime ?? 0);
+    if (Number.isFinite(value) && value > 0) total += value;
   }
-  return 0;
+  return total;
 }
 
-/** 角色扮演：选角色 → 读原声 → 队列注入 → 点座位 → 等全部得分。 */
+function activeRoleNameOf(root: Element, fallbackRoleName: string): string {
+  const selectedScore = root.querySelector(
+    '.role-reply .score:not(.hide), .role-play-quiz .score:not(.hide)',
+  );
+  const roleElement = selectedScore?.closest('.list-item-review')?.querySelector('.role');
+  const fromReview = textOf(roleElement);
+  return fromReview || fallbackRoleName;
+}
+
+function uniqueElements(elements: Iterable<Element>): Element[] {
+  const seen = new Set<Element>();
+  const out: Element[] = [];
+  for (const element of elements) {
+    if (seen.has(element)) continue;
+    seen.add(element);
+    out.push(element);
+  }
+  return out;
+}
+
+/** 角色扮演：选角色 → 等录音入口渲染 → 读原声 → 队列注入 → 点座位 → 等全部得分。 */
 export async function solveRolePlay(
   question: Question,
   deps: SpeakingDeps = {},
@@ -998,73 +1444,307 @@ export async function solveRolePlay(
   const root =
     question.element?.querySelector('.role-play-wrapper') ?? question.element ?? null;
   if (!root) return false;
-  const seat = first(root, ['.role-reply .record-seat'], win);
-  if (!seat) return false;
-  const roleLabel = first(root, ['.role-list label.label', '.role-list label'], win);
+
+  // 1) 若当前停留在 Step 1（选择角色），先点击角色再等待 Step 2（.record-seat）出现。
+  let clickedRoleName = '';
+  const roleLabel = first(root, ROLE_OPTION_SELECTORS, win);
   if (roleLabel) {
+    clickedRoleName = parseRoleOptionName(roleLabel);
+    log(`   角色扮演选择角色：${clickedRoleName || '默认角色'}`);
     safeClick(roleLabel, win) || jsMouseClick(roleLabel, win);
-  }
-  const roleName = roleLabel
-    ? textOf(roleLabel).replace(/^[A-Za-z][.、:：]\s*/, '')
-    : '';
-  if (!(await waitFor(deps, () => isReallyVisible(seat, win), deps.cardTimeoutMs ?? 6000, 100))) {
-    return false;
+    const radio = roleLabel.matches('input[type="radio"]')
+      ? (roleLabel as HTMLInputElement)
+      : (roleLabel.querySelector('input[type="radio"]') as HTMLInputElement | null);
+    if (radio && !radio.checked) {
+      safeClick(radio, win) || jsMouseClick(radio, win);
+    }
   }
 
+  let seat: Element | null = first(root, ROLE_SEAT_SELECTORS, win);
+  if (!seat) {
+    const seatTimeout = deps.cardTimeoutMs ?? 10000;
+    const ready = await waitFor(
+      deps,
+      () => {
+        seat = first(root, ROLE_SEAT_SELECTORS, win);
+        return Boolean(seat);
+      },
+      seatTimeout,
+      100,
+    );
+    if (!ready || !seat) {
+      log('   角色扮演未找到录音入口（.record-seat）');
+      return false;
+    }
+  }
+
+  // 等台词列表渲染就绪（优先用 .list-item-review 挂载点读取 React Fiber 和当前选中角色）
+  await waitFor(
+    deps,
+    () =>
+      Boolean(
+        root.querySelector('.role-reply .list-item-review, .role-play-quiz .list-item-review'),
+      ),
+    Math.min(2000, deps.cardTimeoutMs ?? 2000),
+    100,
+  );
+
+  const roleName = activeRoleNameOf(root, clickedRoleName);
   const recordTimeMs =
-    rolePlayRecordTimeMs(root) ||
+    rolePlayRecordTimeMs(root, question.element) ||
     Number((deps.config as { recordTime?: unknown })?.recordTime ?? 0) ||
     0;
-  const urls = rolePlayAudioUrls(root, roleName, recordTimeMs);
+  const urls = rolePlayAudioUrls(root, roleName, question.element);
   if (!urls.length) {
     log('   角色扮演未找到原声台词');
     return false;
   }
+  log(`   角色扮演已匹配角色「${roleName || '未知'}」台词原声（${urls.length} 句）`);
+
   const audioBuffers: ArrayBuffer[] = [];
-  for (const url of urls) {
-    const bytes = await (deps.fetchAudio ?? ((value) => fetchAudioBytes(value)))(url);
+  for (let index = 0; index < urls.length; index += 1) {
+    const bytes = await (deps.fetchAudio ?? ((value) => fetchAudioBytes(value)))(urls[index]);
     if (!bytes) {
-      log('   角色扮演原声下载失败');
+      log(`   角色扮演原声下载失败（第 ${index + 1}/${urls.length} 句）`);
       return false;
     }
     audioBuffers.push(bytes);
   }
+  log(`   角色扮演原声下载完成（${audioBuffers.length} 句），正在解码音频...`);
   const mic = virtualMicOf(win);
-  if (!mic) return false;
-  const decoded = await decodeBuffers(win, audioBuffers);
-  if (!decoded.length) {
-    log('   角色扮演音频解码失败');
+  if (!mic) {
+    log('   角色扮演虚拟麦克风不可用');
     return false;
   }
+  const decoded = await decodeBuffers(win, audioBuffers);
+  if (decoded.length < urls.length) {
+    log(`   角色扮演音频解码失败（成功 ${decoded.length}/${urls.length} 句）`);
+    return false;
+  }
+  const totalAudioSec = decoded.reduce((sum, item) => sum + (Number(item.duration) || 0), 0);
+  log(
+    `   角色扮演原声就绪（${decoded.length} 句，共 ${totalAudioSec.toFixed(1)}s），准备点击开始录音`,
+  );
+
   const now = nowDeps(deps);
   const start = now();
+  const realBrowser = isRealBrowserEnv(win);
+  const requireQueueDrained = realBrowser && deps.rolePlayTimeoutMs === undefined;
+  let started = false;
+  let allScoredAt: number | null = null;
   try {
+    mic.clearRolePlayQueue?.();
+    try {
+      mic.buf = null;
+      mic.pad = RECORD_LEAD_PAD;
+      mic.maxDur = 0;
+    } catch {
+      // 兼容测试 mock 中的只读字段
+    }
     if (mic.pushRolePlayBuffers) mic.pushRolePlayBuffers(decoded);
     mic.arm(true);
-    safeClick(seat, win);
+    const activeSeat = first(root, ROLE_SEAT_SELECTORS, win) ?? seat;
+    const beforeCalls = Number(mic.getState?.().calls ?? 0);
+    const beforeSeatSig = (() => {
+      try {
+        return `${activeSeat.className}::${activeSeat.innerHTML.slice(0, 240)}`;
+      } catch {
+        return '';
+      }
+    })();
+
+    const clickCandidates = rolePlayClickCandidates(activeSeat, win);
+    let enteredSession = !realBrowser;
+    if (!realBrowser) {
+      let clicked = false;
+      for (const candidate of clickCandidates) {
+        if (safeClick(candidate, win) || jsMouseClick(candidate, win)) {
+          clicked = true;
+          break;
+        }
+      }
+      if (!clicked) {
+        log('   角色扮演点击录音入口失败');
+        return false;
+      }
+    } else {
+      for (const candidate of clickCandidates) {
+        if (deps.signal?.aborted) return false;
+        safeClick(candidate, win);
+        if (
+          await waitFor(
+            deps,
+            () => isRolePlaySessionActive(root, activeSeat, beforeSeatSig, beforeCalls, mic),
+            900,
+            100,
+          )
+        ) {
+          enteredSession = true;
+          break;
+        }
+        jsMouseClick(candidate, win);
+        if (
+          await waitFor(
+            deps,
+            () => isRolePlaySessionActive(root, activeSeat, beforeSeatSig, beforeCalls, mic),
+            700,
+            100,
+          )
+        ) {
+          enteredSession = true;
+          break;
+        }
+      }
+      if (!enteredSession) {
+        log(
+          `   角色扮演点击录音入口后未进入答题模式（尝试 ${clickCandidates.length} 个节点，入口=${describeElementBrief(activeSeat)}）`,
+        );
+        return false;
+      }
+    }
+    log(
+      `   角色扮演已开始录音（队列=${mic.getState?.().queued ?? decoded.length}），等待逐句对白与评分`,
+    );
+    started = true;
     const timeout = deps.rolePlayTimeoutMs ?? clamp(recordTimeMs * 2 + 60000, 90000, 600000);
+    let lastObservedCalls = beforeCalls;
+    let currentTurnIndex = 0;
+    let currentTurnStartedAt: number | null = null;
+    let currentTurnDurMs = 0;
+    let currentTurnStopClicked = false;
+    let currentTurnRow: Element | null = null;
+    let effectiveRoleName = roleName;
+
     for (;;) {
       if (deps.signal?.aborted) return false;
-      const scores = queryAll(root, '.role-reply .score:not(.hide)', win);
+      const micState = mic.getState?.();
+      const nowCalls = Number(micState?.calls ?? 0);
+      if (nowCalls > lastObservedCalls) {
+        lastObservedCalls = nowCalls;
+        currentTurnIndex += 1;
+        currentTurnStartedAt = now();
+        currentTurnDurMs = Math.max(800, Math.ceil((Number(micState?.dur ?? 0) || 0) * 1000));
+        currentTurnStopClicked = false;
+        currentTurnRow = root.querySelector(
+          '.role-play-quiz .list-item-review.active, .role-reply .list-item-review.active',
+        );
+        if (!effectiveRoleName && currentTurnRow) {
+          effectiveRoleName = textOf(currentTurnRow.querySelector('.role'));
+        }
+        log(
+          `   角色扮演第 ${currentTurnIndex}/${decoded.length} 句开始录制（预计 ${((currentTurnDurMs) / 1000).toFixed(1)}s）`,
+        );
+      }
+
+      const scores = uniqueElements([
+        ...queryAll(root, '.role-play-quiz .score:not(.hide)', win),
+        ...queryAll(root, '.role-reply .score:not(.hide)', win),
+      ]);
       const numeric = scores
         .map((score) => scoreOf(score))
         .filter((value): value is number => value !== null);
-      const rows = queryAll(root, '.role-reply .list-item-review', win);
+      const rows = uniqueElements([
+        ...root.querySelectorAll('.role-play-quiz .list-item-review'),
+        ...root.querySelectorAll('.role-reply .list-item-review'),
+      ]);
       const last = rows[rows.length - 1];
-      const lastAudio = last?.querySelector('audio');
-      const finished =
-        !last ||
-        (lastAudio ? (lastAudio as HTMLAudioElement).paused || (lastAudio as HTMLAudioElement).ended : true);
-      if (
+      const audio = (
+        root.querySelector('.role-reply audio') ??
+        root.querySelector('.role-play-quiz audio') ??
+        last?.querySelector('audio')
+      ) as HTMLAudioElement | null;
+      const audioFinished = !audio || audio.paused || audio.ended;
+      const queuedLeft = Number(micState?.queued ?? 0);
+      const queueReady = !requireQueueDrained || queuedLeft === 0;
+      const scoredEnough =
         decoded.length > 0 &&
         numeric.length >= decoded.length &&
-        numeric.every((value) => value >= 0) &&
-        finished
+        numeric.every((value) => value >= 0);
+
+      // 轮到我方台词录完虚拟麦音频并留足 0.8s 缓冲后，点击当前高亮行最左侧的暂停图标 (||) 提前进入下一句
+      if (
+        !scoredEnough &&
+        currentTurnStartedAt !== null &&
+        !currentTurnStopClicked &&
+        now() - currentTurnStartedAt >= currentTurnDurMs + 800 &&
+        audioFinished
       ) {
-        return true;
+        const activeRow =
+          root.querySelector(
+            '.role-play-quiz .list-item-review.active, .role-reply .list-item-review.active',
+          ) ?? currentTurnRow;
+        const stillMyTurn =
+          (currentTurnRow !== null && activeRow === currentTurnRow) ||
+          isMyRoleTurnActive(activeRow, effectiveRoleName);
+        if (activeRow && stillMyTurn) {
+          const stopCandidates = rolePlayRowStopCandidates(activeRow, win);
+          const beforeScoredCount = numeric.length;
+          let stopped = false;
+          for (const candidate of stopCandidates) {
+            if (deps.signal?.aborted) return false;
+            if (
+              hasRolePlayTurnAdvanced(root, activeRow, beforeScoredCount, nowCalls, mic, win)
+            ) {
+              stopped = true;
+              break;
+            }
+            safeClick(candidate, win);
+            if (
+              await waitFor(
+                deps,
+                () =>
+                  hasRolePlayTurnAdvanced(root, activeRow, beforeScoredCount, nowCalls, mic, win),
+                realBrowser ? 450 : 10,
+                realBrowser ? 90 : 10,
+              )
+            ) {
+              stopped = true;
+              break;
+            }
+            if (realBrowser) {
+              jsMouseClick(candidate, win);
+              if (
+                await waitFor(
+                  deps,
+                  () =>
+                    hasRolePlayTurnAdvanced(root, activeRow, beforeScoredCount, nowCalls, mic, win),
+                  350,
+                  90,
+                )
+              ) {
+                stopped = true;
+                break;
+              }
+            }
+          }
+          currentTurnStopClicked = true;
+          if (stopped) {
+            log(`   第 ${currentTurnIndex}/${decoded.length} 句原声播完，已点击行内暂停键提前结束本句`);
+          } else {
+            log(
+              `   第 ${currentTurnIndex}/${decoded.length} 句未触发行内暂停键（候选 ${stopCandidates.length} 个，行=${describeElementBrief(activeRow)}），等待自然倒计时结束`,
+            );
+          }
+        }
+      }
+
+      if (queueReady && scoredEnough) {
+        if (allScoredAt === null) allScoredAt = now();
+        const lastActive = !rows.length || !last || last.classList.contains('active');
+        // 对白最后一句若属于对方角色，等尾句播完或最多额外等 8s 兜底放行，避免过早切走或死等
+        const tailSettled =
+          audioFinished &&
+          (!requireQueueDrained || lastActive || now() - allScoredAt >= 8000);
+        if (tailSettled) {
+          log(`   角色扮演录音完成，得分：${numeric.join(', ')}`);
+          started = false;
+          return true;
+        }
       }
       if (now() - start >= timeout) {
-        log('   角色扮演等待得分超时');
+        log(
+          `   角色扮演等待得分超时（已出分 ${numeric.length}/${decoded.length}，待播队列 ${queuedLeft}）`,
+        );
         return false;
       }
       try {
@@ -1074,8 +1754,13 @@ export async function solveRolePlay(
       }
     }
   } finally {
+    if (started) {
+      const backBtn = first(root, ['.role-reply .pre-page-btn', '.pre-page-btn'], win);
+      if (backBtn) safeClick(backBtn, win) || jsMouseClick(backBtn, win);
+    }
     try {
       mic.clearRolePlayQueue?.();
+      mic.buf = null;
     } catch {
       // ignore
     }
@@ -1135,6 +1820,10 @@ interface RecordRowState {
   uploaded: number;
   /** blob/data 音频数（本地已录但未上传）。 */
   blob: number;
+  /** 本行有效回放/录音 audio 的 src 列表（用于识别原地覆盖重录）。 */
+  audioSrcs: string[];
+  /** 细项评分摘要（如 `准确度：95 流利度：96 完整度：98`）。 */
+  metricsText: string;
 }
 
 function audioSrcOf(audio: Element): string {
@@ -1148,10 +1837,147 @@ function audioSrcOf(audio: Element): string {
  * - 排除 `.paragraphPlayerContainer` 与 `.record-button-wrap`（除 `.audio-replay`）的样音；
  * - `uploaded` / `blob` 分开统计，避免「本来就有样音」被当成已录音。
  */
+function isRecordingElement(element: Element | null | undefined): boolean {
+  if (!element) return false;
+  if (element.querySelector('svg rect')) return true;
+  const cls = String(element.getAttribute('class') ?? '').toLowerCase();
+  if (/(?:^|[-_\s])(?:recording|is-recording|stopping|stop)(?:$|[-_\s])/.test(cls)) return true;
+  if (/(?:button-recording|record-stop|recording-btn)/.test(cls)) return true;
+  const label = `${element.getAttribute('aria-label') ?? ''} ${element.getAttribute('title') ?? ''} ${textOf(element)}`.trim();
+  if (/(?:停止|结束录音|停止录音|\bstop\b)/i.test(label)) return true;
+  return false;
+}
+
+function findLiveStopButton(
+  row: Element,
+  originalButton: Element,
+  win?: Window | null,
+): Element | null {
+  const candidates = queryAll(
+    row,
+    `${RECORD_BUTTON_SELECTOR}, [class*="stop"], [aria-label*="停止"], [title*="停止"]`,
+    win,
+  );
+  const active = candidates.find((el) => isRecordingElement(el));
+  if (active) return active;
+  if (originalButton.isConnected && isReallyVisible(originalButton, win)) return originalButton;
+  return candidates[0] ?? null;
+}
+
+function parseScoreNumber(text: string): number | null {
+  const cleaned = cleanText(text);
+  if (!cleaned) return null;
+  // 排除 `准确度：7 流利度：76 完整度：0` 这类多指标混合文本，避免误取第一个小指标
+  if (/(?:准确度|流利度|完整度)/.test(cleaned)) return null;
+  const hit = /^(?:得分\s*[：:]?\s*)?(\d{1,3}(?:\.\d+)?)\s*分?$/.exec(cleaned);
+  if (!hit) return null;
+  const value = Number(hit[1]);
+  return Number.isFinite(value) && value >= 0 && value <= 100 ? value : null;
+}
+
+function extractMetricsFromRoot(root: Element): { text: string; avgScore: number | null } {
+  const raw = cleanText(textOf(root));
+  if (!/(?:准确度|流利度|完整度)/.test(raw)) return { text: '', avgScore: null };
+  const acc = /准确度\s*[：:]\s*(\d{1,3}(?:\.\d+)?)/.exec(raw);
+  const flu = /流利度\s*[：:]\s*(\d{1,3}(?:\.\d+)?)/.exec(raw);
+  const comp = /完整度\s*[：:]\s*(\d{1,3}(?:\.\d+)?)/.exec(raw);
+  const parts: string[] = [];
+  const nums: number[] = [];
+  for (const [label, match] of [
+    ['准确度', acc],
+    ['流利度', flu],
+    ['完整度', comp],
+  ] as const) {
+    if (!match) continue;
+    const val = Number(match[1]);
+    if (Number.isFinite(val) && val >= 0 && val <= 100) {
+      parts.push(`${label}:${val}`);
+      nums.push(val);
+    }
+  }
+  const avg = nums.length >= 2 ? Math.round(nums.reduce((a, b) => a + b, 0) / nums.length) : null;
+  return { text: parts.join(' '), avgScore: avg };
+}
+
+function findScoreInElement(root: Element): number | null {
+  const directSelectors = ['.score_layout', '.score', '[class*="score"]:not([class*="detail"])'];
+  for (const sel of directSelectors) {
+    for (const node of root.querySelectorAll(sel)) {
+      const value = parseScoreNumber(textOf(node));
+      if (value !== null) return value;
+    }
+  }
+  // 兼容无 score 类名的独立分数徽章（如 `[95] A: ____ !` 左侧的小数字方块，排除题号 `1.`）
+  for (const el of root.querySelectorAll('span, div, em, strong')) {
+    if (el.children.length > 0) continue;
+    const t = cleanText(textOf(el));
+    if (!/^\d{1,3}$/.test(t)) continue;
+    const val = Number(t);
+    if (val < 0 || val > 100) continue;
+    // 若紧邻文本是 A:/B: 对话行，或者元素处于带 score/badge/grade 语义的祖先中，认作分数框
+    const parentText = cleanText(textOf(el.parentElement));
+    const cls = `${el.getAttribute('class') ?? ''} ${el.parentElement?.getAttribute('class') ?? ''}`.toLowerCase();
+    if (
+      /(?:score|grade|point|badge|num|result)/.test(cls) ||
+      new RegExp(`^${t}\\s*[A-Za-z]\\s*[:：]`).test(parentText)
+    ) {
+      return val;
+    }
+  }
+  return null;
+}
+
+function collectSingleButtonScoreRoots(row: Element, audioScope: Element): Element[] {
+  const roots: Element[] = [row];
+  const seen = new Set<Element>([row]);
+  const push = (el: Element | null | undefined): void => {
+    if (el && !seen.has(el)) {
+      seen.add(el);
+      roots.push(el);
+    }
+  };
+  push(audioScope);
+
+  // 向上最多扩 4 层（只要仍只包含当前这 1 个录音按钮，绝不跨题）
+  let topSingle = audioScope;
+  let cursor = audioScope.parentElement;
+  for (let depth = 0; depth < 4 && cursor; depth += 1) {
+    if (cursor.matches('.layoutBody-container')) break;
+    if (cursor.querySelectorAll(RECORD_BUTTON_SELECTOR).length !== 1) break;
+    topSingle = cursor;
+    push(cursor);
+    cursor = cursor.parentElement;
+  }
+
+  // 兼容分数框 / 评分细项与 `.record-button-group` 同级平铺的情况：扫描紧邻前 2 个和后 2 个兄弟节点
+  for (const anchor of [row, topSingle]) {
+    let prev = anchor.previousElementSibling;
+    for (let i = 0; i < 2 && prev; i += 1) {
+      if (prev.matches(RECORD_BUTTON_SELECTOR) || prev.querySelector(RECORD_BUTTON_SELECTOR)) break;
+      push(prev);
+      prev = prev.previousElementSibling;
+    }
+    let next = anchor.nextElementSibling;
+    for (let i = 0; i < 2 && next; i += 1) {
+      if (next.matches(RECORD_BUTTON_SELECTOR) || next.querySelector(RECORD_BUTTON_SELECTOR)) break;
+      push(next);
+      next = next.nextElementSibling;
+    }
+  }
+  return roots;
+}
+
 function rowState(row: Element): RecordRowState {
-  const blank: RecordRowState = { score: null, stop: false, uploaded: 0, blob: 0 };
+  const blank: RecordRowState = {
+    score: null,
+    stop: false,
+    uploaded: 0,
+    blob: 0,
+    audioSrcs: [],
+    metricsText: '',
+  };
   if (!row) return blank;
-  let scope: Element = row;
+  let audioScope: Element = row;
   try {
     const outer = row.closest('.oral-paragraph-container, .p-oral-personal-state');
     if (
@@ -1159,30 +1985,66 @@ function rowState(row: Element): RecordRowState {
       !row.querySelector('.score_layout') &&
       outer.querySelectorAll(RECORD_BUTTON_SELECTOR).length === 1
     ) {
-      scope = outer;
+      audioScope = outer;
     }
   } catch {
-    scope = row;
+    audioScope = row;
   }
-  const scoreNode =
+
+  // 1) 优先按原有精确选择器读分，再用单按钮作用域与紧邻兄弟兜底
+  const directScoreNode =
     row.querySelector('.score_layout') ??
     (row.matches('.item') ? row.querySelector('.score') : null) ??
-    scope.querySelector('.score_layout');
-  const scoreText = scoreNode ? textOf(scoreNode) : '';
-  const scoreMatch = /(\d{1,3})/.exec(scoreText);
+    audioScope.querySelector('.score_layout');
+  let score: number | null = null;
+  if (directScoreNode) {
+    const directHit = /(\d{1,3})/.exec(textOf(directScoreNode));
+    if (directHit) score = Number(directHit[1]);
+  }
+  const scoreRoots = collectSingleButtonScoreRoots(row, audioScope);
+  let metricsText = '';
+  let metricsAvgScore: number | null = null;
+  for (const root of scoreRoots) {
+    if (score === null) {
+      score = findScoreInElement(root);
+    }
+    if (!metricsText) {
+      const m = extractMetricsFromRoot(root);
+      if (m.text) {
+        metricsText = m.text;
+        metricsAvgScore = m.avgScore;
+      }
+    }
+    if (score !== null && metricsText) break;
+  }
+  if (score === null && metricsAvgScore !== null) {
+    score = metricsAvgScore;
+  }
+
   const icon = row.querySelector(RECORD_BUTTON_SELECTOR);
-  const stop = Boolean(icon?.querySelector('svg rect[fill="currentColor"]'));
-  const audios = [...scope.querySelectorAll('audio')].filter((audio) => {
+  const stop =
+    isRecordingElement(icon) ||
+    isRecordingElement(icon?.parentElement ?? null) ||
+    Boolean(
+      row.querySelector(
+        '[class*="recording"]:not([class*="unrecording"]), [class*="record-stop"]',
+      ),
+    );
+  const audios = [...audioScope.querySelectorAll('audio')].filter((audio) => {
     if (audio.closest('.paragraphPlayerContainer')) return false;
+    if (audio.closest('.question-audio')) return false;
     if (audio.closest('.record-button-wrap') && !audio.closest('.audio-replay')) return false;
     return audioSrcOf(audio).length > 0;
   });
-  const blob = audios.filter((audio) => /^(?:blob:|data:)/i.test(audioSrcOf(audio))).length;
+  const audioSrcs = audios.map((audio) => audioSrcOf(audio)).filter(Boolean);
+  const blob = audioSrcs.filter((src) => /^(?:blob:|data:)/i.test(src)).length;
   return {
-    score: scoreMatch ? Number(scoreMatch[1]) : null,
+    score,
     stop,
-    uploaded: audios.length - blob,
+    uploaded: audioSrcs.length - blob,
     blob,
+    audioSrcs,
+    metricsText,
   };
 }
 
@@ -1197,6 +2059,228 @@ function recordRowOf(button: Element): Element {
   );
 }
 
+const BLANK_PLACEHOLDER_RE =
+  /[_\uFF3F\u2581\u2582\u2014\u2015\u2500]{2,}|\[\s*\]|\(\s{2,}\)|（\s*）/;
+
+/** 检测口语句子是否包含下划线 / 空括号 / 句首裸标点等填空占位符。 */
+export function hasBlankPlaceholder(text: string): boolean {
+  const raw = String(text ?? '');
+  if (BLANK_PLACEHOLDER_RE.test(raw)) return true;
+  const stripped = stripSpeakerAndScoreNoise(raw);
+  return /^[!?,.;:]/.test(stripped);
+}
+
+/** 清理口语句子中的媒体回退提示、评分指标、纯分数角标以及行首说话人标签（如 `A:`、`B:`、`0A:`、`1.`）。 */
+export function stripSpeakerAndScoreNoise(text: string): string {
+  let cleaned = cleanText(
+    String(text ?? '')
+      .replace(/Your\s+browser\s+does\s+not\s+support\s+the\s+(?:audio|video)\s+element\.?/gi, ' ')
+      .replace(/您的浏览器不支持\s*(?:audio|video|音频|视频)[^\n。.]*[。.]?/gi, ' ')
+      .replace(/(?:准确度|流利度|完整度|总分|得分)\s*[：:]\s*\d+(?:\.\d+)?/g, ' ')
+      .replace(/(?:^|\s)(?:回放|重录|录音|停止录音|开始录音|播放原声|原声|试听)(?=\s|$)/g, ' ')
+      .replace(/^\s*\d{1,3}\s*[.、)]\s*(?=[A-Za-z])/, '')
+      .replace(/^\s*\d{1,3}\s*(?=[A-Za-z]\s*[:：])/, '')
+      .replace(/^\s*(?:(?:Student|Speaker|Man|Woman)\s*)?[A-Za-z]\s*[:：]\s*/i, ''),
+  );
+  if (/^\d{1,3}$/.test(cleaned)) cleaned = '';
+  return cleaned;
+}
+
+/**
+ * 将官方答案或 AI 返回的短语/整句与带挖空的口语模板句合并为最终朗读句。
+ * - 若 `answer` 本身已是完整句（包含模板固定部分，或模板去掉空格与标点后没有多余正文），直接采用 `answer`；
+ * - 若 `answer` 是词库短语而 `template` 含下划线挖空（如 `A: _________ ! The food actually tastes really good.`），
+ *   自动把短语填进空位并去除 `A:` / `B:` 说话人前缀。
+ */
+export function fillRecordBlankTemplate(template: string, answer: string): string {
+  const cleanAns = stripSpeakerAndScoreNoise(cleanSpeechScript(answer));
+  if (!cleanAns) return '';
+  const cleanTpl = stripSpeakerAndScoreNoise(template);
+  if (!cleanTpl || !hasBlankPlaceholder(cleanTpl)) return cleanAns;
+
+  const fixedWords = cleanTpl
+    .replace(new RegExp(BLANK_PLACEHOLDER_RE.source, 'g'), ' ')
+    .match(/[A-Za-z]{3,}/g) ?? [];
+  const lowerAns = cleanAns.toLowerCase();
+  // 如果答案已经涵盖了模板中绝大部分固定实词，说明答案本身就是完整句
+  if (
+    fixedWords.length > 0 &&
+    fixedWords.every((word) => lowerAns.includes(word.toLowerCase()))
+  ) {
+    return cleanAns;
+  }
+  if (fixedWords.length === 0) {
+    // 模板类似 `B: _________ !`，保留末尾标点即可
+    const trailingPunct = cleanTpl
+      .replace(new RegExp(BLANK_PLACEHOLDER_RE.source, 'g'), '')
+      .trim();
+    if (/^[.!?]$/.test(trailingPunct) && !/[.!?]$/.test(cleanAns)) {
+      return `${cleanAns}${trailingPunct}`;
+    }
+    return cleanAns;
+  }
+
+  // 隐式句首空位（DOM 用 CSS 边框画下划线导致提取出 `! The food actually tastes really good.`）
+  if (/^[!?,.;:]/.test(cleanTpl)) {
+    return cleanText(`${cleanAns}${cleanTpl}`.replace(/\s+([,!?;:.])/g, '$1'));
+  }
+
+  // 把短语替换进第一个空位，并整理英文标点前多余空格
+  const merged = cleanTpl
+    .replace(BLANK_PLACEHOLDER_RE, cleanAns)
+    .replace(/\s+([,!?;:.])/g, '$1');
+  return cleanText(merged);
+}
+
+/**
+ * 尝试从录音按钮 / 句子行的 React Fiber props 中提取口语评测标准参考句。
+ * 严格过滤 URL、JSON、纯数字、纯中文评分及仍带下划线挖空的占位句。
+ */
+export function extractFiberReferenceText(
+  button: Element,
+  row: Element,
+  template = '',
+): string {
+  const candidateKeys = [
+    'evalText',
+    'refText',
+    'referenceText',
+    'standardText',
+    'readText',
+    'answerText',
+    'correctAnswer',
+    'answer',
+    'answers',
+    'reference',
+  ];
+  const isUsable = (value: string): boolean => {
+    const text = stripSpeakerAndScoreNoise(value);
+    if (!text || text.length < 2 || text.length > 600) return false;
+    if (hasBlankPlaceholder(text)) return false;
+    if (/^(?:https?:|data:|blob:|\{|\[)/i.test(text)) return false;
+    if (!/[A-Za-z]/.test(text)) return false;
+    return true;
+  };
+  const readStrings = (raw: unknown): string[] => {
+    if (typeof raw === 'string') return [raw];
+    if (Array.isArray(raw)) {
+      return raw.flatMap((entry) => readStrings(entry));
+    }
+    if (raw && typeof raw === 'object') {
+      const rec = raw as Record<string, unknown>;
+      const nested: string[] = [];
+      for (const key of ['text', 'content', 'value', 'answer', 'answers', 'refText', 'evalText']) {
+        if (key in rec) nested.push(...readStrings(rec[key]));
+      }
+      return nested;
+    }
+    return [];
+  };
+
+  for (const host of [button, row]) {
+    for (const fiber of fiberWalk(host)) {
+      const props = fiber.memoizedProps as Record<string, unknown> | undefined;
+      if (!props || typeof props !== 'object') continue;
+      for (const key of candidateKeys) {
+        if (!(key in props)) continue;
+        for (const raw of readStrings(props[key])) {
+          if (!isUsable(raw)) continue;
+          const resolved = template ? fillRecordBlankTemplate(template, raw) : stripSpeakerAndScoreNoise(raw);
+          if (resolved && !hasBlankPlaceholder(resolved)) return resolved;
+        }
+      }
+    }
+  }
+  return '';
+}
+
+function isBlankFillSpeakingContext(question: Question, targets: readonly { item: RecordItem }[]): boolean {
+  if (targets.some(({ item }) => hasBlankPlaceholder(String(item.text ?? '')))) return true;
+  const directions = String(question.directions ?? '').toLowerCase();
+  if (/missing\s+words?|complete\s+the\s+(?:short\s+)?conversations?|expressions?\s+or\s+sentences?\s+in\s+the\s+box/.test(directions)) {
+    return true;
+  }
+  const hasWordBank = Boolean(
+    (question.banked_options && question.banked_options.length) ||
+      targets.some(({ item }) => Boolean(String(item.word_bank ?? '').trim())),
+  );
+  return hasWordBank && /complete|fill\s+in/.test(directions);
+}
+
+/** 批量调用 AI 补全带挖空的口语选词填空朗读句（一次请求返回编号 1..N 完整英文句）。 */
+export async function completeBlankSpeakingLines(
+  question: Question,
+  entries: ReadonlyArray<{
+    index: number;
+    template: string;
+    context: string;
+    wordBank: string;
+  }>,
+  deps: SpeakingDeps,
+): Promise<Map<number, string>> {
+  const result = new Map<number, string>();
+  const ai = deps.aiClient;
+  if (!entries.length || !ai || ai.enabled === false || typeof ai.ask !== 'function') {
+    return result;
+  }
+  const wordBank =
+    cleanText(
+      String(
+        deps.pageMaterial ||
+          entries.find((entry) => entry.wordBank)?.wordBank ||
+          (question.banked_options ?? []).join('\n') ||
+          '',
+      ),
+    ).slice(0, 1500);
+  const directions = cleanText(String(question.directions ?? '')).slice(0, 400);
+  const promptLines: string[] = [
+    '【口语选词填空朗读题】请根据题目要求、词库和对话上下文，补全下面每一道带空白的待朗读句子。',
+  ];
+  if (directions) promptLines.push(`【题目要求】${directions}`);
+  if (wordBank) promptLines.push(`【可用表达/词库（通常每个表达对应一题）】\n${wordBank}`);
+  promptLines.push('【待补全朗读句】');
+  entries.forEach((entry, idx) => {
+    const num = idx + 1;
+    const ctx = cleanText(entry.context).slice(0, 600);
+    const tpl = cleanText(entry.template).slice(0, 300);
+    promptLines.push(
+      ctx && ctx !== tpl
+        ? `${num}. 对话上下文：${ctx}\n   待朗读句：${tpl}`
+        : `${num}. 待朗读句：${tpl}`,
+    );
+  });
+  promptLines.push(
+    '【输出要求】',
+    '1. 严格按编号 1. / 2. / ... 逐行输出，每行只写该题最终要朗读的那一句完整英文（把空白处填好）。',
+    '2. 不要带 A: / B: 等说话人标签，不要输出对话中其他人的台词，不要中文解释，不要 markdown。',
+    '3. 若句首或句中需要调整大小写（如句首首字母大写），请自然调整。',
+  );
+  try {
+    const raw = await ai.ask(promptLines.join('\n'));
+    if (!raw) return result;
+    const rawLines = raw
+      .split(/\r?\n/)
+      .map((line) => cleanText(line))
+      .filter(Boolean);
+    entries.forEach((entry, idx) => {
+      const num = idx + 1;
+      const byNum = extractAnswerByNumber(raw, num);
+      const fallback =
+        entries.length === 1
+          ? rawLines[0] ?? ''
+          : rawLines[idx]?.replace(/^\s*\d+\s*[.、)\]]\s*/, '') ?? '';
+      const chosen = byNum || fallback;
+      const merged = fillRecordBlankTemplate(entry.template, chosen);
+      if (merged && !hasBlankPlaceholder(merged)) {
+        result.set(entry.index, merged);
+      }
+    });
+  } catch {
+    // 静默返回已解析部分
+  }
+  return result;
+}
+
 /** 逐句跟读 / 视频配音 / 自由口语：逐行虚拟麦克风录音（首轮 + 缺失行补录）。 */
 export async function solveRecordItems(
   question: Question,
@@ -1209,16 +2293,6 @@ export async function solveRecordItems(
   const buttons = queryAll(root, RECORD_BUTTON_SELECTOR, win);
   if (!buttons.length) return 'failed';
   const items = recordItems(question);
-  const hasOwnText = (item: RecordItem): boolean =>
-    Boolean(cleanText(String(item.text ?? item.prompt ?? '')));
-  // B-3/B-4：只有「既无原声又无台词」才需要 AI 写稿；有台词的题直接 TTS 读原文
-  const needsScript =
-    question.needs_speech_script === true ||
-    (items.length > 0 && items.some((item) => !String(item.url ?? '').trim() && !hasOwnText(item)));
-  if (needsScript && (!deps.aiClient || deps.aiClient.enabled === false || typeof deps.aiClient.ask !== 'function')) {
-    log('   主观口语题需要 AI 写稿，但未配置 AI 接口，跳过该任务');
-    return 'skipped_no_ai';
-  }
 
   // B-16：解析阶段去重了同行的多个录音按钮，必须用 `row_index` 找回对应按钮，
   // 而不是用 item 下标去点 buttons 数组。
@@ -1245,6 +2319,207 @@ export async function solveRecordItems(
     return 'failed';
   }
 
+  const officialList = Array.isArray(deps.officialScripts) ? deps.officialScripts : [];
+  const blankMode = isBlankFillSpeakingContext(question, targets);
+
+  /** 模板与官方短语未检测到显式下划线时，交由 AI 将官方短语准确插入模板句中。 */
+  async function insertOfficialPhraseIntoTemplate(
+    template: string,
+    phrase: string,
+    deps: SpeakingDeps,
+  ): Promise<string> {
+    const ai = deps.aiClient;
+    if (!ai || ai.enabled === false || typeof ai.ask !== 'function') return '';
+    const prompt = [
+      '【口语填空句还原】下面是一道英语口语填空句（缺失位下划线在提取时丢失）和对应的标准填入短语。',
+      `【缺失词后的原句】${stripSpeakerAndScoreNoise(template)}`,
+      `【应填入的官方短语】${stripSpeakerAndScoreNoise(phrase)}`,
+      '请将官方短语插入原句中最通顺、符合语法的缺失位置，只输出最终要朗读的这一句完整英文（不要编号、不要说话人标签、不要解释）。',
+    ].join('\n');
+    try {
+      const reply = await ai.ask(prompt);
+      const cleaned = stripSpeakerAndScoreNoise(cleanSpeechScript(reply ?? ''));
+      if (!cleaned) return '';
+      // 校验返回结果确实包含了官方短语的核心词，防止跑偏
+      const coreWords = stripSpeakerAndScoreNoise(phrase)
+        .toLowerCase()
+        .match(/[a-z]{2,}/g) ?? [];
+      if (coreWords.length && !coreWords.every((w) => cleaned.toLowerCase().includes(w))) {
+        return '';
+      }
+      return cleaned;
+    } catch {
+      return '';
+    }
+  }
+
+  // 预先解析每行的「原声 / 官方答案 / Fiber 参考句 / 是否需 AI 补全或写稿」
+  const resolvedSources: Array<{
+    mediaUrl: string;
+    spokenText: string;
+    sourceLabel: string;
+    needsBlankAi: boolean;
+    needsOfficialMergeAi?: boolean;
+    officialPhrase?: string;
+    needsFreeScript: boolean;
+    template: string;
+    context: string;
+    wordBank: string;
+  }> = targets.map((target, index) => {
+    const row = recordRowOf(target.button);
+    const mediaUrl = String(target.item.url ?? '') || audioSrc(row);
+    const rawOwnText = mediaUrl
+      ? ''
+      : cleanText(String(target.item.text ?? target.item.prompt ?? ''));
+    const template = rawOwnText;
+    const context = cleanText(String(target.item.context ?? '') || rawOwnText);
+    const wordBank = cleanText(String(target.item.word_bank ?? '') || String(deps.pageMaterial ?? ''));
+
+    if (mediaUrl) {
+      return {
+        mediaUrl,
+        spokenText: '',
+        sourceLabel: '页面原声',
+        needsBlankAi: false,
+        needsFreeScript: false,
+        template,
+        context,
+        wordBank,
+      };
+    }
+
+    // 1) 官方答案接口
+    const officialRaw = String(officialList[index] ?? '').trim();
+    if (officialRaw) {
+      const merged = fillRecordBlankTemplate(template, officialRaw);
+      const cleanTpl = stripSpeakerAndScoreNoise(template);
+      const cleanOff = stripSpeakerAndScoreNoise(cleanSpeechScript(officialRaw));
+      const tplWords = cleanTpl.match(/[A-Za-z]{2,}/g) ?? [];
+      const offWords = cleanOff.match(/[A-Za-z]{2,}/g) ?? [];
+      // 兜底：若处于填空口语题、官方答案是短语、模板含明显残句正文（>= 3 词）但无显式下划线且未包含该短语，
+      // 标记为需将官方短语插入句中（例如 `It's so boring, eating the same thing [day in, day out] for a month.`）。
+      const missingMidBlank =
+        blankMode &&
+        !hasBlankPlaceholder(cleanTpl) &&
+        tplWords.length >= 3 &&
+        offWords.length > 0 &&
+        !cleanTpl.toLowerCase().includes(cleanOff.toLowerCase()) &&
+        !tplWords.every((w) => cleanOff.toLowerCase().includes(w.toLowerCase()));
+      if (merged && !hasBlankPlaceholder(merged)) {
+        return {
+          mediaUrl: '',
+          spokenText: merged,
+          sourceLabel: '官方答案',
+          needsBlankAi: false,
+          needsOfficialMergeAi: missingMidBlank,
+          officialPhrase: missingMidBlank ? cleanOff : undefined,
+          needsFreeScript: false,
+          template,
+          context,
+          wordBank,
+        };
+      }
+    }
+
+    // 2) React Fiber 评测参考文本
+    const fiberRef = extractFiberReferenceText(target.button, row, template);
+    if (fiberRef) {
+      return {
+        mediaUrl: '',
+        spokenText: fiberRef,
+        sourceLabel: '页面参考句',
+        needsBlankAi: false,
+        needsFreeScript: false,
+        template,
+        context,
+        wordBank,
+      };
+    }
+
+    // 3) 带挖空口语题 → 交由 AI 结合词库与对话上下文补全，绝不把带下划线残句或 89 秒自由独白喂给 TTS
+    if (hasBlankPlaceholder(template) || (blankMode && template)) {
+      return {
+        mediaUrl: '',
+        spokenText: '',
+        sourceLabel: 'AI 补全',
+        needsBlankAi: true,
+        needsFreeScript: false,
+        template,
+        context,
+        wordBank,
+      };
+    }
+
+    // 4) 普通带台词的跟读句 → 清理说话人标签与评分噪音后直接 TTS
+    const cleanedOwn = stripSpeakerAndScoreNoise(template);
+    if (cleanedOwn) {
+      return {
+        mediaUrl: '',
+        spokenText: cleanedOwn,
+        sourceLabel: '原文朗读',
+        needsBlankAi: false,
+        needsFreeScript: false,
+        template,
+        context,
+        wordBank,
+      };
+    }
+
+    // 5) 既无原声又无台词 → 自由口语 AI 写稿
+    return {
+      mediaUrl: '',
+      spokenText: '',
+      sourceLabel: 'AI 写稿',
+      needsBlankAi: false,
+      needsFreeScript: true,
+      template,
+      context,
+      wordBank,
+    };
+  });
+
+  const needsAi =
+    resolvedSources.some((entry) => entry.needsBlankAi || entry.needsFreeScript) ||
+    (question.needs_speech_script === true &&
+      resolvedSources.some((entry) => !entry.mediaUrl && !entry.spokenText));
+  if (needsAi && (!deps.aiClient || deps.aiClient.enabled === false || typeof deps.aiClient.ask !== 'function')) {
+    log('   口语题需要 AI 补全或写稿，但未配置 AI 接口，跳过该任务');
+    return 'skipped_no_ai';
+  }
+
+  // 对所有待补全的挖空口语行做一次批量 AI 补全，避免词库重复选用
+  const blankEntries = resolvedSources
+    .map((entry, index) => ({ entry, index }))
+    .filter(({ entry }) => entry.needsBlankAi)
+    .map(({ entry, index }) => ({
+      index,
+      template: entry.template,
+      context: entry.context,
+      wordBank: entry.wordBank,
+    }));
+  if (blankEntries.length) {
+    const completed = await completeBlankSpeakingLines(question, blankEntries, deps);
+    for (const [idx, sentence] of completed.entries()) {
+      resolvedSources[idx].spokenText = sentence;
+      resolvedSources[idx].needsBlankAi = false;
+    }
+  }
+
+  // 对官方短语未检出显式句中下划线的行，尝试用 AI 把官方短语准确插回原句
+  for (const entry of resolvedSources) {
+    if (entry.needsOfficialMergeAi && entry.officialPhrase && entry.template) {
+      const inserted = await insertOfficialPhraseIntoTemplate(
+        entry.template,
+        entry.officialPhrase,
+        deps,
+      );
+      if (inserted) {
+        entry.spokenText = inserted;
+        entry.sourceLabel = '官方答案+句中还原';
+      }
+    }
+  }
+
   const sleepFn = sleepDeps(deps);
 
   const recordRow = async (index: number): Promise<boolean> => {
@@ -1253,20 +2528,26 @@ export async function solveRecordItems(
     const button = target.button;
     const item = target.item;
     const row = recordRowOf(button);
-    const mediaUrl = String(item.url ?? '') || audioSrc(row);
-    const ownText = mediaUrl ? '' : cleanText(String(item.text ?? item.prompt ?? ''));
+    const source = resolvedSources[index];
+    const mediaUrl = source.mediaUrl;
     let bytes: ArrayBuffer | null = null;
 
     if (mediaUrl) {
       bytes = await (deps.fetchAudio ?? ((url) => fetchAudioBytes(url)))(mediaUrl);
-    } else if (ownText) {
-      // B-3：自带台词 → 直接 TTS 读原文，绝不调用 AI 编造 150 词独白
+    } else if (source.spokenText) {
       if (!deps.synthesizer?.synthesize) {
         log('   TTS 已关闭，跳过该题');
         return false;
       }
+      const tplHint =
+        source.sourceLabel === '官方答案' || source.sourceLabel === '页面参考句'
+          ? ` [模板=${source.template ? source.template.slice(0, 80) : '<空>'}]`
+          : '';
+      log(
+        `   第 ${index + 1} 句 TTS 朗读（${source.sourceLabel}）：${source.spokenText.slice(0, 120)}${tplHint}`,
+      );
       try {
-        bytes = await deps.synthesizer.synthesize(ownText);
+        bytes = await deps.synthesizer.synthesize(source.spokenText);
       } catch {
         bytes = null;
       }
@@ -1274,26 +2555,28 @@ export async function solveRecordItems(
         log('   TTS 合成失败，跳过该题');
         return false;
       }
+    } else if (source.needsBlankAi) {
+      log(`   第 ${index + 1} 句口语填空补全失败，跳过该句`);
+      return false;
     } else {
       const script = await speakingScript(question, item, deps);
-      if (needsScript && !script) {
+      if (!script) {
         log(`   第 ${index + 1} 句口语稿生成失败，跳过该句`);
         return false;
       }
-      if (script) {
-        if (!deps.synthesizer?.synthesize) {
-          log('   TTS 已关闭，跳过该题');
-          return false;
-        }
-        try {
-          bytes = await deps.synthesizer.synthesize(script);
-        } catch {
-          bytes = null;
-        }
-        if (!bytes) {
-          log('   TTS 合成失败，跳过该题');
-          return false;
-        }
+      if (!deps.synthesizer?.synthesize) {
+        log('   TTS 已关闭，跳过该题');
+        return false;
+      }
+      log(`   第 ${index + 1} 句 TTS 朗读（AI 写稿）：${script.slice(0, 120)}`);
+      try {
+        bytes = await deps.synthesizer.synthesize(script);
+      } catch {
+        bytes = null;
+      }
+      if (!bytes) {
+        log('   TTS 合成失败，跳过该题');
+        return false;
       }
     }
     if (!bytes) {
@@ -1302,12 +2585,15 @@ export async function solveRecordItems(
     }
 
     const baseline = rowState(row);
+    const baselineSrcs = new Set(baseline.audioSrcs);
     const pads = mediaUrl ? [RECORD_LEAD_PAD, RECORD_RETRY_PAD] : [RECORD_LEAD_PAD];
     let ok = false;
-    for (const pad of pads) {
+    for (let padIndex = 0; padIndex < pads.length; padIndex += 1) {
+      const pad = pads[padIndex];
       if (deps.signal?.aborted) return false;
       let clip = 0;
       try {
+        const beforeMicCalls = virtualMicOf(win)?.getState().calls ?? 0;
         const loaded = await loadAudioIntoVirtualMic(
           win,
           bytes,
@@ -1316,27 +2602,80 @@ export async function solveRecordItems(
         );
         if (!loaded.ok) return false;
         clip = loaded.dur ?? 0;
+        const beforeClass = button.getAttribute('class') ?? '';
+        const beforeHtml = button.innerHTML;
         safeClick(button, win);
-        await sleepFn(Math.max(0, clip + 1.0) * 1000);
-        // 仅当仍在录音态时才点停止（避免把第二次点击当成新的开始录音）
-        if (rowState(row).stop) safeClick(button, win) || jsMouseClick(button, win);
+        await sleepFn(Math.max(0.2, clip + 0.6) * 1000);
+        // 读完后立即检查是否仍在录音态：除显式 stop 标记与按钮外观/节点变化外，
+        // 若虚拟麦确实被 getUserMedia 调用（calls 增长）且尚未出结果，也主动点击结束，
+        // 避免一直挂到平台倒计时上限浪费时间。
+        const afterPlayState = rowState(row);
+        const afterMicCalls = virtualMicOf(win)?.getState().calls ?? beforeMicCalls;
+        const hasNewAudioAfterPlay =
+          afterPlayState.uploaded > baseline.uploaded ||
+          afterPlayState.blob > baseline.blob ||
+          afterPlayState.audioSrcs.some((src) => !baselineSrcs.has(src));
+        const alreadySubmitted =
+          hasNewAudioAfterPlay ||
+          (afterPlayState.score !== null &&
+            afterPlayState.score !== baseline.score &&
+            afterPlayState.score >= 60);
+        const buttonChanged =
+          !button.isConnected ||
+          (button.getAttribute('class') ?? '') !== beforeClass ||
+          button.innerHTML !== beforeHtml;
+        const micInvoked = afterMicCalls > beforeMicCalls;
+        if (!alreadySubmitted && (afterPlayState.stop || buttonChanged || micInvoked)) {
+          const stopBtn = findLiveStopButton(row, button, win);
+          if (stopBtn) safeClick(stopBtn, win) || jsMouseClick(stopBtn, win);
+          await sleepFn(400);
+          if (rowState(row).stop) {
+            const retryStopBtn = findLiveStopButton(row, button, win);
+            if (retryStopBtn) safeClick(retryStopBtn, win) || jsMouseClick(retryStopBtn, win);
+          }
+        }
 
         const timeout = deps.recordFinishTimeoutMs ?? clamp(clip * 1.2, 30, 120) * 1000;
+        const nowFn = nowDeps(deps);
+        let settledLowScoreAt: number | null = null;
         const finished = await waitFor(
           deps,
           () => {
             const current = rowState(row);
-            if (current.score !== null) return current.score >= 60;
-            // 必须看到**新的**上传/新录音：行内原本就有样音 audio 不算成功
-            return (
-              current.uploaded > baseline.uploaded || current.blob > baseline.blob
-            );
+            const hasNewAudio =
+              current.uploaded > baseline.uploaded ||
+              current.blob > baseline.blob ||
+              current.audioSrcs.some((src) => !baselineSrcs.has(src));
+            const hasScoreChanged = current.score !== null && current.score !== baseline.score;
+            const hasMetricsChanged =
+              Boolean(current.metricsText) && current.metricsText !== baseline.metricsText;
+            const hasFreshEvidence = hasNewAudio || hasScoreChanged || hasMetricsChanged;
+            if (current.score !== null) {
+              if (current.score >= 60) {
+                // 原本无分或低分时一出现 >= 60 立即放行；原本已 >= 60 的重录题等待本次新音频/新评分证据
+                if (baseline.score === null || baseline.score < 60 || hasFreshEvidence) {
+                  return true;
+                }
+              }
+              // 若本轮已经停止录音且出现了新音频或分数变化但仍 < 60，短等 2.5s 确认稳定后提前结束，不再干等 30s 超时
+              if (!current.stop && hasFreshEvidence) {
+                if (settledLowScoreAt === null) settledLowScoreAt = nowFn();
+                else if (nowFn() - settledLowScoreAt >= 2500) return true;
+              }
+              return false;
+            }
+            // 必须看到**新的**上传/新录音（含原地替换 src）：行内原本就有样音 audio 不算成功
+            return hasNewAudio;
           },
           timeout,
-          500,
+          300,
         );
         const finalState = rowState(row);
         ok = finished && (finalState.score === null || finalState.score >= 60);
+        if (ok) {
+          const scoreLabel = finalState.score !== null ? `得分：${finalState.score}` : '已上传';
+          log(`   第 ${index + 1} 句录音完成（${scoreLabel}）`);
+        }
       } catch {
         // 中止 / sleep 被 reject：本行按失败处理，不抛出
         ok = false;
@@ -1344,7 +2683,8 @@ export async function solveRecordItems(
         disarmVirtualMic(win);
       }
       if (ok) break;
-      log(`   第 ${index + 1} 句录音未通过（pad=${pad}s），${pad === RECORD_LEAD_PAD ? '换 1.3s 重试' : '放弃'}`);
+      const nextHint = padIndex < pads.length - 1 ? `换 ${pads[padIndex + 1]}s 重试` : '本轮未通过';
+      log(`   第 ${index + 1} 句录音未通过（pad=${pad}s），${nextHint}`);
     }
     return ok;
   };

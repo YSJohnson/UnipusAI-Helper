@@ -3965,3 +3965,1008 @@ describe('Issue #82 · banked-cloze block splitting and video-to-next-page tasks
     expect(textInputValue(doc.getElementById('s2-one'))).toBe('T');
   });
 });
+
+// --------------------------------------------------------------------------- //
+// v2 口语选词补全与角色扮演全链路回归
+// --------------------------------------------------------------------------- //
+
+describe('v2 speaking completion & role-play regressions', () => {
+  it('fills blank-speaking lines from official short answers before TTS synthesis', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layout-direction-container"><div class="component-htmlview">Complete the short conversations using the expressions or sentences in the box, and then record the lines with missing words.</div></div>
+      <div class="layout-material-container"><div class="component-htmlview">
+        <p>It's a fact</p><p>Dream on</p><p>I'm joking</p>
+      </div></div>
+      <div class="layoutBody-container">
+        <div class="oral-study-sentence">
+          <div class="component-htmlview">A: _________ ! The food actually tastes really good.</div>
+          <div class="score_layout">0</div>
+          <div>准确度：7 流利度：76 完整度：0</div>
+          <button class="record-icon button-record"></button>
+        </div>
+        <div class="oral-study-sentence">
+          <div class="component-htmlview">B: _________ !</div>
+          <div class="score_layout">0</div>
+          <button class="record-icon button-record"></button>
+        </div>
+      </div>
+    `);
+    const buttons = [...doc.querySelectorAll('.button-record')];
+    buttons.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const row = btn.closest('.oral-study-sentence')!;
+        row.querySelector('.score_layout')!.textContent = '95';
+      });
+    });
+    const mic = {
+      armed: false,
+      calls: 0,
+      arm(on: boolean) {
+        mic.armed = on;
+        return mic.getState();
+      },
+      async loadAudioBytes() {
+        mic.calls += 1;
+        return { ok: true, dur: 0.2, srcDur: 0.2 };
+      },
+      getState() {
+        return { armed: mic.armed, hasBuffer: true, calls: mic.calls, dur: 0.2, srcDur: 0.2, pad: 0.8, maxDur: 0, queued: 0 };
+      },
+    };
+    (win as unknown as { __ucRec: typeof mic }).__ucRec = mic;
+    const spoken: string[] = [];
+    const orchestrator = new TaskOrchestrator({
+      config: baseConfig(),
+      win,
+      aiClient: null,
+      synthesizer: {
+        synthesize: async (text: string) => {
+          spoken.push(text);
+          return new Uint8Array([1, 2, 3]).buffer;
+        },
+      },
+      answerProvider: {
+        active: true,
+        prepare: async () => true,
+        peekAligned: (count: number) =>
+          count === 2 ? [0, [["I'm joking"], ['Dream on']]] : null,
+        answersFor: () => null,
+        consume: () => undefined,
+      },
+      sleepFn: async () => undefined,
+    });
+    const result = await orchestrator.solveV2Task({ doc, win, autoSubmit: false });
+    expect(result.outcome).toBe('done');
+    expect(spoken).toEqual([
+      "I'm joking! The food actually tastes really good.",
+      'Dream on!',
+    ]);
+  });
+
+  it('completes blank-speaking lines via AI with word bank and context instead of free-speaking monologue', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layout-direction-container"><div class="component-htmlview">Complete the short conversations using the expressions or sentences in the box, and then record the lines with missing words.</div></div>
+      <div class="layout-material-container"><div class="component-htmlview">
+        <p>Dream on</p><p>I'm joking</p>
+      </div></div>
+      <div class="layoutBody-container">
+        <div class="question-item">
+          <div class="component-htmlview">A: Have you tried the food at the new restaurant? It's so terrible!</div>
+          <div class="oral-study-sentence">
+            <div class="component-htmlview">A: _________ ! The food actually tastes really good.</div>
+            <button class="record-icon button-record"></button>
+            <div class="score_layout">0</div>
+          </div>
+        </div>
+        <div class="question-item">
+          <div class="component-htmlview">A: I bet I get a higher mark on our history essay than you do.</div>
+          <div class="oral-study-sentence">
+            <div class="component-htmlview">B: _________ !</div>
+            <button class="record-icon button-record"></button>
+            <div class="score_layout">0</div>
+          </div>
+        </div>
+      </div>
+    `);
+    for (const btn of doc.querySelectorAll('.button-record')) {
+      btn.addEventListener('click', () => {
+        btn.closest('.oral-study-sentence')!.querySelector('.score_layout')!.textContent = '92';
+      });
+    }
+    const mic = {
+      armed: false,
+      arm(on: boolean) {
+        mic.armed = on;
+        return mic.getState();
+      },
+      async loadAudioBytes() {
+        return { ok: true, dur: 0.2, srcDur: 0.2 };
+      },
+      getState() {
+        return { armed: mic.armed, hasBuffer: true, calls: 1, dur: 0.2, srcDur: 0.2, pad: 0.8, maxDur: 0, queued: 0 };
+      },
+    };
+    (win as unknown as { __ucRec: typeof mic }).__ucRec = mic;
+    const prompts: string[] = [];
+    const spoken: string[] = [];
+    const orchestrator = new TaskOrchestrator({
+      config: baseConfig(),
+      win,
+      aiClient: {
+        enabled: true,
+        ask: async (prompt: string) => {
+          prompts.push(prompt);
+          return "1. I'm joking! The food actually tastes really good.\n2. Dream on!";
+        },
+      },
+      synthesizer: {
+        synthesize: async (text: string) => {
+          spoken.push(text);
+          return new Uint8Array([1, 2, 3]).buffer;
+        },
+      },
+      answerProvider: null,
+      sleepFn: async () => undefined,
+    });
+    const result = await orchestrator.solveV2Task({ doc, win, autoSubmit: false });
+    expect(result.outcome).toBe('done');
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain('口语选词填空朗读题');
+    expect(prompts[0]).toContain("I'm joking");
+    expect(prompts[0]).toContain('Dream on');
+    expect(spoken).toEqual([
+      "I'm joking! The food actually tastes really good.",
+      'Dream on!',
+    ]);
+  });
+
+  it('uses React fiber reference text on blank-speaking rows without calling AI', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layoutBody-container">
+        <div class="oral-study-sentence">
+          <div class="component-htmlview">A: _________ ! The food actually tastes really good.</div>
+          <div class="score_layout">0</div>
+          <button class="record-icon button-record"></button>
+        </div>
+      </div>
+    `);
+    const button = doc.querySelector('.button-record')!;
+    (button as unknown as Record<string, unknown>).__reactFiber$test = {
+      memoizedProps: {
+        refText: "I'm joking! The food actually tastes really good.",
+      },
+      return: null,
+    };
+    button.addEventListener('click', () => {
+      doc.querySelector('.score_layout')!.textContent = '96';
+    });
+    const mic = {
+      armed: false,
+      arm(on: boolean) {
+        mic.armed = on;
+        return mic.getState();
+      },
+      async loadAudioBytes() {
+        return { ok: true, dur: 0.2, srcDur: 0.2 };
+      },
+      getState() {
+        return { armed: mic.armed, hasBuffer: true, calls: 1, dur: 0.2, srcDur: 0.2, pad: 0.8, maxDur: 0, queued: 0 };
+      },
+    };
+    (win as unknown as { __ucRec: typeof mic }).__ucRec = mic;
+    const question = new V2QuestionParser({ win }).parseAll(doc)[0];
+    const spoken: string[] = [];
+    const outcome = await solveRecordQuestion(question, {
+      win,
+      config: baseConfig(),
+      aiClient: null,
+      synthesizer: {
+        synthesize: async (text: string) => {
+          spoken.push(text);
+          return new Uint8Array([1, 2, 3]).buffer;
+        },
+      },
+      sleepFn: async () => undefined,
+    });
+    expect(outcome).toBe('done');
+    expect(spoken).toEqual(["I'm joking! The food actually tastes really good."]);
+  });
+
+  it('restores CSS underline blanks to full sentences and clicks stop automatically after TTS finishes', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layoutBody-container">
+        <div class="oral-study-sentence">
+          <div class="component-htmlview">A: <span class="blank-line" style="border-bottom: 1px solid #333"></span> ! The food actually tastes really good.</div>
+          <div class="score_layout">0</div>
+          <button class="record-icon button-record">mic</button>
+        </div>
+      </div>
+    `);
+    const button = doc.querySelector('.button-record')!;
+    let clickCount = 0;
+    button.addEventListener('click', () => {
+      clickCount += 1;
+      if (clickCount === 1) {
+        // 模拟进入录音态（不使用 svg rect[fill="currentColor"]，只改 class 与图标）
+        button.className = 'record-icon button-record is-recording';
+        button.textContent = 'recording';
+      } else {
+        // 第二次点击停止后才出分
+        button.className = 'record-icon button-record';
+        button.textContent = 'mic';
+        doc.querySelector('.score_layout')!.textContent = '94';
+      }
+    });
+    const mic = {
+      armed: false,
+      arm(on: boolean) {
+        mic.armed = on;
+        return mic.getState();
+      },
+      async loadAudioBytes() {
+        return { ok: true, dur: 0.2, srcDur: 0.2 };
+      },
+      getState() {
+        return { armed: mic.armed, hasBuffer: true, calls: 1, dur: 0.2, srcDur: 0.2, pad: 0.8, maxDur: 0, queued: 0 };
+      },
+    };
+    (win as unknown as { __ucRec: typeof mic }).__ucRec = mic;
+    const spoken: string[] = [];
+    const orchestrator = new TaskOrchestrator({
+      config: baseConfig(),
+      win,
+      aiClient: null,
+      synthesizer: {
+        synthesize: async (text: string) => {
+          spoken.push(text);
+          return new Uint8Array([1, 2, 3]).buffer;
+        },
+      },
+      answerProvider: {
+        active: true,
+        prepare: async () => true,
+        peekAligned: (count: number) => (count === 1 ? [0, [["I'm joking"]]] : null),
+        answersFor: () => null,
+        consume: () => undefined,
+      },
+      sleepFn: async () => undefined,
+    });
+    const result = await orchestrator.solveV2Task({ doc, win, autoSubmit: false });
+    expect(result.outcome).toBe('done');
+    expect(clickCount).toBe(2);
+    expect(spoken).toEqual(["I'm joking! The food actually tastes really good."]);
+  });
+
+  it('finds preceding sibling blank sentence with obfuscated CSS underline and adjacent score badge', async () => {
+    const { win, doc } = createWindow(`
+      <style>.x9f1a { display: inline-block; width: 64px; border-bottom: 1px solid #222; }</style>
+      <div class="layoutBody-container">
+        <div class="sentence-row"><span class="score-badge">0</span><div class="component-htmlview">A: <span class="x9f1a"></span> ! The food actually tastes really good.</div></div>
+        <div class="record-button-group">
+          <button class="record-icon button-record"></button>
+          <div class="score_layout">0</div>
+        </div>
+        <div class="sentence-row"><span class="score-badge">0</span><div class="component-htmlview">B: <span class="x9f1a"></span> !</div></div>
+        <div class="record-button-group">
+          <button class="record-icon button-record"></button>
+          <div class="score_layout">0</div>
+        </div>
+      </div>
+    `);
+    for (const btn of doc.querySelectorAll('.button-record')) {
+      btn.addEventListener('click', () => {
+        btn.closest('.record-button-group')!.querySelector('.score_layout')!.textContent = '95';
+      });
+    }
+    const mic = {
+      armed: false,
+      arm(on: boolean) {
+        mic.armed = on;
+        return mic.getState();
+      },
+      async loadAudioBytes() {
+        return { ok: true, dur: 0.2, srcDur: 0.2 };
+      },
+      getState() {
+        return { armed: mic.armed, hasBuffer: true, calls: 1, dur: 0.2, srcDur: 0.2, pad: 0.8, maxDur: 0, queued: 0 };
+      },
+    };
+    (win as unknown as { __ucRec: typeof mic }).__ucRec = mic;
+    const spoken: string[] = [];
+    const orchestrator = new TaskOrchestrator({
+      config: baseConfig(),
+      win,
+      aiClient: null,
+      synthesizer: {
+        synthesize: async (text: string) => {
+          spoken.push(text);
+          return new Uint8Array([1, 2, 3]).buffer;
+        },
+      },
+      answerProvider: {
+        active: true,
+        prepare: async () => true,
+        peekAligned: (count: number) =>
+          count === 2 ? [0, [["I'm joking"], ['Dream on']]] : null,
+        answersFor: () => null,
+        consume: () => undefined,
+      },
+      sleepFn: async () => undefined,
+    });
+    const result = await orchestrator.solveV2Task({ doc, win, autoSubmit: false });
+    expect(result.outcome).toBe('done');
+    expect(spoken).toEqual([
+      "I'm joking! The food actually tastes really good.",
+      'Dream on!',
+    ]);
+  });
+
+  it('ignores audio fallback text inside record-button-group and stops via virtualMic call count', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layoutBody-container">
+        <div class="sentence-row"><div class="component-htmlview">A: _________ ! The food actually tastes really good.</div></div>
+        <div class="record-button-group">
+          <button class="record-icon button-record">mic</button>
+          <div class="audio-replay"><audio>Your browser does not support the audio element.</audio><span>回放</span></div>
+          <div class="score_layout">0</div>
+        </div>
+      </div>
+    `);
+    const button = doc.querySelector('.button-record')!;
+    let clicks = 0;
+    const mic = {
+      armed: false,
+      calls: 0,
+      arm(on: boolean) {
+        mic.armed = on;
+        return mic.getState();
+      },
+      async loadAudioBytes() {
+        return { ok: true, dur: 0.2, srcDur: 0.2 };
+      },
+      getState() {
+        return { armed: mic.armed, hasBuffer: true, calls: mic.calls, dur: 0.2, srcDur: 0.2, pad: 0.8, maxDur: 0, queued: 0 };
+      },
+    };
+    (win as unknown as { __ucRec: typeof mic }).__ucRec = mic;
+    button.addEventListener('click', () => {
+      clicks += 1;
+      if (clicks === 1) {
+        // 按钮 class/html 不变，仅虚拟麦被调用
+        mic.calls += 1;
+      } else {
+        doc.querySelector('.score_layout')!.textContent = '96';
+      }
+    });
+    const spoken: string[] = [];
+    const orchestrator = new TaskOrchestrator({
+      config: baseConfig(),
+      win,
+      aiClient: null,
+      synthesizer: {
+        synthesize: async (text: string) => {
+          spoken.push(text);
+          return new Uint8Array([1, 2, 3]).buffer;
+        },
+      },
+      answerProvider: {
+        active: true,
+        prepare: async () => true,
+        peekAligned: (count: number) => (count === 1 ? [0, [["I'm joking"]]] : null),
+        answersFor: () => null,
+        consume: () => undefined,
+      },
+      sleepFn: async () => undefined,
+    });
+    const result = await orchestrator.solveV2Task({ doc, win, autoSubmit: false });
+    expect(result.outcome).toBe('done');
+    expect(clicks).toBe(2);
+    expect(spoken).toEqual(["I'm joking! The food actually tastes really good."]);
+  });
+
+  it('detects sibling score badge and in-place audio src replacement to advance immediately without retry', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layoutBody-container">
+        <div class="sentence-row"><span class="badge-num">0</span><div class="component-htmlview">A: _________ ! The food actually tastes really good.</div></div>
+        <div class="record-button-group">
+          <button class="record-icon button-record">mic</button>
+          <div class="audio-replay"><audio src="https://cdn.example/old-1.mp3">Your browser does not support the audio element.</audio><span>回放</span></div>
+        </div>
+        <div class="eval-metrics">准确度：7 流利度：76 完整度：0</div>
+
+        <div class="sentence-row"><span class="badge-num">0</span><div class="component-htmlview">B: _________ !</div></div>
+        <div class="record-button-group">
+          <button class="record-icon button-record">mic</button>
+          <div class="audio-replay"><audio src="https://cdn.example/old-2.mp3">Your browser does not support the audio element.</audio><span>回放</span></div>
+        </div>
+        <div class="eval-metrics">准确度：0 流利度：0 完整度：0</div>
+      </div>
+    `);
+    const badges = [...doc.querySelectorAll('.badge-num')];
+    const metrics = [...doc.querySelectorAll('.eval-metrics')];
+    const audios = [...doc.querySelectorAll('.audio-replay audio')];
+    const buttons = [...doc.querySelectorAll('.button-record')];
+    const clickCounts = [0, 0];
+    const mic = {
+      armed: false,
+      calls: 0,
+      arm(on: boolean) {
+        mic.armed = on;
+        return mic.getState();
+      },
+      async loadAudioBytes() {
+        return { ok: true, dur: 0.2, srcDur: 0.2 };
+      },
+      getState() {
+        return { armed: mic.armed, hasBuffer: true, calls: mic.calls, dur: 0.2, srcDur: 0.2, pad: 0.8, maxDur: 0, queued: 0 };
+      },
+    };
+    (win as unknown as { __ucRec: typeof mic }).__ucRec = mic;
+    buttons.forEach((btn, idx) => {
+      btn.addEventListener('click', () => {
+        clickCounts[idx] += 1;
+        if (clickCounts[idx] === 1) {
+          mic.calls += 1;
+        } else {
+          // 停录后外置分数框变 95/93，且回放 audio 原地替换 src
+          badges[idx].textContent = idx === 0 ? '95' : '93';
+          metrics[idx].textContent = '准确度：95 流利度：96 完整度：98';
+          audios[idx].setAttribute('src', `https://cdn.example/new-${idx + 1}.mp3`);
+        }
+      });
+    });
+    const spoken: string[] = [];
+    const orchestrator = new TaskOrchestrator({
+      config: baseConfig(),
+      win,
+      aiClient: null,
+      synthesizer: {
+        synthesize: async (text: string) => {
+          spoken.push(text);
+          return new Uint8Array([1, 2, 3]).buffer;
+        },
+      },
+      answerProvider: {
+        active: true,
+        prepare: async () => true,
+        peekAligned: (count: number) =>
+          count === 2 ? [0, [["I'm joking"], ['Dream on']]] : null,
+        answersFor: () => null,
+        consume: () => undefined,
+      },
+      sleepFn: async () => undefined,
+    });
+    const result = await orchestrator.solveV2Task({ doc, win, autoSubmit: false });
+    expect(result.outcome).toBe('done');
+    expect(clickCounts).toEqual([2, 2]);
+    expect(spoken).toEqual([
+      "I'm joking! The food actually tastes really good.",
+      'Dream on!',
+    ]);
+  });
+
+  it('picks the sentence BEFORE the record button (not following B-line) and restores mid-sentence blanks', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layout-direction-container"><div class="component-htmlview">Complete the short conversations using the expressions or sentences in the box, and then record the lines with missing words.</div></div>
+      <div class="layoutBody-container">
+        <div class="question-item">
+          <div class="line-a"><span class="badge-num">0</span><div class="component-htmlview">It's so boring, eating the same thing <ins class="slot"></ins> for a month.</div></div>
+          <div class="record-button-group">
+            <button class="record-icon button-record">mic</button>
+          </div>
+          <div class="eval-metrics">准确度：0 流利度：0 完整度：0</div>
+          <div class="line-b"><div class="component-htmlview">I feel the same. I need some variety and new flavors in my diet.</div><div class="question-audio"><audio src="https://cdn.example/b.mp3"></audio></div></div>
+        </div>
+      </div>
+    `);
+    const badge = doc.querySelector('.badge-num')!;
+    const btn = doc.querySelector('.button-record')!;
+    let clicks = 0;
+    const mic = {
+      armed: false,
+      calls: 0,
+      arm(on: boolean) {
+        mic.armed = on;
+        return mic.getState();
+      },
+      async loadAudioBytes() {
+        return { ok: true, dur: 0.2, srcDur: 0.2 };
+      },
+      getState() {
+        return { armed: mic.armed, hasBuffer: true, calls: mic.calls, dur: 0.2, srcDur: 0.2, pad: 0.8, maxDur: 0, queued: 0 };
+      },
+    };
+    (win as unknown as { __ucRec: typeof mic }).__ucRec = mic;
+    btn.addEventListener('click', () => {
+      clicks += 1;
+      if (clicks === 1) mic.calls += 1;
+      else badge.textContent = '96';
+    });
+    const spoken: string[] = [];
+    const orchestrator = new TaskOrchestrator({
+      config: baseConfig(),
+      win,
+      aiClient: null,
+      synthesizer: {
+        synthesize: async (text: string) => {
+          spoken.push(text);
+          return new Uint8Array([1, 2, 3]).buffer;
+        },
+      },
+      answerProvider: {
+        active: true,
+        prepare: async () => true,
+        peekAligned: (count: number) => (count === 1 ? [0, [['day in, day out']]] : null),
+        answersFor: () => null,
+        consume: () => undefined,
+      },
+      sleepFn: async () => undefined,
+    });
+    const result = await orchestrator.solveV2Task({ doc, win, autoSubmit: false });
+    expect(result.outcome).toBe('done');
+    expect(spoken).toEqual(["It's so boring, eating the same thing day in, day out for a month."]);
+  });
+
+  it('clicks visible submit button on pure record pages like Oral practice 1/2 after finishing all lines', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layoutBody-container">
+        <div class="oral-study-sentence">
+          <div class="component-htmlview">The thing is, everyone eats Chinese food.</div>
+          <div class="score_layout">0</div>
+          <button class="record-icon button-record">mic</button>
+        </div>
+      </div>
+      <div class="footer"><button class="submit-btn">提交</button></div>
+    `);
+    const recBtn = doc.querySelector('.button-record')!;
+    const submitBtn = doc.querySelector('.submit-btn') as HTMLButtonElement;
+    let recClicks = 0;
+    let submitted = false;
+    const mic = {
+      armed: false,
+      calls: 0,
+      arm(on: boolean) {
+        mic.armed = on;
+        return mic.getState();
+      },
+      async loadAudioBytes() {
+        return { ok: true, dur: 0.2, srcDur: 0.2 };
+      },
+      getState() {
+        return { armed: mic.armed, hasBuffer: true, calls: mic.calls, dur: 0.2, srcDur: 0.2, pad: 0.8, maxDur: 0, queued: 0 };
+      },
+    };
+    (win as unknown as { __ucRec: typeof mic }).__ucRec = mic;
+    recBtn.addEventListener('click', () => {
+      recClicks += 1;
+      if (recClicks === 1) mic.calls += 1;
+      else doc.querySelector('.score_layout')!.textContent = '95';
+    });
+    submitBtn.addEventListener('click', () => {
+      submitted = true;
+      submitBtn.remove();
+    });
+    const orchestrator = new TaskOrchestrator({
+      config: baseConfig({ auto_submit: true }),
+      win,
+      aiClient: null,
+      answerProvider: null,
+      synthesizer: {
+        synthesize: async () => new Uint8Array([1, 2, 3]).buffer,
+      },
+      sleepFn: async () => undefined,
+    });
+    const result = await orchestrator.solveV2Task({ doc, win });
+    expect(result.outcome).toBe('done');
+    expect(submitted).toBe(true);
+  });
+
+  it('handles Step 1 role selection before mounting .record-seat, matches role.name object via wrappedJSObject fiber, and keeps all role lines', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layoutBody-container">
+        <div class="role-play-wrapper">
+          <div class="role-list">
+            <label class="label"><input type="radio" name="role" /><span>A</span><span>Andy</span></label>
+            <label class="label"><input type="radio" name="role" /><span>B</span><span>Janet</span></label>
+          </div>
+        </div>
+      </div>
+    `);
+
+    const parsed = new V2QuestionParser({ win }).parseAll(doc);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].record_items).toHaveLength(1);
+    expect(parsed[0].record_items?.[0].role_play).toBe(true);
+
+    const wrapper = doc.querySelector('.role-play-wrapper')!;
+    const andyLabel = doc.querySelector('.role-list label.label')!;
+    andyLabel.addEventListener('click', () => {
+      const quizHtml = `
+        <div class="role-reply">
+          <button class="record-seat">start</button>
+          <audio src="https://cdn/dialogue-full.mp3"></audio>
+          <div class="role-play-quiz">
+            <div class="list-item-review"><span class="role">Andy</span><div class="score">--</div></div>
+            <div class="list-item-review"><span class="role">Janet</span><div class="score hide">--</div></div>
+            <div class="list-item-review"><span class="role">Andy</span><div class="score">--</div></div>
+            <div class="list-item-review"><span class="role">Andy</span><div class="score">--</div></div>
+            <div class="list-item-review"><span class="role">Andy</span><div class="score">--</div></div>
+          </div>
+        </div>
+      `;
+      wrapper.insertAdjacentHTML('beforeend', quizHtml);
+      const firstRow = wrapper.querySelector('.role-reply .list-item-review')!;
+      // 模拟 Firefox 篡改猴 Xray：__reactFiber$ 仅存在于 wrappedJSObject 上
+      (firstRow as unknown as { wrappedJSObject?: Record<string, unknown> }).wrappedJSObject = {
+        __reactFiber$rp: {
+          return: {
+            memoizedProps: {
+              question: {
+                children: [
+                  {
+                    role: { name: 'Andy' },
+                    config: { recordTime: 1500 },
+                    contents: [{ type: 1, path: 'https://cdn/andy-1.mp3#t=0,2' }],
+                  },
+                  {
+                    role: { name: 'Janet' },
+                    config: { recordTime: 1500 },
+                    contents: [{ type: 1, path: 'https://cdn/janet-1.mp3' }],
+                  },
+                  {
+                    role: { name: 'Andy' },
+                    config: { recordTime: 1500 },
+                    contents: [{ type: 1, path: 'https://cdn/andy-2.mp3' }],
+                  },
+                  {
+                    role: { name: 'Andy' },
+                    config: { recordTime: 1500 },
+                    contents: [{ type: 1, path: 'https://cdn/andy-3.mp3' }],
+                  },
+                  {
+                    role: { name: 'Andy' },
+                    config: { recordTime: 1500 },
+                    contents: [{ type: 1, path: 'https://cdn/andy-4.mp3' }],
+                  },
+                ],
+              },
+            },
+          },
+        },
+      };
+      const seat = wrapper.querySelector('.role-reply .record-seat')!;
+      seat.addEventListener('click', () => {
+        const scores = wrapper.querySelectorAll('.role-play-quiz .score:not(.hide)');
+        scores.forEach((node, idx) => {
+          node.textContent = String(90 + idx);
+        });
+        const rows = wrapper.querySelectorAll('.role-play-quiz .list-item-review');
+        rows[rows.length - 1]?.classList.add('active');
+        mic.rolePlayQueue.length = 0;
+      });
+    });
+
+    const fetchedUrls: string[] = [];
+    const decodeCalls: number[] = [];
+    const pushed: AudioBuffer[][] = [];
+    const mic = {
+      armed: false,
+      buf: { duration: 99 } as AudioBuffer | null,
+      pad: 1.3,
+      maxDur: 5,
+      calls: 0,
+      dur: 0,
+      srcDur: 0,
+      rolePlayQueue: [] as AudioBuffer[],
+      loadAudioBytes: async () => ({ ok: true, dur: 1, srcDur: 1 }),
+      decodeAudioBytes: async (data: ArrayBuffer | Uint8Array) => {
+        decodeCalls.push(data.byteLength);
+        return { duration: 1.5 } as AudioBuffer;
+      },
+      arm(flag: boolean) {
+        mic.armed = flag;
+        return mic.getState();
+      },
+      ctxOf: () => ({}),
+      pushRolePlayBuffers: (buffers: AudioBuffer[]) => {
+        pushed.push(buffers);
+        mic.rolePlayQueue.push(...buffers);
+        return mic.getState();
+      },
+      clearRolePlayQueue: () => {
+        mic.rolePlayQueue.length = 0;
+        return mic.getState();
+      },
+      getState: () => ({
+        armed: mic.armed,
+        hasBuffer: Boolean(mic.buf),
+        calls: mic.calls,
+        dur: mic.dur,
+        srcDur: mic.srcDur,
+        pad: mic.pad,
+        maxDur: mic.maxDur,
+        queued: mic.rolePlayQueue.length,
+      }),
+    };
+    (win as unknown as { __ucRec: typeof mic }).__ucRec = mic;
+
+    const outcome = await solveRolePlay(parsed[0], {
+      win,
+      config: baseConfig(),
+      fetchAudio: async (url) => {
+        fetchedUrls.push(url);
+        return new Uint8Array([1, 2, 3]).buffer;
+      },
+      rolePlayTimeoutMs: 2000,
+      sleepFn: async () => undefined,
+    });
+
+    expect(outcome).toBe(true);
+    expect(fetchedUrls).toEqual([
+      'https://cdn/andy-1.mp3',
+      'https://cdn/andy-2.mp3',
+      'https://cdn/andy-3.mp3',
+      'https://cdn/andy-4.mp3',
+    ]);
+    expect(decodeCalls).toHaveLength(4);
+    expect(pushed[0]).toHaveLength(4);
+    expect(mic.pad).toBe(0.8);
+    expect(mic.maxDur).toBe(0);
+    expect(mic.buf).toBeNull();
+    expect(mic.rolePlayQueue).toHaveLength(0);
+    expect(mic.armed).toBe(false);
+  });
+
+  it('clicks top .record-seat once to start role-play and clicks per-row left pause icon to finish each turn early without touching top mic again', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layoutBody-container">
+        <div class="role-play-wrapper">
+          <div class="role-reply">
+            <div class="record-seat"><button class="button-record">mic</button></div>
+            <div class="role-play-quiz">
+              <div class="list-item-review">
+                <button class="row-pause-btn">||</button>
+                <div class="score">--</div>
+                <span class="role">Andy</span>
+                <div class="component-htmlview">Line 1</div>
+              </div>
+              <div class="list-item-review">
+                <button class="row-pause-btn">||</button>
+                <div class="score">--</div>
+                <span class="role">Andy</span>
+                <div class="component-htmlview">Line 2</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    `);
+    const firstRow = doc.querySelector('.role-play-quiz .list-item-review')!;
+    (firstRow as unknown as Record<string, unknown>)['__reactFiber$inner'] = {
+      memoizedProps: {
+        question: {
+          children: [
+            { role: { name: 'Andy' }, config: { recordTime: 10000 }, contents: [{ type: 1, path: 'https://cdn/a1.mp3' }] },
+            { role: { name: 'Andy' }, config: { recordTime: 10000 }, contents: [{ type: 1, path: 'https://cdn/a2.mp3' }] },
+          ],
+        },
+      },
+    };
+
+    const topMicBtn = doc.querySelector('.record-seat .button-record')!;
+    const rows = doc.querySelectorAll('.role-play-quiz .list-item-review');
+    const rowPauseBtns = doc.querySelectorAll('.role-play-quiz .row-pause-btn');
+    const scores = doc.querySelectorAll('.role-play-quiz .score');
+    let topMicClicks = 0;
+    let rowPauseClicks = 0;
+    const mic = {
+      armed: false,
+      buf: null as AudioBuffer | null,
+      pad: 0.8,
+      maxDur: 0,
+      calls: 0,
+      dur: 0,
+      srcDur: 0,
+      rolePlayQueue: [] as AudioBuffer[],
+      loadAudioBytes: async () => ({ ok: true, dur: 1, srcDur: 1 }),
+      decodeAudioBytes: async () => ({ duration: 2.0 }) as AudioBuffer,
+      arm(flag: boolean) {
+        mic.armed = flag;
+        return mic.getState();
+      },
+      ctxOf: () => ({}),
+      pushRolePlayBuffers: (buffers: AudioBuffer[]) => {
+        mic.rolePlayQueue.push(...buffers);
+        return mic.getState();
+      },
+      clearRolePlayQueue: () => {
+        mic.rolePlayQueue.length = 0;
+        return mic.getState();
+      },
+      getState: () => ({
+        armed: mic.armed,
+        hasBuffer: Boolean(mic.buf),
+        calls: mic.calls,
+        dur: mic.dur,
+        srcDur: mic.srcDur,
+        pad: mic.pad,
+        maxDur: mic.maxDur,
+        queued: mic.rolePlayQueue.length,
+      }),
+    };
+    (win as unknown as { __ucRec: typeof mic }).__ucRec = mic;
+
+    // 真实交互：顶部麦克风只点一次启动；录制中点当前行最左侧暂停按钮结束本句并推进下一句
+    topMicBtn.addEventListener('click', () => {
+      topMicClicks += 1;
+      rows[0].classList.add('active');
+      mic.rolePlayQueue.shift();
+      mic.calls += 1;
+      mic.dur = 2.8;
+    });
+    rowPauseBtns[0].addEventListener('click', () => {
+      rowPauseClicks += 1;
+      scores[0].textContent = '95';
+      rows[0].classList.remove('active');
+      rows[1].classList.add('active');
+      mic.rolePlayQueue.shift();
+      mic.calls += 1;
+      mic.dur = 2.8;
+    });
+    rowPauseBtns[1].addEventListener('click', () => {
+      rowPauseClicks += 1;
+      scores[1].textContent = '96';
+    });
+
+    const clock = fakeClock();
+    const outcome = await solveRolePlay(
+      {
+        number: 1,
+        text: '角色扮演',
+        q_type: QuestionType.RECORD,
+        element: doc.querySelector('.layoutBody-container'),
+        record_items: [{ role_play: true, text: '角色扮演' }],
+      },
+      {
+        win,
+        config: baseConfig(),
+        fetchAudio: async () => new Uint8Array([1, 2, 3]).buffer,
+        now: clock.now,
+        sleepFn: (ms) => clock.sleepFn(ms),
+        rolePlayTimeoutMs: 20000,
+      },
+    );
+
+    expect(outcome).toBe(true);
+    expect(topMicClicks).toBe(1);
+    expect(rowPauseClicks).toBe(2);
+    expect(mic.calls).toBe(2);
+    expect(mic.rolePlayQueue).toHaveLength(0);
+    expect(mic.armed).toBe(false);
+  });
+
+  it('recognizes active role row by .role text when .score is hidden during recording, clicks row-left pause control instead of top mic, and clicks dynamic submit button after role-play completes', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layoutBody-container">
+        <div class="role-play-wrapper">
+          <div class="role-reply">
+            <div class="record-seat">
+              <button class="button-record">mic</button>
+            </div>
+            <div class="role-play-quiz">
+              <div class="list-item-review">
+                <div class="left-ctrl">
+                  <svg class="ring-progress"></svg>
+                  <button class="pause-btn">||</button>
+                </div>
+                <div class="score hide">--</div>
+                <span class="role">Andy</span>
+                <div class="component-htmlview">Janet, are you ready?</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    `);
+    const row = doc.querySelector('.role-play-quiz .list-item-review')!;
+    const score = doc.querySelector('.role-play-quiz .score')!;
+    const topMicBtn = doc.querySelector('.record-seat .button-record')!;
+    const pauseBtn = doc.querySelector('.list-item-review .pause-btn')!;
+    (row as unknown as Record<string, unknown>)['__reactFiber$pause'] = {
+      memoizedProps: {
+        question: {
+          children: [
+            { role: { name: 'Andy' }, config: { recordTime: 10000 }, contents: [{ type: 1, path: 'https://cdn/a1.mp3' }] },
+          ],
+        },
+      },
+    };
+
+    const mic = {
+      armed: false,
+      buf: null as AudioBuffer | null,
+      pad: 0.8,
+      maxDur: 0,
+      calls: 0,
+      dur: 0,
+      srcDur: 0,
+      rolePlayQueue: [] as AudioBuffer[],
+      loadAudioBytes: async () => ({ ok: true, dur: 1, srcDur: 1 }),
+      decodeAudioBytes: async () => ({ duration: 1.5 }) as AudioBuffer,
+      arm(flag: boolean) {
+        mic.armed = flag;
+        return mic.getState();
+      },
+      ctxOf: () => ({}),
+      pushRolePlayBuffers: (buffers: AudioBuffer[]) => {
+        mic.rolePlayQueue.push(...buffers);
+        return mic.getState();
+      },
+      clearRolePlayQueue: () => {
+        mic.rolePlayQueue.length = 0;
+        return mic.getState();
+      },
+      getState: () => ({
+        armed: mic.armed,
+        hasBuffer: Boolean(mic.buf),
+        calls: mic.calls,
+        dur: mic.dur,
+        srcDur: mic.srcDur,
+        pad: mic.pad,
+        maxDur: mic.maxDur,
+        queued: mic.rolePlayQueue.length,
+      }),
+    };
+    (win as unknown as { __ucRec: typeof mic }).__ucRec = mic;
+
+    let topMicClicks = 0;
+    let pauseClicks = 0;
+    let submitClicked = false;
+    topMicBtn.addEventListener('click', () => {
+      topMicClicks += 1;
+      row.classList.add('active');
+      mic.rolePlayQueue.shift();
+      mic.calls += 1;
+      mic.dur = 2.3;
+    });
+    pauseBtn.addEventListener('click', () => {
+      pauseClicks += 1;
+      score.classList.remove('hide');
+      score.textContent = '94';
+      const submit = doc.createElement('button');
+      submit.className = 'submit-btn';
+      submit.textContent = '提交';
+      submit.addEventListener('click', () => {
+        submitClicked = true;
+        submit.remove();
+      });
+      doc.body.appendChild(submit);
+    });
+
+    const clock = fakeClock();
+    const orchestrator = new TaskOrchestrator({
+      config: baseConfig(),
+      win,
+      now: clock.now,
+      sleepFn: (ms) => clock.sleepFn(ms),
+    });
+    // 注入离线音频下载器，避免真实网络请求
+    const mediaDeps = (orchestrator as unknown as { _mediaDeps: () => Record<string, unknown> })._mediaDeps.bind(orchestrator);
+    (orchestrator as unknown as { _mediaDeps: () => Record<string, unknown> })._mediaDeps = () => ({
+      ...mediaDeps(),
+      fetchAudio: async () => new Uint8Array([1, 2, 3]).buffer,
+      rolePlayTimeoutMs: 15000,
+    });
+
+    const result = await orchestrator.solveV2Task({
+      doc,
+      win,
+      readyTimeoutMs: 0,
+      submitTimeoutMs: 5000,
+    });
+    expect(result.outcome).toBe('done');
+    expect(topMicClicks).toBe(1);
+    expect(pauseClicks).toBe(1);
+    expect(submitClicked).toBe(true);
+  });
+});
