@@ -525,6 +525,69 @@ class PublishQuizFlowTests(QuietQuizTests):
         self.assertTrue(result)
         solver.publish_executor.execute.assert_called_once_with(q_link, '1.A')
 
+    def test_course_v3_jingdu_bbs_discussion_and_finishnode_read_batches(self):
+        # 1) Jingdu mode button polling & click inside rich_text_read_group
+        solver = self._build_solver()
+        grp = MagicMock()
+        grp.get_attribute.return_value = 'rich_text_read_group'
+        jingdu_btn = MagicMock()
+        solver.driver.find_elements.return_value = [grp]
+        solver._publish_scoped_groups = MagicMock(return_value=[{'element': grp}])
+        exec_results = iter([None, None, jingdu_btn, None, None])
+        solver.driver.execute_script.side_effect = lambda *a: next(exec_results, None)
+        with patch('UnipusAI_Helper.WebDriverHelper.safe_click', return_value=True) as click_mock, \
+                patch.object(solver.stop_requested, 'wait', return_value=False):
+            done = solver._publish_complete_jingdu_mode()
+        self.assertEqual(done, 1)
+        click_mock.assert_called_once_with(solver.driver, jingdu_btn)
+
+        # 2) Nested bbs.unipus.cn discussion iframe submits AI reply and restores parent frame
+        solver2 = self._build_solver()
+        disc_grp = MagicMock()
+        disc_grp.get_attribute.return_value = 'discussion_group'
+        bbs_iframe = MagicMock()
+        disc_grp.find_elements.return_value = [bbs_iframe]
+        ta = MagicMock()
+        sub_btn = MagicMock()
+        sub_btn.get_attribute.return_value = 'submit-btn'
+        sub_btn.is_enabled.return_value = True
+        solver2.driver.find_elements.side_effect = lambda by, sel: (
+            [disc_grp] if 'discussion_group' in sel
+            else [ta] if 'textarea' in sel
+            else [sub_btn] if 'submit-btn' in sel
+            else []
+        )
+        solver2._publish_scoped_groups = MagicMock(return_value=[{'element': disc_grp}])
+        solver2.driver.execute_script.side_effect = [
+            None,
+            'Discuss how AI impacts engineering workflows.',
+            False,  # already_replied -> False
+            None,   # scrollIntoView textarea
+        ]
+        solver2.ai_client.ask.return_value = (
+            'AI tools help engineers analyze complex data faster and catch early design flaws.'
+        )
+        with patch('UnipusAI_Helper.WebDriverHelper.safe_click', return_value=True) as click_sub, \
+                patch.object(solver2.stop_requested, 'wait', return_value=False):
+            posted = solver2._publish_complete_discussion_groups()
+        self.assertEqual(posted, 1)
+        ta.send_keys.assert_called_once()
+        click_sub.assert_called_once_with(solver2.driver, sub_btn)
+        solver2.driver.switch_to.frame.assert_called_once_with(bbs_iframe)
+        solver2.driver.switch_to.parent_frame.assert_called_once()
+
+        # 3) Viewport batching & char-proportional dwell estimation for finishNode
+        batches = AISolver._partition_publish_read_batches([
+            {'idx': 0, 'id': 'n1', 'topInSc': 100, 'h': 80, 'chars': 4500, 'clientH': 800},
+            {'idx': 1, 'id': 'n2', 'topInSc': 200, 'h': 80, 'chars': 4800, 'clientH': 800},
+            {'idx': 2, 'id': 'n3', 'topInSc': 1200, 'h': 80, 'chars': 300, 'clientH': 800},
+        ])
+        self.assertEqual(len(batches), 2)
+        self.assertEqual([x['id'] for x in batches[0]], ['n1', 'n2'])
+        base_vocab, retry_vocab = AISolver._estimate_publish_read_dwell(4800, is_vocab=True)
+        self.assertGreaterEqual(base_vocab, 185)
+        self.assertGreater(retry_vocab, base_vocab)
+
 
 if __name__ == '__main__':
     unittest.main()
