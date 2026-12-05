@@ -6,7 +6,7 @@
 
 ## Userscript v0.1.2 / 桌面版同步修复（2026-12-05）
 
-修复视频多步任务跳过后续题目及选择式 `Banked cloze` 解析卡死的问题（issue #82）。
+修复视频多步任务跳过后续题目及选择式 `Banked cloze` 解析卡死的问题（issue #82），以及小数/数字/时间开头填空答案被误删前缀或拆分错位的问题（issue #92）。
 
 - **选择式 `Banked cloze` 解析与卡死修复**：
   - 将 `.question-common-abs-reply > .question-common-abs-banked-cloze` 纳入独立选择题容器识别与 `StandardChoiceStrategy` / `v2Parser` 解析，把 10 个带 A–O 选项的选词填空块拆分为 10 道独立 `SINGLE_CHOICE` 题目以对齐官方答案接口，并在 `DiscussionBoardStrategy`、`VideoStrategy` 及 `isAudioOnlyPage` 中同步排除。
@@ -14,7 +14,11 @@
 - **视频后接翻页题目多步流程修复**：
   - Python 端 `_process_current_tab_content` 遇到 `VIDEO` 页时不再无条件提前结束，而是检测是否存在 `下一题` / `下一步` 翻页按钮（`_find_next_question_button` 同步支持「下一步」），存在时继续翻页完成后续填空/简答题并提交；`_generate_questions_signature` 将 `VIDEO` 页纳入进度条签名防止连续视频页签名碰撞。
   - 油猴脚本端修复 `v2Parser` 纯视频作用域误吞混合页（`videoTier` 改为向上查至 `.layout-container` / `.layoutBody-container` 整页作用域排除 `.fe-scoop` 等作答控件，`_parseFillIn` 对含 `.fe-scoop` 输入框的页面放行）、稳定 `VIDEO` 题目签名以屏蔽 `.vjs-control-bar` 计时器波动，并在 `orchestrator` 中去重记录已播视频 URL 避免第 2 步重复播放。
-- **致谢**：感谢 [@Rin10X](https://github.com/Rin10X) 提供详细日志线索与测试环境协助复现验证（issue #82）。
+- **小数/数字与时间开头填空答案解析与清洗防误删（issue #92）**：
+  - 桌面版（`_answer_api_fill_answer`）与油猴脚本（`answerApiFillAnswer`）在拼接以数字开头的多空官方答案时于序号点后自动补空格（如 `3. 14.5 million`、`4. 24 million`），避免与题号混淆。
+  - 更新 `NUMBER_PREFIX_PATTERN`、`_number_prefix_pattern` / `numberPrefixPattern`、`_clean_direct_text_answer` / `cleanDirectTextAnswer` 及 `_parse_numbered_map` / `parseNumberedMap` 的前缀边界判定（区分序号分隔符与小数点 `14.5` / 时钟冒号 `9:30`），防止 `_clean_extracted_answer` 与 `next_prefix` 误删 `14.`、`9.` 等数字前段。
+  - 为 `_split_numbered_answers` / `splitNumberedAnswers` 增加带非歧义校验的多行行首连续编号兜底，兼容未补空格的 `4.24 million` / `6.99 percent` 等多空响应。
+- **致谢**：感谢 [@Rin10X](https://github.com/Rin10X) 提供详细日志线索与测试环境协助复现验证（issue #82）；感谢 [@xhtx123138](https://github.com/xhtx123138) 反馈官方答案与 AI 解析冲突截图线索（issue #92）。
 
 ---
 

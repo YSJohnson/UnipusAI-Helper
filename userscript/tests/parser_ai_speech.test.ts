@@ -4,6 +4,7 @@ import {
   blankCjkHints,
   capitalizeSentenceStartIfNeeded,
   cleanDirectTextAnswer,
+  cleanExtractedAnswer,
   cleanSpeechScript,
   detectTranslationDirection,
   extractAnswerByNumber,
@@ -983,5 +984,80 @@ describe('PromptBuilder · dropdown & discussion prompts', () => {
     expect(prompt).toContain('60-90 词');
     expect(prompt).toContain('直接输出正文');
     expect(prompt).toContain('不要标题、不要编号、不要解释');
+  });
+});
+
+// --------------------------------------------------------------------------- //
+// issue #92：小数 / 数字开头 / 时间格式填空解析与清洗防截断
+// --------------------------------------------------------------------------- //
+
+describe('issue #92 · numeric/decimal/time answers preservation', () => {
+  const issue92Values = [
+    'illegal parking',
+    'crowds',
+    '14.5 million',
+    '24 million',
+    'pay utility bills',
+    '99 percent',
+    '9.6 million',
+  ];
+
+  it('splits spaced and unspaced multiline numeric lists and preserves normalized listening blanks', () => {
+    const spaced =
+      '1. illegal parking\n2. crowds\n3. 14.5 million\n4. 24 million\n5. pay utility bills\n6. 99%\n7. 9.6 million';
+    const expectedAi = [
+      'illegal parking',
+      'crowds',
+      '14.5 million',
+      '24 million',
+      'pay utility bills',
+      '99%',
+      '9.6 million',
+    ];
+    expect(splitNumberedAnswers(spaced, 7)).toEqual(expectedAi);
+    expect(parseBankedAnswer(spaced, 7).map((ans) => normalizeListeningBlankAnswer({}, ans))).toEqual(
+      expectedAi,
+    );
+
+    const unspaced = issue92Values.map((v, i) => `${i + 1}.${v}`).join('\n');
+    expect(splitNumberedAnswers(unspaced, 7)).toEqual(issue92Values);
+    expect(parseBankedAnswer(unspaced, 7).map((ans) => normalizeListeningBlankAnswer({}, ans))).toEqual(
+      issue92Values,
+    );
+
+    // 不带编号的纯小数多行不能误判为连续编号列表
+    expect(splitNumberedAnswers('1.5 meters\n2.5 meters', 2)).toEqual([]);
+    expect(parseBankedAnswer('1.5 meters\n2.5 meters', 2)).toEqual(['1.5 meters', '2.5 meters']);
+  });
+
+  it('preserves leading decimals and times across cleaners, extractors, and numbered maps', () => {
+    for (const raw of ['14.5 million', '9.6 million', '0.75', '9:30 a.m.', '16:9']) {
+      expect(cleanExtractedAnswer(raw)).toBe(raw);
+      expect(cleanDirectTextAnswer(raw)).toBe(raw);
+    }
+
+    expect(cleanExtractedAnswer('1. 14.5 million')).toBe('14.5 million');
+    expect(cleanExtractedAnswer('Blank 3: 9.6 million')).toBe('9.6 million');
+    expect(cleanExtractedAnswer('3) 24 million')).toBe('24 million');
+    expect(cleanExtractedAnswer('3、9:30 a.m.')).toBe('9:30 a.m.');
+
+    const mixed = '1. 14.5 million 2. 9:30 a.m. 3. 9.6 million';
+    expect(extractAnswerByNumber(mixed, 1)).toBe('14.5 million');
+    expect(extractAnswerByNumber(mixed, 2)).toBe('9:30 a.m.');
+    expect(extractAnswerByNumber(mixed, 3)).toBe('9.6 million');
+
+    expect(parseNumberedMap('1. 14.5 million 2. 9:30 am 3. 9.6 million')).toEqual(
+      new Map([
+        [1, '14.5 million'],
+        [2, '9:30 am'],
+        [3, '9.6 million'],
+      ]),
+    );
+    expect(parseNumberedMap('14.5 million\n9:30 am')).toEqual(
+      new Map([
+        [1, '14.5 million'],
+        [2, '9:30 am'],
+      ]),
+    );
   });
 });

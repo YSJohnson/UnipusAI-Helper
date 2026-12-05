@@ -418,6 +418,130 @@ class AnswerApiAlignmentTests(unittest.TestCase):
         self.assertIsNone(solver._answer_api_align(provider, [q_text], group_index=0))
         self.assertIsNone(solver._answer_api_convert([q_text], [["a"], ["b"]]))
 
+    def test_issue92_digit_leading_official_and_decimal_listening_fill(self):
+        # 复现 issue #92：官方答案含小数/数字开头空位，以及 AI 返回 14.5 million / 9.6 million
+        official_values = [
+            "illegal parking",
+            "crowds",
+            "14.5 million",
+            "24 million",
+            "pay utility bills",
+            "99 percent",
+            "9.6 million",
+        ]
+        solver = object.__new__(m.AISolver)
+        solver.executor = m.AnswerExecutor(None)
+        items = [{"answer": json.dumps({"children": [{"answers": [v]} for v in official_values]})}]
+        provider = self.make_provider(items)
+
+        inputs = [f"in_{i}" for i in range(7)]
+        blanks = [{"hint": "", "input": inp, "left_context": "", "right_context": ""} for inp in inputs]
+        q_listening = m.Question(
+            number=1,
+            text="Listening fill",
+            q_type=m.QuestionType.LISTENING_FILL_IN,
+            element=None,
+            inputs=inputs,
+            banked_blanks=blanks,
+        )
+
+        matched = solver._answer_api_align(provider, [q_listening], group_index=0)
+        self.assertEqual(
+            matched,
+            (
+                0,
+                [
+                    "1.illegal parking\n"
+                    "2.crowds\n"
+                    "3. 14.5 million\n"
+                    "4. 24 million\n"
+                    "5.pay utility bills\n"
+                    "6. 99 percent\n"
+                    "7. 9.6 million"
+                ],
+            ),
+        )
+
+        # 未加空格的多行官方/AI 编号格式（如 4.24 million / 6.99 percent）也能正确拆分
+        unspaced = "\n".join(f"{i + 1}.{v}" for i, v in enumerate(official_values))
+        self.assertEqual(m.AnswerExecutor._split_numbered_answers(unspaced, 7), official_values)
+        self.assertEqual(m.AnswerExecutor._parse_banked_answer(unspaced, 7), official_values)
+
+        # 精确官方模式 & 普通规范化模式都不得把 14.5 million / 9.6 million 截成 5 million / 6 million
+        for exact_mode in (True, False):
+            recorded = []
+            executor = m.AnswerExecutor(None)
+            executor._exact_official_mode = exact_mode
+            executor._fill_text_input_verified = lambda inp, val: recorded.append((inp, val)) or True
+            with contextlib.redirect_stdout(io.StringIO()):
+                ok = executor._fill_listening_fill_in(q_listening, matched[1][0])
+            self.assertTrue(ok)
+            self.assertEqual([val for _, val in recorded], official_values)
+
+        # AI 返回（含 99%）经 _parse_banked_answer + _normalize_listening_blank_answer 后完整保留
+        ai_answer = (
+            "1. illegal parking\n"
+            "2. crowds\n"
+            "3. 14.5 million\n"
+            "4. 24 million\n"
+            "5. pay utility bills\n"
+            "6. 99%\n"
+            "7. 9.6 million"
+        )
+        expected_ai = [
+            "illegal parking",
+            "crowds",
+            "14.5 million",
+            "24 million",
+            "pay utility bills",
+            "99%",
+            "9.6 million",
+        ]
+        recorded_ai = []
+        executor_ai = m.AnswerExecutor(None)
+        executor_ai._exact_official_mode = False
+        executor_ai._fill_text_input_verified = lambda inp, val: recorded_ai.append(val) or True
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(executor_ai._fill_listening_fill_in(q_listening, ai_answer))
+        self.assertEqual(recorded_ai, expected_ai)
+
+    def test_issue92_preserves_decimals_and_times_in_cleaners(self):
+        # 小数与时钟/比例不被当成题号前缀误删
+        for raw in ("14.5 million", "9.6 million", "0.75", "9:30 a.m.", "16:9"):
+            self.assertEqual(m.AnswerExecutor._clean_extracted_answer(raw), raw)
+            self.assertEqual(m.AnswerExecutor._clean_direct_text_answer(raw), raw)
+
+        # 真正的编号前缀仍应正常剥离
+        self.assertEqual(m.AnswerExecutor._clean_extracted_answer("1. 14.5 million"), "14.5 million")
+        self.assertEqual(m.AnswerExecutor._clean_extracted_answer("Blank 3: 9.6 million"), "9.6 million")
+        self.assertEqual(m.AnswerExecutor._clean_extracted_answer("3) 24 million"), "24 million")
+        self.assertEqual(m.AnswerExecutor._clean_extracted_answer("3、9:30 a.m."), "9:30 a.m.")
+
+        # _extract_answer_by_number 在小数/时间混合列表中不应被 14. / 9. 截断
+        mixed = "1. 14.5 million 2. 9:30 a.m. 3. 9.6 million"
+        self.assertEqual(m.AnswerExecutor._extract_answer_by_number(mixed, 1), "14.5 million")
+        self.assertEqual(m.AnswerExecutor._extract_answer_by_number(mixed, 2), "9:30 a.m.")
+        self.assertEqual(m.AnswerExecutor._extract_answer_by_number(mixed, 3), "9.6 million")
+
+        # 纯小数多行无题号文本不得误判为连续编号题
+        self.assertEqual(m.AnswerExecutor._split_numbered_answers("1.5 meters\n2.5 meters", 2), [])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(
+                m.AnswerExecutor._parse_banked_answer("1.5 meters\n2.5 meters", 2),
+                ["1.5 meters", "2.5 meters"],
+            )
+
+        # _parse_numbered_map 同样不得被小数或时间截断
+        self.assertEqual(
+            m.AISolver._parse_numbered_map("1. 14.5 million 2. 9:30 am 3. 9.6 million"),
+            {1: "14.5 million", 2: "9:30 am", 3: "9.6 million"},
+        )
+        self.assertEqual(
+            m.AISolver._parse_numbered_map("14.5 million\n9:30 am"),
+            {1: "14.5 million", 2: "9:30 am"},
+        )
+
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

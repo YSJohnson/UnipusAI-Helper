@@ -1405,7 +1405,7 @@ function answerApiFillAnswer(question: Question, values: readonly string[]): str
     const hint = index < hints.length ? hints[index] : '';
     const value = (hint ? stripGivenPrefix(hint, values[index]) : String(values[index] ?? '')).trim();
     if (!value) return '';
-    parts.push(`${index + 1}.${value}`);
+    parts.push(/^\d/.test(value) ? `${index + 1}. ${value}` : `${index + 1}.${value}`);
   }
   return parts.join('\n');
 }

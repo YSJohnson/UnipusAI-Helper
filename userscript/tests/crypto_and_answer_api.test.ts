@@ -1507,4 +1507,32 @@ describe('answerApiQuestionSlots / answerApiQuestionAnswer / answerApiConvert', 
     } as unknown as Pick<OfficialAnswerProvider, 'answersFor' | 'peekAligned'>;
     expect(answerApiAlign(provider3, twoFills)).toBeNull();
   });
+
+  it('adds a space after index for digit-leading fill answers (issue #92)', () => {
+    const officialValues = [
+      'illegal parking',
+      'crowds',
+      '14.5 million',
+      '24 million',
+      'pay utility bills',
+      '99 percent',
+      '9.6 million',
+    ];
+    const listening = question({
+      q_type: QuestionType.LISTENING_FILL_IN,
+      answer_count: officialValues.length,
+      banked_blanks: officialValues.map(() => ({ hint: '' })),
+    });
+    expect(answerApiQuestionAnswer(listening, officialValues)).toBe(
+      [
+        '1.illegal parking',
+        '2.crowds',
+        '3. 14.5 million',
+        '4. 24 million',
+        '5.pay utility bills',
+        '6. 99 percent',
+        '7. 9.6 million',
+      ].join('\n'),
+    );
+  });
 });

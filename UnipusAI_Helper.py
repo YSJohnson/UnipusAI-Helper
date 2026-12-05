@@ -5161,7 +5161,7 @@ class PromptBuilder:
 class AnswerExecutor:
 
     ANSWER_LABEL_PATTERN = r'(?:My voice文字作答|简答题|选词/选择填空|填空题|答案|选词填空|翻译|Answer)'
-    NUMBER_PREFIX_PATTERN = r'(?:空\s*)?\d+\s*[.、:：\)\]]|Blank\s*\d+\s*[.、:：\)\]]'
+    NUMBER_PREFIX_PATTERN = r'(?:空\s*)?\d+\s*(?:\.(?!\d)|:(?!\d)|[、：\)\]])|Blank\s*\d+\s*(?:\.(?!\d)|:(?!\d)|[、：\)\]])'
 
     def __init__(self, driver, tts: Optional["TTSEngine"] = None, stop_requested=None):
         self.driver = driver
@@ -5621,7 +5621,7 @@ class AnswerExecutor:
 
     @staticmethod
     def _number_prefix_pattern(number: int) -> str:
-        return rf'(?:(?:空\s*)?{number}\s*[.、:：\)\]]|Blank\s*{number}\s*[.、:：\)\]])'
+        return rf'(?:(?:空\s*)?{number}\s*(?:\.(?!\d)|:(?!\d)|[、：\)\]])|Blank\s*{number}\s*(?:\.(?!\d)|:(?!\d)|[、：\)\]]))'
 
     RECORD_LEAD_PAD = 0.8
     RECORD_RETRY_PAD = 1.3
@@ -6579,7 +6579,7 @@ class AnswerExecutor:
     @staticmethod
     def _clean_direct_text_answer(answer: str) -> str:
         answer = re.sub(r'^(My voice文字作答|简答题|答案|Answer)[：:]\s*', '', answer.strip(), flags=re.I)
-        answer = re.sub(r'^\d+\s*[.、)\]]\s*', '', answer).strip()
+        answer = re.sub(r'^\d+\s*(?:\.(?!\d)|[、)\]])\s*', '', answer).strip()
         return answer
 
     @staticmethod
@@ -6826,11 +6826,11 @@ class AnswerExecutor:
         re.IGNORECASE,
     )
     _HAS_NUMBERED_ANSWER_RE = re.compile(
-        r'(?:^|[\s：:])(?:(?:空|Blank)\s*)?\d{1,2}\s*[.、:：\)\]]',
+        r'(?:^|[\s：:])(?:(?:空|Blank)\s*)?\d{1,2}\s*(?:\.(?!\d)|:(?!\d)|[、：\)\]])',
         re.IGNORECASE,
     )
     _NEXT_NUMBERED_LINE_RE = re.compile(
-        r'\r?\n[ \t]*(?:(?:空|Blank)\s*)?\d{1,2}\s*[.、:：\)\]]',
+        r'\r?\n[ \t]*(?:(?:空|Blank)\s*)?\d{1,2}\s*(?:\.(?!\d)|:(?!\d)|[、：\)\]])',
         re.IGNORECASE,
     )
 
@@ -6860,30 +6860,53 @@ class AnswerExecutor:
             rf'^{AnswerExecutor.ANSWER_LABEL_PATTERN}\s*[：:]\s*', '', text.strip(), flags=re.I
         )
         token_re = re.compile(
-            r'(?<![\d.])(?:(?:空|Blank)\s*)?(\d{1,2})\s*(?:\.(?!\d)|\.(?=\d+\.\d)|[、:：\)\]])', re.I
+            r'(?<![\d.])(?:(?:空|Blank)\s*)?(\d{1,2})\s*(?:\.(?!\d)|\.(?=\d+\.\d)|:(?!\d)|[、：\)\]])', re.I
         )
-        tokens = [(int(m.group(1)), m.start(), m.end()) for m in token_re.finditer(text)]
-        if not tokens:
-            return []
 
-        chosen = {}
-        cursor = 0
-        for number in range(1, expected_count + 1):
-            candidates = [t for t in tokens if t[0] == number and t[1] >= cursor]
-            if not candidates:
+        def _collect(tokens: List[Tuple[int, int, int, bool]], require_unambiguous: bool = False) -> List[str]:
+            if not tokens:
                 return []
-            chosen[number] = candidates[0]
-            cursor = candidates[0][2]
+            chosen = {}
+            cursor = 0
+            for number in range(1, expected_count + 1):
+                candidates = [t for t in tokens if t[0] == number and t[1] >= cursor]
+                if not candidates:
+                    return []
+                chosen[number] = candidates[0]
+                cursor = candidates[0][2]
 
-        result = []
-        for number in range(1, expected_count + 1):
-            start = chosen[number][2]
-            end = chosen[number + 1][1] if number < expected_count else len(text)
-            value = re.sub(r'[\s,，;；]+$', '', text[start:end].strip())
-            if not value:
+            if require_unambiguous and not any(chosen[number][3] for number in range(1, expected_count + 1)):
                 return []
-            result.append(value)
-        return result
+
+            result = []
+            for number in range(1, expected_count + 1):
+                start = chosen[number][2]
+                end = chosen[number + 1][1] if number < expected_count else len(text)
+                value = re.sub(r'[\s,，;；]+$', '', text[start:end].strip())
+                if not value:
+                    return []
+                result.append(value)
+            return result
+
+        tokens = [(int(m.group(1)), m.start(), m.end(), True) for m in token_re.finditer(text)]
+        result = _collect(tokens)
+        if result:
+            return result
+
+        line_token_re = re.compile(
+            r'^[ \t]*(?:(?:空|Blank)\s*)?(\d{1,2})\s*(?:\.(?!\d)|\.(?=\d)|:(?!\d)|[、：\)\]])',
+            re.I | re.M,
+        )
+        line_tokens: List[Tuple[int, int, int, bool]] = []
+        for m in line_token_re.finditer(text):
+            after = text[m.end():]
+            is_ambiguous_dot = (
+                m.group(0).rstrip().endswith('.')
+                and bool(after[:1].isdigit())
+                and not re.match(r'\d+\.\d', after)
+            )
+            line_tokens.append((int(m.group(1)), m.start(), m.end(), not is_ambiguous_dot))
+        return _collect(line_tokens, require_unambiguous=True)
 
     @staticmethod
     def _parse_banked_answer(answer: str, expected_count: int) -> List[str]:
@@ -11332,7 +11355,7 @@ class AISolver:
         result: Dict[int, str] = {}
         if not (text or '').strip():
             return result
-        marker = re.compile(r'(?:^|[\s,;，；])(?:空\s*)?(\d{1,2})\s*[.、:：)）]')
+        marker = re.compile(r'(?:^|[\s,;，；])(?:空\s*)?(\d{1,2})\s*(?:\.(?!\d)|\.(?=\d+\.\d)|:(?!\d)|[、：)）])')
         matches = list(marker.finditer(text))
         for i, match in enumerate(matches):
             end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
@@ -11341,7 +11364,7 @@ class AISolver:
                 result.setdefault(int(match.group(1)), value)
         if not result:
             for line in (text or '').splitlines():
-                cleaned = re.sub(r'^\s*(?:空\s*)?\d{1,2}\s*[.、:：)）]\s*', '', line)
+                cleaned = re.sub(r'^\s*(?:空\s*)?\d{1,2}\s*(?:\.(?!\d)|:(?!\d)|[、：)）])\s*', '', line)
                 cleaned = cleaned.strip().strip(' .,;，。；')
                 if cleaned:
                     result[len(result) + 1] = cleaned
@@ -12120,7 +12143,8 @@ class AISolver:
             value = (value or '').strip()
             if not value:
                 return ''
-            parts.append(f'{index + 1}.{value}')
+            sep = '. ' if value[0].isdigit() else '.'
+            parts.append(f'{index + 1}{sep}{value}')
         return '\n'.join(parts)
 
     def _answer_api_link_answer(self, values: List[str]) -> str:

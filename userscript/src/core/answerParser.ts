@@ -11,7 +11,7 @@ export const ANSWER_LABEL_PATTERN =
   '(?:My voice文字作答|简答题|选词/选择填空|填空题|答案|选词填空|翻译|Answer)';
 
 export const NUMBER_PREFIX_PATTERN =
-  '(?:空\\s*)?\\d+\\s*[.、:：\\)\\]]|Blank\\s*\\d+\\s*[.、:：\\)\\]]';
+  '(?:空\\s*)?\\d+\\s*(?:\\.(?!\\d)|:(?!\\d)|[、：\\)\\]])|Blank\\s*\\d+\\s*(?:\\.(?!\\d)|:(?!\\d)|[、：\\)\\]])';
 
 export const CJK_HINT_PATTERN = /[（(]\s*([\u4e00-\u9fa5][^（）()]{0,40}?)\s*[）)]/g;
 export const CJK_CHAR_PATTERN = /[\u4e00-\u9fa5]/;
@@ -122,7 +122,7 @@ export const PREFIX_STOPWORDS: ReadonlySet<string> = new Set([
 ]);
 
 function numberPrefixPattern(number: number): string {
-  return `(?:(?:空\\s*)?${number}\\s*[.、:：\\)\\]]|Blank\\s*${number}\\s*[.、:：\\)\\]])`;
+  return `(?:(?:空\\s*)?${number}\\s*(?:\\.(?!\\d)|:(?!\\d)|[、：\\)\\]])|Blank\\s*${number}\\s*(?:\\.(?!\\d)|:(?!\\d)|[、：\\)\\]]))`;
 }
 
 /**
@@ -216,38 +216,77 @@ export function splitNumberedAnswers(answer: unknown, expectedCount: number): st
   const text = String(answer ?? '')
     .trim()
     .replace(new RegExp(`^${ANSWER_LABEL_PATTERN}\\s*[：:]\\s*`, 'i'), '');
-  const tokenRe =
-    /(?<![\d.])(?:(?:空|Blank)\s*)?(?<!\b(?:para|paragraph|section|chapter|line|fig|figure|table|page|step|unit|column|appendix|exhibit)\.?\s)(\d{1,2})\s*(?:\.(?!\d)|\.(?=\d+\.\d)|[、:：)\]])/gi;
-  const tokens: Array<[number, number, number]> = [];
+  type NumberToken = { number: number; start: number; end: number; unambiguous: boolean };
+
+  const collect = (tokens: readonly NumberToken[], requireUnambiguous = false): string[] => {
+    if (!tokens.length) return [];
+    const chosen = new Map<number, NumberToken>();
+    let cursor = 0;
+    for (let number = 1; number <= expectedCount; number += 1) {
+      const candidate = tokens.find((token) => token.number === number && token.start >= cursor);
+      if (!candidate) return [];
+      chosen.set(number, candidate);
+      cursor = candidate.end;
+    }
+
+    if (
+      requireUnambiguous &&
+      ![...chosen.values()].some((token) => token.unambiguous)
+    ) {
+      return [];
+    }
+
+    const result: string[] = [];
+    for (let number = 1; number <= expectedCount; number += 1) {
+      const current = chosen.get(number) as NumberToken;
+      const start = current.end;
+      const end =
+        number < expectedCount ? (chosen.get(number + 1) as NumberToken).start : text.length;
+      const value = text
+        .slice(start, end)
+        .trim()
+        .replace(/[\s,，;；]+$/, '');
+      if (!value) return [];
+      result.push(value);
+    }
+    return result;
+  };
+
+  const tokenRe = new RegExp(
+    `(?<![\\d.])(?:(?:空|Blank)\\s*)?${REFERENCE_WORD_GUARD}(\\d{1,2})\\s*(?:\\.(?!\\d)|\\.(?=\\d+\\.\\d)|:(?!\\d)|[、：)\\]])`,
+    'gi',
+  );
+  const tokens: NumberToken[] = [];
   let match: RegExpExecArray | null;
   while ((match = tokenRe.exec(text)) !== null) {
-    tokens.push([Number(match[1]), match.index, match.index + match[0].length]);
+    tokens.push({
+      number: Number(match[1]),
+      start: match.index,
+      end: match.index + match[0].length,
+      unambiguous: true,
+    });
   }
-  if (!tokens.length) return [];
+  const direct = collect(tokens);
+  if (direct.length) return direct;
 
-  const chosen = new Map<number, [number, number, number]>();
-  let cursor = 0;
-  for (let number = 1; number <= expectedCount; number += 1) {
-    const candidate = tokens.find((token) => token[0] === number && token[1] >= cursor);
-    if (!candidate) return [];
-    chosen.set(number, candidate);
-    cursor = candidate[2];
+  const lineTokenRe =
+    /^[ \t]*(?:(?:空|Blank)\s*)?(\d{1,2})\s*(?:\.(?!\d)|\.(?=\d)|:(?!\d)|[、：)\]])/gim;
+  const lineTokens: NumberToken[] = [];
+  while ((match = lineTokenRe.exec(text)) !== null) {
+    const end = match.index + match[0].length;
+    const after = text.slice(end);
+    const isAmbiguousDot =
+      match[0].trimEnd().endsWith('.') &&
+      /^\d/.test(after) &&
+      !/^\d+\.\d/.test(after);
+    lineTokens.push({
+      number: Number(match[1]),
+      start: match.index,
+      end,
+      unambiguous: !isAmbiguousDot,
+    });
   }
-
-  const result: string[] = [];
-  for (let number = 1; number <= expectedCount; number += 1) {
-    const current = chosen.get(number) as [number, number, number];
-    const start = current[2];
-    const end =
-      number < expectedCount ? (chosen.get(number + 1) as [number, number, number])[1] : text.length;
-    const value = text
-      .slice(start, end)
-      .trim()
-      .replace(/[\s,，;；]+$/, '');
-    if (!value) return [];
-    result.push(value);
-  }
-  return result;
+  return collect(lineTokens, true);
 }
 
 /** `_parse_banked_answer`：编号切分 → 逐号正则 → 逐行降级。 */
@@ -300,7 +339,7 @@ export function parseBankedAnswer(answer: unknown, expectedCount: number): strin
   return result;
 }
 
-const NUMBERED_MAP_MARKER = /(?:^|[\s,;，；])(?:空\s*)?(\d{1,2})\s*[.、:：)）]/g;
+const NUMBERED_MAP_MARKER = /(?:^|[\s,;，；])(?:空\s*)?(\d{1,2})\s*(?:\.(?!\d)|\.(?=\d+\.\d)|:(?!\d)|[、：)）])/g;
 
 function stripCharsBothEnds(value: string, chars: string): string {
   let start = 0;
@@ -329,7 +368,7 @@ export function parseNumberedMap(text: unknown): Map<number, string> {
   if (!result.size) {
     for (const line of raw.split(/\r?\n/)) {
       const cleaned = stripCharsBothEnds(
-        line.replace(/^\s*(?:空\s*)?\d{1,2}\s*[.、:：)）]\s*/, '').trim(),
+        line.replace(/^\s*(?:空\s*)?\d{1,2}\s*(?:\.(?!\d)|:(?!\d)|[、：)）])\s*/, '').trim(),
         ' .,;，。；',
       );
       if (cleaned) result.set(result.size + 1, cleaned);
@@ -522,7 +561,7 @@ export function extractSingleAnswer(aiResponse: unknown, questionNumber: number)
 export function cleanDirectTextAnswer(answer: unknown): string {
   let text = String(answer ?? '').trim();
   text = text.replace(/^(My voice文字作答|简答题|答案|Answer)[：:]\s*/i, '');
-  text = text.replace(/^\d+\s*[.、)\]]\s*/, '');
+  text = text.replace(/^\d+\s*(?:\.(?!\d)|[、)\]])\s*/, '');
   return text.trim();
 }
 
