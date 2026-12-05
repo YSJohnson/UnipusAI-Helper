@@ -947,8 +947,10 @@ class OpenAICompatibleClient:
     @staticmethod
     def _is_image_unsupported_error(exc: Exception) -> bool:
         text = str(exc).lower()
-        if not any(word in text for word in
-                   ('image', 'vision', 'multimodal', 'image_url', 'unsupported content')):
+        if not any(word in text for word in (
+            'image', 'vision', 'multimodal', 'image_url', 'unsupported content',
+            'expected a string', 'must be a string', 'cannot unmarshal array',
+        )):
             return False
         status = getattr(exc, 'status_code', None)
         if status is None:
@@ -1010,6 +1012,8 @@ class OpenAICompatibleClient:
 
                 request_tokens = max_tokens
                 while True:
+                    if stop_requested is not None and stop_requested.is_set():
+                        return None
                     try:
                         response = self.client.chat.completions.create(
                             model=self.config.model,
@@ -1019,6 +1023,14 @@ class OpenAICompatibleClient:
                         )
                         break
                     except Exception as exc:
+                        if screenshot and self._is_image_unsupported_error(exc):
+                            if require_image:
+                                print("   接口无法识别题目图片，停止作答")
+                                return None
+                            screenshot = None
+                            messages = [*messages[:-1], {"role": "user", "content": ask_prompt}]
+                            print("   接口拒绝图片，改用纯文本重试")
+                            continue
                         message = str(exc).lower()
                         rejects_budget = ('max_tokens' in message or 'max output' in message
                                           or 'too large' in message or 'maximum context' in message)
@@ -1067,12 +1079,6 @@ class OpenAICompatibleClient:
                 return answer
 
             except Exception as e:
-                if screenshot is not None and self._is_image_unsupported_error(e):
-                    if require_image:
-                        print("   接口无法识别题目图片，停止作答")
-                        return None
-                    screenshot = None
-                    print("   接口拒绝图片，改用纯文本重试")
                 if DEBUG_MODE:
                     import traceback
                     print("\n" + "=" * 60)
@@ -15379,38 +15385,121 @@ class AISolver:
             time.sleep(retry)
         return True
 
-    def _requires_image_context(self, questions) -> bool:
-        choice_types = {
-            QuestionType.SINGLE_CHOICE, QuestionType.MULTIPLE_CHOICE,
-            QuestionType.LISTENING_CHOICE, QuestionType.VIDEO_CHOICE,
-        }
-        for question in questions:
-            if question.q_type not in choice_types:
+    _CHOICE_IMAGE_TYPES = frozenset({
+        QuestionType.SINGLE_CHOICE, QuestionType.MULTIPLE_CHOICE,
+        QuestionType.LISTENING_CHOICE, QuestionType.VIDEO_CHOICE,
+    })
+    _HAS_REQUIRED_IMAGE_JS = """
+        const choiceEls = arguments[0] || [];
+        const okDim = (el) => {
+            if (!el || typeof el.getBoundingClientRect !== 'function') return false;
+            try {
+                const st = window.getComputedStyle && window.getComputedStyle(el);
+                if (st && (st.display === 'none' || st.visibility === 'hidden')) return false;
+            } catch (e) {}
+            const r = el.getBoundingClientRect();
+            return !!r && Number.isFinite(r.width) && Number.isFinite(r.height) && Math.min(r.width, r.height) >= 40;
+        };
+        return choiceEls.some(root => !!(root && root.querySelectorAll
+            && [...root.querySelectorAll('img[src], img[data-src]')].some(okDim)));
+    """
+
+    @staticmethod
+    def _img_dimensions(img) -> Optional[Tuple[float, float]]:
+        """读取图片元素宽高；无法读取有效数值尺寸时返回 None。"""
+        for attr in ('size', 'rect'):
+            try:
+                box = getattr(img, attr, None)
+            except Exception:
                 continue
-            elements = [getattr(question, 'element', None)]
-            elements.extend(option.element for option in question.options)
-            for element in elements:
-                if element is None:
-                    continue
-                try:
-                    if element.find_elements(By.CSS_SELECTOR, 'img[src], img[data-src]'):
-                        return True
-                except Exception:
-                    continue
+            if isinstance(box, dict):
+                w, h = box.get('width'), box.get('height')
+                if (isinstance(w, (int, float)) and not isinstance(w, bool)
+                        and isinstance(h, (int, float)) and not isinstance(h, bool)
+                        and w == w and h == h and abs(w) < float('inf') and abs(h) < float('inf')):
+                    return (float(w), float(h))
+        return None
+
+    @staticmethod
+    def _image_context_key(questions) -> Tuple[Any, ...]:
+        return tuple(
+            (id(q), getattr(q, 'q_type', None), id(getattr(q, 'element', None)),
+             id(getattr(q, 'group', None)),
+             tuple(id(getattr(o, 'element', None)) for o in (getattr(q, 'options', None) or ())))
+            for q in questions
+        )
+
+    @classmethod
+    def _element_has_required_image(cls, element) -> bool:
+        try:
+            imgs = element.find_elements(By.CSS_SELECTOR, 'img[src], img[data-src]')
+        except Exception:
+            return False
+        if not imgs:
+            return False
+        if not isinstance(imgs, (list, tuple)):
+            return True
+        for img in imgs:
+            dims = cls._img_dimensions(img)
+            if dims is not None and min(dims[0], dims[1]) >= 40:
+                return True
         return False
 
+    def _inspect_required_image_context(self, questions) -> bool:
+        choice_els = []
+        seen_choice = set()
+        for q in (questions or ()):
+            if getattr(q, 'q_type', None) not in AISolver._CHOICE_IMAGE_TYPES:
+                continue
+            q_el = getattr(q, 'element', None)
+            opt_els = (getattr(o, 'element', None) for o in (getattr(q, 'options', None) or ()))
+            for el in (q_el, *opt_els):
+                if el is not None and id(el) not in seen_choice:
+                    seen_choice.add(id(el))
+                    choice_els.append(el)
+        if not choice_els:
+            return False
+
+        driver = getattr(self, 'driver', None)
+        if driver is not None and callable(getattr(driver, 'execute_script', None)):
+            try:
+                res = driver.execute_script(AISolver._HAS_REQUIRED_IMAGE_JS, choice_els)
+                if isinstance(res, bool):
+                    return res
+            except Exception as exc:
+                logger.debug("单次 JS 图像上下文检查失败，回退逐元素检查: %s", exc)
+
+        return any(AISolver._element_has_required_image(el) for el in choice_els)
+
+    def _requires_image_context(self, questions) -> bool:
+        questions = list(questions or ())
+        pending = getattr(self, '_pending_image_context', None)
+        if isinstance(pending, tuple) and len(pending) == 2:
+            self._pending_image_context = None
+            if pending[0] == AISolver._image_context_key(questions):
+                return bool(pending[1])
+        return AISolver._inspect_required_image_context(self, questions)
+
     def _question_screenshot(self, questions) -> Optional[bytes]:
-        if (not getattr(self.config, 'screenshot', False)
-                and not self._requires_image_context(questions)):
-            return None
+        questions = list(questions or ())
+        self._pending_image_context = None
+        if not getattr(self.config, 'screenshot', False):
+            required = AISolver._inspect_required_image_context(self, questions)
+            self._pending_image_context = (AISolver._image_context_key(questions), required)
+            if not required:
+                return None
         elements = []
+        seen_ids = set()
         for question in questions:
-            element = getattr(question, 'element', None)
-            if element is not None:
-                elements.append(element)
-            elements.extend(option.element for option in question.options
-                            if getattr(option, 'element', None) is not None)
-        elements = [element for element in elements if element is not None]
+            for el in (
+                getattr(question, 'group', None),
+                getattr(question, 'element', None),
+                *(getattr(option, 'element', None)
+                  for option in (getattr(question, 'options', None) or ())),
+            ):
+                if el is not None and id(el) not in seen_ids:
+                    seen_ids.add(id(el))
+                    elements.append(el)
         if not elements:
             return None
         try:
