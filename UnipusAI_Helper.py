@@ -10713,6 +10713,9 @@ class AISolver:
         self._publish_processed_groups: set = set()
         self._publish_scope: Optional[PublishTaskScope] = None
         self._publish_scope_url: str = ''
+        # 已处理的音视频节点（按锚点去重），支持多轮遍历时只处理新增节点
+        self._publish_played_media_keys: set = set()
+        self._publish_media_failed = False
         self._retry_hint: str = ''
         self._last_question_types: set = set()
         self._last_tab_outcome: str = ''
@@ -12881,6 +12884,10 @@ class AISolver:
 
     def _process_publish_content(self, task_name: str = '') -> bool:
         print("    检测到新版 ipublish 播放器（course-v3），启用专用适配流程")
+        self._publish_played_media_keys = set()
+        self._publish_media_failed = False
+        self._publish_scope_recoveries = 0
+        self._publish_empty_scope_revealed = False
         self.publish_executor.dismiss_rules_popup()
         if not self._publish_prepare_scope(task_name):
             return False
@@ -12903,6 +12910,8 @@ class AISolver:
                 else:
                     self._pending_reading_context = None
 
+        # 阅读器按滚动懒加载；进入任务后先滚一遍，避免锚点在题组/视频渲染前就固定范围
+        self._publish_expand_task_content(max_steps=10, wait=0.2)
         quiz_result = self._publish_process_quiz()
         if quiz_result is not None:
             return quiz_result
@@ -12955,6 +12964,15 @@ class AISolver:
                 continue
             break
 
+        # 题组处理会滚动页面，后续视频可能此时才渲染出来；再补播一轮
+        extra_media = self._publish_play_task_media()
+        if extra_media is None:
+            return False
+        if extra_media:
+            self._last_question_types = (
+                set(getattr(self, '_last_question_types', None) or ()) | {QuestionType.VIDEO})
+        videos += extra_media
+
         if handled:
             print(f"    新版播放器共提交 {handled} 个题目组")
         if record_skipped:
@@ -12974,77 +12992,371 @@ class AISolver:
             return False
         if not handled and not skipped and not rejected and not record_skipped and not ai_skipped:
             if not videos and not reading:
+                if getattr(self, '_publish_media_failed', False):
+                    print("    检测到音视频节点但无法播放，保留未确认")
+                    return False
                 print("    当前任务没有可处理的题目或视频，请检查课程目录中的实际进度")
                 return False
             print("    本任务正文已浏览，请以课程目录显示的进度为准")
+        if getattr(self, "_publish_media_failed", False):
+            print("    有音视频节点未能播放，本任务保留未完成")
+            return False
         return not self._should_stop() and not skipped and not rejected and not record_skipped and not ai_skipped
+
+    PUBLISH_READ_NODE_CSS = (
+        '.editor-content [data-lexical-node-type="base-paragraph"], '
+        '.editor-content [data-lexical-node-type="highlight-block"], '
+        '.editor-content ul.editor-unordered-list > li, '
+        '.editor-content ol.editor-ordered-list > li'
+    )
+    # 静态阅读/讨论区的正文也算“已阅读”，不应因为范围内没有可作答题组而误判为空
+    PUBLISH_READ_SKIP_GROUP_TYPES = frozenset({'rich_text_read_group', 'discussion_group'})
 
     def _publish_read_task(self):
         with PublishFrameContext(self.driver) as context:
             if not context.entered:
                 return None
-            nodes = self.driver.find_elements(
-                By.CSS_SELECTOR, '.editor-content > [data-lexical-node-type="base-paragraph"], '
-                                 '.editor-content > [data-lexical-node-type="highlight-block"]')
+            try:
+                nodes = self.driver.find_elements(By.CSS_SELECTOR, self.PUBLISH_READ_NODE_CSS)
+            except Exception:
+                nodes = []
+            if not nodes:
+                # 长正文/列表可能还没渲染，滚动一次再取
+                self._publish_expand_task_content(max_steps=6, wait=0.2)
+                try:
+                    nodes = self.driver.find_elements(
+                        By.CSS_SELECTOR, self.PUBLISH_READ_NODE_CSS)
+                except Exception:
+                    nodes = []
+            if not nodes:
+                return 0
             scoped = self._publish_scoped_groups([{'element': node} for node in nodes])
             count = 0
             for state in scoped:
                 node = state['element']
-                if not (node.get_attribute('textContent') or '').strip():
+                if len((node.get_attribute('textContent') or '').strip()) < 2:
                     continue
-                if self.driver.execute_script('return !!arguments[0].closest("[data-ipublish-question-group-type]")', node):
+                try:
+                    group_type = self.driver.execute_script("""
+                        const group = arguments[0].closest(
+                            '[data-ipublish-question-group-type]');
+                        return group ? (group.getAttribute(
+                            'data-ipublish-question-group-type') || '') : '';
+                    """, node) or ''
+                except Exception:
+                    group_type = ''
+                if group_type and group_type not in self.PUBLISH_READ_SKIP_GROUP_TYPES:
                     continue
-                self.driver.execute_script('arguments[0].scrollIntoView({block:"center"});', node)
+                try:
+                    self.driver.execute_script(
+                        'arguments[0].scrollIntoView({block:"center"});', node)
+                except Exception:
+                    pass
                 if self.stop_requested.wait(3):
                     return None
                 count += 1
             return count
 
-    def _publish_play_task_media(self):
+    # 短音频（词汇发音图标等）不作为任务音视频播放；只跳过音频，视频一律处理
+    PUBLISH_SHORT_AUDIO_SECONDS = 5.0
+    PUBLISH_VOCAB_CONTEXT_HINTS = (
+        'vocabulary', 'vocab', 'pronounc', 'phonetic', 'word-audio', 'word_audio',
+        'audio-icon', 'speaker',
+    )
+    # 懒加载场景下多轮遍历，直到没有新的音视频节点
+    PUBLISH_MEDIA_MAX_PASSES = 3
+
+    def _publish_media_anchor(self, wrapper) -> str:
+        for attr in ('data-lexical-node-anchor', 'id'):
+            try:
+                value = (wrapper.get_attribute(attr) or '').strip()
+            except Exception:
+                value = ''
+            if value:
+                return value
+        return ''
+
+    def _publish_mark_media_seen(self, key: str, wrapper=None) -> None:
+        if key:
+            self._publish_played_media_keys.add(key)
+        if wrapper is not None:
+            try:
+                self.driver.execute_script(
+                    'arguments[0].setAttribute("data-uc-media-played","1");', wrapper)
+            except Exception:
+                pass
+
+    def _publish_media_is_vocab_audio(self, wrapper) -> bool:
+        try:
+            return bool(self.driver.execute_script("""
+                const el = arguments[0];
+                if (!el) return false;
+                const hints = arguments[1];
+                for (let p = el; p && p.nodeType === 1; p = p.parentElement) {
+                    const raw = ((p.className && String(p.className)) || '') + ' ' +
+                        (p.id || '') + ' ' + (p.getAttribute('data-lexical-node-type') || '');
+                    const low = raw.toLowerCase();
+                    if (hints.some(h => low.includes(h))) return true;
+                }
+                return false;
+            """, wrapper, list(self.PUBLISH_VOCAB_CONTEXT_HINTS)))
+        except Exception:
+            return False
+
+    def _publish_try_play(self, media) -> str:
+        return str(self.driver.execute_async_script(
+            'const v=arguments[0], done=arguments[arguments.length-1];'
+            'try{v.muted=true;'
+            'if(!v.playbackRate||v.playbackRate<2)v.playbackRate=2;}catch(e){}'
+            'v.play().then(function(){done("ok");})'
+            '.catch(function(e){done("rejected:"+((e&&e.name)||"unknown"));});',
+            media) or '')
+
+    def _publish_click_media_play(self, wrapper, media) -> None:
+        # 被自动播放策略拒绝时，模拟一次用户点击再重新播放（先静音）
+        try:
+            self.driver.execute_script('arguments[0].click();', wrapper)
+        except Exception:
+            pass
+        try:
+            self.driver.execute_script(
+                'arguments[0].muted=true; arguments[0].play();', media)
+        except Exception:
+            pass
+
+    def _publish_expand_task_content(self, max_steps: int = 12,
+                                     wait: float = 0.25) -> bool:
+        """在任务范围内逐步滚动，触发阅读器的懒加载（题组/视频/长正文）。"""
+        try:
+            with PublishFrameContext(self.driver) as context:
+                if not context.entered:
+                    return False
+                anchor = (getattr(self._publish_scope, 'start_anchor', '')
+                          if getattr(self, '_publish_scope', None) else '')
+                moved = self.driver.execute_script("""
+                    const anchor = arguments[0];
+                    const find = id => document.getElementById(id) ||
+                        [...document.querySelectorAll('[data-lexical-node-anchor]')]
+                            .find(el => el.dataset.lexicalNodeAnchor === id);
+                    let start = anchor ? find(anchor) : null;
+                    if (!start) start = document.querySelector('.editor-content');
+                    if (!start) return 0;
+                    let box = null;
+                    for (let p = start; p; p = p.parentElement) {
+                        if (p.scrollHeight > p.clientHeight + 20) {
+                            const style = getComputedStyle(p);
+                            if (/auto|scroll/.test(style.overflowY)) { box = p; break; }
+                        }
+                    }
+                    box = box || document.scrollingElement || document.documentElement;
+                    window.__ucExpand = {box: box, origin: box.scrollTop || 0};
+                    return 1;
+                """, anchor)
+                if not moved:
+                    return False
+                for _ in range(max(1, max_steps)):
+                    if self._should_stop():
+                        return True
+                    self.driver.execute_script("""
+                        const state = window.__ucExpand;
+                        if (!state) return;
+                        const box = state.box;
+                        box.scrollTop = (box.scrollTop || 0) +
+                            Math.max(box.clientHeight * 0.85, 500);
+                    """)
+                    if self.stop_requested.wait(max(0.05, wait)):
+                        return True
+                try:
+                    self.driver.execute_script("""
+                        const state = window.__ucExpand;
+                        if (state) state.box.scrollTop = state.origin || 0;
+                        delete window.__ucExpand;
+                    """)
+                except Exception:
+                    pass
+                return True
+        except Exception as exc:
+            if self._is_window_closed_error(exc) or self._is_fatal_driver_error(exc):
+                raise
+            return False
+
+    def _publish_play_one_media(self, wrapper, key: str, index: int, total: int) -> int:
+        """播放单个音视频节点；返回 1 表示成功，0 表示跳过/失败。"""
+        media = None
+        tag = ('audio' if (wrapper.get_attribute('data-lexical-node-type') or '')
+               == 'insert-audio' else 'video')
+        label = '音频' if tag == 'audio' else '视频'
+        try:
+            declared_ms = float((wrapper.get_attribute('data-media-duration') or '0') or 0)
+        except Exception:
+            declared_ms = 0.0
+        if tag == 'audio' and 0 < declared_ms <= self.PUBLISH_SHORT_AUDIO_SECONDS * 1000:
+            # 词汇发音图标等短音频：节点自身已声明时长，直接跳过，不当作任务音频播放
+            self._publish_mark_media_seen(key, wrapper)
+            print(f'    [音频] 第 {index}/{total} 个'
+                  f'（时长 {int(round(declared_ms / 1000))} 秒）：'
+                  f'跳过（疑似词汇发音图标短音频）')
+            return 0
+        try:
+            self.driver.execute_script(
+                'arguments[0].scrollIntoView({block:"center"});', wrapper)
+            try:
+                media = WebDriverWait(self.driver, 8).until(
+                    lambda d: wrapper.find_elements(By.TAG_NAME, tag) or False)[0]
+            except TimeoutException:
+                # 有些视频节点只渲染封面图，点击后才在弹层里生成 <video>
+                try:
+                    self.driver.execute_script('arguments[0].click();', wrapper)
+                except Exception:
+                    pass
+                try:
+                    media = WebDriverWait(self.driver, 5).until(
+                        lambda d: (wrapper.find_elements(By.TAG_NAME, tag)
+                                   or d.find_elements(By.TAG_NAME, tag)) or False)[0]
+                except TimeoutException:
+                    print(f'    [{label}] 第 {index}/{total} 个：页面内未找到 <{tag}>，'
+                          f'本轮跳过（可能仍在加载）')
+                    return 0
+            try:
+                duration = float(WebDriverWait(self.driver, 10).until(
+                    lambda d: d.execute_script(
+                        'return Number.isFinite(arguments[0].duration) && '
+                        'arguments[0].duration || 0', media)) or 0)
+            except TimeoutException:
+                duration = 0.0
+            if duration <= 0 and declared_ms > 0:
+                duration = declared_ms / 1000.0
+            vocab_audio = tag == 'audio' and self._publish_media_is_vocab_audio(wrapper)
+            if vocab_audio or (tag == 'audio' and 0 < duration <= self.PUBLISH_SHORT_AUDIO_SECONDS):
+                self._publish_mark_media_seen(key, wrapper)
+                print(f'    [音频] 第 {index}/{total} 个（时长 {int(round(duration))} 秒）：'
+                      f'跳过（疑似词汇发音图标短音频）')
+                return 0
+            play_state = self._publish_try_play(media)
+            if play_state.startswith('rejected'):
+                print(f'    [{label}] 第 {index}/{total} 个：自动播放被拒绝（{play_state}），重试')
+                if self.stop_requested.wait(0.8):
+                    return 0
+                self._publish_click_media_play(wrapper, media)
+                play_state = self._publish_try_play(media)
+                if play_state.startswith('rejected'):
+                    self._publish_click_media_play(wrapper, media)
+                    if self.stop_requested.wait(0.6):
+                        return 0
+                    play_state = self._publish_try_play(media)
+            deadline = time.monotonic() + (duration if duration > 0 else 60) + 90
+            last_time = -1.0
+            last_move = time.monotonic()
+            stalled = 0
+            result = ''
+            while not self._should_stop() and time.monotonic() < deadline:
+                progress = self.driver.execute_script(
+                    'const v=arguments[0]; return {ended:!!v.ended, error:!!v.error, '
+                    'code:(v.error&&v.error.code)||0, t:v.currentTime||0, '
+                    'paused:!!v.paused, ready:v.readyState};', media)
+                if progress['ended'] or (duration > 0 and progress['t'] >= duration - 1.0):
+                    result = '播放完成'
+                    break
+                if progress['error']:
+                    print(f'    [{label}] 第 {index}/{total} 个：解码失败'
+                          f'（错误码 {progress["code"]}）')
+                    self._publish_media_failed = True
+                    self._publish_mark_media_seen(key, wrapper)
+                    return 0
+                current_time = progress['t'] or 0
+                if current_time > last_time + 0.2:
+                    last_time = current_time
+                    last_move = time.monotonic()
+                elif time.monotonic() - last_move > 8.0:
+                    stalled += 1
+                    if stalled <= 3:
+                        print(f'    [{label}] 第 {index}/{total} 个：无进度'
+                              f'（paused={progress["paused"]}，ready={progress["ready"]}），'
+                              f'尝试恢复（第 {stalled} 次）')
+                        self._publish_click_media_play(wrapper, media)
+                        last_move = time.monotonic()
+                    else:
+                        break
+                if self.stop_requested.wait(0.5):
+                    return 0
+            if not result:
+                result = '未播放完成'
+                self._publish_media_failed = True
+            self._publish_mark_media_seen(key, wrapper)
+            print(f'    [{label}] 第 {index}/{total} 个（时长 {int(round(duration))} 秒）：{result}')
+            return 1 if result == '播放完成' else 0
+        except Exception as exc:
+            if self._is_window_closed_error(exc) or self._is_fatal_driver_error(exc):
+                raise
+            detail = ' '.join(str(exc).split()) or f'未找到 {tag} 元素或读取时长超时'
+            print(f'    [{label}] 第 {index}/{total} 个：播放失败'
+                  f'（{type(exc).__name__}） {detail[:100]}')
+            self._publish_media_failed = True
+            self._publish_mark_media_seen(key, wrapper)
+            return 0
+        finally:
+            try:
+                if media is not None:
+                    self.driver.execute_script('arguments[0].pause()', media)
+            except Exception:
+                pass
+
+    def _publish_play_task_media(self, reset_failed: bool = False):
+        # 视频页的「单元学习规则」弹窗常在正文渲染后才出现，会挡住页面；
+        # 进入播放前连续尝试关闭，避免用户看到页面一直停在弹窗上。
+        for _ in range(3):
+            if self.publish_executor.dismiss_rules_popup():
+                break
+            if self.stop_requested.wait(0.4):
+                return None
+        if reset_failed:
+            self._publish_media_failed = False
+        played = 0
         with PublishFrameContext(self.driver) as context:
             if not context.entered:
                 return None
-            wrappers = self.driver.find_elements(By.CSS_SELECTOR,
-                '[data-lexical-node-type="insert-video"], [data-lexical-node-type="insert-audio"]')
-            scoped = self._publish_scoped_groups([{'element': wrapper} for wrapper in wrappers])
-            played = 0
-            for state in scoped:
-                wrapper = state['element']
-                if self.driver.execute_script('return !!arguments[0].closest("[data-ipublish-question-group-type]")', wrapper):
-                    group = self.driver.execute_script('return arguments[0].closest("[data-ipublish-question-group-type]")', wrapper)
-                    if not self.publish_parser.group_submitted(group):
-                        continue
-                video = None
+            for pass_index in range(self.PUBLISH_MEDIA_MAX_PASSES):
                 try:
-                    self.driver.execute_script('arguments[0].scrollIntoView({block:"center"});', wrapper)
-                    tag = 'audio' if wrapper.get_attribute('data-lexical-node-type') == 'insert-audio' else 'video'
-                    video = WebDriverWait(self.driver, 15).until(
-                        lambda d: wrapper.find_elements(By.TAG_NAME, tag) or False)[0]
-                    self.driver.execute_script('arguments[0].muted=true; arguments[0].playbackRate=2; arguments[0].play();', video)
-                    duration = WebDriverWait(self.driver, 15).until(
-                        lambda d: d.execute_script('return Number.isFinite(arguments[0].duration) && arguments[0].duration || 0', video))
-                    print(f'    播放当前任务音视频（{int(duration)} 秒）')
-                    deadline = time.monotonic() + duration + 60
-                    while not self._should_stop() and time.monotonic() < deadline:
-                        progress = self.driver.execute_script(
-                            'return {ended:arguments[0].ended, error:!!arguments[0].error}', video)
-                        if progress['ended']:
-                            break
-                        if progress['error'] or self.stop_requested.wait(0.5):
-                            return None
-                    else:
-                        print('    视频未播放完成')
-                        return None
-                    played += 1
+                    wrappers = self.driver.find_elements(By.CSS_SELECTOR,
+                        '[data-lexical-node-type="insert-video"], '
+                        '[data-lexical-node-type="insert-audio"]')
+                    scoped = self._publish_scoped_groups(
+                        [{'element': wrapper} for wrapper in wrappers])
                 except Exception as exc:
-                    print(f'    视频播放失败: {str(exc)[:100]}')
+                    if self._is_window_closed_error(exc) or self._is_fatal_driver_error(exc):
+                        raise
+                    print(f'    读取任务音视频节点失败：{str(exc)[:100]}')
                     return None
-                finally:
+                pending = []
+                for state in scoped:
+                    wrapper = state['element']
+                    key = self._publish_media_anchor(wrapper)
+                    if key and key in self._publish_played_media_keys:
+                        continue
                     try:
-                        if video is not None:
-                            self.driver.execute_script('arguments[0].pause()', video)
+                        if (wrapper.get_attribute('data-uc-media-played') or '') == '1':
+                            continue
                     except Exception:
                         pass
+                    if self.driver.execute_script(
+                            'return !!arguments[0].closest('
+                            '"[data-ipublish-question-group-type]")', wrapper):
+                        group = self.driver.execute_script(
+                            'return arguments[0].closest('
+                            '"[data-ipublish-question-group-type]")', wrapper)
+                        if group is not None and not self.publish_parser.group_submitted(group):
+                            continue
+                    pending.append((wrapper, key))
+                if not pending:
+                    if pass_index == 0:
+                        self._publish_expand_task_content(max_steps=6, wait=0.2)
+                    break
+                for index, (wrapper, key) in enumerate(pending, 1):
+                    if self._should_stop():
+                        return None
+                    played += self._publish_play_one_media(wrapper, key, index, len(pending))
+                if pass_index + 1 < self.PUBLISH_MEDIA_MAX_PASSES:
+                    self._publish_expand_task_content(max_steps=6, wait=0.25)
         return None if self._should_stop() else played
 
     QUIZ_SUPPORTED_KINDS = {
@@ -13320,6 +13632,25 @@ class AISolver:
             return groups
         return scope.select(self.driver, groups)
 
+    def _publish_recover_scope(self, groups: List[Dict]) -> List[Dict]:
+        """范围内 0 组但页面确有题组时，滚动触发懒加载后重新确定范围。"""
+        scope = getattr(self, '_publish_scope', None)
+        start = (re.sub(r'\s+', ' ', str(getattr(scope, 'start_anchor', '') or '')).strip()[:40]
+                 if scope is not None else '无')
+        print(f"    [范围] 范围内 0 个题组，但页面有 {len(groups)} 个；"
+              f"滚动加载后重新确定范围（start={start or '无'}）")
+        if getattr(self, '_publish_scope_recoveries', 0) < 2:
+            self._publish_scope_recoveries = getattr(self, '_publish_scope_recoveries', 0) + 1
+            self._publish_expand_task_content(max_steps=10, wait=0.3)
+        try:
+            latest = self.publish_parser.collect_groups()
+            scoped = self._publish_scoped_groups(latest)
+        except Exception as exc:
+            print(f"    [范围] 重新确定范围失败：{str(exc)[:100]}")
+            return []
+        print(f"    [范围] 重新确定后范围 {len(scoped)}/{len(latest)}")
+        return scoped
+
     def _publish_group_in_scope(self, group) -> bool:
         try:
             return bool(self._publish_scoped_groups([{'element': group}]))
@@ -13335,7 +13666,11 @@ class AISolver:
                 groups = self._publish_scoped_groups(self.publish_parser.collect_groups())
                 before = len(groups)
                 if not groups:
-                    return False
+                    # 范围内还没有题组：滚动一段触发懒加载，让下一轮重新取范围
+                    if getattr(self, '_publish_empty_scope_revealed', False):
+                        return False
+                    self._publish_empty_scope_revealed = True
+                    return self._publish_expand_task_content(max_steps=4, wait=0.25)
                 self.driver.execute_script(
                     "arguments[0].scrollIntoView({block: 'end', inline: 'nearest'});",
                     groups[-1]['element'])
@@ -13367,6 +13702,10 @@ class AISolver:
             except ValueError as exc:
                 print(f"    {exc}")
                 return 'error'
+
+            if not scoped_groups:
+                # 锚点识别时题组可能还没渲染完；先滚动再取一次，避免误判为空
+                scoped_groups = self._publish_recover_scope(groups)
 
             for passage in parser.collect_passages(groups):
                 self.ai_client.add_passage_if_new(passage)
