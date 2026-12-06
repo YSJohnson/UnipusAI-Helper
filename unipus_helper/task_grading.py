@@ -193,9 +193,240 @@ def task_scoring(index, unit_id, section, name):
 
 
 def _task_keys(tasks):
-    keys = [(t.get('_unit_id'), _path(t.get('section') or ''), _clean(t.get('l1_title')))
+    keys = [task_key(t.get('_unit_id'), t.get('section') or '', t.get('l1_title'))
             for t in tasks]
     return keys, Counter(keys)
+
+
+def task_key(unit_id, section, name):
+    """目录行/容器节点的统一键：(单元, 分节路径, 行名)。"""
+    return (unit_id, _path(section or ''), _clean(name))
+
+
+def _leaf_record(node):
+    progress = node.get('finishProgress')
+    return {
+        'nodeId': str(node.get('nodeId') or ''),
+        'tabType': str(node.get('tabType') or ''),
+        'name': str(node.get('name') or node.get('caption') or '').strip(),
+        'finishProgress': int(progress) if type(progress) in (int, float) else None,
+    }
+
+
+def build_leaf_index(units):
+    """目录行键 → 该行容器节点下全部叶子（递归，含嵌套容器）。
+
+    与 `build_record_index` 的容器键完全一致；同一路径同名容器出现多次时
+    置为 None，交给调用方沿用旧判定，避免把任务挂到错误的行上。
+    """
+    found = defaultdict(list)
+
+    def collect_leaves(node):
+        children = node.get('children')
+        if not isinstance(children, list) or not children:
+            return [_leaf_record(node)] if _is_leaf_node(node) else []
+        leaves = []
+        for child in children:
+            leaves.extend(collect_leaves(child))
+        return leaves
+
+    def visit(node, unit_id, parents):
+        if not isinstance(node, dict):
+            return
+        name = ' '.join(str(node.get(k) or '').strip() for k in ('caption', 'name')).strip()
+        children = node.get('children')
+        if isinstance(children, list) and children:
+            if node.get('role') == 'node' and name:
+                key = (unit_id, tuple(_clean(p) for p in parents), _clean(name))
+                found[key].append(collect_leaves(node))
+            for child in children:
+                visit(child, unit_id, parents + ([name] if name else []))
+
+    for unit in units:
+        unit_id = unit.get('unit_id')
+        if not unit_id:
+            continue
+        for root in unit.get('tree', []):
+            if isinstance(root, dict) and root.get('nodeId') == unit_id and root.get('role') == 'unit':
+                for child in root.get('children', []):
+                    visit(child, unit_id, [])
+    return {key: values[0] if len(values) == 1 else None
+            for key, values in found.items()}
+
+
+TAB_TYPE_TEXT = {
+    'text': '文本',
+    'task': '任务',
+    'video': '视频',
+    'discussion': '讨论',
+    'ut': '单元测试',
+}
+
+# 助手不处理的叶子：讨论区需要人工参与，task 中的附件/上传类需要手动上传。
+# 只按明确的附件/上传语义识别，避免“听音频后选择”这类普通听力客观题被误判。
+# 这组叶子只用于“可自动化”口径的诊断与展示，不改变平台行状态的最终判定。
+NON_AUTOMATABLE_TAB_TYPES = frozenset({'discussion'})
+MANUAL_UPLOAD_TASK_PATTERN = re.compile(r'上传|附件|拍照')
+
+
+def leaf_type_text(tab_type):
+    value = str(tab_type or '')
+    return TAB_TYPE_TEXT.get(value, value or '未知')
+
+
+def leaf_is_automatable(leaf):
+    """助手是否能实际推进该叶子。discussion 与需手动上传的 task 返回 False。"""
+    tab_type = str(leaf.get('tabType') or '')
+    if tab_type in NON_AUTOMATABLE_TAB_TYPES:
+        return False
+    if tab_type == 'task' and MANUAL_UPLOAD_TASK_PATTERN.search(str(leaf.get('name') or '')):
+        return False
+    return True
+
+
+def leaf_exclusion_reason(leaf):
+    tab_type = str(leaf.get('tabType') or '')
+    if tab_type == 'discussion':
+        return '讨论区需人工参与'
+    if tab_type == 'task' and MANUAL_UPLOAD_TASK_PATTERN.search(str(leaf.get('name') or '')):
+        return '需手动上传附件'
+    return ''
+
+
+def _leaf_progress(leaf, fresh_progress=None):
+    node_id = str(leaf.get('nodeId') or '')
+    if fresh_progress is not None:
+        return fresh_progress.get(node_id)
+    return leaf.get('finishProgress')
+
+
+def _leaf_complete(progress):
+    return type(progress) in (int, float) and progress >= 100
+
+
+def summarize_leaf_completion(leaves, fresh_progress=None):
+    """按叶子判定完成：finishProgress 为数值且 >=100 才算完成。
+
+    平台总进度以全部叶子为分母（325/508=63.98%≈63.9%），空进度不计完成；
+    实测 138 个目录行状态与该规则 138/138 一致，因此空进度按“未完成”处理。
+    fresh_progress 为 {nodeId: finishProgress} 的新读数；未提供时用扫描快照。
+    """
+    leaves = leaves or []
+    completed = 0
+    pending = []
+    for leaf in leaves:
+        progress = _leaf_progress(leaf, fresh_progress)
+        if _leaf_complete(progress):
+            completed += 1
+        else:
+            pending.append({
+                'nodeId': str(leaf.get('nodeId') or ''),
+                'tabType': str(leaf.get('tabType') or ''),
+                'name': str(leaf.get('name') or ''),
+            })
+    return {
+        'total': len(leaves),
+        'completed': completed,
+        'pending': pending,
+        'complete': bool(leaves) and not pending,
+    }
+
+
+def summarize_automatable_completion(leaves, fresh_progress=None):
+    """只统计助手可推进的叶子，并单列被排除的不可自动化叶子。
+
+    这是放宽口径的诊断结果。基于 138 行快照实测：
+    - 全叶子必须 100：138/138 与平台行状态一致；
+    - 排除 discussion 20 个 + 多媒体上传 7 个（共 27 个叶子、涉及 27 行）：
+      121/138，17 行会在平台仍为“进行中”时被误判完成；
+    - 只算 task/video/ut：120/138（13 行误判完成、5 行漏判）。
+    因此该口径只用于展示/日志，不用于最终确认。
+    """
+    leaves = leaves or []
+    required = [leaf for leaf in leaves if leaf_is_automatable(leaf)]
+    excluded = []
+    for leaf in leaves:
+        if leaf_is_automatable(leaf):
+            continue
+        progress = _leaf_progress(leaf, fresh_progress)
+        excluded.append({
+            'nodeId': str(leaf.get('nodeId') or ''),
+            'tabType': str(leaf.get('tabType') or ''),
+            'name': str(leaf.get('name') or ''),
+            'finishProgress': int(progress) if type(progress) in (int, float) else None,
+            'excludedReason': leaf_exclusion_reason(leaf),
+        })
+    summary = summarize_leaf_completion(required, fresh_progress)
+    summary['excluded'] = excluded
+    summary['excludedCount'] = len(excluded)
+    return summary
+
+
+def leaf_detail_rows(leaves, fresh_progress=None):
+    """生成界面/日志用的逐叶子明细。"""
+    rows = []
+    for leaf in leaves or []:
+        progress = _leaf_progress(leaf, fresh_progress)
+        complete = _leaf_complete(progress)
+        automatable = leaf_is_automatable(leaf)
+        reason = leaf_exclusion_reason(leaf)
+        if automatable:
+            if complete:
+                state_text = '已完成'
+            elif progress is None:
+                state_text = '未完成：平台未返回进度'
+            else:
+                state_text = f'未完成：{int(progress)}%'
+        else:
+            state_text = f'未计入：{reason}' + ('（已完成）' if complete else '')
+        rows.append({
+            'nodeId': str(leaf.get('nodeId') or ''),
+            'tabType': str(leaf.get('tabType') or ''),
+            'typeText': leaf_type_text(leaf.get('tabType')),
+            'name': str(leaf.get('name') or leaf.get('nodeId') or ''),
+            'finishProgress': int(progress) if type(progress) in (int, float) else None,
+            'progressText': str(int(progress)) if type(progress) in (int, float) else '—',
+            'counted': automatable,
+            'countedText': '计入' if automatable else '未计入',
+            'excludedReason': reason,
+            'complete': complete,
+            'reason': '' if complete else state_text,
+            'stateText': state_text,
+        })
+    return rows
+
+
+STATUS_TEXT = {'done': '已完成', 'doing': '进行中', 'todo': '未开始', 'unknown': '未知'}
+
+
+def row_status_text(status):
+    return STATUS_TEXT.get(status, '未知')
+
+
+def leaf_excluded_text(excluded, limit=3):
+    parts = [f"{item.get('tabType') or '?'}:{item.get('nodeId') or '?'}"
+             for item in excluded or []]
+    text = '、'.join(parts[:limit])
+    if len(parts) > limit:
+        text += f' …(+{len(parts) - limit})'
+    return text
+
+
+def leaf_pending_text(pending, limit=5):
+    parts = [f"{item.get('tabType') or '?'}:{item.get('nodeId') or '?'}"
+             for item in pending or []]
+    text = '、'.join(parts[:limit])
+    if len(parts) > limit:
+        text += f' …(+{len(parts) - limit})'
+    return text
+
+
+def attach_task_leaves(tasks, index):
+    """把目录行对应的叶子清单挂到任务上，供处理结束后核对平台完成度。"""
+    keys, counts = _task_keys(tasks)
+    for task, key in zip(tasks, keys):
+        leaves = index.get(key) if key[0] and counts[key] == 1 else None
+        task['_leaf_nodes'] = [dict(leaf) for leaf in leaves] if leaves is not None else None
 
 
 def assign_task_scoring(tasks, index):

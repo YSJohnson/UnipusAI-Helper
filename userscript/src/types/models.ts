@@ -97,6 +97,8 @@ export interface RecordItem {
   name?: string;
   prompt?: string;
   lines?: string[];
+  context?: string;
+  word_bank?: string;
   vocab?: boolean;
   role_play?: boolean;
   group_type?: string;
@@ -228,6 +230,7 @@ export interface GradingRecord {
 }
 
 export type SkipRecordMode = 'off' | 'follow_aloud' | 'all';
+export type SttEngine = 'openai' | 'tencent';
 export type TtsEngine = 'openai' | 'custom' | 'off';
 
 export interface UserConfig {
@@ -252,9 +255,14 @@ export interface UserConfig {
 
   // 浏览器原生增强字段（Python 侧无对应项）
   stt_enabled: boolean;
+  stt_engine: SttEngine;
   stt_base_url: string;
   stt_api_key: string;
   stt_model: string;
+  stt_tencent_app_id: string;
+  stt_tencent_secret_id: string;
+  stt_tencent_secret_key: string;
+  stt_tencent_engine_type: string;
   tts_engine: TtsEngine;
   tts_base_url: string;
   tts_api_key: string;

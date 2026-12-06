@@ -382,6 +382,8 @@ export function extractDirectionsFromPage(doc: Document): string {
     '.abs-direction .content',
     '.abs-direction',
     '.direction-container',
+    '[class*="pclayout--direction-con"]',
+    '[class*="pclayout--directionPanel"]',
   ];
   for (const selector of tiers) {
     const hits = queryAllRaw(doc, selector);
@@ -716,6 +718,10 @@ const RECORD_BUTTON_SELECTOR = [
 const VIDEO_CONTROL_SELECTOR = [
   'textarea',
   'input:not([type="hidden"])',
+  '.question-inputbox',
+  '.question-inputbox [contenteditable="true"]',
+  '.question-common-abs-reply [contenteditable="true"]',
+  '.layout-reply-container [contenteditable="true"]',
   '.fe-scoop',
   '.question-common-abs-choice',
   '.option',
@@ -789,7 +795,8 @@ const LOADING_INDICATOR_SELECTOR =
 
 /** 纯展示（导语 / 名言 / 阅读）页可能用的内容容器。 */
 const DISPLAY_CONTAINER_SELECTOR =
-  '.layoutBody-container, .layout-container, .question-common-course-page, .component-htmlview';
+  '.layoutBody-container, .layout-container, .question-common-course-page, .component-htmlview, ' +
+  '[class*="pclayout--main-"], [class*="pclayout--flowLayoutScroll"], .html-view';
 
 function isInteractionVisible(element: Element, win?: Window | null): boolean {
   if (!isReallyVisible(element, win)) return false;
@@ -963,13 +970,14 @@ export class V2QuestionParser {
     containers.push(queryAll(target, '.question-video-dub-pc', this.win));
     // 5. 录音题容器
     containers.push(this._findRecordContainers(target));
-    // 6. 自评清单（got it + table + border icon）—— 必须带边框图标，否则会把
+    // 6. 自评清单（got it + table + border icon，或新版 exit-ticket-pc）—— 必须带边框图标，否则会把
     //    普通表格 / 排序题提前吞进 tier 6，导致 tier 11 永远不可达。
-    containers.push(
-      queryAll(target, '.layoutBody-container', this.win).filter((element) =>
+    containers.push([
+      ...queryAll(target, '.layoutBody-container', this.win).filter((element) =>
         this._looksLikeSelfCheck(element),
       ),
-    );
+      ...queryAll(target, '[data-btntype="exitTicket"]', this.win),
+    ]);
     // 7. 量表评分 / 滑块自我评估（`.pc-question-evaluation`）
     containers.push(queryAll(target, '.pc-question-evaluation', this.win));
     // 8. 阅读问答
@@ -1025,20 +1033,22 @@ export class V2QuestionParser {
     //     `.layout-container` / `.layoutBody-container` 整页作用域内是否含作答控件）
     const VIDEO_WIDGET_EXCLUDE =
       '.question-common-abs-choice, .question-common-abs-banked-cloze, .question-inputbox, ' +
-      '.option, .fe-scoop, textarea, input[type="text"], .scoop-select-wrapper, [role="combobox"]';
-    const videoTier = queryAll(
-      target,
-      '.layoutBody-container, .question-video-point-read, .video-box, .video-js, ' +
-        '.question-video-player',
-      this.win,
-    ).filter((element) => {
-      if (!element.querySelector('video, .video-js, .question-video-player')) return false;
-      const scope = element.closest('.layout-container, .layoutBody-container') ?? element;
-      const widgets = [...scope.querySelectorAll(VIDEO_WIDGET_EXCLUDE)].filter(
-        (widget) => !widget.closest('.popupBox, .questionReplyBox, .video-popup'),
-      );
-      return widgets.length === 0;
-    });
+      '.option, .fe-scoop, textarea, input[type="text"], .scoop-select-wrapper, [role="combobox"], ' +
+      '[class*="sequence-pc--sequence-container"], [class*="sequence-pc-card--item"], ' +
+      '.question-inputbox [contenteditable="true"], .question-common-abs-reply [contenteditable="true"], ' +
+      '.layout-reply-container [contenteditable="true"]';
+    const pageWidgets = queryAll(target, VIDEO_WIDGET_EXCLUDE, this.win).filter(
+      (widget) => !widget.closest('.popupBox, .questionReplyBox, .video-popup'),
+    );
+    const videoTier =
+      pageWidgets.length > 0
+        ? []
+        : queryAll(
+            target,
+            '.layoutBody-container, .question-video-point-read, .video-box, .video-js, ' +
+              '.question-video-player',
+            this.win,
+          ).filter((element) => Boolean(element.querySelector('video, .video-js, .question-video-player')));
     // 只保留最外层容器（`.video-box` 嵌在 `.layoutBody-container` 时不要重复解析）
     containers.push(
       videoTier.filter(
@@ -1063,6 +1073,34 @@ export class V2QuestionParser {
     containers.push(
       queryAll(target, '.question-common-abs-reply', this.win).filter(
         (element) => element.querySelector('textarea, .fe-scoop input'),
+      ),
+    );
+    // 16. CSS Modules 题面容器（如 `questions--question-*` / `questions--questionDefault-*` / `pclayout--main-*` 内含 textarea、填空 input 或单选/多选）
+    const cssModuleContainers = queryAll(
+      target,
+      '[class*="questions--question"], .questions, [class*="pclayout--main-"]',
+      this.win,
+    ).filter((element) => {
+      if (element.querySelector(FILL_TEXTAREA_SELECTOR)) return true;
+      if (element.querySelector('input[type="radio"], input[type="checkbox"], ul[class*="single-choice"]')) {
+        return true;
+      }
+      const inputs = queryAll(element, FILL_INPUT_SELECTOR, this.win);
+      return inputs.some((inp) => !inp.closest('.video-js, .popupBox'));
+    });
+    containers.push(
+      cssModuleContainers.filter(
+        (element) =>
+          !cssModuleContainers.some((other) => other !== element && element.contains(other)),
+      ),
+    );
+
+    // 17. 独立挂载的单词闪卡容器（如 `#main-top` 内的 `.vocaluarContaner`）
+    containers.push(
+      queryAll(
+        target,
+        '.vocaluarContaner, .vocContainer, .vocabulary-flashcard, .flashcard-container',
+        this.win,
       ),
     );
 
@@ -1177,6 +1215,14 @@ export class V2QuestionParser {
         text: textOf(row.querySelector('.component-htmlview')) || textOf(row),
         lines: linesOf(row).slice(0, 4),
         url: audioUrlOf(row),
+        role_play: true,
+      });
+    }
+    if (!items.length) {
+      // Step 1（尚未选角色）时 `.list-item-review` 尚未挂载；补占位项确保
+      // skip_record_mode / 自提交判定 / 官方答案对齐均能识别为角色扮演题。
+      items.push({
+        text: '角色扮演',
         role_play: true,
       });
     }
@@ -1454,6 +1500,347 @@ export class V2QuestionParser {
     const vocabWrapper = matchesAny(container, '.vocabulary-wrapper')
       ? container
       : container.querySelector('.vocabulary-wrapper');
+    const doc = container.ownerDocument;
+    const directions = doc ? extractDirectionsFromPage(doc) : '';
+    const materialNode =
+      container.querySelector('.layout-material-container, .material-container, .word-bank') ??
+      doc?.querySelector('.layout-material-container, .material-container, .word-bank') ??
+      null;
+    const wordBankLines = materialNode
+      ? linesOf(materialNode).filter((line) => line.length > 0 && line.length <= 200)
+      : [];
+    const wordBankText = cleanText(wordBankLines.join('\n')).slice(0, 1500);
+    // 明确要求「朗读对话/短文/发音/语调」且无词库与填空指令的题目（如 Pronunciation 的 Oral practice），
+    // 文本里的 <u> / border-bottom 用于标注重读或易混音（如 off / of），绝不按填空下划线启发式替换。
+    const isReadAloudOnlyDirections =
+      !wordBankLines.length &&
+      /(?:read\s+(?:the\s+)?(?:conversation|dialogue|dialog|passage|sentences?|words?|text)\s+aloud|pronounce|intonation|stress)/i.test(
+        directions,
+      ) &&
+      !/(?:complete|fill\s+in|missing\s+words?|in\s+the\s+box|word\s+bank)/i.test(directions);
+
+    const stripScoreNoiseLine = (raw: string): string =>
+      cleanText(
+        String(raw ?? '')
+          .replace(/Your\s+browser\s+does\s+not\s+support\s+the\s+(?:audio|video)\s+element\.?/gi, ' ')
+          .replace(/您的浏览器不支持\s*(?:audio|video|音频|视频)[^\n。.]*[。.]?/gi, ' ')
+          .replace(/(?:准确度|流利度|完整度|总分|得分)\s*[：:]\s*\d+(?:\.\d+)?/g, ' ')
+          .replace(/(?:^|\s)(?:回放|重录|录音|停止录音|开始录音|播放原声|原声|试听)(?=\s|$)/g, ' ')
+          .replace(/^\s*\d{1,3}\s*(?=[A-Za-z][A-Za-z.\s]{0,20}\s*[:：])/, '')
+          .replace(/^\s*\d{1,3}\s*$/, ''),
+      );
+
+    const stripScoreNoise = (raw: string): string =>
+      String(raw ?? '')
+        .split(/\r?\n/)
+        .map((line) => stripScoreNoiseLine(line))
+        .filter(Boolean)
+        .join('\n');
+
+    const isInstructionLine = (raw: string): boolean =>
+      /^(?:directions?|note|tips?|instructions?|requirements?)\s*[:：]/i.test(
+        stripScoreNoiseLine(raw),
+      );
+
+    const isLikelySpokenSentence = (raw: string): boolean => {
+      const cleaned = stripScoreNoise(raw);
+      if (!cleaned || isInstructionLine(cleaned)) return false;
+      return (
+        /[A-Za-z]/.test(cleaned) ||
+        /[_\uFF3F\u2581\u2582\u2014\u2015\u2500]{2,}/.test(cleaned) ||
+        /^[!?.]+$/.test(cleaned)
+      );
+    };
+
+    const joinUniqueLines = (itemsToJoin: readonly string[]): string => {
+      const out: string[] = [];
+      const seen = new Set<string>();
+      for (const entry of itemsToJoin) {
+        for (const rawLine of String(entry ?? '').split(/\r?\n/)) {
+          const line = stripScoreNoiseLine(rawLine);
+          if (!line || !isLikelySpokenSentence(line)) continue;
+          const key = line.toLowerCase();
+          if (seen.has(key)) continue;
+          seen.add(key);
+          out.push(line);
+        }
+      }
+      return out.join('\n');
+    };
+
+    const topLevelViewsOf = (
+      root: Element,
+      predicate?: (node: Element) => boolean,
+    ): Element[] => {
+      const all = queryAllRaw(root, '.component-htmlview').filter(
+        (node) =>
+          !node.closest(
+            '.layout-direction-container, .layout-material-container, .material-container, .word-bank, .question-audio, .audio-replay',
+          ) && (!predicate || predicate(node)),
+      );
+      const set = new Set(all);
+      return all.filter((node) => {
+        let p = node.parentElement;
+        while (p && p !== root) {
+          if (set.has(p)) return false;
+          p = p.parentElement;
+        }
+        return true;
+      });
+    };
+
+    const BLANK_CHAR_RE = /[_\uFF3F\u2581\u2582\u2014\u2015\u2500]{2,}|\[\s*\]|\(\s{2,}\)|（\s*）/;
+
+    const isBeforeElement = (node: Element, anchor: Element): boolean => {
+      try {
+        const pos = node.compareDocumentPosition(anchor);
+        return Boolean(pos & 4);
+      } catch {
+        return true;
+      }
+    };
+
+    const textWithVisualBlanks = (node: Element | null | undefined): string => {
+      if (!node) return '';
+      const extractSanitizedText = (target: Element): string => {
+        try {
+          const clone = target.cloneNode(true) as Element;
+          for (const noise of clone.querySelectorAll(
+            'audio, video, script, style, button, .score_layout, .record-icon, .button-record, .audio-replay, .record-button-wrap, .record-button-group, .ucomp-recorder, .practice-recorder',
+          )) {
+            noise.remove();
+          }
+          const ownerDoc = clone.ownerDocument;
+          if (ownerDoc) {
+            for (const br of clone.querySelectorAll('br')) {
+              br.replaceWith(ownerDoc.createTextNode('\n'));
+            }
+            for (const block of clone.querySelectorAll(
+              'p, div, li, blockquote, tr, h1, h2, h3, h4, h5, h6',
+            )) {
+              if (block === clone) continue;
+              block.before(ownerDoc.createTextNode('\n'));
+              block.after(ownerDoc.createTextNode('\n'));
+            }
+          }
+          return String(clone.textContent ?? '')
+            .split(/\r?\n/)
+            .map((line) => cleanText(line))
+            .filter(Boolean)
+            .join('\n');
+        } catch {
+          return textOf(target);
+        }
+      };
+      const rawText = extractSanitizedText(node);
+      if (BLANK_CHAR_RE.test(rawText)) {
+        return rawText.replace(/[_\uFF3F\u2581\u2582\u2014\u2015\u2500]{2,}/g, ' ____ ');
+      }
+      if (isReadAloudOnlyDirections) {
+        return rawText;
+      }
+      try {
+        const origCandidates = [...node.querySelectorAll('*')];
+        const blankFlags: boolean[] = origCandidates.map((el) => {
+          if (
+            el.closest(
+              'audio, video, script, style, .audio-replay, .record-button-wrap, .record-button-group, .ucomp-recorder, .practice-recorder',
+            )
+          ) {
+            return false;
+          }
+          if (el.tagName === 'INPUT' || el.tagName === 'HR') return true;
+          const inner = (el.textContent ?? '').replace(/[\s\u00a0_\uFF3F\u2581\u2582]+/g, '');
+          if (inner.length > 0) return false;
+          if (el.querySelector('input, hr, button, audio, video')) return false;
+          const hasChildNonEmpty = [...el.children].some(
+            (child) =>
+              (child.textContent ?? '').replace(/[\s\u00a0_\uFF3F\u2581\u2582]+/g, '').length > 0,
+          );
+          if (hasChildNonEmpty) return false;
+          if (el.tagName !== 'SVG' && el.children.length > 0) return false;
+
+          const cls = (el.getAttribute('class') ?? '').toLowerCase();
+          if (/(?:divider|separator|split|spacer)/.test(cls)) return false;
+          const style = (el.getAttribute('style') ?? '').toLowerCase();
+          if (
+            el.tagName === 'U' ||
+            el.tagName === 'INS' ||
+            /(?:blank|underline|fill|gap|slot|scoop|empty|missing|line|space|dash)/.test(cls) ||
+            /border-bottom|text-decoration\s*:\s*[^;]*underline/.test(style) ||
+            /[\u00a0]{2,}/.test(el.textContent ?? '')
+          ) {
+            return true;
+          }
+          if (this.win && typeof this.win.getComputedStyle === 'function') {
+            try {
+              const cs = this.win.getComputedStyle(el);
+              const borderBottomWidth = Number.parseFloat(cs.borderBottomWidth || '0') || 0;
+              const hasBottomBorder =
+                cs.borderBottomStyle !== 'none' &&
+                cs.borderBottomStyle !== 'hidden' &&
+                borderBottomWidth > 0;
+              const hasUnderline = String(
+                cs.textDecorationLine || cs.textDecoration || '',
+              ).includes('underline');
+              const cssWidth = Number.parseFloat(cs.width || '0') || 0;
+              if (hasBottomBorder || hasUnderline || (cs.display === 'inline-block' && cssWidth >= 24)) {
+                return true;
+              }
+            } catch {
+              // ignore
+            }
+          }
+          try {
+            const rect = el.getBoundingClientRect();
+            if (rect && rect.width >= 24 && rect.height >= 0 && rect.height <= 40) {
+              return true;
+            }
+          } catch {
+            // ignore
+          }
+          return false;
+        });
+
+        if (blankFlags.some(Boolean)) {
+          const clone = node.cloneNode(true) as Element;
+          const cloneCandidates = [...clone.querySelectorAll('*')];
+          let replaced = false;
+          for (let i = cloneCandidates.length - 1; i >= 0; i -= 1) {
+            if (!blankFlags[i]) continue;
+            const target = cloneCandidates[i];
+            if (!target || !target.parentNode) continue;
+            target.replaceWith(' ____ ');
+            replaced = true;
+          }
+          if (replaced) {
+            const withBlanks = extractSanitizedText(clone);
+            if (withBlanks) return withBlanks;
+          }
+        }
+      } catch {
+        // ignore
+      }
+      const stripped = stripScoreNoise(rawText);
+      if (
+        /^\s*(?:\d+\s*[.、)]\s*)?(?:(?:Student|Speaker|Man|Woman)\s*)?[A-Za-z]\s*[:：]\s*[!?,.;:]/i.test(
+          stripped,
+        )
+      ) {
+        return stripped.replace(
+          /^(\s*(?:\d+\s*[.、)]\s*)?(?:(?:Student|Speaker|Man|Woman)\s*)?[A-Za-z]\s*[:：]\s*)([!?,.;:])/i,
+          '$1____ $2',
+        );
+      }
+      if (/^[!?,.;:]/.test(stripped)) {
+        return `____ ${stripped}`;
+      }
+      return rawText;
+    };
+
+    const singleButtonScopeOf = (button: Element, initialRow: Element): Element => {
+      let scope = initialRow;
+      let cursor = initialRow.parentElement;
+      let depth = 0;
+      while (cursor && depth < 6) {
+        if (this._visible(cursor, RECORD_BUTTON_SELECTOR).length !== 1) break;
+        const views = topLevelViewsOf(cursor, (node) => isBeforeElement(node, button))
+          .map((node) => stripScoreNoise(textWithVisualBlanks(node)))
+          .filter((text) => isLikelySpokenSentence(text));
+        const hasBlankView = views.some((text) => BLANK_CHAR_RE.test(text));
+        const fallback = stripScoreNoise(textWithVisualBlanks(cursor));
+        if (views.length || isLikelySpokenSentence(fallback)) {
+          scope = cursor;
+          if (hasBlankView) break;
+        }
+        if (cursor === container) break;
+        cursor = cursor.parentElement;
+        depth += 1;
+      }
+      return scope;
+    };
+
+    const collectPrecedingSiblingLines = (anchor: Element): string[] => {
+      const lines: string[] = [];
+      let cursor: Element | null = anchor;
+      for (let up = 0; up < 3 && cursor; up += 1) {
+        let sib = cursor.previousElementSibling;
+        let steps = 0;
+        while (sib && steps < 20) {
+          if (sib.matches(RECORD_BUTTON_SELECTOR) || sib.querySelector(RECORD_BUTTON_SELECTOR)) {
+            break;
+          }
+          if (
+            sib.matches(
+              '.question-audio, .layout-direction-container, .layout-material-container, .word-bank',
+            ) ||
+            sib.querySelector('.question-audio') ||
+            (sib.querySelector('audio') && !sib.querySelector('.component-htmlview'))
+          ) {
+            break;
+          }
+          const sibViews = topLevelViewsOf(sib)
+            .map((node) => stripScoreNoise(textWithVisualBlanks(node)))
+            .filter((text) => isLikelySpokenSentence(text));
+          if (sibViews.length) {
+            lines.push(...sibViews.reverse());
+          } else {
+            const sibText = stripScoreNoise(textWithVisualBlanks(sib));
+            if (isLikelySpokenSentence(sibText)) lines.push(sibText);
+          }
+          if (lines.some((line) => BLANK_CHAR_RE.test(line))) return lines;
+          sib = sib.previousElementSibling;
+          steps += 1;
+        }
+        if (lines.length) return lines;
+        const parent: Element | null = cursor.parentElement;
+        if (!parent || this._visible(parent, RECORD_BUTTON_SELECTOR).length !== 1) break;
+        cursor = parent;
+      }
+      return lines;
+    };
+
+    const pickTargetLine = (button: Element, row: Element, scope: Element): string => {
+      const rowViews = topLevelViewsOf(row, (node) => isBeforeElement(node, button))
+        .map((node) => stripScoreNoise(textWithVisualBlanks(node)))
+        .filter((text) => isLikelySpokenSentence(text));
+      const rowBlank = [...rowViews].reverse().find((text) => BLANK_CHAR_RE.test(text));
+      if (rowBlank) return rowBlank;
+
+      const scopeViewsBefore = topLevelViewsOf(scope, (node) => isBeforeElement(node, button))
+        .map((node) => stripScoreNoise(textWithVisualBlanks(node)))
+        .filter((text) => isLikelySpokenSentence(text));
+      const scopeBlank = [...scopeViewsBefore].reverse().find((text) => BLANK_CHAR_RE.test(text));
+      if (scopeBlank) return scopeBlank;
+
+      const siblingLines = collectPrecedingSiblingLines(scope);
+      const siblingBlank = siblingLines.find((text) => BLANK_CHAR_RE.test(text));
+      if (siblingBlank) return siblingBlank;
+
+      // 无挖空时，若同一录音按钮前有多行对话/多句文本（如 Oral practice 2/4 的多句对话），按顺序完整合并
+      if (rowViews.length) return joinUniqueLines(rowViews);
+
+      const isRecorderShell = row.matches(
+        '.record-button-group, .record-button-wrap, .ucomp-recorder, .practice-recorder',
+      );
+      if (!isRecorderShell) {
+        const rawRowText = stripScoreNoise(textWithVisualBlanks(row));
+        if (isLikelySpokenSentence(rawRowText)) return rawRowText;
+      }
+
+      if (scopeViewsBefore.length) return joinUniqueLines(scopeViewsBefore);
+      if (siblingLines.length) return joinUniqueLines([...siblingLines].reverse());
+
+      const allRowViews = topLevelViewsOf(row)
+        .map((node) => stripScoreNoise(textWithVisualBlanks(node)))
+        .filter((text) => isLikelySpokenSentence(text));
+      if (allRowViews.length) return joinUniqueLines(allRowViews);
+
+      const rawScopeText = stripScoreNoise(textWithVisualBlanks(scope));
+      if (isLikelySpokenSentence(rawScopeText)) return rawScopeText;
+      return '';
+    };
+
     const items: RecordItem[] = [];
     const seenRows = new Set<Element>();
     for (const [buttonIndex, button] of buttons.entries()) {
@@ -1466,28 +1853,40 @@ export class V2QuestionParser {
         button;
       if (seenRows.has(row)) continue;
       seenRows.add(row);
+      const scope = singleButtonScopeOf(button, row);
       const url = audioUrlOf(row);
+      const sentence = pickTargetLine(button, row, scope);
+      const dialogueContext = stripScoreNoise(textOf(scope)).slice(0, 1200);
+      const fallbackPrompt =
+        stripScoreNoise(textOf(container.querySelector('.component-htmlview'))) || '';
       items.push({
-        text: textOf(row.querySelector('.component-htmlview')) || textOf(row),
+        text: sentence,
         url,
-        lines: linesOf(row).slice(0, 4),
-        prompt: textOf(container.querySelector('.component-htmlview')) || '',
+        lines: linesOf(scope).slice(0, 6),
+        prompt: sentence ? '' : fallbackPrompt,
+        context: dialogueContext,
+        word_bank: wordBankText || undefined,
         group_type: vocabWrapper ? 'vocabulary_group' : undefined,
         // B-16：去重行后仍能用 row_index 找到正确的录音按钮
         row_index: buttonIndex,
       });
     }
     if (!items.length) return null;
+    const hasBlankItem = items.some((item) => /_{2,}|\[\s*\]/.test(String(item.text ?? '')));
     return {
       number: 0,
       text: textOf(container).slice(0, 900) || '跟读录音',
       q_type: QuestionType.RECORD,
       element: container,
+      directions,
+      banked_options: wordBankLines.length ? wordBankLines : undefined,
       record_items: items,
-      // B-3/B-4：有台词无原声可以 TTS 直读，只有两者都空才需要 AI 写稿
-      needs_speech_script: items.some(
-        (item) => !String(item.url ?? '').trim() && !String(item.text ?? '').trim(),
-      ),
+      // B-3/B-4：有台词无原声可以 TTS 直读；既无原声又无台词，或台词含挖空需要补全时才需要 AI
+      needs_speech_script:
+        hasBlankItem ||
+        items.some(
+          (item) => !String(item.url ?? '').trim() && !String(item.text ?? '').trim(),
+        ),
       blank_count: 1,
     };
   }
@@ -1512,6 +1911,18 @@ export class V2QuestionParser {
   }
 
   private _parseSelfCheck(container: Element): ParseResult {
+    const exitTicket = matchesAny(container, '[data-btntype="exitTicket"]')
+      ? container
+      : container.querySelector('[data-btntype="exitTicket"]');
+    if (exitTicket && exitTicket.querySelector('[class*="exit-ticket-pc--checked-div"]')) {
+      return {
+        number: 0,
+        text: textOf(exitTicket).slice(0, 900),
+        q_type: QuestionType.SELF_CHECK,
+        element: container,
+        blank_count: 1,
+      };
+    }
     const table = container.querySelector('.ticket-view table, .ant-table-tbody');
     const pageText = `${textOf(container)} ${directionTextOf(container.ownerDocument)}`;
     if (!table || !/got it/i.test(pageText)) return null;
@@ -1594,13 +2005,18 @@ export class V2QuestionParser {
   }
 
   private _parseVocabularyFlashcard(container: Element): ParseResult {
-    const root = first(container, [
-      '.vocContainer',
-      '.vocabulary-flashcard',
-      '.flashcard-container',
-      '.vocActions',
-      '.vocabulary-actions',
-    ]);
+    const flashcardSelector =
+      '.vocaluarContaner, .vocContainer, .vocabulary-flashcard, .flashcard-container, .vocActions, .vocabulary-actions';
+    const root = container.matches?.(flashcardSelector)
+      ? container
+      : first(container, [
+          '.vocaluarContaner',
+          '.vocContainer',
+          '.vocabulary-flashcard',
+          '.flashcard-container',
+          '.vocActions',
+          '.vocabulary-actions',
+        ]);
     if (!root) return null;
     if (container.querySelector('.option-wrap, .question-common-abs-choice')) return null;
     return {
@@ -1850,7 +2266,13 @@ export class V2QuestionParser {
   }
 
   private _parseListeningFillIn(container: Element, directions: string): ParseResult | null {
-    const inputs = sortInputs(queryAll(container, '.fe-scoop input:not([type="hidden"])', this.win));
+    const inputs = sortInputs(
+      queryAll(
+        container,
+        '.fe-scoop input:not([type="hidden"]), input.fill-blank--bc-input-DelG1, [class*="fill-blank"] input:not([type="hidden"])',
+        this.win,
+      ),
+    );
     if (!inputs.length) return null;
     if (container.querySelector('.option-wrapper .option, .banked-options .option')) return null;
     // B-11：用子串匹配（`Listening` / `Hearing` / `Watching` 都要命中）
@@ -2038,9 +2460,20 @@ export class V2QuestionParser {
   }
 
   private _parseTextInput(container: Element, directions: string): ParseResult {
-    const textareas = queryAll(container, FILL_TEXTAREA_SELECTOR, this.win).filter(
+    let textareas = queryAll(container, FILL_TEXTAREA_SELECTOR, this.win).filter(
       (element) => element.tagName === 'TEXTAREA',
     );
+    if (!textareas.length) {
+      const doc = container.ownerDocument;
+      const hasMedia = Boolean(doc.querySelector('video, audio'));
+      textareas = queryAll(
+        container,
+        hasMedia
+          ? '[contenteditable="true"], [role="textbox"]'
+          : '.question-inputbox [contenteditable="true"], .question-common-abs-reply [contenteditable="true"], .layout-reply-container [contenteditable="true"]',
+        this.win,
+      );
+    }
     if (!textareas.length) return null;
     const doc = container.ownerDocument;
     // 材料只用于写作模式的提纲片段。阅读材料已由 `orchestrator._addPageContext`
@@ -2187,6 +2620,21 @@ export class V2QuestionParser {
         q_type: QuestionType.TEXT,
         element: container,
         inputs: [scoopInput],
+        blank_count: 1,
+        directions,
+      };
+    }
+    const editable = first<HTMLElement>(container, [
+      '[contenteditable="true"]',
+      '[role="textbox"]',
+    ]);
+    if (editable && isReallyVisible(editable, this.win)) {
+      return {
+        number: 0,
+        text: containerText(container),
+        q_type: QuestionType.TEXT,
+        element: container,
+        inputs: [editable as unknown as HTMLTextAreaElement],
         blank_count: 1,
         directions,
       };
@@ -2362,7 +2810,16 @@ export class V2QuestionParser {
     const hasAnalysis =
       /答案解析|评分评语/.test(bodyText) &&
       queryAll(target, '.component-analysis, [class*="analysis"]', this.win).length > 0;
-    if (!hasSummary && !hasAnalysis) return false;
+    const currentUrl = (() => {
+      try {
+        return target.defaultView?.location?.href ?? '';
+      } catch {
+        return '';
+      }
+    })();
+    const isReviewUrl = /[?&#]sequence=review\b/i.test(currentUrl);
+    const hasReference = /\bReference\s*:/i.test(bodyText);
+    if (!hasSummary && !hasAnalysis && !isReviewUrl && !hasReference) return false;
     // 仍可编辑 → 用户还没提交，不能当成解析视图。
     if (
       queryAll(

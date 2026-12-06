@@ -19,10 +19,30 @@ ApplicationWindow {
     property string notice: ""
     property bool noticeOk: true
 
+    function currentApiValues() {
+        return {"base_url": fieldValue("base_url"),
+                "api_key": fieldValue("api_key"),
+                "model": fieldValue("model")}
+    }
+
+    function configBool(value, defaultValue) {
+        if (value === undefined || value === null)
+            return defaultValue
+        if (typeof value === "boolean")
+            return value
+        if (typeof value === "number")
+            return value !== 0
+        let text = String(value).trim().toLowerCase()
+        if (text === "" || text === "none" || text === "null")
+            return defaultValue
+        return ["0", "false", "no", "off", "disabled", "disable"].indexOf(text) < 0
+    }
+
     function saveSettings() {
         let values = {"token_full": tokenInput.text, "debug_mode": debugCheck.checked,
                       "screenshot": screenshotCheck.checked,
                       "answer_api_enabled": answerApiCheck.checked,
+                      "update_check": updateCheck.checked,
                       "skip_record_mode": skipRecordCombo.currentValue || "off"}
         for (let i = 0; i < fields.count; ++i) {
             let row = fields.itemAt(i)
@@ -37,6 +57,9 @@ ApplicationWindow {
     Shortcut { sequences: [StandardKey.Save]; onActivated: window.saveSettings() }
     Shortcut { sequence: "Escape"; onActivated: window.close() }
     Shortcut { sequences: [StandardKey.Close]; onActivated: window.close() }
+    // 配置窗口打开期间禁止换窗：重载会销毁本窗口并丢失未保存编辑。
+    onVisibleChanged: if (typeof uiReloader !== "undefined") uiReloader.setConfigOpen(visible)
+    Component.onCompleted: if (typeof uiReloader !== "undefined") uiReloader.setConfigOpen(visible)
 
     ColumnLayout {
         anchors.fill: parent
@@ -86,32 +109,141 @@ ApplicationWindow {
                                 { key: "tts_proxy", label: "TTS 代理", hint: "可选，例如 http://127.0.0.1:7890" },
                                 { key: "browser", label: "浏览器", hint: "edge（默认）/ chrome" }
                             ]
-                            delegate: RowLayout {
+                            delegate: ColumnLayout {
+                                id: fieldRow
                                 required property var modelData
                                 property string fieldKey: modelData.key
                                 property alias value: input.text
                                 Layout.fillWidth: true
-                                spacing: 16
-                                UiText {
-                                    Layout.preferredWidth: 150
-                                    text: modelData.label; color: Theme.secondary
-                                    font.pixelSize: 13
-                                }
-                                TextField {
-                                    id: input
-                                    objectName: "field_" + modelData.key
+                                spacing: 8
+                                RowLayout {
                                     Layout.fillWidth: true
-                                    implicitHeight: 38
-                                    text: configEditor.values[modelData.key] == null ? "" : String(configEditor.values[modelData.key])
-                                    echoMode: modelData.key === "password" || modelData.key === "api_key" ? TextInput.Password : TextInput.Normal
-                                    placeholderText: modelData.hint
-                                    placeholderTextColor: Theme.muted
-                                    color: Theme.ink; selectionColor: Theme.accentFill
-                                    font.family: Theme.fontFamily; font.pixelSize: 14
-                                    Accessible.name: modelData.label
-                                    background: Rectangle {
-                                        radius: 7; color: Theme.canvas
-                                        border.color: input.activeFocus ? Theme.accent : Theme.line
+                                    spacing: 16
+                                    UiText {
+                                        Layout.preferredWidth: 150
+                                        text: fieldRow.modelData.label; color: Theme.secondary
+                                        font.pixelSize: 13
+                                    }
+                                    TextField {
+                                        id: input
+                                        objectName: "field_" + fieldRow.modelData.key
+                                        Layout.fillWidth: true
+                                        implicitHeight: 38
+                                        text: configEditor.values[fieldRow.modelData.key] == null ? "" : String(configEditor.values[fieldRow.modelData.key])
+                                        echoMode: fieldRow.modelData.key === "password" || fieldRow.modelData.key === "api_key" ? TextInput.Password : TextInput.Normal
+                                        placeholderText: fieldRow.modelData.hint
+                                        placeholderTextColor: Theme.muted
+                                        color: Theme.ink; selectionColor: Theme.accentFill
+                                        font.family: Theme.fontFamily; font.pixelSize: 14
+                                        Accessible.name: fieldRow.modelData.label
+                                        background: Rectangle {
+                                            radius: 7; color: Theme.canvas
+                                            border.color: input.activeFocus ? Theme.accent : Theme.line
+                                        }
+                                    }
+                                }
+                                RowLayout {
+                                    visible: fieldRow.modelData.key === "model"
+                                    Layout.fillWidth: true
+                                    spacing: 16
+                                    Item { Layout.preferredWidth: 150 }
+                                    ColumnLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 8
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 8
+                                            ActionButton {
+                                                objectName: "probeApiButton"
+                                                implicitHeight: 32
+                                                text: configEditor.apiProbeBusy ? "检测中…" : "检测连通性"
+                                                enabled: !configEditor.apiProbeBusy
+                                                onClicked: configEditor.probeApi(window.currentApiValues())
+                                            }
+                                            ActionButton {
+                                                objectName: "fetchModelsButton"
+                                                implicitHeight: 32
+                                                text: configEditor.modelListBusy ? "拉取中…" : "拉取模型清单"
+                                                enabled: !configEditor.modelListBusy
+                                                onClicked: configEditor.fetchModels(window.currentApiValues())
+                                            }
+                                            UiText {
+                                                Layout.fillWidth: true
+                                                text: configEditor.apiProbeStatus
+                                                visible: text !== ""
+                                                color: configEditor.apiProbeOk ? Theme.success : Theme.muted
+                                                font.pixelSize: 12
+                                                wrapMode: Text.WordWrap
+                                            }
+                                        }
+                                        ComboBox {
+                                            id: modelCombo
+                                            objectName: "modelCombo"
+                                            Layout.fillWidth: true
+                                            implicitHeight: 34
+                                            visible: configEditor.modelList.length > 0
+                                            model: configEditor.modelList
+                                            font.family: Theme.fontFamily; font.pixelSize: 13
+                                            Accessible.name: "模型清单"
+                                            onActivated: input.text = String(modelCombo.currentText)
+                                            contentItem: UiText {
+                                                leftPadding: 12; rightPadding: modelCombo.indicator.width + 12
+                                                text: modelCombo.displayText
+                                                font: modelCombo.font
+                                                color: Theme.ink
+                                                verticalAlignment: Text.AlignVCenter
+                                            }
+                                            indicator: UiText {
+                                                x: modelCombo.width - width - 12
+                                                y: modelCombo.topPadding + (modelCombo.availableHeight - height) / 2
+                                                text: "▾"
+                                                color: Theme.muted
+                                                font.pixelSize: 13
+                                            }
+                                            background: Rectangle {
+                                                radius: 7; color: Theme.canvas
+                                                border.color: modelCombo.activeFocus || modelCombo.popup.visible ? Theme.accent : Theme.line
+                                            }
+                                            delegate: ItemDelegate {
+                                                width: modelCombo.width
+                                                highlighted: modelCombo.highlightedIndex === index
+                                                contentItem: UiText {
+                                                    text: modelData
+                                                    color: Theme.ink
+                                                    font.pixelSize: 13
+                                                    verticalAlignment: Text.AlignVCenter
+                                                }
+                                                background: Rectangle {
+                                                    color: highlighted ? Theme.hover : Theme.surface
+                                                }
+                                            }
+                                            popup: Popup {
+                                                y: modelCombo.height + 4
+                                                width: modelCombo.width
+                                                padding: 4
+                                                closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+                                                contentItem: ListView {
+                                                    clip: true
+                                                    // 高度封顶：几百个模型时不能让弹层高过窗口，否则会被定位错位/裁切
+                                                    implicitHeight: Math.min(contentHeight, Math.max(160, Math.min(360, window.height * 0.5)))
+                                                    model: modelCombo.popup.visible ? modelCombo.delegateModel : null
+                                                    currentIndex: modelCombo.highlightedIndex
+                                                    boundsBehavior: Flickable.StopAtBounds
+                                                    ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                                                }
+                                                background: Rectangle {
+                                                    radius: 8; color: Theme.surface; border.color: Theme.line
+                                                }
+                                            }
+                                        }
+                                        UiText {
+                                            Layout.fillWidth: true
+                                            text: configEditor.modelListStatus
+                                            visible: text !== ""
+                                            color: Theme.muted
+                                            font.pixelSize: 12
+                                            wrapMode: Text.WordWrap
+                                        }
                                     }
                                 }
                             }
@@ -211,6 +343,15 @@ ApplicationWindow {
                             Layout.fillWidth: true; spacing: 16
                             UiText { Layout.preferredWidth: 150; text: "调试模式"; color: Theme.secondary; font.pixelSize: 13 }
                             UiCheck { id: debugCheck; objectName: "field_debug_mode"; text: "开启调试输出"; checked: !!configEditor.values.debug_mode; Layout.fillWidth: true }
+                        }
+                        RowLayout {
+                            Layout.fillWidth: true; spacing: 16
+                            UiText { Layout.preferredWidth: 150; text: "更新检查"; color: Theme.secondary; font.pixelSize: 13 }
+                            ColumnLayout {
+                                Layout.fillWidth: true; spacing: 4
+                                UiCheck { id: updateCheck; objectName: "field_update_check"; text: "启动时检查 GitHub 上的新版本（仅提示，不自动更新）"; checked: window.configBool(configEditor.values.update_check, true); Layout.fillWidth: true }
+                                UiText { text: "发现新版本时只在工作台顶部提示一次，不会自动下载或执行 git 命令；关闭后启动时不再联网检查。"; color: Theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                            }
                         }
                         RowLayout {
                             Layout.fillWidth: true; spacing: 16
