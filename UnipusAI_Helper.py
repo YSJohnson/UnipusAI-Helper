@@ -13458,6 +13458,11 @@ class AISolver:
         if item not in target:
             target.append(item)
 
+    def _publish_diag_flag(self, name: str) -> None:
+        if getattr(self, '_publish_diag', None) is None:
+            self._publish_diag_reset()
+        self._publish_diag[name] = True
+
     @staticmethod
     def _publish_diag_key(key: str) -> str:
         return re.sub(r'\s+', ' ', key or '').strip()[:120] or '未知'
@@ -13608,13 +13613,18 @@ class AISolver:
         self.publish_executor.dismiss_rules_popup()
         with PublishFrameContext(self.driver) as context:
             if not context.entered:
-                print("    未能进入 ipublish 内容 iframe")
+                self._publish_diag_flag('iframe_failed')
+                print(f"    {self._publish_no_content_reason()}")
                 return 'error'
 
             parser = self.publish_parser
             groups = parser.collect_groups()
             if not groups:
-                print("    内容层没有找到题目组（可能仍在加载）")
+                if self._publish_frame_body_rendered():
+                    self._publish_diag_flag('no_groups')
+                else:
+                    self._publish_diag_flag('body_not_rendered')
+                print(f"    {self._publish_no_content_reason()}")
                 return 'done'
 
             try:
@@ -13649,6 +13659,10 @@ class AISolver:
                         '题组被分类为 skip（静态阅读/讨论区）',
                         state['element'], state.get('type', ''))
                     continue
+                if state['kind'] == 'unknown':
+                    self._publish_diag_add(
+                        'unknown_type', state.get('type', ''),
+                        self._publish_group_container(state['element']))
                 if parser.group_submitted(state['element']):
                     self._publish_log_group_event(
                         '题组已提交，跳过', state['element'], state.get('type', ''))
@@ -13709,6 +13723,8 @@ class AISolver:
 
         if not self._publish_wait_group_rendered(group):
             print("    题目组滚动后仍未渲染，跳过该组（下次再处理）")
+            self._publish_diag_add(
+                'render_failed', group_type, self._publish_group_container(group))
             self._publish_processed_groups.add(key)
             return 'skipped'
 
@@ -13721,6 +13737,8 @@ class AISolver:
         print(f"\n    题目组 {group_type}：{len(questions)} 道题")
         if not questions:
             print("    该题目组没有可解析的题目，跳过")
+            self._publish_diag_add(
+                'parse_empty', group_type, self._publish_group_container(group))
             self._publish_processed_groups.add(key)
             return 'skipped'
         self._last_question_types = set(getattr(self, '_last_question_types', None) or ()) | {q.q_type for q in questions}
