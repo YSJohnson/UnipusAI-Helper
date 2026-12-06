@@ -40,6 +40,7 @@ import {
 import { DEFAULT_CONFIG } from '../src/core/config';
 import { isLayoutAvailable } from '../src/browser/domUtils';
 import { installSubmitNetworkHook } from '../src/browser/bootstrap';
+import { generateQuestionsSignature } from '../src/browser/navigator';
 
 // --------------------------------------------------------------------------- //
 // helpers
@@ -4197,6 +4198,292 @@ describe('Issue #82 · banked-cloze block splitting and video-to-next-page tasks
     expect(box.textContent).toBe('The passage highlights cultural heritage.');
     expect(events).toContain('input');
     expect(events).toContain('blur');
+  });
+  it('skips async-rendered page that shows 首次提交时间 after readyTimeoutMs polling', async () => {
+    const { win, doc } = createWindow('<div id="app"></div>');
+    let polls = 0;
+    const orchestrator = new TaskOrchestrator({
+      config: baseConfig(),
+      win,
+      aiClient: null,
+      answerProvider: null,
+      sleepFn: async () => {
+        polls += 1;
+        if (polls === 2) {
+          doc.body.innerHTML = `
+            <div class="layoutBody-container">
+              <div class="question-inputbox">
+                <div class="question-inputbox-header">Write down your answer here.</div>
+                <textarea></textarea>
+              </div>
+            </div>
+            <div class="submit-bar-pc--container-1nNVp">
+              <div class="submit-bar-pc--submit-info-2G09K">
+                <p class="objective-report-info-pc--report-info-obj-2iNVX">首次提交时间：12-06 15:17:30</p>
+              </div>
+            </div>
+          `;
+        }
+      },
+    });
+    const result = await orchestrator.solveV2Task({ doc, win, readyTimeoutMs: 2000 });
+    expect(result.outcome).toBe('already_done');
+  });
+
+  it('advances across .headerbar ul.TabsBox a.topTab tabs after completing a pure video tab', async () => {
+    const { win, doc } = createWindow(`
+      <div class="headerbar">
+        <ul class="TabsBox">
+          <li class="active"><span><a class="topTab" id="tab1">Get the skills</a></span></li>
+          <li class="default"><span><a class="topTab" id="tab2">Use the skills</a></span></li>
+        </ul>
+      </div>
+      <div id="content">
+        <div class="layoutBody-container"><div class="question-video-player"><video src="https://cdn.example.com/skills.mp4"></video></div></div>
+      </div>
+    `);
+    const video = doc.querySelector('video') as HTMLVideoElement;
+    Object.defineProperty(video, 'duration', { value: 1, configurable: true });
+    Object.defineProperty(video, 'currentTime', { value: 1, writable: true, configurable: true });
+    Object.defineProperty(video, 'ended', { value: true, configurable: true });
+    video.play = vi.fn(async () => undefined);
+    doc.querySelector('#tab2')!.addEventListener('click', () => {
+      const lis = doc.querySelectorAll('.headerbar ul.TabsBox > li');
+      lis[0].className = 'default';
+      lis[1].className = 'active';
+      doc.querySelector('#content')!.innerHTML = `
+        <div class="layoutBody-container">
+          <div class="question-inputbox">
+            <div class="question-inputbox-header">Write down your answer here.</div>
+            <textarea></textarea>
+          </div>
+        </div>
+      `;
+    });
+    const orchestrator = new TaskOrchestrator({
+      config: baseConfig({ api_key: 'k', base_url: 'https://api.test/v1', model: 'm', auto_submit: false }),
+      win,
+      aiClient: {
+        enabled: true,
+        ask: vi.fn(async () => 'Sample answer.'),
+      } as unknown as NonNullable<ConstructorParameters<typeof TaskOrchestrator>[0]>['aiClient'],
+      answerProvider: null,
+      media: { solveVideoQuestion: vi.fn(async () => true) },
+      sleepFn: async () => undefined,
+    });
+    const result = await orchestrator.solveV2Task({ doc, win, pageChangeTimeoutMs: 500, pageChangePollMs: 10 });
+    expect(result.outcome).toBe('done');
+    expect(result.pages).toBe(2);
+    expect((doc.querySelector('textarea') as HTMLTextAreaElement).value).toBe('Sample answer.');
+  });
+
+  it('advances to remaining circleTabsBox discompelet subpages before switching headerbar topTab', async () => {
+    const { win, doc } = createWindow(`
+      <div class="headerbar">
+        <ul class="TabsBox">
+          <li class="active"><span><a class="topTab" id="tab1">Use the skills</a></span></li>
+          <li class="default"><span><a class="topTab" id="tab2">Think and speak</a></span></li>
+        </ul>
+      </div>
+      <div class="circleTabsBox">
+        <a class="selected discompelet" id="c1">1</a>
+        <a class="discompelet" id="c2">2</a>
+      </div>
+      <div id="content">
+        <div class="layoutBody-container">
+          <div class="question-inputbox">
+            <div class="question-inputbox-header">Q1</div>
+            <textarea id="ta1"></textarea>
+          </div>
+        </div>
+      </div>
+    `);
+    const visited: string[] = [];
+    doc.querySelector('#c2')!.addEventListener('click', () => {
+      visited.push('c2');
+      doc.querySelector('#c1')!.className = 'compelet';
+      doc.querySelector('#c2')!.className = 'selected discompelet';
+      doc.querySelector('#content')!.innerHTML = `
+        <div class="layoutBody-container">
+          <div class="question-inputbox">
+            <div class="question-inputbox-header">Q2</div>
+            <textarea id="ta2"></textarea>
+          </div>
+        </div>
+      `;
+    });
+    doc.querySelector('#tab2')!.addEventListener('click', () => {
+      visited.push('tab2');
+      const lis = doc.querySelectorAll('.headerbar ul.TabsBox > li');
+      lis[0].className = 'default';
+      lis[1].className = 'active';
+      doc.querySelector('.circleTabsBox')!.innerHTML = '';
+      doc.querySelector('#content')!.innerHTML = `
+        <div class="layoutBody-container">
+          <div class="question-inputbox">
+            <div class="question-inputbox-header">Q3</div>
+            <textarea id="ta3"></textarea>
+          </div>
+        </div>
+      `;
+    });
+    const orchestrator = new TaskOrchestrator({
+      config: baseConfig({ api_key: 'k', base_url: 'https://api.test/v1', model: 'm', auto_submit: false }),
+      win,
+      aiClient: {
+        enabled: true,
+        ask: vi.fn(async () => 'Answer'),
+      } as unknown as NonNullable<ConstructorParameters<typeof TaskOrchestrator>[0]>['aiClient'],
+      answerProvider: null,
+      sleepFn: async () => undefined,
+    });
+    const result = await orchestrator.solveV2Task({ doc, win, pageChangeTimeoutMs: 500, pageChangePollMs: 10 });
+    expect(result.outcome).toBe('done');
+    expect(result.pages).toBe(3);
+    expect(visited).toEqual(['c2', 'tab2']);
+  });
+
+  it('skips pure-display Learning objectives tab and advances to Quiz headerbar tab', async () => {
+    const { win, doc } = createWindow(`
+      <div class="headerbar">
+        <ul class="TabsBox">
+          <li class="active"><span><a class="topTab" id="tab1">Learning objectives</a></span></li>
+          <li class="default"><span><a class="topTab" id="tab2">Quiz</a></span></li>
+        </ul>
+      </div>
+      <div id="content">
+        <div class="layoutBody-container">
+          <div class="component-htmlview">In this unit, you will learn how to talk about the past.</div>
+        </div>
+      </div>
+    `);
+    doc.querySelector('#tab2')!.addEventListener('click', () => {
+      const lis = doc.querySelectorAll('.headerbar ul.TabsBox > li');
+      lis[0].className = 'default';
+      lis[1].className = 'active';
+      doc.querySelector('#content')!.innerHTML = `
+        <div class="layoutBody-container">
+          <div class="question-inputbox">
+            <div class="question-inputbox-header">1. What kind of picture?</div>
+            <textarea></textarea>
+          </div>
+        </div>
+      `;
+    });
+    const orchestrator = new TaskOrchestrator({
+      config: baseConfig({ api_key: 'k', base_url: 'https://api.test/v1', model: 'm', auto_submit: false }),
+      win,
+      aiClient: {
+        enabled: true,
+        ask: vi.fn(async () => 'Cliff painting'),
+      } as unknown as NonNullable<ConstructorParameters<typeof TaskOrchestrator>[0]>['aiClient'],
+      answerProvider: null,
+      sleepFn: async () => undefined,
+    });
+    const result = await orchestrator.solveV2Task({
+      doc,
+      win,
+      readyTimeoutMs: 100,
+      pageChangeTimeoutMs: 500,
+      pageChangePollMs: 10,
+    });
+    expect(result.outcome).toBe('done');
+    expect(result.pages).toBe(1);
+    expect((doc.querySelector('textarea') as HTMLTextAreaElement).value).toBe('Cliff painting');
+  });
+
+  it('waits for DOM signature change even if href changes immediately on header tab switch', async () => {
+    const { win, doc } = createWindow(
+      `
+      <div class="headerbar">
+        <ul class="TabsBox">
+          <li class="active"><a class="topTab" href="javascript:void(0)">Words in context</a></li>
+          <li class="default"><a class="topTab" href="javascript:void(0)" id="speaking-tab">Speaking</a></li>
+        </ul>
+      </div>
+      <div id="main-top" class="pclayout--main-top-xcg9I">
+        <div class="vocContainer"><div>1/9 New words</div><div>historical</div></div>
+      </div>
+      `,
+      'https://ucontent.unipus.cn/_pc_default/pc.html#/unit1/words',
+    );
+    const parser = new V2QuestionParser({ win });
+    const prevSig = generateQuestionsSignature(parser.parseAll(doc), doc);
+    let ticks = 0;
+    const clock = fakeClock();
+    const orchestrator = new TaskOrchestrator({
+      config: baseConfig({ api_key: 'k', base_url: 'https://api.test/v1', model: 'm' }),
+      win,
+      answerProvider: null,
+      now: clock.now,
+      sleepFn: async (ms) => {
+        ticks += 1;
+        await clock.sleepFn(ms);
+        if (ticks === 1) {
+          win.history.replaceState({}, '', '#/unit1/speaking');
+        }
+        if (ticks === 2) {
+          doc.getElementById('main-top')!.innerHTML = `
+            <div class="layoutBody-container">
+              <div class="question-common-abs-choice">
+                <div class="ques-title">1. Role choice</div>
+                <div class="option"><span class="caption">A</span><div class="content">Host</div></div>
+                <div class="option"><span class="caption">B</span><div class="content">Mr. Li</div></div>
+              </div>
+            </div>
+          `;
+        }
+      },
+    });
+    const changed = await orchestrator.waitForContentChange(doc, prevSig, 2000, 100);
+    expect(changed).toBe(true);
+    expect(ticks).toBeGreaterThanOrEqual(2);
+    expect(generateQuestionsSignature(parser.parseAll(doc), doc)).not.toBe(prevSig);
+  });
+
+  it('keeps task incomplete (error) when next header tab click fails to change content on normal and self-submitting pages', async () => {
+    for (const selfSubmitting of [false, true]) {
+      const bodyHtml = selfSubmitting
+        ? `<div class="layoutBody-container"><div class="vocContainer"><div class="voc-card">1/1 word</div></div></div>`
+        : `<div class="layoutBody-container"><div class="question-common-abs-choice">
+             <div class="ques-title">1. Q1</div>
+             <div class="option" id="opt-a"><span class="caption">A</span><div class="content">Yes</div></div>
+             <div class="option"><span class="caption">B</span><div class="content">No</div></div>
+           </div></div>
+           <footer id="pc-foot"><div class="question-common-course-page"><a class="btn submit-btn" id="submit-btn">提 交</a></div></footer>`;
+      const { win, doc } = createWindow(`
+        <div class="headerbar">
+          <ul class="TabsBox">
+            <li class="active"><a class="topTab" href="javascript:void(0)">Tab 1</a></li>
+            <li class="default"><a class="topTab" href="javascript:void(0)" id="tab-2">Tab 2</a></li>
+          </ul>
+        </div>
+        <div id="main-top">${bodyHtml}</div>
+      `);
+      doc.getElementById('opt-a')?.addEventListener('click', (e) => {
+        (e.currentTarget as Element).classList.add('selected');
+      });
+      doc.getElementById('submit-btn')?.addEventListener('click', (e) => {
+        (e.currentTarget as Element).remove();
+      });
+      const clock = fakeClock();
+      const orchestrator = new TaskOrchestrator({
+        config: baseConfig({ api_key: 'k', base_url: 'https://api.test/v1', model: 'm' }),
+        win,
+        aiClient: { enabled: true, ask: vi.fn(async () => 'A') },
+        answerProvider: null,
+        now: clock.now,
+        sleepFn: (ms) => clock.sleepFn(ms),
+      });
+      const result = await orchestrator.solveV2Task({
+        doc,
+        win,
+        readyTimeoutMs: 0,
+        pageChangeTimeoutMs: 20,
+        pageChangePollMs: 5,
+      });
+      expect(result.outcome).toBe('error');
+    }
   });
 });
 

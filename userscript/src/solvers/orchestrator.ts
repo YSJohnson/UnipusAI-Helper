@@ -33,6 +33,7 @@ import { Logger } from '../core/logger';
 import { sleep } from '../core/py';
 import { shouldSkipPublishGroupFast, shouldSkipRecordQuestion } from '../core/recordSkip';
 import {
+  findNextHeaderTab,
   findNextPageButton,
   findVisibleSubmitButton,
   generateQuestionsSignature,
@@ -468,7 +469,8 @@ export class TaskOrchestrator {
     const start = this.now();
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       if (this._stop(signal)) return false;
-      const signature = generateQuestionsSignature(this.v2Parser.parseAll(doc), doc);
+      const parsed = this.v2Parser.parseAll(doc);
+      const signature = generateQuestionsSignature(parsed, doc);
       if (signature !== prevSignature && signature !== 'empty') return true;
       if (this.now() - start >= timeout) return false;
       try {
@@ -550,10 +552,71 @@ export class TaskOrchestrator {
         return { outcome: 'error', reason: '解析不完整' };
       }
 
-      // #8：已提交并停留在「答案解析 / 查看答题小结」视图 → 不答题、不重做。
-      if (this.v2Parser.isSubmittedAnalysisView?.(doc)) {
-        this._log('该页已提交（当前处于解析视图），跳过');
+      // #8：已提交并停留在「答案解析 / 查看答题小结 / sequence=review / 首次提交时间」视图 → 不答题、不重做；
+      // 若同任务内还有下一页或未完成圆点页签，跳过本页并切过去。
+      const findNextUncompletedCircle = (): HTMLElement | null => {
+        const links = [...doc.querySelectorAll('[class*="circleTabsBox"] a')];
+        const selectedIdx = links.findIndex((el) => el.classList.contains('selected'));
+        if (selectedIdx >= 0) {
+          for (let i = selectedIdx + 1; i < links.length; i += 1) {
+            if (links[i].classList.contains('discompelet')) return links[i] as HTMLElement;
+          }
+          return null;
+        }
+        return (links.find((el) => el.classList.contains('discompelet')) as HTMLElement) ?? null;
+      };
+      const switchSubpage = async (nextEl: HTMLElement): Promise<boolean> => {
+        const preClickSignature = generateQuestionsSignature(questions, doc);
+        const preClickUrl = win?.location?.href ?? '';
+        safeClick(nextEl, win);
+        const waitMs = Math.min(pageChangeTimeoutMs, 8000);
+        const start = this.now();
+        while (this.now() - start < waitMs && !this._stop(signal)) {
+          if ((win?.location?.href ?? '') !== preClickUrl) {
+            await this.sleepFn(250);
+            return true;
+          }
+          const sig = generateQuestionsSignature(this.v2Parser.parseAll(doc), doc);
+          if (sig !== preClickSignature && sig !== 'empty') return true;
+          await this.sleepFn(Math.min(200, pageChangePollMs));
+        }
+        return false;
+      };
+
+      const isCurrentSubpageDone = (): boolean => {
+        if (this.v2Parser.isSubmittedAnalysisView?.(doc)) return true;
+        if (this._retryHint) return false;
+        const submitInfoText =
+          doc.querySelector(
+            '[class*="submit-bar-pc--submit-info"], [class*="objective-report-info"], footer, [class*="submit-bar-pc--container"]',
+          )?.textContent ?? '';
+        if (/首次提交时间\s*[:：]/.test(submitInfoText)) return true;
+        return Boolean(doc.querySelector('[class*="circleTabsBox"] a.selected.compelet'));
+      };
+      const skipDoneSubpage = async (): Promise<'continued' | SolveV2Result> => {
+        const next =
+          page < maxPages - 1
+            ? findNextUncompletedCircle() ?? findNextPageButton(doc) ?? findNextHeaderTab(doc)
+            : null;
+        if (next) {
+          this._log('当前子页已作答，自动跳过并翻到下一页');
+          if (await switchSubpage(next)) return 'continued';
+          this._log('已作答子页翻页未生效，停止并保留未完成', 'warning');
+          return {
+            outcome: 'error',
+            reason: '切换页签未生效',
+            pages,
+            question_types: questionTypes,
+          };
+        }
+        this._log('该页已提交（当前处于解析视图），自动跳过');
         return { outcome: 'already_done', pages, question_types: questionTypes };
+      };
+
+      if (isCurrentSubpageDone()) {
+        const skipped = await skipDoneSubpage();
+        if (skipped === 'continued') continue;
+        return skipped;
       }
 
       // #7：附件上传题明确不在适配范围内：不调 AI、不填文本、不点提交。
@@ -567,6 +630,23 @@ export class TaskOrchestrator {
         return {
           outcome: 'skipped_unsupported',
           reason: '附件上传题不在适配范围内',
+          pages,
+          question_types: questionTypes,
+        };
+      }
+
+      // 图文拖拽配对题（sequence-pc--sequence-container-*）：无文本身份标识且需视觉匹配，不误当纯视频提交。
+      if (doc.querySelector('[class*="sequence-pc--sequence-container"]')) {
+        const next =
+          page < maxPages - 1 ? findNextPageButton(doc) ?? findNextUncompletedCircle() : null;
+        if (next) {
+          this._log('检测到图文拖拽配对题，暂不支持自动作答，跳过并切换下一题', 'warning');
+          if (await switchSubpage(next)) continue;
+        }
+        this._log('检测到图文拖拽配对题，暂不支持自动作答，跳过处理', 'warning');
+        return {
+          outcome: 'skipped_unsupported',
+          reason: '图文拖拽配对题暂不支持自动作答',
           pages,
           question_types: questionTypes,
         };
@@ -588,6 +668,23 @@ export class TaskOrchestrator {
         }
         if (!questions.length) {
           if (!incomplete && probe.nonAnswerContainers > 0 && !probe.needsAnswer) {
+            const nextSub =
+              page < maxPages - 1
+                ? findNextUncompletedCircle() ?? findNextPageButton(doc) ?? findNextHeaderTab(doc)
+                : null;
+            if (nextSub) {
+              this._log(
+                `该页无需作答，自动切换到下一页签：${(nextSub.textContent ?? '').trim() || '下一页'}`,
+              );
+              if (await switchSubpage(nextSub)) continue;
+              this._log('存在下一页签但内容未变化，停止并保留未完成', 'warning');
+              return {
+                outcome: 'error',
+                reason: '切换页签未生效',
+                pages,
+                question_types: questionTypes,
+              };
+            }
             this._log('该页无需作答（未检测到作答控件），跳过并继续');
             return { outcome: 'skipped_no_answer', pages, question_types: questionTypes };
           }
@@ -602,6 +699,27 @@ export class TaskOrchestrator {
         if (incomplete) {
           this._log('页面存在未解析的交互容器，安全中止且不提交', 'error');
           return { outcome: 'error', reason: '解析不完整' };
+        }
+        // 首屏容器异步挂载后，重新检查「首次提交时间 / 已完成页签 / 图文拖拽配对」避免重做已提交页
+        if (isCurrentSubpageDone()) {
+          const skipped = await skipDoneSubpage();
+          if (skipped === 'continued') continue;
+          return skipped;
+        }
+        if (doc.querySelector('[class*="sequence-pc--sequence-container"]')) {
+          const next =
+            page < maxPages - 1 ? findNextUncompletedCircle() ?? findNextPageButton(doc) : null;
+          if (next) {
+            this._log('检测到图文拖拽配对题，暂不支持自动作答，跳过并切换下一题', 'warning');
+            if (await switchSubpage(next)) continue;
+          }
+          this._log('检测到图文拖拽配对题，暂不支持自动作答，跳过处理', 'warning');
+          return {
+            outcome: 'skipped_unsupported',
+            reason: '图文拖拽配对题暂不支持自动作答',
+            pages,
+            question_types: questionTypes,
+          };
         }
       }
 
@@ -675,6 +793,24 @@ export class TaskOrchestrator {
             }
             if (submitted === true) finalScore = readSubmittedAverageScore(doc) ?? readPageScore(doc);
           }
+          const nextSubpage =
+            page < maxPages - 1 ? findNextUncompletedCircle() ?? findNextHeaderTab(doc) : null;
+          if (nextSubpage) {
+            const preClickSignature = generateQuestionsSignature(this.v2Parser.parseAll(doc), doc);
+            this._log(`切换到下一个子页/页签：${(nextSubpage.textContent ?? '').trim() || '下一页'}`);
+            safeClick(nextSubpage, win);
+            const changed = await this.waitForContentChange(
+              doc,
+              preClickSignature,
+              pageChangeTimeoutMs,
+              pageChangePollMs,
+              signal,
+            );
+            if (changed) continue;
+            if (this._stop(signal)) {
+              return { outcome: 'error', reason: '已停止', pages, question_types: questionTypes };
+            }
+          }
           break;
         }
         const preClickSignature = generateQuestionsSignature(this.v2Parser.parseAll(doc), doc);
@@ -687,6 +823,7 @@ export class TaskOrchestrator {
           signal,
         );
         if (!changed) {
+          if (this._stop(signal)) return { outcome: 'error', reason: '已停止', pages, question_types: questionTypes };
           this._log('存在下一页按钮但内容未变化，停止翻页', 'warning');
           return { outcome: 'error', reason: '翻页未生效', pages, question_types: questionTypes };
         }
@@ -1038,6 +1175,15 @@ export class TaskOrchestrator {
           signal,
         );
         if (!changed) {
+          if (this._stop(signal)) {
+            return {
+              outcome: 'error',
+              reason: '已停止',
+              pages,
+              question_types: questionTypes,
+              answered,
+            };
+          }
           this._log('存在下一页按钮但内容未变化，停止翻页', 'warning');
           return {
             outcome: 'error',
@@ -1086,6 +1232,41 @@ export class TaskOrchestrator {
         }
       } else if (selfSubmittingOnly) {
         this._log('本页录音已逐条上传/评分，无需点击提交');
+      }
+
+      const nextSubpage =
+        page < maxPages - 1
+          ? findNextUncompletedCircle() ?? findNextHeaderTab(doc)
+          : null;
+      if (nextSubpage) {
+        const preClickSignature = generateQuestionsSignature(this.v2Parser.parseAll(doc), doc);
+        this._log(`切换到下一个子页/页签：${(nextSubpage.textContent ?? '').trim() || '下一页'}`);
+        safeClick(nextSubpage, win);
+        const changed = await this.waitForContentChange(
+          doc,
+          preClickSignature,
+          pageChangeTimeoutMs,
+          pageChangePollMs,
+          signal,
+        );
+        if (changed) continue;
+        if (this._stop(signal)) {
+          return {
+            outcome: 'error',
+            reason: '已停止',
+            pages,
+            question_types: questionTypes,
+            answered,
+          };
+        }
+        this._log('存在下一页签但内容未变化，停止并保留未完成', 'warning');
+        return {
+          outcome: 'error',
+          reason: '切换页签未生效',
+          pages,
+          question_types: questionTypes,
+          answered,
+        };
       }
 
       // 闪卡 / 自评等自提交页没有翻页语义；提交完（或手动模式）即结束本任务。
