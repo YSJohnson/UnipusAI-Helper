@@ -3,8 +3,14 @@ from __future__ import annotations
 import logging
 import json
 import os
+import queue
 import signal
+import socket
 import sys
+import threading
+import time
+import urllib.error
+import urllib.request
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -86,8 +92,176 @@ def save_config(path, data: dict):
     return True
 
 
+API_PROBE_TIMEOUT = 10
+
+
+def _api_url(base, suffix):
+    base = str(base or "").strip().rstrip("/")
+    return base + suffix if base else ""
+
+
+def _api_headers(api_key):
+    headers = {"Accept": "application/json"}
+    key = str(api_key or "").strip()
+    if key:
+        headers["Authorization"] = "Bearer " + key
+    return headers
+
+
+def _error_body(exc, limit=512):
+    try:
+        raw = exc.read(limit)
+    except Exception:  # noqa: BLE001
+        return ""
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", "replace")
+    return str(raw).casefold()
+
+
+def parse_model_ids(payload):
+    """兼容 {"data": [{"id": ...}]} 与直接数组两种模型清单结构。"""
+    if isinstance(payload, dict) and isinstance(payload.get("data"), list):
+        items = payload["data"]
+    elif isinstance(payload, list):
+        items = payload
+    else:
+        raise ValueError("unsupported models payload")
+    ids, seen = [], set()
+    for item in items:
+        value = item.get("id") if isinstance(item, dict) else item
+        if not isinstance(value, str):
+            continue
+        value = value.strip()
+        if value and value not in seen:
+            seen.add(value)
+            ids.append(value)
+    return ids
+
+
+def _get_models(base, api_key):
+    request = urllib.request.Request(_api_url(base, "/models"), method="GET",
+                                     headers=_api_headers(api_key))
+    with urllib.request.urlopen(request, timeout=API_PROBE_TIMEOUT) as response:
+        raw = response.read(2 * 1024 * 1024)
+    return json.loads(raw.decode("utf-8", "replace"))
+
+
+def _chat_probe(base, api_key, model):
+    payload = json.dumps({
+        "model": model,
+        "messages": [{"role": "user", "content": "ping"}],
+        "max_tokens": 1,
+    }).encode("utf-8")
+    headers = _api_headers(api_key)
+    headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(
+        _api_url(base, "/chat/completions"), data=payload, method="POST", headers=headers)
+    started = time.monotonic()
+    with urllib.request.urlopen(request, timeout=API_PROBE_TIMEOUT) as response:
+        response.read(256)
+    return time.monotonic() - started
+
+
+def _network_reason(exc):
+    reason = getattr(exc, "reason", exc)
+    text = str(reason or "").casefold()
+    if isinstance(reason, (TimeoutError, socket.timeout)) or "timed out" in text or "timeout" in text:
+        return "网络不通（连接超时）"
+    if isinstance(reason, socket.gaierror) or "getaddrinfo" in text or "name or service" in text:
+        return "网络不通（无法解析域名）"
+    return "网络不通"
+
+
+def _http_error_status(exc):
+    code = int(getattr(exc, "code", 0) or 0)
+    body = _error_body(exc)
+    if code in (401, 403):
+        return "鉴权失败（API Key 无效或未授权 · HTTP %d）" % code
+    if code in (400, 404, 422) and ("model" in body or "模型" in body):
+        return "模型名不存在（HTTP %d）" % code
+    if code == 404:
+        return "接口地址错误（HTTP 404）"
+    return "接口异常（HTTP %d）" % code
+
+
+def _probe_api_worker(base, api_key, model, results):
+    """后台检测连通性：优先 /models，必要时用极短 chat 请求确认模型或地址。"""
+    base, model = str(base or "").strip(), str(model or "").strip()
+    if not base:
+        results.put({"kind": "probe", "status": "请先填写 API 地址", "ok": False})
+        return
+    started = time.monotonic()
+    model_count = None
+    try:
+        models = parse_model_ids(_get_models(base, api_key))
+        model_count = len(models)
+        if not model or model in models:
+            elapsed = time.monotonic() - started
+            results.put({"kind": "probe", "ok": True,
+                         "status": "连接正常 · %.1f s · %d 个模型" % (elapsed, model_count)})
+            return
+    except urllib.error.HTTPError as exc:
+        if int(getattr(exc, "code", 0) or 0) not in (404, 405):
+            results.put({"kind": "probe", "status": _http_error_status(exc), "ok": False})
+            return
+    except ValueError:
+        pass
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        results.put({"kind": "probe", "status": _network_reason(exc), "ok": False})
+        return
+    if not model:
+        results.put({"kind": "probe", "ok": False,
+                     "status": "接口不支持 /models 检测，请填写模型名后重试"})
+        return
+    try:
+        elapsed = _chat_probe(base, api_key, model)
+    except urllib.error.HTTPError as exc:
+        results.put({"kind": "probe", "status": _http_error_status(exc), "ok": False})
+        return
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        results.put({"kind": "probe", "status": _network_reason(exc), "ok": False})
+        return
+    status = "连接正常 · %.1f s" % elapsed
+    if model_count is not None:
+        status += " · %d 个模型" % model_count
+    results.put({"kind": "probe", "status": status, "ok": True})
+
+
+def _fetch_models_worker(base, api_key, results):
+    base = str(base or "").strip()
+    if not base:
+        results.put({"kind": "models", "ids": [], "status": "请先填写 API 地址"})
+        return
+    try:
+        ids = parse_model_ids(_get_models(base, api_key))
+    except urllib.error.HTTPError as exc:
+        code = int(getattr(exc, "code", 0) or 0)
+        if code in (401, 403):
+            status = "拉取失败：API Key 无效或未授权（HTTP %d），可手动填写模型名" % code
+        elif code == 404:
+            status = "拉取失败：接口不支持 /models（HTTP 404），可手动填写模型名"
+        else:
+            status = "拉取失败：接口异常（HTTP %d），可手动填写模型名" % code
+        results.put({"kind": "models", "ids": [], "status": status})
+    except ValueError:
+        results.put({"kind": "models", "ids": [],
+                     "status": "拉取失败：返回格式无法识别，可手动填写模型名"})
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        results.put({"kind": "models", "ids": [],
+                     "status": "拉取失败：%s，可手动填写模型名" % _network_reason(exc)})
+    else:
+        if not ids:
+            results.put({"kind": "models", "ids": [],
+                         "status": "拉取成功但模型列表为空，可手动填写模型名"})
+        else:
+            results.put({"kind": "models", "ids": ids,
+                         "status": "已获取 %d 个模型，选择后自动填入模型名称" % len(ids)})
+
+
 class ConfigEditor(QObject):
     saved = Signal(str, bool)
+    apiProbeChanged = Signal()
+    modelListChanged = Signal()
 
     def __init__(self, path, first_run=False):
         super().__init__()
@@ -95,6 +269,17 @@ class ConfigEditor(QObject):
         self.first_run = first_run
         self.completed = False
         self.cfg = load_config(path)
+        self._api_results = queue.Queue()
+        self._api_probe_status = ""
+        self._api_probe_ok = False
+        self._api_probe_busy = False
+        self._model_list = []
+        self._model_list_status = ""
+        self._model_list_busy = False
+        self._api_timer = QTimer(self)
+        self._api_timer.setInterval(100)
+        self._api_timer.timeout.connect(self._drain_api_results)
+        self._api_timer.start()
 
     @Property("QVariantMap", constant=True)
     def values(self):
@@ -103,6 +288,82 @@ class ConfigEditor(QObject):
     @Property(bool, constant=True)
     def firstRun(self):
         return self.first_run
+
+    @Property(str, notify=apiProbeChanged)
+    def apiProbeStatus(self):
+        return self._api_probe_status
+
+    @Property(bool, notify=apiProbeChanged)
+    def apiProbeOk(self):
+        return self._api_probe_ok
+
+    @Property(bool, notify=apiProbeChanged)
+    def apiProbeBusy(self):
+        return self._api_probe_busy
+
+    @Property("QVariantList", notify=modelListChanged)
+    def modelList(self):
+        return self._model_list
+
+    @Property(str, notify=modelListChanged)
+    def modelListStatus(self):
+        return self._model_list_status
+
+    @Property(bool, notify=modelListChanged)
+    def modelListBusy(self):
+        return self._model_list_busy
+
+    def _drain_api_results(self):
+        probe_changed = models_changed = False
+        while True:
+            try:
+                result = self._api_results.get_nowait()
+            except queue.Empty:
+                break
+            if result.get("kind") == "probe":
+                self._api_probe_busy = False
+                self._api_probe_status = str(result.get("status", ""))
+                self._api_probe_ok = bool(result.get("ok"))
+                probe_changed = True
+            elif result.get("kind") == "models":
+                self._model_list = list(result.get("ids") or [])
+                self._model_list_busy = False
+                self._model_list_status = str(result.get("status", ""))
+                models_changed = True
+        if probe_changed:
+            self.apiProbeChanged.emit()
+        if models_changed:
+            self.modelListChanged.emit()
+
+    @Slot("QVariantMap")
+    def probeApi(self, values):
+        """用当前填写值发起后台连通性检测，失败不修改配置。"""
+        if self._api_probe_busy:
+            return
+        values = values or {}
+        self._api_probe_busy = True
+        self._api_probe_ok = False
+        self._api_probe_status = "检测中…"
+        self.apiProbeChanged.emit()
+        threading.Thread(
+            target=_probe_api_worker,
+            args=(values.get("base_url", ""), values.get("api_key", ""), values.get("model", ""),
+                  self._api_results),
+            daemon=True, name="config-api-probe").start()
+
+    @Slot("QVariantMap")
+    def fetchModels(self, values):
+        """后台拉取 /models 列表，失败时保留手动输入。"""
+        if self._model_list_busy:
+            return
+        values = values or {}
+        self._model_list_busy = True
+        self._model_list_status = "拉取中…"
+        self.modelListChanged.emit()
+        threading.Thread(
+            target=_fetch_models_worker,
+            args=(values.get("base_url", ""), values.get("api_key", ""), self._api_results),
+            daemon=True, name="config-model-list").start()
 
     @Slot("QVariantMap")
     def save(self, values):
