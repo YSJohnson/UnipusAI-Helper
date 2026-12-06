@@ -4970,3 +4970,404 @@ describe('v2 speaking completion & role-play regressions', () => {
     expect(submitClicked).toBe(true);
   });
 });
+
+describe('v2 speaking low-score 1.5s fast retry & auto-stop guard regressions', () => {
+  it('首录得低分后在 1.5 秒内触发 pad=1.3s 重试（即便按钮含 svg rect 也不被 stop 误判阻塞）', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layoutBody-container">
+        <div class="oral-study-sentence">
+          <div class="score_layout"></div>
+          <div class="component-htmlview">small</div>
+          <div class="question-audio"><audio src="https://cdn/small.mp3"></audio></div>
+          <button class="record-icon button-record"><svg><rect width="6" height="6"></rect></svg></button>
+        </div>
+      </div>
+    `);
+    const mic = fakeVirtualMic(1.0) as { calls: number };
+    (win as unknown as { __ucRec: unknown }).__ucRec = mic;
+    const scoreNode = doc.querySelector('.score_layout')!;
+    const btn = doc.querySelector('.button-record')!;
+    const clock = fakeClock();
+    let round = 0;
+    let firstLowScoreAt = -1;
+    let retryStartAt = -1;
+
+    btn.addEventListener('click', () => {
+      if (btn.classList.contains('is-recording')) {
+        btn.classList.remove('is-recording');
+        if (round === 1) {
+          scoreNode.textContent = '48';
+          firstLowScoreAt = clock.now();
+        } else if (round === 2) {
+          scoreNode.textContent = '89';
+        }
+        return;
+      }
+      round += 1;
+      mic.calls += 1;
+      btn.classList.add('is-recording');
+      if (round === 2) retryStartAt = clock.now();
+    });
+
+    const question: Question = {
+      number: 1,
+      text: 'small',
+      q_type: QuestionType.RECORD,
+      element: doc.querySelector('.layoutBody-container'),
+      record_items: [{ text: 'small', url: 'https://cdn/small.mp3' }],
+    };
+    const logs: string[] = [];
+    const outcome = await solveRecordQuestion(question, {
+      win,
+      config: baseConfig(),
+      log: (msg) => logs.push(msg),
+      now: clock.now,
+      sleepFn: (ms) => clock.sleepFn(ms),
+      fetchAudio: async () => new Uint8Array([1, 2, 3]).buffer,
+    });
+
+    expect(outcome).toBe('done');
+    expect(firstLowScoreAt).toBeGreaterThanOrEqual(0);
+    expect(retryStartAt).toBeGreaterThanOrEqual(0);
+    // 发现低分后 1.5s（加上 400ms 停录确认）即触发第 2 次录音，绝不干等 30s 超时
+    const delayAfterLowScore = retryStartAt - firstLowScoreAt;
+    expect(delayAfterLowScore).toBeGreaterThanOrEqual(1500);
+    expect(delayAfterLowScore).toBeLessThanOrEqual(2200);
+    expect(logs.some((line) => line.includes('得分：48') && line.includes('换 1.3s 重试'))).toBe(true);
+    expect(logs.some((line) => line.includes('得分：89'))).toBe(true);
+  });
+
+  it('播音结束前平台已自动停录并给出低分时，不再误点录音按钮重启录制，1.5s 后直接重试', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layoutBody-container">
+        <div class="oral-study-sentence">
+          <div class="score_layout"></div>
+          <div class="component-htmlview">different</div>
+          <div class="question-audio"><audio src="https://cdn/different.mp3"></audio></div>
+          <button class="record-icon button-record">mic</button>
+        </div>
+      </div>
+    `);
+    const mic = fakeVirtualMic(1.0) as { calls: number };
+    (win as unknown as { __ucRec: unknown }).__ucRec = mic;
+    const scoreNode = doc.querySelector('.score_layout')!;
+    const btn = doc.querySelector('.button-record')!;
+    const clock = fakeClock();
+    let clickCount = 0;
+    let round = 0;
+    let lowScoreShownAt = -1;
+    let secondClickAt = -1;
+
+    btn.addEventListener('click', () => {
+      clickCount += 1;
+      round += 1;
+      mic.calls += 1;
+      btn.classList.add('recording');
+      if (round === 2) secondClickAt = clock.now();
+    });
+
+    const question: Question = {
+      number: 1,
+      text: 'different',
+      q_type: QuestionType.RECORD,
+      element: doc.querySelector('.layoutBody-container'),
+      record_items: [{ text: 'different', url: 'https://cdn/different.mp3' }],
+    };
+    const outcome = await solveRecordQuestion(question, {
+      win,
+      config: baseConfig(),
+      now: clock.now,
+      sleepFn: async (ms) => {
+        await clock.sleepFn(ms);
+        // 模拟播音即将结束时平台自动停录并立即出分：第 1 轮出低分 42，第 2 轮出高分 91
+        if (round === 1 && btn.classList.contains('recording') && clock.now() >= 1000) {
+          btn.classList.remove('recording');
+          scoreNode.textContent = '42';
+          lowScoreShownAt = clock.now();
+        } else if (round === 2 && btn.classList.contains('recording') && secondClickAt >= 0 && clock.now() - secondClickAt >= 1000) {
+          btn.classList.remove('recording');
+          scoreNode.textContent = '91';
+        }
+      },
+      fetchAudio: async () => new Uint8Array([1, 2, 3]).buffer,
+    });
+
+    expect(outcome).toBe('done');
+    // 全程只点 2 次（首录 1 次 + 重试 1 次），不会在第 1 轮出低分后误点第 3 次
+    expect(clickCount).toBe(2);
+    expect(lowScoreShownAt).toBeGreaterThanOrEqual(0);
+    expect(secondClickAt).toBeGreaterThanOrEqual(0);
+    expect(secondClickAt - lowScoreShownAt).toBeLessThanOrEqual(2200);
+  });
+
+  it('播音中途进入录音态、播完前已自行恢复空闲态等待评测时，不因 micInvoked 误点重新开录', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layoutBody-container">
+        <div class="oral-study-sentence">
+          <div class="score_layout"></div>
+          <div class="component-htmlview">flat</div>
+          <div class="question-audio"><audio src="https://cdn/flat.mp3"></audio></div>
+          <button class="record-icon button-record">mic</button>
+        </div>
+      </div>
+    `);
+    const mic = fakeVirtualMic(1.0) as { calls: number };
+    (win as unknown as { __ucRec: unknown }).__ucRec = mic;
+    const scoreNode = doc.querySelector('.score_layout')!;
+    const btn = doc.querySelector('.button-record')!;
+    const clock = fakeClock();
+    let clickCount = 0;
+
+    btn.addEventListener('click', () => {
+      clickCount += 1;
+      mic.calls += 1;
+      btn.classList.add('recording');
+    });
+
+    const question: Question = {
+      number: 1,
+      text: 'flat',
+      q_type: QuestionType.RECORD,
+      element: doc.querySelector('.layoutBody-container'),
+      record_items: [{ text: 'flat', url: 'https://cdn/flat.mp3' }],
+    };
+    const outcome = await solveRecordQuestion(question, {
+      win,
+      config: baseConfig(),
+      now: clock.now,
+      sleepFn: async (ms) => {
+        await clock.sleepFn(ms);
+        // 播完时按钮已自行恢复空闲，但评测接口 500ms 后才返回 87 分
+        if (clock.now() >= 1500 && btn.classList.contains('recording')) {
+          btn.classList.remove('recording');
+        }
+        if (clock.now() >= 2000 && !scoreNode.textContent) {
+          scoreNode.textContent = '87';
+        }
+      },
+      fetchAudio: async () => new Uint8Array([1, 2, 3]).buffer,
+    });
+
+    expect(outcome).toBe('done');
+    expect(clickCount).toBe(1);
+  });
+
+  it('pad=1.3s 重试前刷新基线：不会把第 1 轮残留低分在 1.5s 内误判为第 2 轮失败', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layoutBody-container">
+        <div class="oral-study-sentence">
+          <div class="score_layout"></div>
+          <div class="component-htmlview">can</div>
+          <div class="question-audio"><audio src="https://cdn/can.mp3"></audio></div>
+          <button class="record-icon button-record">mic</button>
+        </div>
+      </div>
+    `);
+    const mic = fakeVirtualMic(1.0) as { calls: number };
+    (win as unknown as { __ucRec: unknown }).__ucRec = mic;
+    const scoreNode = doc.querySelector('.score_layout')!;
+    const btn = doc.querySelector('.button-record')!;
+    const clock = fakeClock();
+    let round = 0;
+    let round2StoppedAt: number | null = null;
+
+    btn.addEventListener('click', () => {
+      if (btn.classList.contains('recording')) {
+        btn.classList.remove('recording');
+        if (round === 1) {
+          scoreNode.textContent = '45';
+        } else if (round === 2) {
+          round2StoppedAt = clock.now();
+        }
+        return;
+      }
+      round += 1;
+      mic.calls += 1;
+      btn.classList.add('recording');
+    });
+
+    const question: Question = {
+      number: 1,
+      text: 'can',
+      q_type: QuestionType.RECORD,
+      element: doc.querySelector('.layoutBody-container'),
+      record_items: [{ text: 'can', url: 'https://cdn/can.mp3' }],
+    };
+    const outcome = await solveRecordQuestion(question, {
+      win,
+      config: baseConfig(),
+      now: clock.now,
+      sleepFn: async (ms) => {
+        await clock.sleepFn(ms);
+        // 第 2 轮停录后 2.5s 才返回 88 分（超过 1.5s），期间旧低分 45 仍停留在 DOM 上
+        if (round === 2 && round2StoppedAt !== null && clock.now() - round2StoppedAt >= 2500) {
+          scoreNode.textContent = '88';
+        }
+      },
+      fetchAudio: async () => new Uint8Array([1, 2, 3]).buffer,
+    });
+
+    expect(outcome).toBe('done');
+    expect(round).toBe(2);
+    expect(scoreNode.textContent).toBe('88');
+  });
+});
+
+describe('v2 multi-line dialogue speaking (Unit 5 Oral practice 2 & 4) regressions', () => {
+  it('Oral practice 2：5 行对话共用 1 个录音按钮且第 3 句含 of/off 下划线时，朗读全部 5 句并去掉每行 Andy:/Janet:', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layout-direction-container">
+        <div class="component-htmlview">Directions: Now read the conversation aloud. Make sure you pronounce <em>off</em> and <em>of</em> correctly.</div>
+      </div>
+      <div class="layoutBody-container">
+        <div class="oral-paragraph-container">
+          <div class="score_layout">54</div>
+          <div class="component-htmlview"><strong>Andy:</strong> Oh, there you are. Right, are you ready?</div>
+          <div class="component-htmlview"><strong>Janet:</strong> I'm ready. Where are we going?</div>
+          <div class="component-htmlview"><strong>Andy:</strong> First <u>of</u><span class="underline"></span> all, we need to go back to the studio and collect the equipment. Then, we're <u>off</u> to one <u>of</u> my favorite places as a kid.</div>
+          <div class="component-htmlview"><strong>Janet:</strong> Where's that?</div>
+          <div class="component-htmlview"><strong>Andy:</strong> The Science Museum. I used to spend nearly all of my school holidays there.</div>
+          <div class="record-button-group">
+            <button class="record-icon button-record">mic</button>
+          </div>
+          <div>准确度：43 流利度：85 完整度：47</div>
+        </div>
+      </div>
+    `);
+    const btn = doc.querySelector('.button-record')!;
+    // 即便 Fiber 中存在仅含第 3 句的单句片段，也不得覆盖完整 5 句原文
+    (btn as unknown as Record<string, unknown>).__reactFiber$u5 = {
+      memoizedProps: {
+        refText:
+          "First of all, we need to go back to the studio and collect the equipment. Then, we're off to one of my favorite places as a kid.",
+      },
+      return: null,
+    };
+    const mic = fakeVirtualMic(1.0) as { calls: number };
+    (win as unknown as { __ucRec: unknown }).__ucRec = mic;
+    btn.addEventListener('click', () => {
+      mic.calls += 1;
+      doc.querySelector('.score_layout')!.textContent = '94';
+    });
+
+    const parsed = new V2QuestionParser({ win }).parseAll(doc);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].needs_speech_script).toBe(false);
+    expect(parsed[0].record_items?.[0].text).not.toContain('____');
+
+    const spoken: string[] = [];
+    const clock = fakeClock();
+    const outcome = await solveRecordQuestion(parsed[0], {
+      win,
+      config: baseConfig(),
+      aiClient: null,
+      synthesizer: {
+        synthesize: async (text: string) => {
+          spoken.push(text);
+          return new Uint8Array([1, 2, 3]).buffer;
+        },
+      },
+      now: clock.now,
+      sleepFn: (ms) => clock.sleepFn(ms),
+    });
+
+    expect(outcome).toBe('done');
+    expect(spoken).toEqual([
+      "Oh, there you are. Right, are you ready? I'm ready. Where are we going? First of all, we need to go back to the studio and collect the equipment. Then, we're off to one of my favorite places as a kid. Where's that? The Science Museum. I used to spend nearly all of my school holidays there.",
+    ]);
+  });
+
+  it('Oral practice 4：5 行对话以兄弟节点平铺在录音按钮前（无下划线）时，按顺序合并全部 5 句而不是只读最后一句', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layout-direction-container">
+        <div class="component-htmlview">Directions: Read the conversation aloud with proper intonation.</div>
+      </div>
+      <div class="layoutBody-container">
+        <div class="dialogue-block">
+          <div class="line-row"><div class="component-htmlview">Andy: Excuse me, could you tell me the way to the station?</div></div>
+          <div class="line-row"><div class="component-htmlview">Janet: Sure, walk straight ahead for two blocks.</div></div>
+          <div class="line-row"><div class="component-htmlview">Andy: And then turn left at the library?</div></div>
+          <div class="line-row"><div class="component-htmlview">Janet: Right, you will see it across the street.</div></div>
+          <div class="line-row"><div class="component-htmlview">Andy: Thanks a lot for your help!</div></div>
+          <div class="record-button-group">
+            <div class="score_layout">0</div>
+            <button class="record-icon button-record">mic</button>
+          </div>
+        </div>
+      </div>
+    `);
+    const btn = doc.querySelector('.button-record')!;
+    const mic = fakeVirtualMic(1.0) as { calls: number };
+    (win as unknown as { __ucRec: unknown }).__ucRec = mic;
+    btn.addEventListener('click', () => {
+      mic.calls += 1;
+      doc.querySelector('.score_layout')!.textContent = '92';
+    });
+
+    const parsed = new V2QuestionParser({ win }).parseAll(doc);
+    expect(parsed).toHaveLength(1);
+    const spoken: string[] = [];
+    const clock = fakeClock();
+    const outcome = await solveRecordQuestion(parsed[0], {
+      win,
+      config: baseConfig(),
+      aiClient: null,
+      synthesizer: {
+        synthesize: async (text: string) => {
+          spoken.push(text);
+          return new Uint8Array([1, 2, 3]).buffer;
+        },
+      },
+      now: clock.now,
+      sleepFn: (ms) => clock.sleepFn(ms),
+    });
+
+    expect(outcome).toBe('done');
+    expect(spoken).toEqual([
+      'Excuse me, could you tell me the way to the station? Sure, walk straight ahead for two blocks. And then turn left at the library? Right, you will see it across the street. Thanks a lot for your help!',
+    ]);
+  });
+
+  it('单 .component-htmlview 内嵌多个 <p> 对话行时保留换行边界并逐行剥离说话人标签', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layoutBody-container">
+        <div class="oral-paragraph-container">
+          <div class="component-htmlview">
+            <p><strong>Andy:</strong> Ready to start?</p>
+            <p><strong>Janet:</strong> Yes, let's go!</p>
+            <p><strong>Dr. Smith:</strong> Follow me please.</p>
+          </div>
+          <div class="score_layout">0</div>
+          <button class="record-icon button-record">mic</button>
+        </div>
+      </div>
+    `);
+    const btn = doc.querySelector('.button-record')!;
+    const mic = fakeVirtualMic(1.0) as { calls: number };
+    (win as unknown as { __ucRec: unknown }).__ucRec = mic;
+    btn.addEventListener('click', () => {
+      mic.calls += 1;
+      doc.querySelector('.score_layout')!.textContent = '95';
+    });
+
+    const parsed = new V2QuestionParser({ win }).parseAll(doc);
+    const spoken: string[] = [];
+    const clock = fakeClock();
+    const outcome = await solveRecordQuestion(parsed[0], {
+      win,
+      config: baseConfig(),
+      aiClient: null,
+      synthesizer: {
+        synthesize: async (text: string) => {
+          spoken.push(text);
+          return new Uint8Array([1, 2, 3]).buffer;
+        },
+      },
+      now: clock.now,
+      sleepFn: (ms) => clock.sleepFn(ms),
+    });
+
+    expect(outcome).toBe('done');
+    expect(spoken).toEqual(["Ready to start? Yes, let's go! Follow me please."]);
+  });
+});

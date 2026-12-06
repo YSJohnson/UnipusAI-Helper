@@ -1472,26 +1472,83 @@ export class V2QuestionParser {
       ? linesOf(materialNode).filter((line) => line.length > 0 && line.length <= 200)
       : [];
     const wordBankText = cleanText(wordBankLines.join('\n')).slice(0, 1500);
+    // 明确要求「朗读对话/短文/发音/语调」且无词库与填空指令的题目（如 Pronunciation 的 Oral practice），
+    // 文本里的 <u> / border-bottom 用于标注重读或易混音（如 off / of），绝不按填空下划线启发式替换。
+    const isReadAloudOnlyDirections =
+      !wordBankLines.length &&
+      /(?:read\s+(?:the\s+)?(?:conversation|dialogue|dialog|passage|sentences?|words?|text)\s+aloud|pronounce|intonation|stress)/i.test(
+        directions,
+      ) &&
+      !/(?:complete|fill\s+in|missing\s+words?|in\s+the\s+box|word\s+bank)/i.test(directions);
 
-    const stripScoreNoise = (raw: string): string =>
+    const stripScoreNoiseLine = (raw: string): string =>
       cleanText(
         String(raw ?? '')
           .replace(/Your\s+browser\s+does\s+not\s+support\s+the\s+(?:audio|video)\s+element\.?/gi, ' ')
           .replace(/您的浏览器不支持\s*(?:audio|video|音频|视频)[^\n。.]*[。.]?/gi, ' ')
           .replace(/(?:准确度|流利度|完整度|总分|得分)\s*[：:]\s*\d+(?:\.\d+)?/g, ' ')
           .replace(/(?:^|\s)(?:回放|重录|录音|停止录音|开始录音|播放原声|原声|试听)(?=\s|$)/g, ' ')
-          .replace(/^\s*\d{1,3}\s*(?=[A-Za-z]\s*[:：])/, '')
+          .replace(/^\s*\d{1,3}\s*(?=[A-Za-z][A-Za-z.\s]{0,20}\s*[:：])/, '')
           .replace(/^\s*\d{1,3}\s*$/, ''),
+      );
+
+    const stripScoreNoise = (raw: string): string =>
+      String(raw ?? '')
+        .split(/\r?\n/)
+        .map((line) => stripScoreNoiseLine(line))
+        .filter(Boolean)
+        .join('\n');
+
+    const isInstructionLine = (raw: string): boolean =>
+      /^(?:directions?|note|tips?|instructions?|requirements?)\s*[:：]/i.test(
+        stripScoreNoiseLine(raw),
       );
 
     const isLikelySpokenSentence = (raw: string): boolean => {
       const cleaned = stripScoreNoise(raw);
-      if (!cleaned) return false;
+      if (!cleaned || isInstructionLine(cleaned)) return false;
       return (
         /[A-Za-z]/.test(cleaned) ||
         /[_\uFF3F\u2581\u2582\u2014\u2015\u2500]{2,}/.test(cleaned) ||
         /^[!?.]+$/.test(cleaned)
       );
+    };
+
+    const joinUniqueLines = (itemsToJoin: readonly string[]): string => {
+      const out: string[] = [];
+      const seen = new Set<string>();
+      for (const entry of itemsToJoin) {
+        for (const rawLine of String(entry ?? '').split(/\r?\n/)) {
+          const line = stripScoreNoiseLine(rawLine);
+          if (!line || !isLikelySpokenSentence(line)) continue;
+          const key = line.toLowerCase();
+          if (seen.has(key)) continue;
+          seen.add(key);
+          out.push(line);
+        }
+      }
+      return out.join('\n');
+    };
+
+    const topLevelViewsOf = (
+      root: Element,
+      predicate?: (node: Element) => boolean,
+    ): Element[] => {
+      const all = queryAllRaw(root, '.component-htmlview').filter(
+        (node) =>
+          !node.closest(
+            '.layout-direction-container, .layout-material-container, .material-container, .word-bank, .question-audio, .audio-replay',
+          ) && (!predicate || predicate(node)),
+      );
+      const set = new Set(all);
+      return all.filter((node) => {
+        let p = node.parentElement;
+        while (p && p !== root) {
+          if (set.has(p)) return false;
+          p = p.parentElement;
+        }
+        return true;
+      });
     };
 
     const BLANK_CHAR_RE = /[_\uFF3F\u2581\u2582\u2014\u2015\u2500]{2,}|\[\s*\]|\(\s{2,}\)|（\s*）/;
@@ -1508,16 +1565,32 @@ export class V2QuestionParser {
 
     const textWithVisualBlanks = (node: Element | null | undefined): string => {
       if (!node) return '';
-      // 先在克隆节点上移除媒体回退与录音/回放控制区，避免 `<audio>Your browser does not support...</audio>回放` 污染模板
+      // 在克隆节点上移除媒体回退与录音/回放控制区，并保留 <p>/<div>/<br> 的多行边界，
+      // 防止多行对话（如 Andy: ... / Janet: ...）被粘连成一行丢失说话人行边界。
       const extractSanitizedText = (target: Element): string => {
         try {
           const clone = target.cloneNode(true) as Element;
           for (const noise of clone.querySelectorAll(
-            'audio, video, script, style, .audio-replay, .record-button-wrap, .record-button-group, .ucomp-recorder, .practice-recorder',
+            'audio, video, script, style, button, .score_layout, .record-icon, .button-record, .audio-replay, .record-button-wrap, .record-button-group, .ucomp-recorder, .practice-recorder',
           )) {
             noise.remove();
           }
-          return cleanText(clone.textContent ?? '');
+          const ownerDoc = clone.ownerDocument;
+          if (ownerDoc) {
+            for (const br of clone.querySelectorAll('br')) {
+              br.replaceWith(ownerDoc.createTextNode('\n'));
+            }
+            for (const block of clone.querySelectorAll('p, div, li, blockquote, tr, h1, h2, h3, h4, h5, h6')) {
+              if (block === clone) continue;
+              block.before(ownerDoc.createTextNode('\n'));
+              block.after(ownerDoc.createTextNode('\n'));
+            }
+          }
+          return String(clone.textContent ?? '')
+            .split(/\r?\n/)
+            .map((line) => cleanText(line))
+            .filter(Boolean)
+            .join('\n');
         } catch {
           return textOf(target);
         }
@@ -1525,6 +1598,9 @@ export class V2QuestionParser {
       const rawText = extractSanitizedText(node);
       if (BLANK_CHAR_RE.test(rawText)) {
         return rawText.replace(/[_\uFF3F\u2581\u2582\u2014\u2015\u2500]{2,}/g, ' ____ ');
+      }
+      if (isReadAloudOnlyDirections) {
+        return rawText;
       }
       try {
         // 先在原始 DOM 上检测所有代表视觉下划线的空元素（含外部样式、伪元素、占宽 >= 24px 的空白节点、扁横线 svg/img）
@@ -1551,6 +1627,7 @@ export class V2QuestionParser {
           if (el.tagName !== 'SVG' && el.children.length > 0) return false;
 
           const cls = (el.getAttribute('class') ?? '').toLowerCase();
+          if (/(?:divider|separator|split|spacer)/.test(cls)) return false;
           const style = (el.getAttribute('style') ?? '').toLowerCase();
           if (
             el.tagName === 'U' ||
@@ -1614,7 +1691,7 @@ export class V2QuestionParser {
             replaced = true;
           }
           for (const noise of clone.querySelectorAll(
-            'audio, video, script, style, .audio-replay, .record-button-wrap, .record-button-group, .ucomp-recorder, .practice-recorder',
+            'audio, video, script, style, button, .score_layout, .record-icon, .button-record, .audio-replay, .record-button-wrap, .record-button-group, .ucomp-recorder, .practice-recorder',
           )) {
             noise.remove();
           }
@@ -1647,8 +1724,7 @@ export class V2QuestionParser {
       let depth = 0;
       while (cursor && depth < 6) {
         if (this._visible(cursor, RECORD_BUTTON_SELECTOR).length !== 1) break;
-        const views = queryAllRaw(cursor, '.component-htmlview')
-          .filter((node) => !node.closest('.question-audio') && isBeforeElement(node, button))
+        const views = topLevelViewsOf(cursor, (node) => isBeforeElement(node, button))
           .map((node) => stripScoreNoise(textWithVisualBlanks(node)))
           .filter((text) => isLikelySpokenSentence(text));
         const hasBlankView = views.some((text) => BLANK_CHAR_RE.test(text));
@@ -1670,15 +1746,19 @@ export class V2QuestionParser {
       for (let up = 0; up < 3 && cursor; up += 1) {
         let sib = cursor.previousElementSibling;
         let steps = 0;
-        while (sib && steps < 4) {
-          // 遇到上一题的录音按钮或音频播放行就停止回溯，防止串到上一句对话
+        while (sib && steps < 20) {
+          // 遇到上一题的录音按钮或原声播放行就停止回溯，防止串到上一题
           if (sib.matches(RECORD_BUTTON_SELECTOR) || sib.querySelector(RECORD_BUTTON_SELECTOR)) {
             break;
           }
-          if (sib.matches('.question-audio') || (sib.querySelector('audio') && !sib.querySelector('.component-htmlview'))) {
+          if (
+            sib.matches('.question-audio, .layout-direction-container, .layout-material-container, .word-bank') ||
+            sib.querySelector('.question-audio') ||
+            (sib.querySelector('audio') && !sib.querySelector('.component-htmlview'))
+          ) {
             break;
           }
-          const sibViews = queryAllRaw(sib, '.component-htmlview')
+          const sibViews = topLevelViewsOf(sib)
             .map((node) => stripScoreNoise(textWithVisualBlanks(node)))
             .filter((text) => isLikelySpokenSentence(text));
           if (sibViews.length) {
@@ -1701,15 +1781,13 @@ export class V2QuestionParser {
 
     const pickTargetLine = (button: Element, row: Element, scope: Element): string => {
       // 只优先考虑在 DOM 顺序上位于录音按钮之前的句子节点（绝不误抓位于按钮下方的 B 句原声）
-      const rowViews = queryAllRaw(row, '.component-htmlview')
-        .filter((node) => isBeforeElement(node, button))
+      const rowViews = topLevelViewsOf(row, (node) => isBeforeElement(node, button))
         .map((node) => stripScoreNoise(textWithVisualBlanks(node)))
         .filter((text) => isLikelySpokenSentence(text));
       const rowBlank = [...rowViews].reverse().find((text) => BLANK_CHAR_RE.test(text));
       if (rowBlank) return rowBlank;
 
-      const scopeViewsBefore = queryAllRaw(scope, '.component-htmlview')
-        .filter((node) => !node.closest('.question-audio') && isBeforeElement(node, button))
+      const scopeViewsBefore = topLevelViewsOf(scope, (node) => isBeforeElement(node, button))
         .map((node) => stripScoreNoise(textWithVisualBlanks(node)))
         .filter((text) => isLikelySpokenSentence(text));
       const scopeBlank = [...scopeViewsBefore].reverse().find((text) => BLANK_CHAR_RE.test(text));
@@ -1720,19 +1798,26 @@ export class V2QuestionParser {
       const siblingBlank = siblingLines.find((text) => BLANK_CHAR_RE.test(text));
       if (siblingBlank) return siblingBlank;
 
-      if (rowViews.length) return rowViews[rowViews.length - 1];
+      // 无挖空时，若同一录音按钮前有多行对话/多句文本（如 Pronunciation Oral practice 2/4 的 5 句对话），
+      // 必须按从上到下顺序全部合并，而不能只截取最后一句。
+      if (rowViews.length) return joinUniqueLines(rowViews);
 
-      const rawRowText = stripScoreNoise(textWithVisualBlanks(row));
-      if (isLikelySpokenSentence(rawRowText)) return rawRowText;
+      const isRecorderShell = row.matches(
+        '.record-button-group, .record-button-wrap, .ucomp-recorder, .practice-recorder',
+      );
+      if (!isRecorderShell) {
+        const rawRowText = stripScoreNoise(textWithVisualBlanks(row));
+        if (isLikelySpokenSentence(rawRowText)) return rawRowText;
+      }
 
-      if (scopeViewsBefore.length) return scopeViewsBefore[scopeViewsBefore.length - 1];
-      if (siblingLines.length) return siblingLines[0];
+      if (scopeViewsBefore.length) return joinUniqueLines(scopeViewsBefore);
+      if (siblingLines.length) return joinUniqueLines([...siblingLines].reverse());
 
       // 最后回退：兼容某些布局把句子放在按钮右侧（DOM 在按钮之后）的普通跟读行
-      const allRowViews = queryAllRaw(row, '.component-htmlview')
+      const allRowViews = topLevelViewsOf(row)
         .map((node) => stripScoreNoise(textWithVisualBlanks(node)))
         .filter((text) => isLikelySpokenSentence(text));
-      if (allRowViews.length) return allRowViews[0];
+      if (allRowViews.length) return joinUniqueLines(allRowViews);
 
       const rawScopeText = stripScoreNoise(textWithVisualBlanks(scope));
       if (isLikelySpokenSentence(rawScopeText)) return rawScopeText;

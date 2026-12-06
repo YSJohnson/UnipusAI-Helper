@@ -36,6 +36,10 @@ export const AUDIO_CACHE_LIMIT = 64;
 export const RECORD_LEAD_PAD = 0.8;
 export const RECORD_RETRY_PAD = 1.3;
 export const RECORD_MAX_SECONDS = 105;
+/** 检测到本轮新低分（< 60）后确认稳定再触发重试的等待时长（毫秒）。 */
+export const RECORD_LOW_SCORE_RETRY_MS = 1500;
+/** 已有低分且重录后原地得到相同低分（无新音频/指标变化）时的提前重试等待上限（毫秒）。 */
+export const RECORD_SAME_LOW_SCORE_RETRY_MS = 4500;
 
 const audioCache = new Map<string, ArrayBuffer>();
 
@@ -2070,20 +2074,48 @@ export function hasBlankPlaceholder(text: string): boolean {
   return /^[!?,.;:]/.test(stripped);
 }
 
-/** 清理口语句子中的媒体回退提示、评分指标、纯分数角标以及行首说话人标签（如 `A:`、`B:`、`0A:`、`1.`）。 */
-export function stripSpeakerAndScoreNoise(text: string): string {
+const NON_SPEAKER_PREFIX_RE =
+  /^(?:note|tips?|example|directions?|instructions?|hint|question|answer|step|part|unit|section|summary|remember|warning|attention)$/i;
+
+/** 剥离单行中的媒体回退提示、评分指标、纯分数角标以及行首说话人标签（如 `A:`、`Student A:`、`Andy:`、`Janet:`）。 */
+function stripSingleLineSpeakerAndNoise(line: string): string {
   let cleaned = cleanText(
-    String(text ?? '')
+    String(line ?? '')
       .replace(/Your\s+browser\s+does\s+not\s+support\s+the\s+(?:audio|video)\s+element\.?/gi, ' ')
       .replace(/您的浏览器不支持\s*(?:audio|video|音频|视频)[^\n。.]*[。.]?/gi, ' ')
       .replace(/(?:准确度|流利度|完整度|总分|得分)\s*[：:]\s*\d+(?:\.\d+)?/g, ' ')
       .replace(/(?:^|\s)(?:回放|重录|录音|停止录音|开始录音|播放原声|原声|试听)(?=\s|$)/g, ' ')
       .replace(/^\s*\d{1,3}\s*[.、)]\s*(?=[A-Za-z])/, '')
-      .replace(/^\s*\d{1,3}\s*(?=[A-Za-z]\s*[:：])/, '')
-      .replace(/^\s*(?:(?:Student|Speaker|Man|Woman)\s*)?[A-Za-z]\s*[:：]\s*/i, ''),
+      .replace(/^\s*\d{1,3}\s*(?=[A-Za-z][A-Za-z.\s]{0,20}\s*[:：])/, ''),
   );
+  // 1) 单字母或常见角色标签（如 `A:`、`B:`、`Student A:`、`Speaker 1:`、`Man:`、`Woman:`）
+  cleaned = cleanText(
+    cleaned.replace(
+      /^\s*(?:(?:Student|Speaker|Man|Woman|Interviewer|Interviewee|Host|Guest|Teacher|Professor|Doctor|Boy|Girl)\s+)?(?:[A-Za-z]|\d+)\s*[:：]\s*/i,
+      '',
+    ),
+  );
+  // 2) 多字母角色名或人名标签（如 `Andy:`、`Janet:`、`Dr. Smith:`、`Interviewer:`），排除 `Note:`/`Tips:` 等说明前缀
+  const namedSpeaker =
+    /^\s*(?:(?:Dr|Mr|Ms|Mrs|Prof)\.?\s+)?([A-Z][A-Za-z'-]{1,19})(?:\s+[A-Z][A-Za-z'-]{1,19})?\s*[:：]\s*(.+)$/.exec(
+      cleaned,
+    );
+  if (namedSpeaker && !NON_SPEAKER_PREFIX_RE.test(namedSpeaker[1]) && namedSpeaker[2]) {
+    cleaned = cleanText(namedSpeaker[2]);
+  }
   if (/^\d{1,3}$/.test(cleaned)) cleaned = '';
   return cleaned;
+}
+
+/** 清理口语句子/多行对话中的媒体回退提示、评分指标、纯分数角标以及每行行首说话人标签。 */
+export function stripSpeakerAndScoreNoise(text: string): string {
+  const lines = String(text ?? '')
+    .split(/\r?\n/)
+    .map((line) => stripSingleLineSpeakerAndNoise(line))
+    .filter(Boolean);
+  if (!lines.length) return '';
+  if (lines.length === 1) return lines[0];
+  return cleanText(lines.join(' '));
 }
 
 /**
@@ -2155,7 +2187,7 @@ export function extractFiberReferenceText(
   ];
   const isUsable = (value: string): boolean => {
     const text = stripSpeakerAndScoreNoise(value);
-    if (!text || text.length < 2 || text.length > 600) return false;
+    if (!text || text.length < 2 || text.length > 2000) return false;
     if (hasBlankPlaceholder(text)) return false;
     if (/^(?:https?:|data:|blob:|\{|\[)/i.test(text)) return false;
     if (!/[A-Za-z]/.test(text)) return false;
@@ -2183,11 +2215,28 @@ export function extractFiberReferenceText(
       if (!props || typeof props !== 'object') continue;
       for (const key of candidateKeys) {
         if (!(key in props)) continue;
-        for (const raw of readStrings(props[key])) {
-          if (!isUsable(raw)) continue;
-          const resolved = template ? fillRecordBlankTemplate(template, raw) : stripSpeakerAndScoreNoise(raw);
-          if (resolved && !hasBlankPlaceholder(resolved)) return resolved;
+        const usableList = readStrings(props[key]).filter((raw) => isUsable(raw));
+        if (!usableList.length) continue;
+        if (template && hasBlankPlaceholder(template)) {
+          for (const raw of usableList) {
+            const resolved = fillRecordBlankTemplate(template, raw);
+            if (resolved && !hasBlankPlaceholder(resolved)) return resolved;
+          }
+          continue;
         }
+        // 非挖空题若 Fiber 返回多句数组，按序合并为完整朗读文本（去重相同条目）
+        const deduped: string[] = [];
+        const seen = new Set<string>();
+        for (const raw of usableList) {
+          const cleaned = stripSpeakerAndScoreNoise(raw);
+          if (!cleaned) continue;
+          const norm = cleaned.toLowerCase();
+          if (seen.has(norm)) continue;
+          seen.add(norm);
+          deduped.push(cleaned);
+        }
+        const merged = cleanText(deduped.join(' '));
+        if (merged && !hasBlankPlaceholder(merged)) return merged;
       }
     }
   }
@@ -2368,9 +2417,14 @@ export async function solveRecordItems(
   }> = targets.map((target, index) => {
     const row = recordRowOf(target.button);
     const mediaUrl = String(target.item.url ?? '') || audioSrc(row);
+    // 保留多行对话的换行边界，以便后续逐行剥离 `Andy:` / `Janet:` 等说话人标签
     const rawOwnText = mediaUrl
       ? ''
-      : cleanText(String(target.item.text ?? target.item.prompt ?? ''));
+      : String(target.item.text ?? target.item.prompt ?? '')
+          .split(/\r?\n/)
+          .map((line) => cleanText(line))
+          .filter(Boolean)
+          .join('\n');
     const template = rawOwnText;
     const context = cleanText(String(target.item.context ?? '') || rawOwnText);
     const wordBank = cleanText(String(target.item.word_bank ?? '') || String(deps.pageMaterial ?? ''));
@@ -2388,14 +2442,21 @@ export async function solveRecordItems(
       };
     }
 
+    const cleanTpl = stripSpeakerAndScoreNoise(template);
+    const tplWords = cleanTpl.match(/[A-Za-z]{2,}/g) ?? [];
+    const hasPlainFullTemplate = !blankMode && !hasBlankPlaceholder(template) && tplWords.length > 0;
+
     // 1) 官方答案接口
     const officialRaw = String(officialList[index] ?? '').trim();
     if (officialRaw) {
       const merged = fillRecordBlankTemplate(template, officialRaw);
-      const cleanTpl = stripSpeakerAndScoreNoise(template);
       const cleanOff = stripSpeakerAndScoreNoise(cleanSpeechScript(officialRaw));
-      const tplWords = cleanTpl.match(/[A-Za-z]{2,}/g) ?? [];
       const offWords = cleanOff.match(/[A-Za-z]{2,}/g) ?? [];
+      // 若页面本身已是无挖空的完整多句朗读原文，防止官方接口仅返回的单个重点句/短语反过来截短原文
+      const officialTruncatesFullText =
+        hasPlainFullTemplate &&
+        tplWords.length >= 8 &&
+        offWords.length < Math.ceil(tplWords.length * 0.6);
       // 兜底：若处于填空口语题、官方答案是短语、模板含明显残句正文（>= 3 词）但无显式下划线且未包含该短语，
       // 标记为需将官方短语插入句中（例如 `It's so boring, eating the same thing [day in, day out] for a month.`）。
       const missingMidBlank =
@@ -2405,7 +2466,7 @@ export async function solveRecordItems(
         offWords.length > 0 &&
         !cleanTpl.toLowerCase().includes(cleanOff.toLowerCase()) &&
         !tplWords.every((w) => cleanOff.toLowerCase().includes(w.toLowerCase()));
-      if (merged && !hasBlankPlaceholder(merged)) {
+      if (!officialTruncatesFullText && merged && !hasBlankPlaceholder(merged)) {
         return {
           mediaUrl: '',
           spokenText: merged,
@@ -2421,9 +2482,14 @@ export async function solveRecordItems(
       }
     }
 
-    // 2) React Fiber 评测参考文本
+    // 2) React Fiber 评测参考文本（若页面已是无挖空的完整多句原文，不让 Fiber 中的短句片段截短原文）
     const fiberRef = extractFiberReferenceText(target.button, row, template);
-    if (fiberRef) {
+    const fiberWords = fiberRef.match(/[A-Za-z]{2,}/g) ?? [];
+    const fiberTruncatesFullText =
+      hasPlainFullTemplate &&
+      tplWords.length >= 6 &&
+      fiberWords.length < Math.ceil(tplWords.length * 0.75);
+    if (fiberRef && !fiberTruncatesFullText) {
       return {
         mediaUrl: '',
         spokenText: fiberRef,
@@ -2450,12 +2516,11 @@ export async function solveRecordItems(
       };
     }
 
-    // 4) 普通带台词的跟读句 → 清理说话人标签与评分噪音后直接 TTS
-    const cleanedOwn = stripSpeakerAndScoreNoise(template);
-    if (cleanedOwn) {
+    // 4) 普通带台词的跟读句 / 多行对话 → 清理每行说话人标签与评分噪音后直接 TTS
+    if (cleanTpl) {
       return {
         mediaUrl: '',
-        spokenText: cleanedOwn,
+        spokenText: cleanTpl,
         sourceLabel: '原文朗读',
         needsBlankAi: false,
         needsFreeScript: false,
@@ -2584,14 +2649,15 @@ export async function solveRecordItems(
       return false;
     }
 
-    const baseline = rowState(row);
-    const baselineSrcs = new Set(baseline.audioSrcs);
-    const pads = mediaUrl ? [RECORD_LEAD_PAD, RECORD_RETRY_PAD] : [RECORD_LEAD_PAD];
+    const pads = [RECORD_LEAD_PAD, RECORD_RETRY_PAD];
     let ok = false;
     for (let padIndex = 0; padIndex < pads.length; padIndex += 1) {
       const pad = pads[padIndex];
       if (deps.signal?.aborted) return false;
+      const attemptBaseline = rowState(row);
+      const attemptBaselineSrcs = new Set(attemptBaseline.audioSrcs);
       let clip = 0;
+      let lastObservedScore: number | null = null;
       try {
         const beforeMicCalls = virtualMicOf(win)?.getState().calls ?? 0;
         const loaded = await loadAudioIntoVirtualMic(
@@ -2605,31 +2671,73 @@ export async function solveRecordItems(
         const beforeClass = button.getAttribute('class') ?? '';
         const beforeHtml = button.innerHTML;
         safeClick(button, win);
-        await sleepFn(Math.max(0.2, clip + 0.6) * 1000);
-        // 读完后立即检查是否仍在录音态：除显式 stop 标记与按钮外观/节点变化外，
-        // 若虚拟麦确实被 getUserMedia 调用（calls 增长）且尚未出结果，也主动点击结束，
-        // 避免一直挂到平台倒计时上限浪费时间。
+
+        // 播音中途采样一次按钮外观与录音态，用于识别「有录音态视觉变化但播完前已自动停录」的组件，
+        // 避免播完后仅因 micInvoked 误点已恢复空闲的录音按钮导致重新开录。
+        const totalPlayMs = Math.max(200, Math.round((clip + 0.6) * 1000));
+        let sawRecordingVisual = false;
+        let sawScoreCleared = attemptBaseline.score === null;
+        if (totalPlayMs >= 500) {
+          const probeDelayMs = Math.min(350, Math.floor(totalPlayMs / 2));
+          await sleepFn(probeDelayMs);
+          const midState = rowState(row);
+          const midButtonChanged =
+            !button.isConnected ||
+            (button.getAttribute('class') ?? '') !== beforeClass ||
+            button.innerHTML !== beforeHtml;
+          const midActiveStop = midState.stop && (!attemptBaseline.stop || midButtonChanged);
+          if (midActiveStop || midButtonChanged) sawRecordingVisual = true;
+          if (attemptBaseline.score !== null && midState.score === null) sawScoreCleared = true;
+          await sleepFn(totalPlayMs - probeDelayMs);
+        } else {
+          await sleepFn(totalPlayMs);
+        }
+
         const afterPlayState = rowState(row);
         const afterMicCalls = virtualMicOf(win)?.getState().calls ?? beforeMicCalls;
         const hasNewAudioAfterPlay =
-          afterPlayState.uploaded > baseline.uploaded ||
-          afterPlayState.blob > baseline.blob ||
-          afterPlayState.audioSrcs.some((src) => !baselineSrcs.has(src));
-        const alreadySubmitted =
-          hasNewAudioAfterPlay ||
-          (afterPlayState.score !== null &&
-            afterPlayState.score !== baseline.score &&
-            afterPlayState.score >= 60);
+          afterPlayState.uploaded > attemptBaseline.uploaded ||
+          afterPlayState.blob > attemptBaseline.blob ||
+          afterPlayState.audioSrcs.some((src) => !attemptBaselineSrcs.has(src));
+        const hasNewScoreAfterPlay =
+          (afterPlayState.score !== null && afterPlayState.score !== attemptBaseline.score) ||
+          (Boolean(afterPlayState.metricsText) &&
+            afterPlayState.metricsText !== attemptBaseline.metricsText);
+        if (attemptBaseline.score !== null && afterPlayState.score === null) sawScoreCleared = true;
+        // 无论高分还是低分，只要本轮已产生新音频或新评分，即说明已停止并提交，绝不再点按钮
+        const alreadySubmitted = hasNewAudioAfterPlay || hasNewScoreAfterPlay;
         const buttonChanged =
           !button.isConnected ||
           (button.getAttribute('class') ?? '') !== beforeClass ||
           button.innerHTML !== beforeHtml;
+        const activeStopAfterPlay =
+          afterPlayState.stop && (!attemptBaseline.stop || buttonChanged);
+        if (activeStopAfterPlay || buttonChanged) sawRecordingVisual = true;
         const micInvoked = afterMicCalls > beforeMicCalls;
-        if (!alreadySubmitted && (afterPlayState.stop || buttonChanged || micInvoked)) {
+        const shouldClickStop =
+          !alreadySubmitted &&
+          (activeStopAfterPlay || buttonChanged || (micInvoked && !sawRecordingVisual));
+        if (shouldClickStop) {
           const stopBtn = findLiveStopButton(row, button, win);
           if (stopBtn) safeClick(stopBtn, win) || jsMouseClick(stopBtn, win);
           await sleepFn(400);
-          if (rowState(row).stop) {
+          const afterStopState = rowState(row);
+          const submittedAfterStop =
+            afterStopState.uploaded > attemptBaseline.uploaded ||
+            afterStopState.blob > attemptBaseline.blob ||
+            afterStopState.audioSrcs.some((src) => !attemptBaselineSrcs.has(src)) ||
+            (afterStopState.score !== null && afterStopState.score !== attemptBaseline.score) ||
+            (Boolean(afterStopState.metricsText) &&
+              afterStopState.metricsText !== attemptBaseline.metricsText);
+          const stillChangedAfterStop =
+            !button.isConnected ||
+            (button.getAttribute('class') ?? '') !== beforeClass ||
+            button.innerHTML !== beforeHtml;
+          if (
+            !submittedAfterStop &&
+            afterStopState.stop &&
+            (!attemptBaseline.stop || stillChangedAfterStop)
+          ) {
             const retryStopBtn = findLiveStopButton(row, button, win);
             if (retryStopBtn) safeClick(retryStopBtn, win) || jsMouseClick(retryStopBtn, win);
           }
@@ -2637,30 +2745,56 @@ export async function solveRecordItems(
 
         const timeout = deps.recordFinishTimeoutMs ?? clamp(clip * 1.2, 30, 120) * 1000;
         const nowFn = nowDeps(deps);
+        const waitStartAt = nowFn();
         let settledLowScoreAt: number | null = null;
+        let sameLowScoreSinceAt: number | null = null;
         const finished = await waitFor(
           deps,
           () => {
             const current = rowState(row);
+            if (current.stop) sawRecordingVisual = true;
+            if (attemptBaseline.score !== null && current.score === null) sawScoreCleared = true;
             const hasNewAudio =
-              current.uploaded > baseline.uploaded ||
-              current.blob > baseline.blob ||
-              current.audioSrcs.some((src) => !baselineSrcs.has(src));
-            const hasScoreChanged = current.score !== null && current.score !== baseline.score;
+              current.uploaded > attemptBaseline.uploaded ||
+              current.blob > attemptBaseline.blob ||
+              current.audioSrcs.some((src) => !attemptBaselineSrcs.has(src));
+            const hasScoreChanged =
+              current.score !== null && current.score !== attemptBaseline.score;
             const hasMetricsChanged =
-              Boolean(current.metricsText) && current.metricsText !== baseline.metricsText;
+              Boolean(current.metricsText) &&
+              current.metricsText !== attemptBaseline.metricsText;
+            const hasFreshScore = hasScoreChanged || hasMetricsChanged || sawScoreCleared;
             const hasFreshEvidence = hasNewAudio || hasScoreChanged || hasMetricsChanged;
             if (current.score !== null) {
               if (current.score >= 60) {
                 // 原本无分或低分时一出现 >= 60 立即放行；原本已 >= 60 的重录题等待本次新音频/新评分证据
-                if (baseline.score === null || baseline.score < 60 || hasFreshEvidence) {
+                if (
+                  attemptBaseline.score === null ||
+                  attemptBaseline.score < 60 ||
+                  hasFreshEvidence ||
+                  sawScoreCleared
+                ) {
                   return true;
                 }
+                return false;
               }
-              // 若本轮已经停止录音且出现了新音频或分数变化但仍 < 60，短等 2.5s 确认稳定后提前结束，不再干等 30s 超时
-              if (!current.stop && hasFreshEvidence) {
+              // 发现低分（< 60）：
+              // 1) 本轮新出低分/指标变化/清分重现低分：不因 DOM 残留 stop 标记阻塞，1.5s 后立即触发重试；
+              // 2) 仅检测到新音频伴随低分：确认停录后 1.5s 触发重试；
+              // 3) 原本已有低分且重录后原地得到相同低分（无新音频 DOM）：停录后 4.5s 提前重试，不再干等 30s。
+              if (hasFreshScore || (!current.stop && hasNewAudio)) {
                 if (settledLowScoreAt === null) settledLowScoreAt = nowFn();
-                else if (nowFn() - settledLowScoreAt >= 2500) return true;
+                else if (nowFn() - settledLowScoreAt >= RECORD_LOW_SCORE_RETRY_MS) return true;
+              } else if (
+                !current.stop &&
+                attemptBaseline.score !== null &&
+                attemptBaseline.score < 60
+              ) {
+                if (sameLowScoreSinceAt === null) {
+                  sameLowScoreSinceAt = Math.max(waitStartAt, nowFn());
+                } else if (nowFn() - sameLowScoreSinceAt >= RECORD_SAME_LOW_SCORE_RETRY_MS) {
+                  return true;
+                }
               }
               return false;
             }
@@ -2668,9 +2802,10 @@ export async function solveRecordItems(
             return hasNewAudio;
           },
           timeout,
-          300,
+          250,
         );
         const finalState = rowState(row);
+        lastObservedScore = finalState.score;
         ok = finished && (finalState.score === null || finalState.score >= 60);
         if (ok) {
           const scoreLabel = finalState.score !== null ? `得分：${finalState.score}` : '已上传';
@@ -2684,7 +2819,11 @@ export async function solveRecordItems(
       }
       if (ok) break;
       const nextHint = padIndex < pads.length - 1 ? `换 ${pads[padIndex + 1]}s 重试` : '本轮未通过';
-      log(`   第 ${index + 1} 句录音未通过（pad=${pad}s），${nextHint}`);
+      const failDetail =
+        lastObservedScore !== null
+          ? `得分：${lastObservedScore}，pad=${pad}s`
+          : `pad=${pad}s`;
+      log(`   第 ${index + 1} 句录音未通过（${failDetail}），${nextHint}`);
     }
     return ok;
   };
