@@ -1180,6 +1180,14 @@ export class V2QuestionParser {
         role_play: true,
       });
     }
+    if (!items.length) {
+      // Step 1（尚未选角色）时 `.list-item-review` 尚未挂载；补占位项确保
+      // skip_record_mode / 自提交判定 / 官方答案对齐均能识别为角色扮演题。
+      items.push({
+        text: '角色扮演',
+        role_play: true,
+      });
+    }
     return {
       number: 0,
       text: textOf(container).slice(0, 900) || '角色扮演',

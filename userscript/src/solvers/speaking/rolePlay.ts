@@ -1,0 +1,514 @@
+/**
+ * v2 角色扮演（Role-play）独立作答模块（`rolePlay`）。
+ *
+ * 职责：
+ * - 兼容 `role` 为对象（`{ name }` / `{ roleName }` / `{ label }`）或字符串的台词节点；
+ * - 收窄 React Fiber 遍历深度（≤ 20）并校验节点结构，防止串题；
+ * - 角色名匹配失败时 fail-closed 返回空数组并记录日志（绝不兜底播放全部角色台词）；
+ * - 支持 Step 1（未选角）→ 选角 → 等座位与台词列表渲染 → 队列注入 → 全行出分收敛（不因队列未排空卡满 90s）。
+ */
+
+import type { Question } from '../../types/models';
+import type { VirtualMicController } from '../../browser/bootstrap';
+import {
+  cleanText,
+  elementText,
+  isLayoutAvailable,
+  isReallyVisible,
+  jsMouseClick,
+  safeClick,
+} from '../../browser/domUtils';
+import { clamp } from '../../core/py';
+
+export interface RolePlayChild {
+  role?: unknown;
+  name?: unknown;
+  roleName?: unknown;
+  contents?: unknown;
+  content?: unknown;
+  config?: { recordTime?: unknown };
+  [key: string]: unknown;
+}
+
+export interface RolePlayDeps {
+  win?: Window | null;
+  config?: Record<string, unknown>;
+  log?: (message: string) => void;
+  now?: () => number;
+  sleepFn?: (ms: number) => Promise<void>;
+  signal?: AbortSignal;
+  fetchAudio?: (url: string) => Promise<ArrayBuffer | null>;
+  rolePlayTimeoutMs?: number;
+  cardTimeoutMs?: number;
+}
+
+export interface RolePlayRuntimeHelpers {
+  fetchAudioBytes: (url: string) => Promise<ArrayBuffer | null>;
+  virtualMicOf: (win?: Window | null) => VirtualMicController | null;
+  decodeBuffers: (win: Window | null, buffers: readonly ArrayBuffer[]) => Promise<AudioBuffer[]>;
+  disarmVirtualMic: (win?: Window | null) => void;
+  leadPad: number;
+}
+
+const MAX_FIBER_DEPTH = 20;
+const ROLE_SEAT_SELECTORS = [
+  '.role-reply .record-seat',
+  '.role-play-quiz .record-seat',
+  '.record-seat',
+] as const;
+
+function textOf(element: Element | null | undefined): string {
+  return element ? cleanText(elementText(element) || element.textContent || '') : '';
+}
+
+function queryAll(root: ParentNode, selector: string, win?: Window | null): Element[] {
+  try {
+    return [...root.querySelectorAll(selector)].filter((el) => isReallyVisible(el, win));
+  } catch {
+    return [];
+  }
+}
+
+function first(
+  root: ParentNode | null,
+  selectors: readonly string[],
+  win?: Window | null,
+): Element | null {
+  if (!root) return null;
+  for (const selector of selectors) {
+    for (const element of queryAll(root, selector, win)) return element;
+  }
+  return null;
+}
+
+function scoreOf(root: Element | null | undefined): number | null {
+  if (!root) return null;
+  const own = root.matches('.score_layout, .score, [class*="score"]') ? textOf(root) : '';
+  const hit = (
+    own || textOf(root.querySelector('.score_layout, .score, [class*="score"]'))
+  ).match(/(\d{1,3}(?:\.\d+)?)/);
+  if (!hit) return null;
+  const value = Number(hit[1]);
+  return Number.isFinite(value) ? value : null;
+}
+
+function uniqueElements(elements: Iterable<Element>): Element[] {
+  const seen = new Set<Element>();
+  const out: Element[] = [];
+  for (const element of elements) {
+    if (seen.has(element)) continue;
+    seen.add(element);
+    out.push(element);
+  }
+  return out;
+}
+
+function unwrapDomRecord(element: Element): Record<string, unknown>[] {
+  const candidates: Record<string, unknown>[] = [];
+  const raw = element as unknown as Record<string, unknown> & {
+    wrappedJSObject?: Record<string, unknown>;
+  };
+  try {
+    if (raw.wrappedJSObject && typeof raw.wrappedJSObject === 'object') {
+      candidates.push(raw.wrappedJSObject);
+    }
+  } catch {
+    // ignore
+  }
+  candidates.push(raw);
+  return candidates;
+}
+
+function* walkRolePlayFibers(element: Element): Generator<Record<string, unknown>> {
+  let fiber: unknown = null;
+  for (const record of unwrapDomRecord(element)) {
+    try {
+      for (const key of Object.keys(record)) {
+        if (key.startsWith('__reactFiber$') || key.startsWith('__reactInternalInstance$')) {
+          fiber = record[key];
+          break;
+        }
+      }
+    } catch {
+      // ignore
+    }
+    if (fiber) break;
+  }
+  let depth = 0;
+  while (fiber && typeof fiber === 'object' && depth < MAX_FIBER_DEPTH) {
+    yield fiber as Record<string, unknown>;
+    try {
+      fiber = (fiber as { return?: unknown }).return;
+    } catch {
+      break;
+    }
+    depth += 1;
+  }
+}
+
+/** 提取角色扮演台词节点所属角色名称（兼容 `role: { name }` 对象与字符串）。 */
+export function roleChildLabel(node: RolePlayChild): string {
+  const rawRole = node.role;
+  if (rawRole && typeof rawRole === 'object') {
+    const record = rawRole as Record<string, unknown>;
+    const nested = String(record.name ?? record.roleName ?? record.label ?? '').trim();
+    if (nested) return nested;
+  } else if (typeof rawRole === 'string' && rawRole.trim()) {
+    return rawRole.trim();
+  }
+  return String(node.roleName ?? node.name ?? '').trim();
+}
+
+function parseRoleOptionName(element: Element | null): string {
+  if (!element) return '';
+  const text = textOf(element);
+  if (!text) return '';
+  const cleaned = text.replace(/^[A-Za-z][.、:：]\s*/, '').trim();
+  const parts = cleaned.split(/\s+/).filter(Boolean);
+  if (parts.length >= 2 && /^[A-Za-z]$/.test(parts[0])) {
+    return parts.slice(1).join(' ').trim();
+  }
+  return cleaned;
+}
+
+function isRolePlayChildNode(value: unknown): value is RolePlayChild {
+  if (!value || typeof value !== 'object') return false;
+  const record = value as Record<string, unknown>;
+  const hasContents = Array.isArray(record.contents) || Array.isArray(record.content);
+  const hasRole =
+    'role' in record ||
+    'roleName' in record ||
+    typeof record.name === 'string';
+  const hasRecordTime =
+    Boolean(record.config && typeof record.config === 'object' && 'recordTime' in (record.config as Record<string, unknown>));
+  return hasContents || hasRecordTime || (hasRole && (hasContents || hasRecordTime));
+}
+
+function rolePlayFiberHosts(root: Element, fallback?: Element | null): Element[] {
+  const rawHosts: Array<Element | null | undefined> = [
+    root.querySelector('.role-reply .list-item-review'),
+    root.querySelector('.role-play-quiz .list-item-review'),
+    root.querySelector('.role-reply'),
+    root.querySelector('.role-play-quiz'),
+    root,
+    fallback,
+  ];
+  const seen = new Set<Element>();
+  const out: Element[] = [];
+  for (const host of rawHosts) {
+    if (!host || seen.has(host)) continue;
+    seen.add(host);
+    out.push(host);
+  }
+  return out;
+}
+
+/** 从角色扮演节点的受限 Fiber 链中读取经过结构校验的台词子项列表。 */
+export function extractRolePlayChildren(
+  root: Element,
+  fallback?: Element | null,
+): RolePlayChild[] {
+  for (const host of rolePlayFiberHosts(root, fallback)) {
+    for (const fiber of walkRolePlayFibers(host)) {
+      try {
+        const props = fiber.memoizedProps as { question?: { children?: unknown } } | undefined;
+        const children = props?.question?.children;
+        if (
+          Array.isArray(children) &&
+          children.length > 0 &&
+          children.some((item) => isRolePlayChildNode(item))
+        ) {
+          return children.filter((item): item is RolePlayChild => isRolePlayChildNode(item));
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return [];
+}
+
+/**
+ * 提取当前所选角色的原声 URL 列表：
+ * - 若指定了 `roleName` 但在台词节点中既无精确匹配也无模糊匹配，必须 fail-closed 返回空数组并打日志，
+ *   绝不兜底播放全部角色台词；
+ * - 仅当 Fiber 中无台词节点时，才回退扫描页面非 `.audio-replay` 的 `<audio[src]>`。
+ */
+export function rolePlayAudioUrls(
+  root: Element,
+  roleName: string,
+  options: {
+    fallbackHost?: Element | null;
+    recordTimeMs?: number;
+    log?: (message: string) => void;
+  } = {},
+): string[] {
+  const log = options.log ?? (() => undefined);
+  const urls: string[] = [];
+  const nodes = extractRolePlayChildren(root, options.fallbackHost);
+  if (nodes.length) {
+    const normalizedTarget = roleName.trim().toLowerCase();
+    let selected: RolePlayChild[];
+    if (normalizedTarget) {
+      const exactMatching = nodes.filter(
+        (node) => roleChildLabel(node).toLowerCase() === normalizedTarget,
+      );
+      const fuzzyMatching = exactMatching.length
+        ? []
+        : nodes.filter((node) => {
+            const label = roleChildLabel(node).toLowerCase();
+            return (
+              Boolean(label) &&
+              (label.includes(normalizedTarget) || normalizedTarget.includes(label))
+            );
+          });
+      selected = exactMatching.length ? exactMatching : fuzzyMatching;
+      if (!selected.length) {
+        const available = [...new Set(nodes.map((node) => roleChildLabel(node)).filter(Boolean))];
+        log(
+          `   角色扮演未在台词节点中匹配到目标角色「${roleName}」（可选：${available.join(' / ') || '无'}），拒绝兜底播放全部角色`,
+        );
+        return [];
+      }
+    } else {
+      selected = nodes;
+    }
+
+    for (const node of selected) {
+      const contents = (node.contents ?? node.content ?? []) as unknown;
+      if (!Array.isArray(contents)) continue;
+      let picked = '';
+      for (const content of contents) {
+        if (!content || typeof content !== 'object') continue;
+        const record = content as Record<string, unknown>;
+        if (record.type !== 1) continue;
+        const url = String(record.path ?? record.url ?? record.src ?? '').trim().split('#')[0];
+        if (/^https?:\/\//i.test(url)) {
+          urls.push(url);
+          picked = url;
+        }
+      }
+      if (!picked) {
+        for (const content of contents) {
+          if (!content || typeof content !== 'object') continue;
+          const record = content as Record<string, unknown>;
+          const url = String(record.path ?? record.url ?? record.src ?? '').trim().split('#')[0];
+          if (/^https?:\/\/.+\.(?:mp3|wav|m4a|ogg|aac)(?:\?.*)?$/i.test(url)) {
+            urls.push(url);
+            break;
+          }
+        }
+      }
+    }
+    return urls;
+  }
+
+  // 兜底：仅当 Fiber 完全不可用时扫描页面非回放区原声 URL
+  for (const audio of root.querySelectorAll('audio[src]')) {
+    if (audio.closest('.audio-replay')) continue;
+    const src = String(audio.getAttribute('src') ?? '').trim().split('#')[0];
+    if (/^https?:\/\//i.test(src)) urls.push(src);
+  }
+  const recordTimeMs = options.recordTimeMs ?? 0;
+  if (recordTimeMs > 0 && urls.length) {
+    const limit = Math.ceil(recordTimeMs / 3000);
+    return urls.slice(0, Math.max(1, limit));
+  }
+  return urls;
+}
+
+export function rolePlayRecordTimeMs(root: Element, fallbackHost?: Element | null): number {
+  const children = extractRolePlayChildren(root, fallbackHost);
+  if (!children.length) return 0;
+  let total = 0;
+  for (const child of children) {
+    const value = Number(child.config?.recordTime ?? 0);
+    if (Number.isFinite(value) && value > 0) total += value;
+  }
+  return total;
+}
+
+function activeRoleNameOf(root: Element, fallbackRoleName: string): string {
+  const selectedScore = root.querySelector(
+    '.role-reply .score:not(.hide), .role-play-quiz .score:not(.hide)',
+  );
+  const roleElement = selectedScore?.closest('.list-item-review')?.querySelector('.role');
+  const fromReview = textOf(roleElement);
+  return fromReview || fallbackRoleName;
+}
+
+async function waitUntil(
+  deps: RolePlayDeps,
+  predicate: () => boolean,
+  timeoutMs: number,
+  pollMs: number,
+): Promise<boolean> {
+  const now = deps.now ?? (() => Date.now());
+  const sleepFn = deps.sleepFn ?? (async () => undefined);
+  const start = now();
+  const maxAttempts = Math.max(1, Math.ceil(timeoutMs / Math.max(10, pollMs)) + 1);
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    if (deps.signal?.aborted) return false;
+    if (predicate()) return true;
+    if (now() - start >= timeoutMs) break;
+    try {
+      await sleepFn(pollMs);
+    } catch {
+      return false;
+    }
+  }
+  return predicate();
+}
+
+/** 角色扮演：选角色 → 读原声（fail-closed） → 队列注入 → 点座位 → 等全部得分收敛。 */
+export async function runRolePlay(
+  question: Question,
+  deps: RolePlayDeps,
+  helpers: RolePlayRuntimeHelpers,
+): Promise<boolean> {
+  const log = deps.log ?? (() => undefined);
+  const win = deps.win ?? (typeof window !== 'undefined' ? window : null);
+  const root =
+    question.element?.querySelector('.role-play-wrapper') ?? question.element ?? null;
+  if (!root) return false;
+
+  const roleLabel = first(root, ['.role-list label.label', '.role-list label'], win);
+  const clickedRoleName = parseRoleOptionName(roleLabel);
+  if (roleLabel) {
+    safeClick(roleLabel, win) || jsMouseClick(roleLabel, win);
+  }
+
+  let seat = first(root, ROLE_SEAT_SELECTORS, win);
+  if (!seat) {
+    const appeared = await waitUntil(
+      deps,
+      () => {
+        seat = first(root, ROLE_SEAT_SELECTORS, win);
+        return Boolean(seat && isReallyVisible(seat, win));
+      },
+      deps.cardTimeoutMs ?? 6000,
+      100,
+    );
+    if (!appeared || !seat) return false;
+  } else if (!(await waitUntil(deps, () => isReallyVisible(seat, win), deps.cardTimeoutMs ?? 6000, 100))) {
+    return false;
+  }
+
+  await waitUntil(
+    deps,
+    () =>
+      Boolean(
+        root.querySelector('.role-reply .list-item-review, .role-play-quiz .list-item-review'),
+      ),
+    Math.min(2000, deps.cardTimeoutMs ?? 2000),
+    100,
+  );
+
+  const roleName = activeRoleNameOf(root, clickedRoleName);
+  const recordTimeMs =
+    rolePlayRecordTimeMs(root, question.element) ||
+    Number((deps.config as { recordTime?: unknown })?.recordTime ?? 0) ||
+    0;
+  const urls = rolePlayAudioUrls(root, roleName, {
+    fallbackHost: question.element,
+    recordTimeMs,
+    log,
+  });
+  if (!urls.length) {
+    log('   角色扮演未找到匹配当前角色的原声台词');
+    return false;
+  }
+
+  const audioBuffers: ArrayBuffer[] = [];
+  for (const url of urls) {
+    const bytes = await (deps.fetchAudio ?? helpers.fetchAudioBytes)(url);
+    if (!bytes) {
+      log('   角色扮演原声下载失败');
+      return false;
+    }
+    audioBuffers.push(bytes);
+  }
+  const mic = helpers.virtualMicOf(win);
+  if (!mic) return false;
+  const decoded = await helpers.decodeBuffers(win, audioBuffers);
+  if (decoded.length < urls.length) {
+    log(`   角色扮演音频解码失败（成功 ${decoded.length}/${urls.length} 句）`);
+    return false;
+  }
+
+  const now = deps.now ?? (() => Date.now());
+  const sleepFn = deps.sleepFn ?? (async () => undefined);
+  const start = now();
+  const realBrowser = isLayoutAvailable(win);
+  // 全行出分后若虚拟麦队列尚有剩余，仅给短暂宽限期而非硬卡满整个 timeout（90s+）
+  const queueDrainGraceMs = realBrowser ? 3000 : 0;
+  let allScoredAt: number | null = null;
+  try {
+    mic.clearRolePlayQueue?.();
+    try {
+      mic.buf = null;
+      mic.pad = helpers.leadPad;
+      mic.maxDur = 0;
+    } catch {
+      // 兼容只读测试桩
+    }
+    if (mic.pushRolePlayBuffers) mic.pushRolePlayBuffers(decoded);
+    mic.arm(true);
+    const activeSeat = first(root, ROLE_SEAT_SELECTORS, win) ?? seat;
+    safeClick(activeSeat, win) || jsMouseClick(activeSeat, win);
+
+    const timeout = deps.rolePlayTimeoutMs ?? clamp(recordTimeMs * 2 + 60000, 90000, 600000);
+    for (;;) {
+      if (deps.signal?.aborted) return false;
+      const micState = mic.getState?.();
+      const queuedLeft = Number(micState?.queued ?? 0);
+      const scores = uniqueElements([
+        ...queryAll(root, '.role-play-quiz .score:not(.hide)', win),
+        ...queryAll(root, '.role-reply .score:not(.hide)', win),
+      ]);
+      const numeric = scores
+        .map((score) => scoreOf(score))
+        .filter((value): value is number => value !== null);
+      const rows = uniqueElements([
+        ...root.querySelectorAll('.role-play-quiz .list-item-review'),
+        ...root.querySelectorAll('.role-reply .list-item-review'),
+      ]);
+      const last = rows[rows.length - 1];
+      const audio = (
+        root.querySelector('.role-reply audio') ??
+        root.querySelector('.role-play-quiz audio') ??
+        last?.querySelector('audio')
+      ) as HTMLAudioElement | null;
+      const audioFinished = !audio || audio.paused || audio.ended;
+      const scoredEnough =
+        decoded.length > 0 &&
+        numeric.length >= decoded.length &&
+        numeric.every((value) => value >= 0);
+
+      if (scoredEnough) {
+        if (allScoredAt === null) allScoredAt = now();
+        const queueSettled =
+          queuedLeft === 0 || now() - allScoredAt >= queueDrainGraceMs;
+        if (audioFinished && queueSettled) {
+          return true;
+        }
+      }
+      if (now() - start >= timeout) {
+        log('   角色扮演等待得分超时');
+        return false;
+      }
+      try {
+        await sleepFn(500);
+      } catch {
+        return false;
+      }
+    }
+  } finally {
+    try {
+      mic.clearRolePlayQueue?.();
+    } catch {
+      // ignore
+    }
+    helpers.disarmVirtualMic(win);
+  }
+}
