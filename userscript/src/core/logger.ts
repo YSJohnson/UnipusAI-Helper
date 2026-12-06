@@ -28,7 +28,13 @@ export function logLevel(message: string): LogLevel {
 }
 
 const SEPARATOR_RE = /^[\s=*\-–—_]+$/;
-const SECRET_KEYS = ['api_key', 'token_full', 'stt_api_key', 'tts_api_key'] as const;
+const SECRET_KEYS = [
+  'api_key',
+  'token_full',
+  'stt_api_key',
+  'stt_tencent_secret_key',
+  'tts_api_key',
+] as const;
 
 export interface LoggerOptions {
   maxEntries?: number;

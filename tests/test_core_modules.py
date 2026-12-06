@@ -5,11 +5,12 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import queue
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from unipus_helper import browser as b
 from unipus_helper import native_ui as ui
@@ -159,6 +160,108 @@ class TaskGradingTests(unittest.TestCase):
         self.assertIsNone(tasks[3]["is_scored"])
         self.assertIsNone(tasks[4]["score"])
 
+    def test_build_leaf_index_collects_nested_leaves_and_flags_duplicate_rows(self):
+        def leaf(node_id, tab_type, progress=None):
+            item = {"nodeId": node_id, "role": "group", "name": node_id, "tabType": tab_type}
+            if progress is not None:
+                item["finishProgress"] = progress
+            return item
+
+        units = [{
+            "unit_id": "u1",
+            "tree": [{
+                "nodeId": "u1", "role": "unit", "children": [
+                    {"role": "node", "name": "Multi", "children": [
+                        leaf("g1", "task", 100),
+                        {"role": "node", "name": "Sub", "children": [leaf("g2", "text")]},
+                    ]},
+                    {"role": "node", "name": "Empty", "children": [leaf("g3", "video", 50)]},
+                    {"role": "node", "name": "Row", "children": [leaf("g4", "task", 100)]},
+                    {"role": "node", "name": "Row", "children": [leaf("g5", "task", 100)]},
+                ],
+            }],
+        }]
+        index = tg.build_leaf_index(units)
+        self.assertEqual(
+            [(item["nodeId"], item["tabType"], item["finishProgress"])
+             for item in index[("u1", (), "multi")]],
+            [("g1", "task", 100), ("g2", "text", None)])
+        self.assertEqual(index[("u1", ("multi",), "sub")][0]["nodeId"], "g2")
+        self.assertEqual(index[("u1", (), "empty")][0]["finishProgress"], 50)
+        # 同路径同名容器无法区分，返回 None，调用方沿用旧判定
+        self.assertIsNone(index[("u1", (), "row")])
+
+    def test_summarize_leaf_completion_treats_missing_progress_as_incomplete(self):
+        leaves = [
+            {"nodeId": "a", "tabType": "text", "name": "A", "finishProgress": 100},
+            {"nodeId": "b", "tabType": "task", "name": "B", "finishProgress": None},
+        ]
+        summary = tg.summarize_leaf_completion(leaves)
+        self.assertEqual((summary["total"], summary["completed"]), (2, 1))
+        self.assertFalse(summary["complete"])
+        self.assertEqual(summary["pending"][0]["nodeId"], "b")
+
+        full = tg.summarize_leaf_completion([leaves[0]])
+        self.assertTrue(full["complete"])
+        self.assertEqual(full["pending"], [])
+
+        self.assertTrue(tg.summarize_leaf_completion([leaves[0]], {"a": 100})["complete"])
+        self.assertFalse(tg.summarize_leaf_completion([leaves[0]], {"a": None})["complete"])
+        # 扫描快照为 None，但新读数已 100 → 完成
+        self.assertTrue(tg.summarize_leaf_completion([leaves[1]], {"b": 100})["complete"])
+        self.assertFalse(tg.summarize_leaf_completion([])["complete"])
+
+    def test_relaxed_caliber_can_confirm_row_and_records_excluded_leaves(self):
+        leaves = [
+            {"nodeId": "g1", "tabType": "text", "name": "Reading", "finishProgress": 100},
+            {"nodeId": "g2", "tabType": "task", "name": "简答题", "finishProgress": 100},
+            {"nodeId": "g3", "tabType": "discussion", "name": "讨论", "finishProgress": None},
+            {"nodeId": "g4", "tabType": "task", "name": "多媒体上传", "finishProgress": None},
+        ]
+        strict = tg.summarize_leaf_completion(leaves)
+        relaxed = tg.summarize_automatable_completion(leaves)
+        self.assertFalse(strict["complete"])
+        self.assertTrue(relaxed["complete"])
+        self.assertEqual(relaxed["excludedCount"], 2)
+        self.assertEqual({item["nodeId"] for item in relaxed["excluded"]}, {"g3", "g4"})
+        rows = tg.leaf_detail_rows(leaves)
+        by_id = {row["nodeId"]: row for row in rows}
+        self.assertTrue(by_id["g1"]["counted"])
+        self.assertTrue(by_id["g2"]["counted"])
+        self.assertFalse(by_id["g3"]["counted"])
+        self.assertIn("讨论区需人工参与", by_id["g3"]["stateText"])
+        self.assertIn("需手动上传附件", by_id["g4"]["stateText"])
+
+    def test_listening_objective_task_is_not_manual_upload(self):
+        leaves = [
+            {"nodeId": "a", "tabType": "task", "name": "听音频后选择", "finishProgress": None},
+            {"nodeId": "b", "tabType": "task", "name": "听力音频", "finishProgress": None},
+            {"nodeId": "c", "tabType": "task", "name": "附件上传", "finishProgress": None},
+        ]
+        self.assertTrue(tg.leaf_is_automatable(leaves[0]))
+        self.assertTrue(tg.leaf_is_automatable(leaves[1]))
+        self.assertFalse(tg.leaf_is_automatable(leaves[2]))
+        self.assertEqual(tg.leaf_exclusion_reason(leaves[2]), '需手动上传附件')
+        summary = tg.summarize_automatable_completion(leaves)
+        self.assertEqual({item['nodeId'] for item in summary['excluded']}, {'c'})
+
+    def test_attach_task_leaves_and_pending_text(self):
+        index = {("u1", ("sec",), "row"): [
+            {"nodeId": "g1", "tabType": "task", "name": "T1", "finishProgress": 100},
+        ]}
+        tasks = [
+            {"_unit_id": "u1", "section": "Sec", "l1_title": "Row"},
+            {"_unit_id": "u1", "section": "Sec", "l1_title": "Unknown"},
+        ]
+        tg.attach_task_leaves(tasks, index)
+        self.assertEqual(tasks[0]["_leaf_nodes"][0]["nodeId"], "g1")
+        self.assertIsNone(tasks[1]["_leaf_nodes"])
+
+        pending = [{"nodeId": f"g{i}", "tabType": "text"} for i in range(7)]
+        text = tg.leaf_pending_text(pending, limit=3)
+        self.assertIn("text:g0", text)
+        self.assertIn("+4", text)
+
     def test_formatting_and_selectable_helpers(self):
         self.assertEqual(tg.grading_text(True), "计分")
         self.assertEqual(tg.grading_text(False), "不计分")
@@ -275,6 +378,32 @@ class BrowserAndControllerTests(unittest.TestCase):
         self.assertEqual(log_level("任务已完成"), "success")
         self.assertEqual(log_level("正在读取页面内容"), "info")
 
+    def test_snapshot_exposes_leaf_details_and_summary(self):
+        bot = SimpleNamespace(config=SimpleNamespace(username="13800138000", model="test-model"))
+        ctrl = WorkbenchController(bot=bot)
+        self.addCleanup(ctrl.close)
+        ctrl._tasks = [{
+            "id": "task-0", "l1_title": "Row", "display": "Row", "section": "Sec",
+            "is_compulsory": True, "status": "unknown", "status_text": "待确认",
+            "_leaf_summary": {
+                "leaves": [{
+                    "nodeId": "g1", "tabType": "text", "typeText": "文本", "name": "A",
+                    "finishProgress": 100, "progressText": "100", "counted": True,
+                    "countedText": "计入", "excludedReason": "", "complete": True,
+                    "reason": "", "stateText": "已完成",
+                }],
+                "total": 1, "completed": 1, "pending": 0, "complete": True,
+                "requiredTotal": 1, "requiredCompleted": 1, "excluded": [],
+                "excludedCount": 0, "automatableComplete": True, "confirmed": False,
+                "basis": "platform", "basisText": "平台行状态：进行中",
+                "rowStatus": "doing", "rowStatusText": "进行中",
+            },
+        }]
+        task = ctrl.snapshot()["tasks"][0]
+        self.assertEqual(task["leaves"][0]["nodeId"], "g1")
+        self.assertEqual(task["leafSummary"]["basisText"], "平台行状态：进行中")
+        self.assertNotIn("leaves", task["leafSummary"])
+
     def test_workbench_controller_redact_and_unconfigured_api_probe(self):
         bot = SimpleNamespace(
             config=SimpleNamespace(
@@ -324,6 +453,21 @@ class NativeConfigHelpersTests(unittest.TestCase):
             loaded = ui.load_config(str(cfg_path))
             self.assertEqual(loaded["username"], "alice")
             self.assertEqual(loaded["score_threshold"], 80)
+
+    def test_invalid_api_probe_reports_failure_and_retry_succeeds(self):
+        results = queue.Queue()
+        ui._probe_api_worker("example.invalid/v1", "", "gpt-test", results)
+        failed = results.get_nowait()
+        self.assertEqual(failed["kind"], "probe")
+        self.assertFalse(failed["ok"])
+        self.assertIn("地址无效", failed["status"])
+
+        with patch.object(ui, "_get_models", return_value={"data": [{"id": "gpt-test"}]}):
+            ui._probe_api_worker("https://api.example.com/v1", "", "gpt-test", results)
+        ok = results.get_nowait()
+        self.assertEqual(ok["kind"], "probe")
+        self.assertTrue(ok["ok"])
+        self.assertIn("连接正常", ok["status"])
 
 
 if __name__ == "__main__":  # pragma: no cover

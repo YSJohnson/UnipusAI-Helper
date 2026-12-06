@@ -39,6 +39,18 @@ export const USERSCRIPT_BANNER = `// ==UserScript==
 // @grant        GM_listValues
 // @grant        GM_registerMenuCommand
 // @grant        unsafeWindow
+// @connect      unipus.cn
+// @connect      ucontent.cdn.unipus.cn
+// @connect      api.deepseek.com
+// @connect      api.openai.com
+// @connect      generativelanguage.googleapis.com
+// @connect      dashscope.aliyuncs.com
+// @connect      ark.cn-beijing.volces.com
+// @connect      api.siliconflow.cn
+// @connect      api.groq.com
+// @connect      asr.tencentcloudapi.com
+// @connect      127.0.0.1
+// @connect      localhost
 // @connect      *
 // ==/UserScript==
 `;

@@ -33,6 +33,7 @@ import { Logger } from '../core/logger';
 import { sleep } from '../core/py';
 import { shouldSkipPublishGroupFast, shouldSkipRecordQuestion } from '../core/recordSkip';
 import {
+  findNextHeaderTab,
   findNextPageButton,
   findVisibleSubmitButton,
   generateQuestionsSignature,
@@ -70,6 +71,13 @@ import {
   type SpeakingDeps,
   type SpeakingOutcome,
 } from './speakingSolvers';
+import {
+  completeBlankSpeakingLines,
+  hasBlankPlaceholder,
+  isPlainTextRecordQuestion,
+  recordItemCountOf,
+  validateRecordOfficialScripts,
+} from './speaking/blankSpeaking';
 
 export interface AnswerProviderLike {
   enabled?: boolean;
@@ -465,7 +473,8 @@ export class TaskOrchestrator {
     const start = this.now();
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       if (this._stop(signal)) return false;
-      const signature = generateQuestionsSignature(this.v2Parser.parseAll(doc), doc);
+      const parsed = this.v2Parser.parseAll(doc);
+      const signature = generateQuestionsSignature(parsed, doc);
       if (signature !== prevSignature && signature !== 'empty') return true;
       if (this.now() - start >= timeout) return false;
       try {
@@ -547,10 +556,71 @@ export class TaskOrchestrator {
         return { outcome: 'error', reason: '解析不完整' };
       }
 
-      // #8：已提交并停留在「答案解析 / 查看答题小结」视图 → 不答题、不重做。
-      if (this.v2Parser.isSubmittedAnalysisView?.(doc)) {
-        this._log('该页已提交（当前处于解析视图），跳过');
+      // #8：已提交并停留在「答案解析 / 查看答题小结 / sequence=review / 首次提交时间」视图 → 不答题、不重做；
+      // 若同任务内还有下一页或未完成圆点页签，跳过本页并切过去。
+      const findNextUncompletedCircle = (): HTMLElement | null => {
+        const links = [...doc.querySelectorAll('[class*="circleTabsBox"] a')];
+        const selectedIdx = links.findIndex((el) => el.classList.contains('selected'));
+        if (selectedIdx >= 0) {
+          for (let i = selectedIdx + 1; i < links.length; i += 1) {
+            if (links[i].classList.contains('discompelet')) return links[i] as HTMLElement;
+          }
+          return null;
+        }
+        return (links.find((el) => el.classList.contains('discompelet')) as HTMLElement) ?? null;
+      };
+      const switchSubpage = async (nextEl: HTMLElement): Promise<boolean> => {
+        const preClickSignature = generateQuestionsSignature(questions, doc);
+        const preClickUrl = win?.location?.href ?? '';
+        safeClick(nextEl, win);
+        const waitMs = Math.min(pageChangeTimeoutMs, 8000);
+        const start = this.now();
+        while (this.now() - start < waitMs && !this._stop(signal)) {
+          if ((win?.location?.href ?? '') !== preClickUrl) {
+            await this.sleepFn(250);
+            return true;
+          }
+          const sig = generateQuestionsSignature(this.v2Parser.parseAll(doc), doc);
+          if (sig !== preClickSignature && sig !== 'empty') return true;
+          await this.sleepFn(Math.min(200, pageChangePollMs));
+        }
+        return false;
+      };
+
+      const isCurrentSubpageDone = (): boolean => {
+        if (this.v2Parser.isSubmittedAnalysisView?.(doc)) return true;
+        if (this._retryHint) return false;
+        const submitInfoText =
+          doc.querySelector(
+            '[class*="submit-bar-pc--submit-info"], [class*="objective-report-info"], footer, [class*="submit-bar-pc--container"]',
+          )?.textContent ?? '';
+        if (/首次提交时间\s*[:：]/.test(submitInfoText)) return true;
+        return Boolean(doc.querySelector('[class*="circleTabsBox"] a.selected.compelet'));
+      };
+      const skipDoneSubpage = async (): Promise<'continued' | SolveV2Result> => {
+        const next =
+          page < maxPages - 1
+            ? findNextUncompletedCircle() ?? findNextPageButton(doc) ?? findNextHeaderTab(doc)
+            : null;
+        if (next) {
+          this._log('当前子页已作答，自动跳过并翻到下一页');
+          if (await switchSubpage(next)) return 'continued';
+          this._log('已作答子页翻页未生效，停止并保留未完成', 'warning');
+          return {
+            outcome: 'error',
+            reason: '切换页签未生效',
+            pages,
+            question_types: questionTypes,
+          };
+        }
+        this._log('该页已提交（当前处于解析视图），自动跳过');
         return { outcome: 'already_done', pages, question_types: questionTypes };
+      };
+
+      if (isCurrentSubpageDone()) {
+        const skipped = await skipDoneSubpage();
+        if (skipped === 'continued') continue;
+        return skipped;
       }
 
       // #7：附件上传题明确不在适配范围内：不调 AI、不填文本、不点提交。
@@ -564,6 +634,23 @@ export class TaskOrchestrator {
         return {
           outcome: 'skipped_unsupported',
           reason: '附件上传题不在适配范围内',
+          pages,
+          question_types: questionTypes,
+        };
+      }
+
+      // 图文拖拽配对题（sequence-pc--sequence-container-*）：无文本身份标识且需视觉匹配，不误当纯视频提交。
+      if (doc.querySelector('[class*="sequence-pc--sequence-container"]')) {
+        const next =
+          page < maxPages - 1 ? findNextPageButton(doc) ?? findNextUncompletedCircle() : null;
+        if (next) {
+          this._log('检测到图文拖拽配对题，暂不支持自动作答，跳过并切换下一题', 'warning');
+          if (await switchSubpage(next)) continue;
+        }
+        this._log('检测到图文拖拽配对题，暂不支持自动作答，跳过处理', 'warning');
+        return {
+          outcome: 'skipped_unsupported',
+          reason: '图文拖拽配对题暂不支持自动作答',
           pages,
           question_types: questionTypes,
         };
@@ -585,6 +672,23 @@ export class TaskOrchestrator {
         }
         if (!questions.length) {
           if (!incomplete && probe.nonAnswerContainers > 0 && !probe.needsAnswer) {
+            const nextSub =
+              page < maxPages - 1
+                ? findNextUncompletedCircle() ?? findNextPageButton(doc) ?? findNextHeaderTab(doc)
+                : null;
+            if (nextSub) {
+              this._log(
+                `该页无需作答，自动切换到下一页签：${(nextSub.textContent ?? '').trim() || '下一页'}`,
+              );
+              if (await switchSubpage(nextSub)) continue;
+              this._log('存在下一页签但内容未变化，停止并保留未完成', 'warning');
+              return {
+                outcome: 'error',
+                reason: '切换页签未生效',
+                pages,
+                question_types: questionTypes,
+              };
+            }
             this._log('该页无需作答（未检测到作答控件），跳过并继续');
             return { outcome: 'skipped_no_answer', pages, question_types: questionTypes };
           }
@@ -599,6 +703,27 @@ export class TaskOrchestrator {
         if (incomplete) {
           this._log('页面存在未解析的交互容器，安全中止且不提交', 'error');
           return { outcome: 'error', reason: '解析不完整' };
+        }
+        // 首屏容器异步挂载后，重新检查「首次提交时间 / 已完成页签 / 图文拖拽配对」避免重做已提交页
+        if (isCurrentSubpageDone()) {
+          const skipped = await skipDoneSubpage();
+          if (skipped === 'continued') continue;
+          return skipped;
+        }
+        if (doc.querySelector('[class*="sequence-pc--sequence-container"]')) {
+          const next =
+            page < maxPages - 1 ? findNextUncompletedCircle() ?? findNextPageButton(doc) : null;
+          if (next) {
+            this._log('检测到图文拖拽配对题，暂不支持自动作答，跳过并切换下一题', 'warning');
+            if (await switchSubpage(next)) continue;
+          }
+          this._log('检测到图文拖拽配对题，暂不支持自动作答，跳过处理', 'warning');
+          return {
+            outcome: 'skipped_unsupported',
+            reason: '图文拖拽配对题暂不支持自动作答',
+            pages,
+            question_types: questionTypes,
+          };
         }
       }
 
@@ -672,6 +797,24 @@ export class TaskOrchestrator {
             }
             if (submitted === true) finalScore = readSubmittedAverageScore(doc) ?? readPageScore(doc);
           }
+          const nextSubpage =
+            page < maxPages - 1 ? findNextUncompletedCircle() ?? findNextHeaderTab(doc) : null;
+          if (nextSubpage) {
+            const preClickSignature = generateQuestionsSignature(this.v2Parser.parseAll(doc), doc);
+            this._log(`切换到下一个子页/页签：${(nextSubpage.textContent ?? '').trim() || '下一页'}`);
+            safeClick(nextSubpage, win);
+            const changed = await this.waitForContentChange(
+              doc,
+              preClickSignature,
+              pageChangeTimeoutMs,
+              pageChangePollMs,
+              signal,
+            );
+            if (changed) continue;
+            if (this._stop(signal)) {
+              return { outcome: 'error', reason: '已停止', pages, question_types: questionTypes };
+            }
+          }
           break;
         }
         const preClickSignature = generateQuestionsSignature(this.v2Parser.parseAll(doc), doc);
@@ -684,6 +827,7 @@ export class TaskOrchestrator {
           signal,
         );
         if (!changed) {
+          if (this._stop(signal)) return { outcome: 'error', reason: '已停止', pages, question_types: questionTypes };
           this._log('存在下一页按钮但内容未变化，停止翻页', 'warning');
           return { outcome: 'error', reason: '翻页未生效', pages, question_types: questionTypes };
         }
@@ -868,9 +1012,113 @@ export class TaskOrchestrator {
       }
       answered += textQuestionsToAnswer.length;
 
+      // 先按 skip_record_mode 筛出本页实际要执行的录音/口语题，避免跳过录音时
+      // 仍提前拉取官方答案、推进答案游标或调用 AI 批量补全。
+      const activeRecordQuestions = recordQuestions.filter(
+        (question) => !shouldSkipRecordQuestion(question, this.config.skip_record_mode),
+      );
+      const activeRecordSet = new Set<Question>(activeRecordQuestions);
+      const allPlainRecordQuestions = recordQuestions.filter(isPlainTextRecordQuestion);
+      const plainRecordQuestions = activeRecordQuestions.filter(isPlainTextRecordQuestion);
+      const hasSkippedPlainRecord = allPlainRecordQuestions.length !== plainRecordQuestions.length;
+
+      // 为实际要执行的无原声文本跟读/挖空口语题做带题型校验的官方答案对齐（混排页绝不误消费非录音题答案）
+      let recordOfficialScripts: string[] = [];
+      if (plainRecordQuestions.length && !hasSkippedPlainRecord) {
+        const totalRecordItems = plainRecordQuestions.reduce(
+          (sum, question) => sum + recordItemCountOf(question),
+          0,
+        );
+        const recordProvider =
+          official ??
+          (await this._prepareProvider(doc, options.url, options.urlCandidates, options.openId));
+        if (recordProvider?.active && !recordProvider.abandoned && totalRecordItems > 0) {
+          try {
+            const aligned = recordProvider.peekAligned(totalRecordItems);
+            if (aligned) {
+              const [idx, rows] = aligned;
+              const validated = validateRecordOfficialScripts(rows, totalRecordItems, {
+                hasTextQuestions: textQuestionsToAnswer.length > 0,
+                textUsedOfficial: exactOfficialMode,
+              });
+              if (validated) {
+                recordOfficialScripts = validated;
+                recordProvider.consume?.(idx);
+                this._log(`口语题命中官方答案（${validated.length} 句），优先按官方参考句合成朗读`);
+              }
+            }
+          } catch {
+            // 静默降级到页面参考句 / AI 补全
+          }
+        }
+      }
+
+      // 多道实际要执行的独立挖空口语小题共用词库且未命中官方答案时，先整页批量补全一次，避免词库短语重复选用
+      if (
+        !recordOfficialScripts.length &&
+        plainRecordQuestions.length > 1 &&
+        this._aiEnabled()
+      ) {
+        const blankBatch: Array<{
+          index: number;
+          template: string;
+          context: string;
+          wordBank: string;
+        }> = [];
+        let cursor = 0;
+        for (const question of plainRecordQuestions) {
+          const items = question.record_items ?? [];
+          if (!items.length) {
+            cursor += 1;
+            continue;
+          }
+          for (const item of items) {
+            const template = String(item.text ?? item.prompt ?? '').trim();
+            if (!String(item.url ?? '').trim() && hasBlankPlaceholder(template)) {
+              blankBatch.push({
+                index: cursor,
+                template,
+                context: String(item.context ?? ''),
+                wordBank: String(item.word_bank ?? ''),
+              });
+            }
+            cursor += 1;
+          }
+        }
+        if (blankBatch.length > 1) {
+          const completed = await completeBlankSpeakingLines(plainRecordQuestions[0], blankBatch, {
+            aiClient: this.aiClient,
+          });
+          if (completed.size > 0) {
+            const totalSlots = plainRecordQuestions.reduce(
+              (sum, question) => sum + recordItemCountOf(question),
+              0,
+            );
+            recordOfficialScripts = Array.from(
+              { length: totalSlots },
+              (_, idx) => completed.get(idx) ?? '',
+            );
+            this._log(`口语选词填空题已批量补全 ${completed.size}/${blankBatch.length} 句`);
+          }
+        }
+      }
+
       // 录音/口语题：未被 skip_record_mode 跳过但执行失败 → 保留未完成
+      let officialOffset = 0;
       for (const question of recordQuestions) {
-        const outcome = await this._solveSpeaking(question, signal);
+        let scriptsForQuestion: string[] | undefined;
+        if (
+          recordOfficialScripts.length &&
+          activeRecordSet.has(question) &&
+          isPlainTextRecordQuestion(question)
+        ) {
+          const count = recordItemCountOf(question);
+          scriptsForQuestion = recordOfficialScripts.slice(officialOffset, officialOffset + count);
+          officialOffset += count;
+        }
+        const outcome = await this._solveSpeaking(question, signal, {
+          officialScripts: scriptsForQuestion,
+        });
         if (outcome === 'skipped_no_ai') {
           return { outcome: 'skipped_no_ai', pages, question_types: questionTypes };
         }
@@ -931,6 +1179,15 @@ export class TaskOrchestrator {
           signal,
         );
         if (!changed) {
+          if (this._stop(signal)) {
+            return {
+              outcome: 'error',
+              reason: '已停止',
+              pages,
+              question_types: questionTypes,
+              answered,
+            };
+          }
           this._log('存在下一页按钮但内容未变化，停止翻页', 'warning');
           return {
             outcome: 'error',
@@ -979,6 +1236,41 @@ export class TaskOrchestrator {
         }
       } else if (selfSubmittingOnly) {
         this._log('本页录音已逐条上传/评分，无需点击提交');
+      }
+
+      const nextSubpage =
+        page < maxPages - 1
+          ? findNextUncompletedCircle() ?? findNextHeaderTab(doc)
+          : null;
+      if (nextSubpage) {
+        const preClickSignature = generateQuestionsSignature(this.v2Parser.parseAll(doc), doc);
+        this._log(`切换到下一个子页/页签：${(nextSubpage.textContent ?? '').trim() || '下一页'}`);
+        safeClick(nextSubpage, win);
+        const changed = await this.waitForContentChange(
+          doc,
+          preClickSignature,
+          pageChangeTimeoutMs,
+          pageChangePollMs,
+          signal,
+        );
+        if (changed) continue;
+        if (this._stop(signal)) {
+          return {
+            outcome: 'error',
+            reason: '已停止',
+            pages,
+            question_types: questionTypes,
+            answered,
+          };
+        }
+        this._log('存在下一页签但内容未变化，停止并保留未完成', 'warning');
+        return {
+          outcome: 'error',
+          reason: '切换页签未生效',
+          pages,
+          question_types: questionTypes,
+          answered,
+        };
       }
 
       // 闪卡 / 自评等自提交页没有翻页语义；提交完（或手动模式）即结束本任务。
@@ -1069,6 +1361,7 @@ export class TaskOrchestrator {
   private async _solveSpeaking(
     question: Question,
     signal?: AbortSignal,
+    extra: { officialScripts?: readonly string[] } = {},
   ): Promise<SpeakingOutcome> {
     if (shouldSkipRecordQuestion(question, this.config.skip_record_mode)) {
       this._log('命中 skip_record_mode，跳过录音题', 'warning');
@@ -1076,6 +1369,7 @@ export class TaskOrchestrator {
     }
     const outcome = await this._solvesMedia.solveRecordQuestion(question, {
       ...this._mediaDeps(),
+      ...(extra.officialScripts?.length ? { officialScripts: extra.officialScripts } : {}),
       signal,
     });
     if (outcome !== 'done') {
@@ -2301,18 +2595,23 @@ export class TaskOrchestrator {
     return all.find((frame) => isReallyVisible(frame, docWin)) ?? all[0] ?? null;
   }
 
-  /** 从测验链接或 URL 中提取显式试卷/测验标识，用于确认已有 iframe 的归属。 */
-  private _extractQuizIdentifiers(raw: string): string[] {
+  /** 从测验链接或 URL 中拆分开提取「试卷标识」与「任务标识」，避免同 taskId 导致不同试卷串卷。 */
+  private _extractQuizIdentifiers(raw: string): { paperIds: string[]; taskIds: string[] } {
     const text = String(raw ?? '').trim();
-    if (!text) return [];
-    const out: string[] = [];
-    const push = (value: string) => {
+    const paperIds: string[] = [];
+    const taskIds: string[] = [];
+    if (!text) return { paperIds, taskIds };
+    const pushPaper = (value: string) => {
       const normalized = value.trim().toLowerCase();
-      if (normalized && !out.includes(normalized)) out.push(normalized);
+      if (normalized && !paperIds.includes(normalized)) paperIds.push(normalized);
+    };
+    const pushTask = (value: string) => {
+      const normalized = value.trim().toLowerCase();
+      if (normalized && !taskIds.includes(normalized)) taskIds.push(normalized);
     };
     const pathMatch = /\/learner\/testing\/(?:paper|exam|quiz|test)?\/?([a-z0-9_-]+)/i.exec(text);
     if (pathMatch?.[1] && !/^(?:index|paper|exam|quiz|test|html)$/i.test(pathMatch[1])) {
-      push(pathMatch[1]);
+      pushPaper(pathMatch[1]);
     }
     try {
       const parsed = new URL(text, 'https://ucontent.unipus.cn');
@@ -2325,60 +2624,74 @@ export class TaskOrchestrator {
         'quiz_id',
         'testId',
         'test_id',
-        'taskId',
-        'task_id',
-        'resourceId',
-        'resource_id',
       ]) {
         const value = parsed.searchParams.get(key);
-        if (value) push(value);
+        if (value) pushPaper(value);
+      }
+      for (const key of ['taskId', 'task_id', 'resourceId', 'resource_id']) {
+        const value = parsed.searchParams.get(key);
+        if (value) pushTask(value);
       }
       const segments = parsed.pathname.split('/').filter(Boolean);
       const last = segments.at(-1) ?? '';
       if (last && !/\.(?:html?|js|css)$/i.test(last) && !/^(?:testing|learner|paper|exam|quiz)$/i.test(last)) {
-        push(last);
+        pushPaper(last);
       }
     } catch {
-      // 非完整 URL 时按纯标识处理
-      if (/^[a-z0-9_-]{1,64}$/i.test(text)) push(text);
+      // 非完整 URL 时按纯试卷标识处理
+      if (/^[a-z0-9_-]{1,64}$/i.test(text)) pushPaper(text);
     }
-    return out;
+    return { paperIds, taskIds };
   }
 
-  private _quizLinkIdentifiers(link: Element): { urls: string[]; ids: string[] } {
+  private _quizLinkIdentifiers(link: Element): {
+    urls: string[];
+    paperIds: string[];
+    taskIds: string[];
+  } {
     const urls: string[] = [];
-    const ids: string[] = [];
+    const paperIds: string[] = [];
+    const taskIds: string[] = [];
     const pushUrl = (value: string) => {
       const trimmed = value.trim();
       if (trimmed && !urls.includes(trimmed)) urls.push(trimmed);
     };
-    const pushId = (value: string) => {
+    const pushPaper = (value: string) => {
       const normalized = value.trim().toLowerCase();
-      if (normalized && !ids.includes(normalized)) ids.push(normalized);
+      if (normalized && !paperIds.includes(normalized)) paperIds.push(normalized);
     };
-    const idAttrs = [
-      'data-paper-id',
-      'data-quiz-id',
-      'data-exam-id',
-      'data-test-id',
-      'data-task-id',
-      'data-resource-id',
-    ];
+    const pushTask = (value: string) => {
+      const normalized = value.trim().toLowerCase();
+      if (normalized && !taskIds.includes(normalized)) taskIds.push(normalized);
+    };
+    const paperAttrs = ['data-paper-id', 'data-quiz-id', 'data-exam-id', 'data-test-id'];
+    const taskAttrs = ['data-task-id', 'data-resource-id'];
     const urlAttrs = ['data-url', 'data-href', 'data-src', 'href', 'src'];
-    const nodes: Element[] = [link, ...link.querySelectorAll('a[href], [data-paper-id], [data-quiz-id], [data-exam-id], [data-test-id], [data-url], [data-href]')];
+    const nodes: Element[] = [
+      link,
+      ...link.querySelectorAll(
+        'a[href], [data-paper-id], [data-quiz-id], [data-exam-id], [data-test-id], [data-task-id], [data-resource-id], [data-url], [data-href]',
+      ),
+    ];
     for (const node of nodes) {
-      for (const name of idAttrs) {
+      for (const name of paperAttrs) {
         const val = attrOf(node, name);
-        if (val) pushId(val);
+        if (val) pushPaper(val);
+      }
+      for (const name of taskAttrs) {
+        const val = attrOf(node, name);
+        if (val) pushTask(val);
       }
       for (const name of urlAttrs) {
         const val = attrOf(node, name);
         if (!val) continue;
         if (val.includes('/learner/testing/')) pushUrl(val);
-        for (const id of this._extractQuizIdentifiers(val)) pushId(id);
+        const extracted = this._extractQuizIdentifiers(val);
+        for (const id of extracted.paperIds) pushPaper(id);
+        for (const id of extracted.taskIds) pushTask(id);
       }
     }
-    return { urls, ids };
+    return { urls, paperIds, taskIds };
   }
 
   /** 将测验 URL 规范化为完整可精确比较的键（origin + 去尾斜杠 pathname + 排序后的查询参数）。 */
@@ -2407,18 +2720,57 @@ export class TaskOrchestrator {
     const src = String(iframe.getAttribute('src') ?? '').trim();
     if (!link) return 'unknown';
     const baseHref = this._documentHref(iframe.ownerDocument) || 'https://ipub.unipus.cn';
-    const { urls, ids } = this._quizLinkIdentifiers(link);
-    const frameIds = this._extractQuizIdentifiers(src);
+    const { urls, paperIds, taskIds } = this._quizLinkIdentifiers(link);
+    const frame = this._extractQuizIdentifiers(src);
     const normalizedSrc = this._normalizeQuizUrl(src, baseHref);
-    if (urls.length || ids.length) {
+
+    if (urls.length || paperIds.length || taskIds.length) {
+      // 1. 优先校验试卷标识：双方均有试卷标识且不一致时（即便 taskId 相同），立即判定 conflict 禁止复用
+      if (paperIds.length && frame.paperIds.length) {
+        const paperMatched = paperIds.some((id) => frame.paperIds.includes(id));
+        if (!paperMatched) return 'conflict';
+      }
+
+      // 2. 规范化完整 URL 全等
       const urlMatched =
         Boolean(normalizedSrc) &&
         urls.some((u) => {
           const normalizedLinkUrl = this._normalizeQuizUrl(u, baseHref);
           return Boolean(normalizedLinkUrl) && normalizedSrc === normalizedLinkUrl;
         });
-      const idMatched = ids.some((id) => frameIds.includes(id));
-      if (urlMatched || idMatched) return 'owned';
+      if (urlMatched) return 'owned';
+
+      // 3. 试卷标识显式一致（且若双方均有 taskId 时不冲突）
+      if (paperIds.length && frame.paperIds.length) {
+        const taskConflict =
+          taskIds.length > 0 &&
+          frame.taskIds.length > 0 &&
+          !taskIds.some((id) => frame.taskIds.includes(id));
+        return taskConflict ? 'conflict' : 'owned';
+      }
+
+      // 4. 仅当至少一方缺失试卷标识时，才允许在 URL 路径不冲突前提下按 taskId 判定归属
+      if (taskIds.length && frame.taskIds.length) {
+        const taskMatched = taskIds.some((id) => frame.taskIds.includes(id));
+        if (!taskMatched) return 'conflict';
+        if (urls.length && normalizedSrc) {
+          const samePath = urls.some((u) => {
+            try {
+              const a = new URL(u, baseHref);
+              const b = new URL(src, baseHref);
+              return (
+                a.origin.toLowerCase() === b.origin.toLowerCase() &&
+                a.pathname.replace(/\/+$/, '') === b.pathname.replace(/\/+$/, '')
+              );
+            } catch {
+              return false;
+            }
+          });
+          if (!samePath) return 'conflict';
+        }
+        return 'owned';
+      }
+
       if (src) return 'conflict';
     }
     if (link.contains(iframe)) return 'owned';

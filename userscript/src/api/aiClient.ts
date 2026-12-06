@@ -1212,6 +1212,33 @@ export class OpenAICompatibleClient {
           userMessage,
         ];
 
+        const estimatedTokens = messages.reduce((sum, msg) => {
+          const content = msg.content;
+          if (typeof content === 'string') {
+            const cjk = (content.match(/[\u4e00-\u9fff]/g) ?? []).length;
+            const other = Math.max(0, content.length - cjk);
+            return sum + 4 + Math.ceil(cjk * 1.5 + other / 4);
+          }
+          if (Array.isArray(content)) {
+            return (
+              sum +
+              4 +
+              content.reduce((partSum, part) => {
+                if (part && typeof part === 'object' && 'text' in part && typeof part.text === 'string') {
+                  const cjk = (part.text.match(/[\u4e00-\u9fff]/g) ?? []).length;
+                  const other = Math.max(0, part.text.length - cjk);
+                  return partSum + Math.ceil(cjk * 1.5 + other / 4);
+                }
+                return partSum + 256;
+              }, 0)
+            );
+          }
+          return sum + 4;
+        }, 0);
+        this._log(
+          `    正在发送题目并等待大模型回答（约 ${estimatedTokens} tokens，模型 ${this.config.model || '未指定'}）...`,
+        );
+
         requestTokens = maxTokens;
         let response: Record<string, unknown>;
         for (;;) {
@@ -1265,6 +1292,8 @@ export class OpenAICompatibleClient {
           this._log(`模型返回空内容（finish_reason=${String(finishReason)}）`);
           return null;
         }
+
+        this._log(`    已收到大模型回答（${answer.length} 字）`);
 
         if (options.remember !== false) {
           this.conversationHistory.push({ role: 'user', content: prompt });

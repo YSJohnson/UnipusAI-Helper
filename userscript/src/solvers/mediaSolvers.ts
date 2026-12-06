@@ -57,6 +57,8 @@ export interface VideoTranscriptDeps {
     enabled?: boolean;
   } | null;
   enableStt?: boolean;
+  /** 视频播完后等待仍在进行的转写任务的最长时间（ms，默认 30000）。 */
+  sttWaitTimeoutMs?: number;
   /** 官方答案接口：视频弹窗题优先用它作答。 */
   officialAnswer?: (popup: PopupQuestion) => string | null | Promise<string | null>;
 }
@@ -427,19 +429,27 @@ export async function solveVideoQuestion(
     String(video.getAttribute('src') ?? '') ||
     String(video.querySelector('source[src]')?.getAttribute('src') ?? '');
   let videoTranscript = '';
+  let transcribeSettled = true;
+  let transcribePromise: Promise<void> | null = null;
   const enableStt =
     deps.enableStt !== false && Boolean(deps.transcriber) && deps.transcriber?.enabled !== false;
   if (enableStt && deps.transcriber && videoSrc) {
-    try {
-      const transcript = await deps.transcriber.transcribe(videoSrc, 'en');
-      if (transcript.trim()) {
-        videoTranscript = transcript;
-        deps.aiClient?.addVideoTranscriptIfNew?.(transcript);
-        log(`   视频转写完成（${transcript.length} 字符）`);
-      }
-    } catch (error) {
-      log(`   视频转写失败：${error instanceof Error ? error.message : String(error)}`);
-    }
+    transcribeSettled = false;
+    transcribePromise = deps.transcriber
+      .transcribe(videoSrc, 'en')
+      .then((transcript) => {
+        if (transcript.trim()) {
+          videoTranscript = transcript;
+          deps.aiClient?.addVideoTranscriptIfNew?.(transcript);
+          log(`   视频转写完成（${transcript.length} 字符）`);
+        }
+      })
+      .catch((error) => {
+        log(`   视频转写失败：${error instanceof Error ? error.message : String(error)}`);
+      })
+      .finally(() => {
+        transcribeSettled = true;
+      });
   }
 
   const configuredMax =
@@ -462,6 +472,16 @@ export async function solveVideoQuestion(
   for (;;) {
     if (deps.signal?.aborted) return false;
     if (mediaEnded(video)) {
+      if (transcribePromise && !transcribeSettled) {
+        const sttWaitMs = Math.max(0, deps.sttWaitTimeoutMs ?? 30000);
+        if (sttWaitMs > 0) {
+          log('   视频播放完成，等待视频转写结果…');
+          await Promise.race([transcribePromise, sleepFn(sttWaitMs).catch(() => undefined)]);
+        }
+        if (!transcribeSettled) {
+          log('   等待视频转写超时，跳过转写继续后续步骤');
+        }
+      }
       log('   视频播放完成');
       return true;
     }
@@ -720,6 +740,7 @@ const RECORD_BUTTON_SELECTOR = [
   '.record-btn',
   '.record-button',
   '[class*="record"][class*="btn"]',
+  '[class*="sentencesToRead--record-circle-player"]',
 ].join(', ');
 
 function hasRecords(doc: Document, win?: Window | null): boolean {
@@ -734,8 +755,25 @@ function hasAudioOnPage(doc: Document, win?: Window | null): boolean {
   ) {
     return true;
   }
-  if (doc.querySelector('.audio-material-wrapper, .question-audio')) return true;
-  const direction = textOf(doc.querySelector('.layout-direction-container, .abs-direction'));
+  // 自定义音频播放器（如 audio--audio-player / audio-material--audio-material）会把原生 <audio> 隐藏（0x0 宽高）
+  if (
+    audioElementsWithSrc(doc).some(
+      (element) =>
+        !element.closest('.paragraphPlayerContainer, .record-button-wrap, [class*="sentencesToRead--"]'),
+    )
+  ) {
+    return true;
+  }
+  if (
+    doc.querySelector(
+      '.audio-material-wrapper, .question-audio, [class*="audio-material--"], [class*="audio--audio-player"]',
+    )
+  ) {
+    return audioElementsWithSrc(doc).length > 0;
+  }
+  const direction = textOf(
+    doc.querySelector('.layout-direction-container, .abs-direction, [class*="pclayout--direction"]'),
+  );
   if (/\b(?:listen|audio|hear|talk|conversation)\b/i.test(direction)) {
     return audioElementsWithSrc(doc).length > 0;
   }

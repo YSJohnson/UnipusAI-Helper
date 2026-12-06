@@ -22,6 +22,16 @@ import {
   solveRolePlay,
 } from '../src/solvers/speakingSolvers';
 import {
+  fillRecordBlankTemplate,
+  hasBlankPlaceholder,
+  stripSpeakerAndScoreNoise,
+  validateRecordOfficialScripts,
+} from '../src/solvers/speaking/blankSpeaking';
+import {
+  roleChildLabel,
+  rolePlayAudioUrls,
+} from '../src/solvers/speaking/rolePlay';
+import {
   detectPopupQuestion,
   preprocessAudioTranscriptIfNeeded,
   solveAudioQuestion,
@@ -30,6 +40,7 @@ import {
 import { DEFAULT_CONFIG } from '../src/core/config';
 import { isLayoutAvailable } from '../src/browser/domUtils';
 import { installSubmitNetworkHook } from '../src/browser/bootstrap';
+import { generateQuestionsSignature } from '../src/browser/navigator';
 
 // --------------------------------------------------------------------------- //
 // helpers
@@ -3963,5 +3974,1223 @@ describe('Issue #82 · banked-cloze block splitting and video-to-next-page tasks
     expect(result.pages).toBe(2);
     expect(solveVideoQuestion).toHaveBeenCalledTimes(1);
     expect(textInputValue(doc.getElementById('s2-one'))).toBe('T');
+  });
+
+  it('parses CSS-module pclayout + ucp-video-box + questions--question-* + scoopFill_textarea', () => {
+    const { win, doc } = createWindow(`
+      <div class="pclayout--direction-con-123">
+        <div class="pclayout--directionPanel-456">
+          <p>Watch the video and write down its general idea.</p>
+        </div>
+      </div>
+      <div class="pclayout--main-lr-ucaVP">
+        <div class="undefined left">
+          <div class="ucp-video-box">
+            <div class="video-js"><video class="vjs-tech" src="https://cdn.example.com/podcast.mp4"></video></div>
+          </div>
+        </div>
+        <div id="mainLrRight" class="undefined right">
+          <div class="questions--question-123">
+            <div class="questions--question-title">Write down your answer here.</div>
+            <div class="scoopFill_textarea"><textarea placeholder="请输入..."></textarea></div>
+          </div>
+        </div>
+      </div>
+    `);
+    const questions = new V2QuestionParser({ win }).parseAll(doc);
+    expect(questions).toHaveLength(1);
+    expect(questions[0].q_type).toBe(QuestionType.TEXT);
+    expect(questions[0].text).toContain('Write down your answer here.');
+    expect(questions[0].directions).toContain('write down its general idea');
+  });
+
+  it('parses CSS-Module fill-blank--bc-input-DelG1 blanks alongside video in pclayout--main-lr', () => {
+    const { win, doc } = createWindow(`
+      <div class="pclayout--direction-con-123">
+        <div class="pclayout--directionPanel-456">
+          <p>Read the paragraph. Then watch Part 1 of the podcast and fill in the blanks with the words that Hina uses.</p>
+        </div>
+      </div>
+      <div class="pclayout--main-lr-ucaVP">
+        <div class="undefined left">
+          <div class="ucp-video-box">
+            <div class="video-js"><video class="vjs-tech" src="https://cdn.example.com/part1.mp4"></video></div>
+          </div>
+        </div>
+        <div id="mainLrRight" class="undefined right">
+          <div class="questions">
+            <div class="questions--fillScoopWrap-2r_Gl">
+              <p>I have a 1)<span class="scoopComponent"><div class="fill-blank--question-item-2hB8C"><span class="fill-blank--question-item-float-3rVQV"><input type="text" class="fill-blank--bc-input-DelG1" value=""></span></div></span> social life. I go out with 2)<span class="scoopComponent"><div class="fill-blank--question-item-2hB8C"><span class="fill-blank--question-item-float-3rVQV"><input type="text" class="fill-blank--bc-input-DelG1" value=""></span></div></span>.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    `);
+    const questions = new V2QuestionParser({ win }).parseAll(doc);
+    expect(questions).toHaveLength(1);
+    expect(questions[0].q_type).toBe(QuestionType.LISTENING_FILL_IN);
+    expect(questions[0].inputs).toHaveLength(2);
+    expect(questions[0].blank_count).toBe(2);
+  });
+
+  it('transcribes hidden 0x0 <audio> in CSS-Module audio-material--audio-material-* listening pages', async () => {
+    const { win, doc } = createWindow(`
+      <div class="audio-material--audio-material-1dLae">
+        <div class="audio--audio-player-2_c6b"></div>
+      </div>
+      <audio src="https://ucontent.cdn.unipus.cn/interview.mp3#duration=117.0"></audio>
+      <div class="fill-blank--question-item-2hB8C"><input type="text" class="fill-blank--bc-input-DelG1"></div>
+    `);
+    const audio = doc.querySelector('audio')!;
+    Object.defineProperty(win, 'innerWidth', { value: 1280, configurable: true });
+    Object.defineProperty(win, 'innerHeight', { value: 800, configurable: true });
+    audio.getBoundingClientRect = () =>
+      ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+    const transcribe = vi.fn(async () => 'Baruti was born in 1962.');
+    const addAudioTranscriptIfNew = vi.fn(() => true);
+    const ok = await preprocessAudioTranscriptIfNeeded({
+      doc,
+      win,
+      aiClient: { addAudioTranscriptIfNew, materialMessages: [] as unknown[] },
+      transcriber: { enabled: true, transcribe },
+    });
+    expect(ok).toBe(true);
+    expect(transcribe).toHaveBeenCalledWith('https://ucontent.cdn.unipus.cn/interview.mp3', 'en');
+    expect(addAudioTranscriptIfNew).toHaveBeenCalled();
+  });
+
+  it('parses CSS-Module questions--questionDefault-* with ul.single-choice--options-* radio choices', () => {
+    const { win, doc } = createWindow(`
+      <div class="pclayout--main-top-xcg9I">
+        <div class="questions--combinationWrap-2HUEr">
+          <div class="questions--questionDefault-2XLzl">
+            <div class="questions--questionDefault-2XLzl undefined">
+              <div>1.</div>
+              <ul class="single-choice--options-29v2W">
+                <li><label class="clearfix"><input type="radio" name="q1"> A. In a bar.</label></li>
+                <li><label class="clearfix"><input type="radio" name="q1"> B. At home.</label></li>
+                <li><label class="clearfix"><input type="radio" name="q1"> C. In the office.</label></li>
+                <li><label class="clearfix"><input type="radio" name="q1"> D. At a cinema.</label></li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </div>
+    `);
+    const questions = new V2QuestionParser({ win }).parseAll(doc);
+    expect(questions).toHaveLength(1);
+    expect(questions[0].q_type).toBe(QuestionType.SINGLE_CHOICE);
+    expect(questions[0].options).toHaveLength(4);
+    expect(questions[0].options?.[0]?.text).toContain('In a bar.');
+  });
+
+  it('recognizes CSS-Module pclayout display pages as nonAnswerContainers instead of empty', () => {
+    const { win, doc } = createWindow(`
+      <div class="pclayout--flowLayoutScroll-1kc7C">
+        <div class="pclayout--main-top-xcg9I">
+          <div class="html-view">In this unit, you will learn how to talk about the past.</div>
+        </div>
+      </div>
+    `);
+    const probe = new V2QuestionParser({ win }).pageNeedsAnswer(doc);
+    expect(probe.needsAnswer).toBe(false);
+    expect(probe.nonAnswerContainers).toBeGreaterThan(0);
+  });
+
+  it('does not hang indefinitely when video STT hangs past sttWaitTimeoutMs', async () => {
+    const { win, doc } = createWindow(`
+      <div class="ucp-video-box"><video src="https://cdn.test/video.mp4"></video></div>
+    `);
+    const video = doc.querySelector('video') as HTMLVideoElement;
+    let ended = false;
+    Object.defineProperty(video, 'ended', { get: () => ended });
+    Object.defineProperty(video, 'duration', { get: () => 5 });
+    Object.defineProperty(video, 'currentTime', { get: () => (ended ? 5 : 2), set: () => {} });
+    video.play = vi.fn(async () => { ended = true; });
+    const clock = fakeClock();
+    const res = await solveVideoQuestion(
+      { number: 1, text: 'Watch', q_type: QuestionType.VIDEO, element: doc.body },
+      {
+        doc,
+        win,
+        aiClient: { enabled: true, ask: vi.fn(async () => 'ok') },
+        transcriber: { enabled: true, transcribe: vi.fn(() => new Promise<string>(() => {})) },
+        sttWaitTimeoutMs: 50,
+        now: clock.now,
+        sleepFn: (ms) => clock.sleepFn(ms),
+      },
+    );
+    expect(res).toBe(true);
+  });
+
+  it('parses and checks unchecked exit-ticket-pc Check & check rows', async () => {
+    const { win, doc } = createWindow(`
+      <div data-btntype="exitTicket">
+        <div class="exit-ticket-pc--checked-div-1"><div style="cursor: pointer;">Row 1</div></div>
+        <div class="exit-ticket-pc--checked-div-2"><div style="cursor: auto;">Row 2</div></div>
+      </div>
+    `);
+    const clicked: string[] = [];
+    for (const el of doc.querySelectorAll('[class*="exit-ticket-pc--checked-div"] > div')) {
+      el.addEventListener('click', (e) => clicked.push((e.currentTarget as Element).textContent ?? ''));
+    }
+    const questions = new V2QuestionParser({ win }).parseAll(doc);
+    expect(questions).toHaveLength(1);
+    expect(questions[0].q_type).toBe(QuestionType.SELF_CHECK);
+    const ok = await new V2AnswerExecutor({ doc, win }).execute(questions[0], '');
+    expect(ok).toBe(true);
+    expect(clicked).toEqual(['Row 1']);
+  });
+
+  it('keeps clicking Next across all 8 flashcards even when question.element re-mounts', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layoutBody-container" id="mount">
+        <div class="vocaluarContaner"><div class="voc-card">1/8 urge</div><button class="btn">Next</button></div>
+      </div>
+    `);
+    let card = 1;
+    const attach = () => {
+      doc.querySelector('button')?.addEventListener('click', () => {
+        card += 1;
+        const mount = doc.getElementById('mount')!;
+        mount.innerHTML =
+          card < 8
+            ? `<div class="vocaluarContaner"><div class="voc-card">${card}/8 word${card}</div><button class="btn">Next</button></div>`
+            : `<div class="vocaluarContaner"><div class="voc-card">8/8 word8</div></div>`;
+        attach();
+      });
+    };
+    attach();
+    const q = new V2QuestionParser({ win }).parseAll(doc)[0];
+    const ok = await new V2AnswerExecutor({
+      doc,
+      win,
+      flashcardStartDelayMs: 0,
+      flashcardStepDelayMs: 0,
+    }).execute(q, '');
+    expect(ok).toBe(true);
+    expect(card).toBe(8);
+  });
+
+  it('parses and writes contenteditable TEXT answer end-to-end with readback verification', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layoutBody-container">
+        <div class="question-inputbox">
+          <div class="question-inputbox-header">1. Explain the main idea.</div>
+          <div class="rich-editor" contenteditable="true" id="ce-box"></div>
+        </div>
+      </div>
+    `);
+    const questions = new V2QuestionParser({ win }).parseAll(doc);
+    expect(questions).toHaveLength(1);
+    expect(questions[0].q_type).toBe(QuestionType.TEXT);
+
+    const events: string[] = [];
+    const box = doc.getElementById('ce-box')!;
+    box.addEventListener('input', () => events.push('input'));
+    box.addEventListener('blur', () => events.push('blur'));
+
+    const ok = await new V2AnswerExecutor({ doc, win }).execute(
+      questions[0],
+      'The passage highlights cultural heritage.',
+    );
+    expect(ok).toBe(true);
+    expect(box.textContent).toBe('The passage highlights cultural heritage.');
+    expect(events).toContain('input');
+    expect(events).toContain('blur');
+  });
+  it('skips async-rendered page that shows 首次提交时间 after readyTimeoutMs polling', async () => {
+    const { win, doc } = createWindow('<div id="app"></div>');
+    let polls = 0;
+    const orchestrator = new TaskOrchestrator({
+      config: baseConfig(),
+      win,
+      aiClient: null,
+      answerProvider: null,
+      sleepFn: async () => {
+        polls += 1;
+        if (polls === 2) {
+          doc.body.innerHTML = `
+            <div class="layoutBody-container">
+              <div class="question-inputbox">
+                <div class="question-inputbox-header">Write down your answer here.</div>
+                <textarea></textarea>
+              </div>
+            </div>
+            <div class="submit-bar-pc--container-1nNVp">
+              <div class="submit-bar-pc--submit-info-2G09K">
+                <p class="objective-report-info-pc--report-info-obj-2iNVX">首次提交时间：12-06 15:17:30</p>
+              </div>
+            </div>
+          `;
+        }
+      },
+    });
+    const result = await orchestrator.solveV2Task({ doc, win, readyTimeoutMs: 2000 });
+    expect(result.outcome).toBe('already_done');
+  });
+
+  it('advances across .headerbar ul.TabsBox a.topTab tabs after completing a pure video tab', async () => {
+    const { win, doc } = createWindow(`
+      <div class="headerbar">
+        <ul class="TabsBox">
+          <li class="active"><span><a class="topTab" id="tab1">Get the skills</a></span></li>
+          <li class="default"><span><a class="topTab" id="tab2">Use the skills</a></span></li>
+        </ul>
+      </div>
+      <div id="content">
+        <div class="layoutBody-container"><div class="question-video-player"><video src="https://cdn.example.com/skills.mp4"></video></div></div>
+      </div>
+    `);
+    const video = doc.querySelector('video') as HTMLVideoElement;
+    Object.defineProperty(video, 'duration', { value: 1, configurable: true });
+    Object.defineProperty(video, 'currentTime', { value: 1, writable: true, configurable: true });
+    Object.defineProperty(video, 'ended', { value: true, configurable: true });
+    video.play = vi.fn(async () => undefined);
+    doc.querySelector('#tab2')!.addEventListener('click', () => {
+      const lis = doc.querySelectorAll('.headerbar ul.TabsBox > li');
+      lis[0].className = 'default';
+      lis[1].className = 'active';
+      doc.querySelector('#content')!.innerHTML = `
+        <div class="layoutBody-container">
+          <div class="question-inputbox">
+            <div class="question-inputbox-header">Write down your answer here.</div>
+            <textarea></textarea>
+          </div>
+        </div>
+      `;
+    });
+    const orchestrator = new TaskOrchestrator({
+      config: baseConfig({ api_key: 'k', base_url: 'https://api.test/v1', model: 'm', auto_submit: false }),
+      win,
+      aiClient: {
+        enabled: true,
+        ask: vi.fn(async () => 'Sample answer.'),
+      } as unknown as NonNullable<ConstructorParameters<typeof TaskOrchestrator>[0]>['aiClient'],
+      answerProvider: null,
+      media: { solveVideoQuestion: vi.fn(async () => true) },
+      sleepFn: async () => undefined,
+    });
+    const result = await orchestrator.solveV2Task({ doc, win, pageChangeTimeoutMs: 500, pageChangePollMs: 10 });
+    expect(result.outcome).toBe('done');
+    expect(result.pages).toBe(2);
+    expect((doc.querySelector('textarea') as HTMLTextAreaElement).value).toBe('Sample answer.');
+  });
+
+  it('advances to remaining circleTabsBox discompelet subpages before switching headerbar topTab', async () => {
+    const { win, doc } = createWindow(`
+      <div class="headerbar">
+        <ul class="TabsBox">
+          <li class="active"><span><a class="topTab" id="tab1">Use the skills</a></span></li>
+          <li class="default"><span><a class="topTab" id="tab2">Think and speak</a></span></li>
+        </ul>
+      </div>
+      <div class="circleTabsBox">
+        <a class="selected discompelet" id="c1">1</a>
+        <a class="discompelet" id="c2">2</a>
+      </div>
+      <div id="content">
+        <div class="layoutBody-container">
+          <div class="question-inputbox">
+            <div class="question-inputbox-header">Q1</div>
+            <textarea id="ta1"></textarea>
+          </div>
+        </div>
+      </div>
+    `);
+    const visited: string[] = [];
+    doc.querySelector('#c2')!.addEventListener('click', () => {
+      visited.push('c2');
+      doc.querySelector('#c1')!.className = 'compelet';
+      doc.querySelector('#c2')!.className = 'selected discompelet';
+      doc.querySelector('#content')!.innerHTML = `
+        <div class="layoutBody-container">
+          <div class="question-inputbox">
+            <div class="question-inputbox-header">Q2</div>
+            <textarea id="ta2"></textarea>
+          </div>
+        </div>
+      `;
+    });
+    doc.querySelector('#tab2')!.addEventListener('click', () => {
+      visited.push('tab2');
+      const lis = doc.querySelectorAll('.headerbar ul.TabsBox > li');
+      lis[0].className = 'default';
+      lis[1].className = 'active';
+      doc.querySelector('.circleTabsBox')!.innerHTML = '';
+      doc.querySelector('#content')!.innerHTML = `
+        <div class="layoutBody-container">
+          <div class="question-inputbox">
+            <div class="question-inputbox-header">Q3</div>
+            <textarea id="ta3"></textarea>
+          </div>
+        </div>
+      `;
+    });
+    const orchestrator = new TaskOrchestrator({
+      config: baseConfig({ api_key: 'k', base_url: 'https://api.test/v1', model: 'm', auto_submit: false }),
+      win,
+      aiClient: {
+        enabled: true,
+        ask: vi.fn(async () => 'Answer'),
+      } as unknown as NonNullable<ConstructorParameters<typeof TaskOrchestrator>[0]>['aiClient'],
+      answerProvider: null,
+      sleepFn: async () => undefined,
+    });
+    const result = await orchestrator.solveV2Task({ doc, win, pageChangeTimeoutMs: 500, pageChangePollMs: 10 });
+    expect(result.outcome).toBe('done');
+    expect(result.pages).toBe(3);
+    expect(visited).toEqual(['c2', 'tab2']);
+  });
+
+  it('skips pure-display Learning objectives tab and advances to Quiz headerbar tab', async () => {
+    const { win, doc } = createWindow(`
+      <div class="headerbar">
+        <ul class="TabsBox">
+          <li class="active"><span><a class="topTab" id="tab1">Learning objectives</a></span></li>
+          <li class="default"><span><a class="topTab" id="tab2">Quiz</a></span></li>
+        </ul>
+      </div>
+      <div id="content">
+        <div class="layoutBody-container">
+          <div class="component-htmlview">In this unit, you will learn how to talk about the past.</div>
+        </div>
+      </div>
+    `);
+    doc.querySelector('#tab2')!.addEventListener('click', () => {
+      const lis = doc.querySelectorAll('.headerbar ul.TabsBox > li');
+      lis[0].className = 'default';
+      lis[1].className = 'active';
+      doc.querySelector('#content')!.innerHTML = `
+        <div class="layoutBody-container">
+          <div class="question-inputbox">
+            <div class="question-inputbox-header">1. What kind of picture?</div>
+            <textarea></textarea>
+          </div>
+        </div>
+      `;
+    });
+    const orchestrator = new TaskOrchestrator({
+      config: baseConfig({ api_key: 'k', base_url: 'https://api.test/v1', model: 'm', auto_submit: false }),
+      win,
+      aiClient: {
+        enabled: true,
+        ask: vi.fn(async () => 'Cliff painting'),
+      } as unknown as NonNullable<ConstructorParameters<typeof TaskOrchestrator>[0]>['aiClient'],
+      answerProvider: null,
+      sleepFn: async () => undefined,
+    });
+    const result = await orchestrator.solveV2Task({
+      doc,
+      win,
+      readyTimeoutMs: 100,
+      pageChangeTimeoutMs: 500,
+      pageChangePollMs: 10,
+    });
+    expect(result.outcome).toBe('done');
+    expect(result.pages).toBe(1);
+    expect((doc.querySelector('textarea') as HTMLTextAreaElement).value).toBe('Cliff painting');
+  });
+
+  it('waits for DOM signature change even if href changes immediately on header tab switch', async () => {
+    const { win, doc } = createWindow(
+      `
+      <div class="headerbar">
+        <ul class="TabsBox">
+          <li class="active"><a class="topTab" href="javascript:void(0)">Words in context</a></li>
+          <li class="default"><a class="topTab" href="javascript:void(0)" id="speaking-tab">Speaking</a></li>
+        </ul>
+      </div>
+      <div id="main-top" class="pclayout--main-top-xcg9I">
+        <div class="vocContainer"><div>1/9 New words</div><div>historical</div></div>
+      </div>
+      `,
+      'https://ucontent.unipus.cn/_pc_default/pc.html#/unit1/words',
+    );
+    const parser = new V2QuestionParser({ win });
+    const prevSig = generateQuestionsSignature(parser.parseAll(doc), doc);
+    let ticks = 0;
+    const clock = fakeClock();
+    const orchestrator = new TaskOrchestrator({
+      config: baseConfig({ api_key: 'k', base_url: 'https://api.test/v1', model: 'm' }),
+      win,
+      answerProvider: null,
+      now: clock.now,
+      sleepFn: async (ms) => {
+        ticks += 1;
+        await clock.sleepFn(ms);
+        if (ticks === 1) {
+          win.history.replaceState({}, '', '#/unit1/speaking');
+        }
+        if (ticks === 2) {
+          doc.getElementById('main-top')!.innerHTML = `
+            <div class="layoutBody-container">
+              <div class="question-common-abs-choice">
+                <div class="ques-title">1. Role choice</div>
+                <div class="option"><span class="caption">A</span><div class="content">Host</div></div>
+                <div class="option"><span class="caption">B</span><div class="content">Mr. Li</div></div>
+              </div>
+            </div>
+          `;
+        }
+      },
+    });
+    const changed = await orchestrator.waitForContentChange(doc, prevSig, 2000, 100);
+    expect(changed).toBe(true);
+    expect(ticks).toBeGreaterThanOrEqual(2);
+    expect(generateQuestionsSignature(parser.parseAll(doc), doc)).not.toBe(prevSig);
+  });
+
+  it('keeps task incomplete (error) when next header tab click fails to change content on normal and self-submitting pages', async () => {
+    for (const selfSubmitting of [false, true]) {
+      const bodyHtml = selfSubmitting
+        ? `<div class="layoutBody-container"><div class="vocContainer"><div class="voc-card">1/1 word</div></div></div>`
+        : `<div class="layoutBody-container"><div class="question-common-abs-choice">
+             <div class="ques-title">1. Q1</div>
+             <div class="option" id="opt-a"><span class="caption">A</span><div class="content">Yes</div></div>
+             <div class="option"><span class="caption">B</span><div class="content">No</div></div>
+           </div></div>
+           <footer id="pc-foot"><div class="question-common-course-page"><a class="btn submit-btn" id="submit-btn">提 交</a></div></footer>`;
+      const { win, doc } = createWindow(`
+        <div class="headerbar">
+          <ul class="TabsBox">
+            <li class="active"><a class="topTab" href="javascript:void(0)">Tab 1</a></li>
+            <li class="default"><a class="topTab" href="javascript:void(0)" id="tab-2">Tab 2</a></li>
+          </ul>
+        </div>
+        <div id="main-top">${bodyHtml}</div>
+      `);
+      doc.getElementById('opt-a')?.addEventListener('click', (e) => {
+        (e.currentTarget as Element).classList.add('selected');
+      });
+      doc.getElementById('submit-btn')?.addEventListener('click', (e) => {
+        (e.currentTarget as Element).remove();
+      });
+      const clock = fakeClock();
+      const orchestrator = new TaskOrchestrator({
+        config: baseConfig({ api_key: 'k', base_url: 'https://api.test/v1', model: 'm' }),
+        win,
+        aiClient: { enabled: true, ask: vi.fn(async () => 'A') },
+        answerProvider: null,
+        now: clock.now,
+        sleepFn: (ms) => clock.sleepFn(ms),
+      });
+      const result = await orchestrator.solveV2Task({
+        doc,
+        win,
+        readyTimeoutMs: 0,
+        pageChangeTimeoutMs: 20,
+        pageChangePollMs: 5,
+      });
+      expect(result.outcome).toBe('error');
+    }
+  });
+});
+
+describe('v2 blank speaking module & multiline dialogue regressions', () => {
+  it('strips multiline speaker labels, fills blank templates, and validates official scripts against non-speaking keys', () => {
+    expect(hasBlankPlaceholder('A: _________ ! The food tastes great.')).toBe(true);
+    expect(
+      stripSpeakerAndScoreNoise(
+        'Andy: How was the trip?\nJanet: It was wonderful!\nNote: Keep calm.',
+      ),
+    ).toBe('How was the trip? It was wonderful! Note: Keep calm.');
+    expect(
+      fillRecordBlankTemplate(
+        'A: _________ ! The food actually tastes really good.',
+        'What a pleasant surprise',
+      ),
+    ).toBe('What a pleasant surprise! The food actually tastes really good.');
+
+    // 混排页文本题未消费官方答案 → 拒绝把游标消费给录音题
+    expect(
+      validateRecordOfficialScripts([['What a pleasant surprise']], 1, {
+        hasTextQuestions: true,
+        textUsedOfficial: false,
+      }),
+    ).toBeNull();
+    // 客观字母 / 布尔 / 纯数字 → 拒绝当成口语朗读句
+    expect(
+      validateRecordOfficialScripts([['A'], ['B']], 2, {
+        hasTextQuestions: false,
+        textUsedOfficial: false,
+      }),
+    ).toBeNull();
+    expect(
+      validateRecordOfficialScripts([['T'], ['F']], 2, {
+        hasTextQuestions: false,
+        textUsedOfficial: false,
+      }),
+    ).toBeNull();
+    // 合法口语短语/整句 → 放行
+    expect(
+      validateRecordOfficialScripts([['What a pleasant surprise'], ['Day in, day out']], 2, {
+        hasTextQuestions: false,
+        textUsedOfficial: false,
+      }),
+    ).toEqual(['What a pleasant surprise', 'Day in, day out']);
+  });
+
+  it('merges multiline oral practice dialogue without treating <u> stress marks as blanks', () => {
+    const { win, doc } = createWindow(`
+      <div class="layout-direction-container">
+        <div class="component-htmlview">Directions: Read the conversation aloud and pay attention to pronunciation and stress.</div>
+      </div>
+      <div class="oral-paragraph-container" id="oral-u5">
+        <div class="component-htmlview"><p>Andy: Did you turn <u>off</u> the light?</p></div>
+        <div class="component-htmlview"><p>Janet: Yes, it is a piece <u>of</u> cake.</p></div>
+        <div class="record-button-group"><button class="button-record">录音</button></div>
+      </div>
+    `);
+    const parser = new V2QuestionParser({ win });
+    const parsed = parser.parseAll(doc);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].q_type).toBe(QuestionType.RECORD);
+    expect(parsed[0].needs_speech_script).toBe(false);
+    const raw = String(parsed[0].record_items?.[0]?.text ?? '');
+    expect(raw).not.toContain('____');
+    expect(stripSpeakerAndScoreNoise(raw)).toBe(
+      'Did you turn off the light? Yes, it is a piece of cake.',
+    );
+  });
+
+  it('completes blank speaking via AI word bank and reuses synthesized TTS audio with 1.3s retry pad on low score', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layout-direction-container">
+        <div class="component-htmlview">Directions: Complete the short conversations with the expressions in the box.</div>
+      </div>
+      <div class="word-bank">What a pleasant surprise</div>
+      <div class="oral-study-sentence" id="blank-row">
+        <div class="component-htmlview">A: _________ ! The food actually tastes really good.</div>
+        <div class="record-button-group"><button class="button-record" id="rec-btn">录音</button></div>
+        <span class="score_layout" id="rec-score"></span>
+      </div>
+    `);
+    const parser = new V2QuestionParser({ win });
+    const parsed = parser.parseAll(doc);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].needs_speech_script).toBe(true);
+
+    const seenPads: number[] = [];
+    let clicks = 0;
+    const scoreEl = doc.getElementById('rec-score')!;
+    doc.getElementById('rec-btn')!.addEventListener('click', () => {
+      clicks += 1;
+      // 首次录音得低分 45，换 1.3s 重试后得 92
+      scoreEl.textContent = clicks === 1 ? '45' : '92';
+    });
+    const mic = {
+      armed: false,
+      calls: 0,
+      dur: 0,
+      srcDur: 0,
+      pad: 0,
+      maxDur: 0,
+      rolePlayQueue: [],
+      loadAudioBytes: async (_bytes: unknown, pad: number) => {
+        seenPads.push(pad);
+        return { ok: true, dur: 1.0 + pad, srcDur: 1.0 };
+      },
+      arm(flag: boolean) {
+        this.armed = flag;
+        return { armed: flag, hasBuffer: true, calls: clicks, dur: 1.0, queued: 0 };
+      },
+      getState: () => ({ armed: mic.armed, hasBuffer: true, calls: clicks, dur: 1.0, queued: 0 }),
+    };
+    (win as unknown as { __ucRec: typeof mic }).__ucRec = mic;
+
+    const spokenTexts: string[] = [];
+    const synthSpy = vi.fn(async (text: string) => {
+      spokenTexts.push(text);
+      return new ArrayBuffer(16);
+    });
+    const aiAsk = vi.fn(async () => '1. What a pleasant surprise! The food actually tastes really good.');
+    const clock = fakeClock();
+    const outcome = await solveRecordQuestion(parsed[0], {
+      win,
+      doc,
+      aiClient: { enabled: true, ask: aiAsk },
+      synthesizer: { synthesize: synthSpy },
+      sleepFn: (ms) => clock.sleepFn(ms),
+      now: clock.now,
+      recordFinishTimeoutMs: 200,
+    });
+    expect(outcome).toBe('done');
+    expect(spokenTexts).toEqual(['What a pleasant surprise! The food actually tastes really good.']);
+    // 低分重试必须复用已合成音频，不重复调用 TTS
+    expect(synthSpy).toHaveBeenCalledTimes(1);
+    expect(seenPads).toEqual([0.8, 1.3]);
+  });
+
+  it('does not consume single-choice official answers as speaking scripts on mixed pages', async () => {
+    const { win, doc } = createWindow(`
+      <div class="question-common-abs-choice" id="mixed-choice">
+        <div class="ques-title">Pick A</div>
+        <div class="option" data-option-value="A">A. Alpha</div>
+        <div class="option" data-option-value="B">B. Beta</div>
+      </div>
+      <div class="oral-study-sentence" id="mixed-record">
+        <div class="component-htmlview">Hello world from the campus.</div>
+        <div class="record-button-group"><button class="button-record" id="mixed-rec">录音</button></div>
+      </div>
+    `);
+    for (const opt of doc.querySelectorAll('.option')) {
+      opt.addEventListener('click', () => opt.classList.add('selected'));
+    }
+
+    const receivedScripts: Array<readonly string[] | undefined> = [];
+    const consumeSpy = vi.fn();
+    const orchestrator = new TaskOrchestrator({
+      config: { ...DEFAULT_CONFIG, auto_submit: false },
+      win,
+      doc,
+      aiClient: { enabled: true, ask: async () => 'A' },
+      answerProvider: {
+        enabled: true,
+        active: true,
+        prepare: async () => true,
+        // 故意让文本题不命中官方答案（返回 null），而 peekAligned 返回单选字母 'A'
+        answersFor: () => null,
+        peekAligned: (count) => (count === 1 ? [0, [['A']]] : null),
+        consume: consumeSpy,
+      },
+      media: {
+        solveRecordQuestion: async (_q, deps) => {
+          receivedScripts.push(deps?.officialScripts);
+          return 'done';
+        },
+      },
+      sleepFn: async () => undefined,
+      now: () => Date.now(),
+    });
+
+    const res = await orchestrator.solveV2Task({
+      doc,
+      win,
+      readyTimeoutMs: 0,
+      autoSubmit: false,
+    });
+    expect(res.outcome).toBe('done');
+    expect(receivedScripts).toEqual([undefined]);
+    expect(consumeSpy).not.toHaveBeenCalled();
+  });
+
+  it('skips speaking prep (no AI batch completion, no answer consumption) when skip_record_mode=all on mixed and pure-record pages', async () => {
+    const mixedHtml = `
+      <div class="word-bank">What a pleasant surprise / Day in, day out</div>
+      <div class="question-common-abs-choice" id="skip-mixed-choice">
+        <div class="ques-title">Pick A</div>
+        <div class="option" data-option-value="A">A. Alpha</div>
+        <div class="option" data-option-value="B">B. Beta</div>
+      </div>
+      <div class="oral-study-sentence" id="skip-blank-1">
+        <div class="component-htmlview">A: _________ ! The food tastes great.</div>
+        <div class="record-button-group"><button class="button-record">录音</button></div>
+      </div>
+      <div class="oral-study-sentence" id="skip-blank-2">
+        <div class="component-htmlview">B: _________ , we work hard together.</div>
+        <div class="record-button-group"><button class="button-record">录音</button></div>
+      </div>
+    `;
+    const buildMixedParser = (win: Window & typeof globalThis, doc: Document): V2QuestionParser => {
+      const realParser = new V2QuestionParser({ win });
+      const choiceQs = realParser.parseContainer(doc.getElementById('skip-mixed-choice')!);
+      const recordQ1 = realParser.parseContainer(doc.getElementById('skip-blank-1')!);
+      const recordQ2 = realParser.parseContainer(doc.getElementById('skip-blank-2')!);
+      const combined = [...choiceQs, ...recordQ1, ...recordQ2].map((q, idx) => ({
+        ...q,
+        number: idx + 1,
+      }));
+      expect(combined).toHaveLength(3);
+      expect(combined[0].q_type).toBe(QuestionType.SINGLE_CHOICE);
+      expect(combined[1].q_type).toBe(QuestionType.RECORD);
+      expect(combined[2].q_type).toBe(QuestionType.RECORD);
+      return {
+        incomplete: false,
+        parseAll: () => combined,
+        isSubmittedAnalysisView: () => false,
+        isAttachmentUploadQuestion: () => false,
+        pageNeedsAnswer: () => ({ needsAnswer: true, nonAnswerContainers: 0 }),
+      } as unknown as V2QuestionParser;
+    };
+
+    // 场景 1：混排页 + skip_record_mode='all' + 官方答案含文字题(0)与后续两句口语(1)
+    // 断言文字题正常作答且仅消费索引 0，绝不为被跳过的录音题消费答案或调用 AI
+    {
+      const { win, doc } = createWindow(mixedHtml);
+      for (const opt of doc.querySelectorAll('.option')) {
+        opt.addEventListener('click', () => opt.classList.add('selected'));
+      }
+      const askSpy = vi.fn(async () => '1. What a pleasant surprise\n2. Day in, day out');
+      const peekSpy = vi.fn((count: number): [number, string[][]] | null => {
+        if (count === 1) return [0, [['A']]];
+        if (count === 2) return [1, [['What a pleasant surprise'], ['Day in, day out']]];
+        return null;
+      });
+      const consumeSpy = vi.fn();
+      const recordSpy = vi.fn(async () => 'done' as const);
+      const orchestrator = new TaskOrchestrator({
+        config: { ...DEFAULT_CONFIG, auto_submit: false, skip_record_mode: 'all' },
+        win,
+        doc,
+        v2Parser: buildMixedParser(win, doc),
+        aiClient: { enabled: true, ask: askSpy },
+        answerProvider: {
+          enabled: true,
+          active: true,
+          prepare: async () => true,
+          answersFor: (_groupIdx, childCount) => (childCount === 1 ? [0, [['A']]] : null),
+          peekAligned: peekSpy,
+          consume: consumeSpy,
+        },
+        media: { solveRecordQuestion: recordSpy },
+        sleepFn: async () => undefined,
+        now: () => Date.now(),
+      });
+
+      const res = await orchestrator.solveV2Task({
+        doc,
+        win,
+        readyTimeoutMs: 0,
+        autoSubmit: false,
+      });
+      expect(res.outcome).toBe('done');
+      expect(res.answered).toBe(1);
+      expect(doc.querySelector('[data-option-value="A"]')!.classList.contains('selected')).toBe(true);
+      expect(peekSpy).toHaveBeenCalledTimes(1);
+      expect(peekSpy).toHaveBeenCalledWith(1);
+      expect(consumeSpy).toHaveBeenCalledTimes(1);
+      expect(consumeSpy).toHaveBeenCalledWith(0);
+      expect(askSpy).not.toHaveBeenCalled();
+      expect(recordSpy).not.toHaveBeenCalled();
+    }
+
+    // 场景 2：混排页 + skip_record_mode='all' + 无官方答案，文字题正常走 AI，但口语批量补全绝不调用 AI
+    {
+      const { win, doc } = createWindow(mixedHtml);
+      for (const opt of doc.querySelectorAll('.option')) {
+        opt.addEventListener('click', () => opt.classList.add('selected'));
+      }
+      const prompts: string[] = [];
+      const askSpy = vi.fn(async (prompt: string) => {
+        prompts.push(prompt);
+        return 'A';
+      });
+      const recordSpy = vi.fn(async () => 'done' as const);
+      const orchestrator = new TaskOrchestrator({
+        config: { ...DEFAULT_CONFIG, auto_submit: false, skip_record_mode: 'all' },
+        win,
+        doc,
+        v2Parser: buildMixedParser(win, doc),
+        aiClient: { enabled: true, ask: askSpy },
+        answerProvider: null,
+        media: { solveRecordQuestion: recordSpy },
+        sleepFn: async () => undefined,
+        now: () => Date.now(),
+      });
+
+      const res = await orchestrator.solveV2Task({
+        doc,
+        win,
+        readyTimeoutMs: 0,
+        autoSubmit: false,
+      });
+      expect(res.outcome).toBe('done');
+      expect(res.answered).toBe(1);
+      expect(doc.querySelector('[data-option-value="A"]')!.classList.contains('selected')).toBe(true);
+      expect(askSpy).toHaveBeenCalledTimes(1);
+      expect(prompts[0]).toContain('Pick A');
+      expect(prompts[0]).not.toContain('The food tastes great');
+      expect(recordSpy).not.toHaveBeenCalled();
+    }
+
+    // 场景 3：纯多道挖空口语页 + skip_record_mode='all'，保持 skipped_record 且零 AI、零答案查询
+    {
+      const { win, doc } = createWindow(`
+        <div class="word-bank">What a pleasant surprise / Day in, day out</div>
+        <div class="oral-study-sentence" id="pure-blank-1">
+          <div class="component-htmlview">A: _________ ! The food tastes great.</div>
+          <div class="record-button-group"><button class="button-record">录音</button></div>
+        </div>
+        <div class="oral-study-sentence" id="pure-blank-2">
+          <div class="component-htmlview">B: _________ , we work hard together.</div>
+          <div class="record-button-group"><button class="button-record">录音</button></div>
+        </div>
+      `);
+      const askSpy = vi.fn(async () => '1. What a pleasant surprise\n2. Day in, day out');
+      const prepareSpy = vi.fn(async () => true);
+      const peekSpy = vi.fn((): [number, string[][]] | null => [0, [['What a pleasant surprise'], ['Day in, day out']]]);
+      const consumeSpy = vi.fn();
+      const recordSpy = vi.fn(async () => 'done' as const);
+      const orchestrator = new TaskOrchestrator({
+        config: { ...DEFAULT_CONFIG, auto_submit: false, skip_record_mode: 'all' },
+        win,
+        doc,
+        aiClient: { enabled: true, ask: askSpy },
+        answerProvider: {
+          enabled: true,
+          active: true,
+          prepare: prepareSpy,
+          answersFor: () => null,
+          peekAligned: peekSpy,
+          consume: consumeSpy,
+        },
+        media: { solveRecordQuestion: recordSpy },
+        sleepFn: async () => undefined,
+        now: () => Date.now(),
+      });
+
+      const res = await orchestrator.solveV2Task({
+        doc,
+        win,
+        readyTimeoutMs: 0,
+        autoSubmit: false,
+      });
+      expect(res.outcome).toBe('skipped_record');
+      expect(prepareSpy).not.toHaveBeenCalled();
+      expect(peekSpy).not.toHaveBeenCalled();
+      expect(consumeSpy).not.toHaveBeenCalled();
+      expect(askSpy).not.toHaveBeenCalled();
+      expect(recordSpy).not.toHaveBeenCalled();
+    }
+  });
+});
+
+describe('v2 role-play module regressions', () => {
+  it('parses an unselected Step-1 role-play container with a role_play placeholder item', () => {
+    const { win, doc } = createWindow(`
+      <div class="layoutBody-container">
+        <div class="role-play-wrapper">
+          <div class="role-list">
+            <label class="label">A. Anna</label>
+            <label class="label">B. Ben</label>
+          </div>
+        </div>
+      </div>
+    `);
+    const parsed = new V2QuestionParser({ win }).parseAll(doc);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].q_type).toBe(QuestionType.RECORD);
+    expect(parsed[0].needs_speech_script).toBe(false);
+    expect(parsed[0].record_items).toHaveLength(1);
+    expect(parsed[0].record_items?.[0].role_play).toBe(true);
+  });
+
+  it('supports object role.name and fails closed (returns []) when target role does not match', () => {
+    const { doc } = createWindow(`<div class="role-play-wrapper" id="rp-root"></div>`);
+    const root = doc.getElementById('rp-root')!;
+    Object.defineProperty(root, '__reactFiber$rp', {
+      enumerable: true,
+      configurable: true,
+      value: {
+        memoizedProps: {
+          question: {
+            children: [
+              {
+                role: { name: 'Anna' },
+                contents: [{ type: 1, path: 'https://cdn.example/anna-1.mp3' }],
+              },
+              {
+                role: { name: 'Ben' },
+                contents: [{ type: 1, path: 'https://cdn.example/ben-1.mp3' }],
+              },
+            ],
+          },
+        },
+        return: null,
+      },
+    });
+    expect(roleChildLabel({ role: { name: 'Anna' } })).toBe('Anna');
+    expect(rolePlayAudioUrls(root, 'Anna')).toEqual(['https://cdn.example/anna-1.mp3']);
+
+    // 角色名不匹配必须 fail-closed 返回空数组并打告警，绝不兜底播放所有角色
+    const logs: string[] = [];
+    expect(rolePlayAudioUrls(root, 'Charlie', { log: (m) => logs.push(m) })).toEqual([]);
+    expect(logs.some((m) => m.includes('拒绝兜底播放全部角色'))).toBe(true);
+  });
+
+  it('finishes role-play once all lines are scored even if virtual mic queue still has an unconsumed entry', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layoutBody-container">
+        <div class="role-play-wrapper" id="rp-wrap">
+          <div class="role-list"><label class="label">A. Anna</label></div>
+          <div class="role-reply">
+            <div class="record-seat" id="rp-seat">开始</div>
+            <div class="list-item-review">
+              <span class="role">Anna</span>
+              <span class="score hide" id="rp-score-1"></span>
+            </div>
+          </div>
+        </div>
+      </div>
+    `);
+    const wrap = doc.getElementById('rp-wrap')!;
+    Object.defineProperty(wrap, '__reactFiber$rp2', {
+      enumerable: true,
+      configurable: true,
+      value: {
+        memoizedProps: {
+          question: {
+            children: [
+              {
+                role: { name: 'Anna' },
+                config: { recordTime: 5000 },
+                contents: [{ type: 1, path: 'https://cdn.example/anna-only.mp3' }],
+              },
+            ],
+          },
+        },
+        return: null,
+      },
+    });
+    const scoreEl = doc.getElementById('rp-score-1')!;
+    doc.getElementById('rp-seat')!.addEventListener('click', () => {
+      scoreEl.classList.remove('hide');
+      scoreEl.textContent = '95';
+    });
+    const mic = {
+      armed: false,
+      calls: 0,
+      dur: 1,
+      srcDur: 1,
+      pad: 0.8,
+      maxDur: 0,
+      rolePlayQueue: [] as AudioBuffer[],
+      pushRolePlayBuffers(bufs: AudioBuffer[]) {
+        this.rolePlayQueue = [...bufs];
+      },
+      clearRolePlayQueue() {
+        this.rolePlayQueue = [];
+      },
+      arm(flag: boolean) {
+        this.armed = flag;
+        return this.getState();
+      },
+      // 故意让 queued 保持为 1（模拟平台少触发一次 getUserMedia），验证不会死卡 90s
+      getState: () => ({ armed: mic.armed, calls: 0, dur: 1, queued: 1 }),
+      ctxOf: () => ({
+        decodeAudioData: async () => ({
+          duration: 1.0,
+          sampleRate: 16000,
+          numberOfChannels: 1,
+          getChannelData: () => new Float32Array(16000),
+        }),
+      }),
+    };
+    (win as unknown as { __ucRec: typeof mic }).__ucRec = mic;
+
+    const clock = fakeClock();
+    const ok = await solveRolePlay(
+      {
+        number: 1,
+        text: '角色扮演',
+        q_type: QuestionType.RECORD,
+        element: doc.querySelector('.layoutBody-container'),
+        record_items: [{ role_play: true }],
+      },
+      {
+        win,
+        config: DEFAULT_CONFIG,
+        fetchAudio: async () => new Uint8Array([1, 2, 3]).buffer,
+        now: clock.now,
+        sleepFn: (ms) => clock.sleepFn(ms),
+      },
+    );
+    expect(ok).toBe(true);
+    expect(mic.armed).toBe(false);
+    expect(mic.rolePlayQueue).toEqual([]);
+  });
+
+  it('refuses to queue unattributed multi-role audio when Fiber is absent, and never queues another role audio', async () => {
+    // 场景 A：无 Fiber 且根容器内两个角色均有非回放 <audio[src]>，无行级 .role 归属
+    // 即使调用方明确传入目标角色 Anna，也必须 fail-closed 保持未完成、绝不把 Ben 的音频入队
+    const { win, doc } = createWindow(`
+      <div class="layoutBody-container">
+        <div class="role-play-wrapper" id="rp-no-fiber">
+          <div class="role-list">
+            <label class="label">A. Anna</label>
+            <label class="label">B. Ben</label>
+          </div>
+          <div class="role-reply">
+            <button class="record-seat">开始</button>
+            <audio src="https://cdn.example/anna-1.mp3"></audio>
+            <audio src="https://cdn.example/ben-1.mp3"></audio>
+          </div>
+        </div>
+      </div>
+    `);
+    const root = doc.getElementById('rp-no-fiber')!;
+    const logs: string[] = [];
+    expect(rolePlayAudioUrls(root, 'Anna', { log: (m) => logs.push(m) })).toEqual([]);
+    expect(logs.some((m) => m.includes('拒绝盲扫排队'))).toBe(true);
+
+    const fetched: string[] = [];
+    const pushed: AudioBuffer[][] = [];
+    const mic = {
+      armed: false,
+      calls: 0,
+      dur: 0,
+      srcDur: 0,
+      pad: 0.8,
+      maxDur: 0,
+      rolePlayQueue: [] as AudioBuffer[],
+      pushRolePlayBuffers(bufs: AudioBuffer[]) {
+        pushed.push(bufs);
+        this.rolePlayQueue.push(...bufs);
+      },
+      clearRolePlayQueue() {
+        this.rolePlayQueue = [];
+      },
+      arm(flag: boolean) {
+        this.armed = flag;
+        return this.getState();
+      },
+      getState: () => ({ armed: mic.armed, calls: 0, dur: 0, queued: mic.rolePlayQueue.length }),
+      ctxOf: () => ({
+        decodeAudioData: async () => ({ duration: 1 } as AudioBuffer),
+      }),
+    };
+    (win as unknown as { __ucRec: typeof mic }).__ucRec = mic;
+
+    const ok = await solveRolePlay(
+      {
+        number: 1,
+        text: '角色扮演',
+        q_type: QuestionType.RECORD,
+        element: doc.querySelector('.layoutBody-container'),
+        record_items: [{ role_play: true }],
+      },
+      {
+        win,
+        config: DEFAULT_CONFIG,
+        fetchAudio: async (url) => {
+          fetched.push(url);
+          return new Uint8Array([1, 2, 3]).buffer;
+        },
+        sleepFn: async () => undefined,
+      },
+    );
+    expect(ok).toBe(false);
+    expect(fetched).toEqual([]);
+    expect(pushed).toEqual([]);
+
+    // 场景 B：无 Fiber 但每条音频都在带明确 .role 的 .list-item-review 行内时，仅返回目标角色音频，绝不含另一角色
+    const { doc: attributedDoc } = createWindow(`
+      <div class="role-play-wrapper" id="rp-attributed">
+        <div class="role-reply">
+          <div class="list-item-review">
+            <span class="role">Anna</span>
+            <audio src="https://cdn.example/anna-row.mp3"></audio>
+          </div>
+          <div class="list-item-review">
+            <span class="role">Ben</span>
+            <audio src="https://cdn.example/ben-row.mp3"></audio>
+          </div>
+        </div>
+      </div>
+    `);
+    const attributedUrls = rolePlayAudioUrls(
+      attributedDoc.getElementById('rp-attributed')!,
+      'Anna',
+    );
+    expect(attributedUrls).toEqual(['https://cdn.example/anna-row.mp3']);
+    expect(attributedUrls).not.toContain('https://cdn.example/ben-row.mp3');
+  });
+
+  it('fails closed without queuing when target role prefix matches multiple distinct role names', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layoutBody-container">
+        <div class="role-play-wrapper" id="rp-ambiguous">
+          <div class="role-list">
+            <label class="label">A. Ann</label>
+            <label class="label">B. Ben</label>
+          </div>
+          <div class="role-reply">
+            <button class="record-seat">开始</button>
+            <div class="list-item-review">
+              <span class="role">Ann</span>
+              <span class="score hide"></span>
+            </div>
+          </div>
+        </div>
+      </div>
+    `);
+    const wrap = doc.getElementById('rp-ambiguous')!;
+    Object.defineProperty(wrap, '__reactFiber$rpAmbig', {
+      enumerable: true,
+      configurable: true,
+      value: {
+        memoizedProps: {
+          question: {
+            children: [
+              {
+                role: { name: 'Anna' },
+                contents: [{ type: 1, path: 'https://cdn.example/anna-line.mp3' }],
+              },
+              {
+                role: { name: 'Anne' },
+                contents: [{ type: 1, path: 'https://cdn.example/anne-line.mp3' }],
+              },
+            ],
+          },
+        },
+        return: null,
+      },
+    });
+
+    const logs: string[] = [];
+    expect(rolePlayAudioUrls(wrap, 'Ann', { log: (m) => logs.push(m) })).toEqual([]);
+    expect(logs.some((m) => m.includes('同时命中多个不同角色'))).toBe(true);
+
+    const fetched: string[] = [];
+    const pushed: AudioBuffer[][] = [];
+    const mic = {
+      armed: false,
+      calls: 0,
+      dur: 0,
+      srcDur: 0,
+      pad: 0.8,
+      maxDur: 0,
+      rolePlayQueue: [] as AudioBuffer[],
+      pushRolePlayBuffers(bufs: AudioBuffer[]) {
+        pushed.push(bufs);
+        this.rolePlayQueue.push(...bufs);
+      },
+      clearRolePlayQueue() {
+        this.rolePlayQueue = [];
+      },
+      arm(flag: boolean) {
+        this.armed = flag;
+        return this.getState();
+      },
+      getState: () => ({ armed: mic.armed, calls: 0, dur: 0, queued: mic.rolePlayQueue.length }),
+      ctxOf: () => ({
+        decodeAudioData: async () => ({ duration: 1 } as AudioBuffer),
+      }),
+    };
+    (win as unknown as { __ucRec: typeof mic }).__ucRec = mic;
+
+    const ok = await solveRolePlay(
+      {
+        number: 1,
+        text: '角色扮演',
+        q_type: QuestionType.RECORD,
+        element: doc.querySelector('.layoutBody-container'),
+        record_items: [{ role_play: true }],
+      },
+      {
+        win,
+        config: DEFAULT_CONFIG,
+        fetchAudio: async (url) => {
+          fetched.push(url);
+          return new Uint8Array([1, 2, 3]).buffer;
+        },
+        sleepFn: async () => undefined,
+      },
+    );
+    expect(ok).toBe(false);
+    expect(fetched).toEqual([]);
+    expect(pushed).toEqual([]);
+    expect(mic.rolePlayQueue).toEqual([]);
   });
 });

@@ -1388,6 +1388,22 @@ export class AppRunner {
       return { ok: false, error: message };
     }
 
+    const tasksById = new Map(this._session.tasks.map((task) => [String(task.id), task]));
+    const doneIds: string[] = [];
+    const uncompletedIds: string[] = [];
+    for (const id of this._session.selectedIds) {
+      const task = tasksById.get(String(id));
+      if (task && task.status === 'done') {
+        doneIds.push(String(id));
+      } else {
+        uncompletedIds.push(String(id));
+      }
+    }
+    if (doneIds.length > 0 && uncompletedIds.length > 0) {
+      this._session.setSelection(doneIds, false);
+      this._logger.info(`已自动跳过 ${doneIds.length} 项已完成任务，从第 1 项未完成任务开始`);
+    }
+
     this._session.startBatch(directoryUrl);
     this._ensureRunOperation();
     this._status = '正在处理';
@@ -1561,12 +1577,12 @@ export class AppRunner {
     const state = this._session.state;
     const selected = new Set(state.selectedIds);
     const failed = new Set(state.failedIds);
-    return (
-      state.tasks.find((task) => {
-        const id = String(task.id);
-        return selected.has(id) && !failed.has(id);
-      }) ?? null
-    );
+    const candidates = state.tasks.filter((task) => {
+      const id = String(task.id);
+      return selected.has(id) && !failed.has(id);
+    });
+    if (!candidates.length) return null;
+    return candidates.find((task) => task.status !== 'done') ?? candidates[0];
   }
 
   /** 当前锁是否被**其他**活跃标签页持有。 */
@@ -1807,6 +1823,14 @@ export class AppRunner {
           `已完成：${task.l1_title || task.display}${scoreText}${abnormal ? '（红标：得分异常）' : ''}`,
           abnormal ? 'warning' : 'success',
         );
+        this.notify();
+        return;
+      }
+
+      if (result.outcome === 'already_done') {
+        const score = readPageScore(this._analysisDoc());
+        this._session.markTaskDone(taskId, score, false);
+        this._logger.success(`已跳过已作答任务：${task.l1_title || task.display}`);
         this.notify();
         return;
       }
