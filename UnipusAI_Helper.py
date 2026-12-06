@@ -82,6 +82,10 @@ from unipus_helper.course_catalog import describe_directory_page_state, select_c
 from unipus_helper.record_skip import (normalize_skip_record_mode,
                                        should_skip_publish_group_fast,
                                        should_skip_record_question)
+from unipus_helper.task_grading import (READ_GRADING_JS, build_leaf_index, leaf_detail_rows,
+                                        leaf_excluded_text, leaf_pending_text, row_status_text,
+                                        summarize_automatable_completion,
+                                        summarize_leaf_completion, task_key)
 from openai import OpenAI
 from selenium.common.exceptions import (InvalidSessionIdException, NoSuchDriverException,
                                         NoSuchElementException, NoSuchWindowException,
@@ -10833,7 +10837,8 @@ class AISolver:
 
     def process_selected_tabs(self, selected_tabs: List[Dict], chapter_name: str = "",
                               on_task_done: Optional[Callable[[Dict], None]] = None,
-                              on_task_skipped: Optional[Callable[[Dict], None]] = None):
+                              on_task_skipped: Optional[Callable[[Dict], None]] = None,
+                              on_task_unconfirmed: Optional[Callable[[Dict], None]] = None):
         if not chapter_name:
             chapter_name = "selected_chapter"
 
@@ -10857,6 +10862,7 @@ class AISolver:
         done_count = 0
         skipped_tasks: List[str] = []
         failed_tasks: List[str] = []
+        pending_done: List[Dict] = []
         aborted = False
         consecutive_driver_timeouts = 0
 
@@ -10988,7 +10994,6 @@ class AISolver:
                         failed_tasks.append(task_label)
                         print("  重做未完成，已保留勾选，继续处理剩余任务")
                 else:
-                    done_count += 1
                     tab['status'] = 'done'
                     tab['status_text'] = '已完成'
                     tab['session_score'] = score
@@ -11007,6 +11012,8 @@ class AISolver:
                             on_task_done(tab)
                         except Exception as exc:
                             print(f"  完成回调异常: {str(exc)[:60]}")
+                    # 本地处理完成不等于平台记为完成：批量结束后按叶子进度回读核对。
+                    pending_done.append(tab)
             elif status == 'skipped_no_answer':
                 tab['skip_reason'] = 'no_answer'
                 skipped_tasks.append(task_label)
@@ -11046,6 +11053,8 @@ class AISolver:
             if self.stop_requested.wait(0.5):
                 break
 
+        done_count = self._apply_leaf_completion(
+            pending_done, course_home_url, on_task_unconfirmed, failed_tasks)
         self._release_transcriber()
 
         print(f"\n{'=' * 60}")
@@ -11063,6 +11072,269 @@ class AISolver:
             print(f"  未确认完成 {len(failed_tasks)} 项（已保留勾选）: {'；'.join(failed_tasks[:8])}"
                   f"{' …' if len(failed_tasks) > 8 else ''}")
         print(f"{'=' * 60}")
+
+    def _apply_leaf_completion(self, pending_done, course_home_url,
+                               on_task_unconfirmed, failed_tasks):
+        """批量处理结束后按平台行状态/叶子进度核对，避免“只浏览正文”被本地记为完成。"""
+        if not pending_done:
+            return 0
+        if self._should_stop():
+            self._mark_leaves_unverified(
+                pending_done, on_task_unconfirmed, failed_tasks, 'stopped')
+            return 0
+        try:
+            verdicts = self._leaf_verdicts(pending_done, course_home_url)
+        except Exception as exc:
+            print(f"  平台行状态/叶子进度核对异常，全部记为待确认: {str(exc)[:80]}")
+            logger.warning("平台行状态/叶子进度核对异常，全部记为待确认: %s",
+                           exc, exc_info=True)
+            self._mark_leaves_unverified(
+                pending_done, on_task_unconfirmed, failed_tasks, 'error')
+            return 0
+        if self._should_stop():
+            # 核对过程中用户点了停止：不采信半途读数，一律记为待确认。
+            self._mark_leaves_unverified(
+                pending_done, on_task_unconfirmed, failed_tasks, 'stopped')
+            return 0
+        confirmed = 0
+        excluded_total = 0
+        for verdict in verdicts:
+            tab = verdict['tab']
+            excluded_total += int((tab.get('_leaf_summary') or {}).get('excludedCount') or 0)
+            if verdict.get('confirmed'):
+                confirmed += 1
+                continue
+            self._mark_leaf_unconfirmed(tab, on_task_unconfirmed, failed_tasks, 'platform')
+        if excluded_total:
+            print(f"  因不可自动化而未计入必须完成：{excluded_total} 个叶子"
+                  f"（discussion/多媒体上传等，详见各任务叶子明细）")
+        return confirmed
+
+    def _mark_leaf_unconfirmed(self, tab, on_task_unconfirmed, failed_tasks, reason):
+        """统一把待核对任务降级为“待确认”，并保留用户勾选。"""
+        tab['status'] = 'unknown'
+        tab['status_text'] = '待确认'
+        tab['skip_reason'] = 'unverified'
+        tab['unverified_reason'] = reason
+        failed_tasks.append(tab.get('display') or tab.get('l1_title', ''))
+        if reason == 'platform':
+            print(f"  平台未记录本行完成，保留为未确认：{tab.get('l1_title', '')}")
+        elif reason == 'stopped':
+            print(f"  未确认（因停止未核对平台）：{tab.get('l1_title', '')}")
+        else:
+            print(f"  未确认（因异常未核对平台）：{tab.get('l1_title', '')}")
+        if on_task_unconfirmed:
+            try:
+                on_task_unconfirmed(tab)
+            except Exception as exc:
+                print(f"  未确认回调异常: {str(exc)[:60]}")
+
+    def _mark_leaves_unverified(self, tabs, on_task_unconfirmed, failed_tasks, reason):
+        if reason == 'stopped':
+            print(f"  已请求停止，未核对平台行状态/叶子进度："
+                  f"{len(tabs)} 项全部记为待确认（保留勾选）")
+        else:
+            print(f"  平台行状态/叶子进度核对异常："
+                  f"{len(tabs)} 项全部记为待确认（保留勾选）")
+        for tab in tabs:
+            self._attach_unverified_leaf_summary(tab, reason)
+            self._mark_leaf_unconfirmed(tab, on_task_unconfirmed, failed_tasks, reason)
+
+    def _attach_unverified_leaf_summary(self, tab, reason):
+        leaves = tab.get('_leaf_nodes')
+        basis_text = '因停止未核对' if reason == 'stopped' else '因异常未核对'
+        rows = leaf_detail_rows(leaves or [])
+        excluded = summarize_automatable_completion(leaves or [])['excluded']
+        tab['_leaf_summary'] = self._leaf_summary_payload(
+            rows, excluded, False, 'unverified', basis_text)
+
+    @staticmethod
+    def _leaf_summary_payload(rows, excluded, confirmed, basis, basis_text,
+                              row_status=None):
+        counted = [row for row in rows if row.get('counted')]
+        completed = sum(1 for row in rows if row.get('complete'))
+        return {
+            'leaves': rows,
+            'total': len(rows),
+            'completed': completed,
+            'pending': len(rows) - completed,
+            'complete': bool(rows) and completed == len(rows),
+            'requiredTotal': len(counted),
+            'requiredCompleted': sum(1 for row in counted if row.get('complete')),
+            'excluded': excluded,
+            'excludedCount': len(excluded),
+            'automatableComplete': bool(counted) and all(row.get('complete') for row in counted),
+            'confirmed': bool(confirmed),
+            'basis': basis,
+            'basisText': basis_text,
+            'rowStatus': row_status,
+            'rowStatusText': row_status_text(row_status) if row_status else '',
+        }
+
+    def _leaf_verdicts(self, pending_done, course_home_url):
+        unit_ids = list(dict.fromkeys(
+            tab.get('_unit_id') for tab in pending_done if tab.get('_unit_id')))
+        need_fresh = any(tab.get('_leaf_nodes') for tab in pending_done)
+        fresh = None
+        row_statuses = None
+        if need_fresh:
+            fresh = self._read_leaf_progress_from_platform(course_home_url, unit_ids)
+            if fresh is None:
+                print("  平台叶子进度未取到，按扫描时的快照判定")
+            row_statuses = self._read_row_statuses_from_platform(course_home_url, unit_ids)
+            if row_statuses is None:
+                print("  平台目录行状态未取到，改用叶子进度判定")
+        verdicts = []
+        for tab in pending_done:
+            tab.pop('unverified_reason', None)
+            label = tab.get('display') or tab.get('l1_title', '')
+            leaves = tab.get('_leaf_nodes')
+            if leaves is None:
+                print(f"  叶子进度核对：{label}：无叶子映射，沿用本地完成判定")
+                tab['_leaf_summary'] = self._leaf_summary_payload(
+                    [], [], True, 'no_leaf', '无叶子映射')
+                verdicts.append({'tab': tab, 'confirmed': True})
+                continue
+            if not leaves:
+                print(f"  叶子进度核对：{label}：该行无叶子，沿用正文已浏览判定")
+                tab['_leaf_summary'] = self._leaf_summary_payload(
+                    [], [], True, 'no_leaf', '该行无叶子')
+                verdicts.append({'tab': tab, 'confirmed': True})
+                continue
+            key = task_key(tab.get('_unit_id'), tab.get('section'), tab.get('l1_title'))
+            progress = fresh.get(key) if fresh is not None else None
+            row_status = row_statuses.get(key) if row_statuses is not None else None
+            note = ''
+            if fresh is not None and progress is None:
+                note = '（平台未返回该行，按扫描快照判定）'
+            elif fresh is None:
+                note = '（按扫描快照判定）'
+            summary = summarize_leaf_completion(leaves, progress)
+            automatable = summarize_automatable_completion(leaves, progress)
+            rows = leaf_detail_rows(leaves, progress)
+            detail = (f"叶子 {summary['total']}，已完成 {summary['completed']}"
+                      f"，未完成 {len(summary['pending'])}")
+            pending_text = leaf_pending_text(summary['pending'])
+            if pending_text:
+                detail += f"（{pending_text}）"
+            if automatable['excludedCount']:
+                detail += (f"，因不可自动化未计入 {automatable['excludedCount']} 个"
+                           f"（{leaf_excluded_text(automatable['excluded'])}）")
+            print(f"  叶子进度核对：{label}：{detail}{note}")
+            if row_status in ('done', 'doing', 'todo'):
+                # 方案 A：以平台自己的行级完成度为最终依据。
+                confirmed = row_status == 'done'
+                basis = 'platform'
+                basis_text = f'平台行状态：{row_status_text(row_status)}'
+                print(f"  判定：{'完成' if confirmed else '未确认'}"
+                      f"（平台行状态={row_status_text(row_status)}）")
+            else:
+                # 读不到行状态时退回原有“全部叶子 100”口径，避免放宽造成误判。
+                confirmed = summary['complete']
+                basis = 'leaves'
+                basis_text = '叶子进度（平台行状态未取到）'
+                print(f"  判定：{'完成' if confirmed else '未确认'}"
+                      f"（按叶子进度，平台行状态未取到）")
+            if (not confirmed and automatable['complete']
+                    and not summary['complete']):
+                print(f"  说明：本行仅剩 {automatable['excludedCount']} 个不可自动化叶子"
+                      f"未完成；放宽口径会判完成，但平台仍为"
+                      f"{row_status_text(row_status) if row_status else '未知'}，保持待确认")
+            tab['_leaf_summary'] = self._leaf_summary_payload(
+                rows, automatable['excluded'], confirmed, basis, basis_text, row_status)
+            verdicts.append({'tab': tab, 'confirmed': confirmed})
+        return verdicts
+
+    def _read_leaf_progress_from_platform(self, course_home_url, unit_ids):
+        """读取单元任务树叶子进度，返回 {(单元, 分节路径, 行名): {nodeId: progress}}。"""
+        if not course_home_url or not unit_ids:
+            return None
+        route = urlsplit(course_home_url)
+        resource = re.fullmatch(r'/app/cmgt/resource-detail/(\d+)/?', route.path or '')
+        if route.hostname != 'ucloud.unipus.cn' or not resource:
+            return None
+        try:
+            if not self._ensure_active_window():
+                return None
+            current = urlsplit(self.driver.current_url or '')
+            if (current.hostname != 'ucloud.unipus.cn'
+                    or (current.path or '').rstrip('/') != route.path.rstrip('/')):
+                self.driver.get(course_home_url)
+                if self.stop_requested.wait(0.8):
+                    return None
+            result = self.driver.execute_async_script(
+                READ_GRADING_JS, resource.group(1), list(unit_ids)) or {}
+        except Exception as exc:
+            print(f"  平台叶子进度读取失败：{str(exc)[:80]}")
+            logger.warning("平台叶子进度读取失败: %s", exc, exc_info=True)
+            return None
+        units = result.get('units') if isinstance(result, dict) else None
+        if not units:
+            failed = result.get('failed') if isinstance(result, dict) else '?'
+            print(f"  平台叶子进度读取失败：接口未返回任务树（失败 {failed} 个单元）")
+            return None
+        index = build_leaf_index(units)
+        fresh = {}
+        for key, leaves in index.items():
+            if leaves is None:
+                continue
+            fresh[key] = {leaf.get('nodeId'): leaf.get('finishProgress') for leaf in leaves}
+        return fresh
+
+    def _read_row_statuses_from_platform(self, course_home_url, unit_ids):
+        """读取目录页平台行级状态，返回 {(单元, 分节路径, 行名): done/doing/todo}。
+
+        方案 A 的最终依据：平台目录行自己的“已完成/进行中/未开始”状态。
+        只切换单元标签读取可见行，不点击任务、不提交。
+        """
+        if not course_home_url or not unit_ids:
+            return None
+        route = urlsplit(course_home_url)
+        resource = re.fullmatch(r'/app/cmgt/resource-detail/(\d+)/?', route.path or '')
+        if route.hostname != 'ucloud.unipus.cn' or not resource:
+            return None
+        wanted = set(unit_ids)
+        try:
+            if not self._ensure_active_window():
+                return None
+            current = urlsplit(self.driver.current_url or '')
+            if (current.hostname != 'ucloud.unipus.cn'
+                    or (current.path or '').rstrip('/') != route.path.rstrip('/')):
+                self.driver.get(course_home_url)
+                if self.stop_requested.wait(0.8):
+                    return None
+            tabs = WebDriverWait(self.driver, 8).until(
+                EC.presence_of_all_elements_located(
+                    (By.CSS_SELECTOR, '[class*="unitTabScrollContainer"] > *')))
+            from unipus_helper.course_catalog import CourseCatalogMixin
+            statuses = {}
+            for tab in tabs:
+                if self._should_stop():
+                    return None
+                tab_id = tab.get_attribute('id') or ''
+                match = re.fullmatch(r'id-(.+)-tab', tab_id)
+                unit_id = match.group(1) if match else ''
+                if unit_id not in wanted:
+                    continue
+                try:
+                    select_course_unit(self.driver, tab, self.stop_requested,
+                                       settle_timeout=2.0)
+                    rows = self.driver.execute_script(
+                        CourseCatalogMixin.READ_TASKS_JS) or []
+                except Exception as exc:
+                    logger.warning("读取单元 %s 行状态失败: %s", unit_id, exc)
+                    continue
+                for row in rows:
+                    name = str(row.get('name') or '').strip()
+                    if not name:
+                        continue
+                    key = task_key(unit_id, str(row.get('section') or '').strip(), name)
+                    statuses[key] = CourseCatalogMixin._status_key(row.get('status'))
+        except Exception as exc:
+            print(f"  平台目录行状态读取失败：{str(exc)[:80]}")
+            logger.warning("平台目录行状态读取失败: %s", exc, exc_info=True)
+            return None
+        return statuses or None
 
     def _score_is_abnormal(self, score: float) -> bool:
         types = getattr(self, '_last_question_types', set())

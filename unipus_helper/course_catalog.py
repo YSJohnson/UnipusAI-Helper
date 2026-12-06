@@ -7,8 +7,9 @@ from selenium.common.exceptions import StaleElementReferenceException, TimeoutEx
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 
-from .task_grading import (READ_GRADING_JS, assign_task_records, build_record_index,
-                           build_unit_names, grading_text, score_text)
+from .task_grading import (READ_GRADING_JS, assign_task_records, attach_task_leaves,
+                           build_leaf_index, build_record_index, build_unit_names,
+                           grading_text, score_text)
 
 
 def describe_directory_page_state(driver) -> dict:
@@ -510,6 +511,7 @@ class CourseCatalogMixin:
 
     def _enrich_task_grading(self, tabs):
         index = {}
+        leaf_index = {}
         unit_names = {}
         try:
             route = urlsplit(self.driver.current_url)
@@ -520,12 +522,20 @@ class CourseCatalogMixin:
                 result = self.driver.execute_async_script(READ_GRADING_JS, resource.group(1), unit_ids) or {}
                 units = result.get('units') or []
                 index = build_record_index(units)
+                leaf_index = build_leaf_index(units)
                 unit_names = build_unit_names(units)
         except Exception:
             self.gui_log_queue.put('学习记录计分标记读取失败，保留任务并标记为计分未知')
         before_status_texts = [t.get('status_text', '') for t in tabs]
         before_unit_labels = [t.get('unit_label', '') for t in tabs]
         assign_task_records(tabs, index)
+        attach_task_leaves(tabs, leaf_index)
+        leaf_rows = sum(1 for t in tabs if t.get('_leaf_nodes'))
+        empty_rows = sum(1 for t in tabs if t.get('_leaf_nodes') == [])
+        unmapped = sum(1 for t in tabs if t.get('_leaf_nodes') is None)
+        if leaf_index:
+            self.gui_log_queue.put(
+                f'叶子映射：{leaf_rows} 个任务行有子任务点，{empty_rows} 个无叶子，{unmapped} 个未匹配')
         for tab, old_status_text, old_unit_label in zip(tabs, before_status_texts, before_unit_labels):
             raw_unit_label = tab.get('unit_label', '')
             if (raw_unit_label.startswith('预备单元 · ')
