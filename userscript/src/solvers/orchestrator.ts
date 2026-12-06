@@ -871,10 +871,19 @@ export class TaskOrchestrator {
       }
       answered += textQuestionsToAnswer.length;
 
-      // 为无原声文本跟读/挖空口语题做带题型校验的官方答案对齐（混排页绝不误消费非录音题答案）
-      const plainRecordQuestions = recordQuestions.filter(isPlainTextRecordQuestion);
+      // 先按 skip_record_mode 筛出本页实际要执行的录音/口语题，避免跳过录音时
+      // 仍提前拉取官方答案、推进答案游标或调用 AI 批量补全。
+      const activeRecordQuestions = recordQuestions.filter(
+        (question) => !shouldSkipRecordQuestion(question, this.config.skip_record_mode),
+      );
+      const activeRecordSet = new Set<Question>(activeRecordQuestions);
+      const allPlainRecordQuestions = recordQuestions.filter(isPlainTextRecordQuestion);
+      const plainRecordQuestions = activeRecordQuestions.filter(isPlainTextRecordQuestion);
+      const hasSkippedPlainRecord = allPlainRecordQuestions.length !== plainRecordQuestions.length;
+
+      // 为实际要执行的无原声文本跟读/挖空口语题做带题型校验的官方答案对齐（混排页绝不误消费非录音题答案）
       let recordOfficialScripts: string[] = [];
-      if (plainRecordQuestions.length) {
+      if (plainRecordQuestions.length && !hasSkippedPlainRecord) {
         const totalRecordItems = plainRecordQuestions.reduce(
           (sum, question) => sum + recordItemCountOf(question),
           0,
@@ -903,7 +912,7 @@ export class TaskOrchestrator {
         }
       }
 
-      // 多道独立挖空口语小题共用词库且未命中官方答案时，先整页批量补全一次，避免词库短语重复选用
+      // 多道实际要执行的独立挖空口语小题共用词库且未命中官方答案时，先整页批量补全一次，避免词库短语重复选用
       if (
         !recordOfficialScripts.length &&
         plainRecordQuestions.length > 1 &&
@@ -957,7 +966,11 @@ export class TaskOrchestrator {
       let officialOffset = 0;
       for (const question of recordQuestions) {
         let scriptsForQuestion: string[] | undefined;
-        if (recordOfficialScripts.length && isPlainTextRecordQuestion(question)) {
+        if (
+          recordOfficialScripts.length &&
+          activeRecordSet.has(question) &&
+          isPlainTextRecordQuestion(question)
+        ) {
           const count = recordItemCountOf(question);
           scriptsForQuestion = recordOfficialScripts.slice(officialOffset, officialOffset + count);
           officialOffset += count;

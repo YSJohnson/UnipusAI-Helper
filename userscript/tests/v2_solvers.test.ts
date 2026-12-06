@@ -4159,4 +4159,184 @@ describe('v2 blank speaking module & multiline dialogue regressions', () => {
     expect(receivedScripts).toEqual([undefined]);
     expect(consumeSpy).not.toHaveBeenCalled();
   });
+
+  it('skips speaking prep (no AI batch completion, no answer consumption) when skip_record_mode=all on mixed and pure-record pages', async () => {
+    const mixedHtml = `
+      <div class="word-bank">What a pleasant surprise / Day in, day out</div>
+      <div class="question-common-abs-choice" id="skip-mixed-choice">
+        <div class="ques-title">Pick A</div>
+        <div class="option" data-option-value="A">A. Alpha</div>
+        <div class="option" data-option-value="B">B. Beta</div>
+      </div>
+      <div class="oral-study-sentence" id="skip-blank-1">
+        <div class="component-htmlview">A: _________ ! The food tastes great.</div>
+        <div class="record-button-group"><button class="button-record">录音</button></div>
+      </div>
+      <div class="oral-study-sentence" id="skip-blank-2">
+        <div class="component-htmlview">B: _________ , we work hard together.</div>
+        <div class="record-button-group"><button class="button-record">录音</button></div>
+      </div>
+    `;
+    const buildMixedParser = (win: Window & typeof globalThis, doc: Document): V2QuestionParser => {
+      const realParser = new V2QuestionParser({ win });
+      const choiceQs = realParser.parseContainer(doc.getElementById('skip-mixed-choice')!);
+      const recordQ1 = realParser.parseContainer(doc.getElementById('skip-blank-1')!);
+      const recordQ2 = realParser.parseContainer(doc.getElementById('skip-blank-2')!);
+      const combined = [...choiceQs, ...recordQ1, ...recordQ2].map((q, idx) => ({
+        ...q,
+        number: idx + 1,
+      }));
+      expect(combined).toHaveLength(3);
+      expect(combined[0].q_type).toBe(QuestionType.SINGLE_CHOICE);
+      expect(combined[1].q_type).toBe(QuestionType.RECORD);
+      expect(combined[2].q_type).toBe(QuestionType.RECORD);
+      return {
+        incomplete: false,
+        parseAll: () => combined,
+        isSubmittedAnalysisView: () => false,
+        isAttachmentUploadQuestion: () => false,
+        pageNeedsAnswer: () => ({ needsAnswer: true, nonAnswerContainers: 0 }),
+      } as unknown as V2QuestionParser;
+    };
+
+    // 场景 1：混排页 + skip_record_mode='all' + 官方答案含文字题(0)与后续两句口语(1)
+    // 断言文字题正常作答且仅消费索引 0，绝不为被跳过的录音题消费答案或调用 AI
+    {
+      const { win, doc } = createWindow(mixedHtml);
+      for (const opt of doc.querySelectorAll('.option')) {
+        opt.addEventListener('click', () => opt.classList.add('selected'));
+      }
+      const askSpy = vi.fn(async () => '1. What a pleasant surprise\n2. Day in, day out');
+      const peekSpy = vi.fn((count: number): [number, string[][]] | null => {
+        if (count === 1) return [0, [['A']]];
+        if (count === 2) return [1, [['What a pleasant surprise'], ['Day in, day out']]];
+        return null;
+      });
+      const consumeSpy = vi.fn();
+      const recordSpy = vi.fn(async () => 'done' as const);
+      const orchestrator = new TaskOrchestrator({
+        config: { ...DEFAULT_CONFIG, auto_submit: false, skip_record_mode: 'all' },
+        win,
+        doc,
+        v2Parser: buildMixedParser(win, doc),
+        aiClient: { enabled: true, ask: askSpy },
+        answerProvider: {
+          enabled: true,
+          active: true,
+          prepare: async () => true,
+          answersFor: (_groupIdx, childCount) => (childCount === 1 ? [0, [['A']]] : null),
+          peekAligned: peekSpy,
+          consume: consumeSpy,
+        },
+        media: { solveRecordQuestion: recordSpy },
+        sleepFn: async () => undefined,
+        now: () => Date.now(),
+      });
+
+      const res = await orchestrator.solveV2Task({
+        doc,
+        win,
+        readyTimeoutMs: 0,
+        autoSubmit: false,
+      });
+      expect(res.outcome).toBe('done');
+      expect(res.answered).toBe(1);
+      expect(doc.querySelector('[data-option-value="A"]')!.classList.contains('selected')).toBe(true);
+      expect(peekSpy).toHaveBeenCalledTimes(1);
+      expect(peekSpy).toHaveBeenCalledWith(1);
+      expect(consumeSpy).toHaveBeenCalledTimes(1);
+      expect(consumeSpy).toHaveBeenCalledWith(0);
+      expect(askSpy).not.toHaveBeenCalled();
+      expect(recordSpy).not.toHaveBeenCalled();
+    }
+
+    // 场景 2：混排页 + skip_record_mode='all' + 无官方答案，文字题正常走 AI，但口语批量补全绝不调用 AI
+    {
+      const { win, doc } = createWindow(mixedHtml);
+      for (const opt of doc.querySelectorAll('.option')) {
+        opt.addEventListener('click', () => opt.classList.add('selected'));
+      }
+      const prompts: string[] = [];
+      const askSpy = vi.fn(async (prompt: string) => {
+        prompts.push(prompt);
+        return 'A';
+      });
+      const recordSpy = vi.fn(async () => 'done' as const);
+      const orchestrator = new TaskOrchestrator({
+        config: { ...DEFAULT_CONFIG, auto_submit: false, skip_record_mode: 'all' },
+        win,
+        doc,
+        v2Parser: buildMixedParser(win, doc),
+        aiClient: { enabled: true, ask: askSpy },
+        answerProvider: null,
+        media: { solveRecordQuestion: recordSpy },
+        sleepFn: async () => undefined,
+        now: () => Date.now(),
+      });
+
+      const res = await orchestrator.solveV2Task({
+        doc,
+        win,
+        readyTimeoutMs: 0,
+        autoSubmit: false,
+      });
+      expect(res.outcome).toBe('done');
+      expect(res.answered).toBe(1);
+      expect(doc.querySelector('[data-option-value="A"]')!.classList.contains('selected')).toBe(true);
+      expect(askSpy).toHaveBeenCalledTimes(1);
+      expect(prompts[0]).toContain('Pick A');
+      expect(prompts[0]).not.toContain('The food tastes great');
+      expect(recordSpy).not.toHaveBeenCalled();
+    }
+
+    // 场景 3：纯多道挖空口语页 + skip_record_mode='all'，保持 skipped_record 且零 AI、零答案查询
+    {
+      const { win, doc } = createWindow(`
+        <div class="word-bank">What a pleasant surprise / Day in, day out</div>
+        <div class="oral-study-sentence" id="pure-blank-1">
+          <div class="component-htmlview">A: _________ ! The food tastes great.</div>
+          <div class="record-button-group"><button class="button-record">录音</button></div>
+        </div>
+        <div class="oral-study-sentence" id="pure-blank-2">
+          <div class="component-htmlview">B: _________ , we work hard together.</div>
+          <div class="record-button-group"><button class="button-record">录音</button></div>
+        </div>
+      `);
+      const askSpy = vi.fn(async () => '1. What a pleasant surprise\n2. Day in, day out');
+      const prepareSpy = vi.fn(async () => true);
+      const peekSpy = vi.fn((): [number, string[][]] | null => [0, [['What a pleasant surprise'], ['Day in, day out']]]);
+      const consumeSpy = vi.fn();
+      const recordSpy = vi.fn(async () => 'done' as const);
+      const orchestrator = new TaskOrchestrator({
+        config: { ...DEFAULT_CONFIG, auto_submit: false, skip_record_mode: 'all' },
+        win,
+        doc,
+        aiClient: { enabled: true, ask: askSpy },
+        answerProvider: {
+          enabled: true,
+          active: true,
+          prepare: prepareSpy,
+          answersFor: () => null,
+          peekAligned: peekSpy,
+          consume: consumeSpy,
+        },
+        media: { solveRecordQuestion: recordSpy },
+        sleepFn: async () => undefined,
+        now: () => Date.now(),
+      });
+
+      const res = await orchestrator.solveV2Task({
+        doc,
+        win,
+        readyTimeoutMs: 0,
+        autoSubmit: false,
+      });
+      expect(res.outcome).toBe('skipped_record');
+      expect(prepareSpy).not.toHaveBeenCalled();
+      expect(peekSpy).not.toHaveBeenCalled();
+      expect(consumeSpy).not.toHaveBeenCalled();
+      expect(askSpy).not.toHaveBeenCalled();
+      expect(recordSpy).not.toHaveBeenCalled();
+    }
+  });
 });
