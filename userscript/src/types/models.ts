@@ -97,6 +97,8 @@ export interface RecordItem {
   name?: string;
   prompt?: string;
   lines?: string[];
+  context?: string;
+  word_bank?: string;
   vocab?: boolean;
   role_play?: boolean;
   group_type?: string;
