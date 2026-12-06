@@ -5,11 +5,12 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import queue
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from unipus_helper import browser as b
 from unipus_helper import native_ui as ui
@@ -452,6 +453,21 @@ class NativeConfigHelpersTests(unittest.TestCase):
             loaded = ui.load_config(str(cfg_path))
             self.assertEqual(loaded["username"], "alice")
             self.assertEqual(loaded["score_threshold"], 80)
+
+    def test_invalid_api_probe_reports_failure_and_retry_succeeds(self):
+        results = queue.Queue()
+        ui._probe_api_worker("example.invalid/v1", "", "gpt-test", results)
+        failed = results.get_nowait()
+        self.assertEqual(failed["kind"], "probe")
+        self.assertFalse(failed["ok"])
+        self.assertIn("地址无效", failed["status"])
+
+        with patch.object(ui, "_get_models", return_value={"data": [{"id": "gpt-test"}]}):
+            ui._probe_api_worker("https://api.example.com/v1", "", "gpt-test", results)
+        ok = results.get_nowait()
+        self.assertEqual(ok["kind"], "probe")
+        self.assertTrue(ok["ok"])
+        self.assertIn("连接正常", ok["status"])
 
 
 if __name__ == "__main__":  # pragma: no cover
