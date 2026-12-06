@@ -8528,10 +8528,11 @@ class PublishAnswerExecutor(AnswerExecutor):
 
     LINK_ONCE_JS = """
     const group = arguments[0];
-    const sourceId = arguments[1];
-    const targetId = arguments[2];
+    const sourceId = String(arguments[1] || '');
+    const targetId = String(arguments[2] || '');
     const steps = 12;
-    const nodeOf = (id) => group.querySelector('.react-flow__node[data-id="' + id + '"]');
+    const allNodes = [...group.querySelectorAll('.react-flow__node')];
+    const nodeOf = (id) => allNodes.find((n) => (n.getAttribute('data-id') || '') === id);
     const sourceNode = nodeOf(sourceId);
     const targetNode = nodeOf(targetId);
     if (!sourceNode || !targetNode) return 'no-node';
@@ -8564,6 +8565,10 @@ class PublishAnswerExecutor(AnswerExecutor):
     """
 
     LINK_EDGES_JS = "return arguments[0].querySelectorAll('.react-flow__edge').length;"
+    LINK_EDGE_WAIT_SECONDS = 1.5
+    LINK_EDGE_POLL_INTERVAL = 0.15
+    LINK_RETRY_DELAY_SECONDS = 0.25
+    LINK_MAX_ATTEMPTS = 2
 
     def _link_stub(self) -> None:
         try:
@@ -8576,6 +8581,35 @@ class PublishAnswerExecutor(AnswerExecutor):
             return int(self.driver.execute_script(self.LINK_EDGES_JS, group) or 0)
         except Exception:
             return 0
+
+    def _wait_link_delay(self, seconds: float) -> bool:
+        if seconds <= 0:
+            return self.stop_requested is not None and self.stop_requested.is_set()
+        if self.stop_requested is not None:
+            return bool(self.stop_requested.wait(seconds))
+        time.sleep(seconds)
+        return False
+
+    def _wait_link_edge_growth(self, group, before: int,
+                               timeout: float = LINK_EDGE_WAIT_SECONDS,
+                               interval: float = LINK_EDGE_POLL_INTERVAL) -> Tuple[int, bool]:
+        now = self._link_edge_count(group)
+        if now > before:
+            return now, False
+        if timeout <= 0 or interval <= 0:
+            return now, False
+        deadline = time.monotonic() + timeout
+        max_polls = max(1, int((timeout + interval - 1e-9) // interval))
+        for _ in range(max_polls):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if self._wait_link_delay(min(interval, remaining)):
+                return now, True
+            now = self._link_edge_count(group)
+            if now > before:
+                return now, False
+        return now, False
 
     @staticmethod
     def _parse_link_answer(answer: str, prompt_count: int,
@@ -8614,18 +8648,39 @@ class PublishAnswerExecutor(AnswerExecutor):
         before = self._link_edge_count(group)
         linked = 0
         for index, letter in pairs:
+            if self.stop_requested is not None and self.stop_requested.is_set():
+                return False
             source = prompts[index]
             target = letter_to_item.get(letter)
             if not target:
                 continue
-            try:
-                result = self.driver.execute_script(
-                    self.LINK_ONCE_JS, group, source.get('id'), target.get('id'))
-            except Exception as exc:
-                print(f"\t连线匹配：{index + 1}→{letter} 异常 {type(exc).__name__}")
+            source_id = str(source.get('id') or '')
+            target_id = str(target.get('id') or '')
+            if not source_id or not target_id:
                 continue
-            time.sleep(0.35)
-            now = self._link_edge_count(group)
+            result = 'error'
+            now = before
+            for link_attempt in range(self.LINK_MAX_ATTEMPTS):
+                if self.stop_requested is not None and self.stop_requested.is_set():
+                    return False
+                try:
+                    result = self.driver.execute_script(
+                        self.LINK_ONCE_JS, group, source_id, target_id)
+                except Exception as exc:
+                    result = f'error:{type(exc).__name__}'
+                    print(f"\t连线匹配：{index + 1}→{letter} 第 {link_attempt + 1}/{self.LINK_MAX_ATTEMPTS} 次异常 {type(exc).__name__}")
+                else:
+                    if result == 'ok':
+                        now, stopped = self._wait_link_edge_growth(group, before)
+                        if stopped:
+                            return False
+                        if now > before:
+                            break
+                    else:
+                        print(f"\t连线匹配：{index + 1}→{letter} 第 {link_attempt + 1}/{self.LINK_MAX_ATTEMPTS} 次未完成拖拽（{result}）")
+                if link_attempt + 1 < self.LINK_MAX_ATTEMPTS:
+                    if self._wait_link_delay(self.LINK_RETRY_DELAY_SECONDS):
+                        return False
             if result == 'ok' and now > before:
                 linked += 1
                 before = now

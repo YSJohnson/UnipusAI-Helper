@@ -382,6 +382,8 @@ export function extractDirectionsFromPage(doc: Document): string {
     '.abs-direction .content',
     '.abs-direction',
     '.direction-container',
+    '[class*="pclayout--direction-con"]',
+    '[class*="pclayout--directionPanel"]',
   ];
   for (const selector of tiers) {
     const hits = queryAllRaw(doc, selector);
@@ -716,6 +718,10 @@ const RECORD_BUTTON_SELECTOR = [
 const VIDEO_CONTROL_SELECTOR = [
   'textarea',
   'input:not([type="hidden"])',
+  '.question-inputbox',
+  '.question-inputbox [contenteditable="true"]',
+  '.question-common-abs-reply [contenteditable="true"]',
+  '.layout-reply-container [contenteditable="true"]',
   '.fe-scoop',
   '.question-common-abs-choice',
   '.option',
@@ -789,7 +795,8 @@ const LOADING_INDICATOR_SELECTOR =
 
 /** 纯展示（导语 / 名言 / 阅读）页可能用的内容容器。 */
 const DISPLAY_CONTAINER_SELECTOR =
-  '.layoutBody-container, .layout-container, .question-common-course-page, .component-htmlview';
+  '.layoutBody-container, .layout-container, .question-common-course-page, .component-htmlview, ' +
+  '[class*="pclayout--main-"], [class*="pclayout--flowLayoutScroll"], .html-view';
 
 function isInteractionVisible(element: Element, win?: Window | null): boolean {
   if (!isReallyVisible(element, win)) return false;
@@ -963,13 +970,14 @@ export class V2QuestionParser {
     containers.push(queryAll(target, '.question-video-dub-pc', this.win));
     // 5. 录音题容器
     containers.push(this._findRecordContainers(target));
-    // 6. 自评清单（got it + table + border icon）—— 必须带边框图标，否则会把
+    // 6. 自评清单（got it + table + border icon，或新版 exit-ticket-pc）—— 必须带边框图标，否则会把
     //    普通表格 / 排序题提前吞进 tier 6，导致 tier 11 永远不可达。
-    containers.push(
-      queryAll(target, '.layoutBody-container', this.win).filter((element) =>
+    containers.push([
+      ...queryAll(target, '.layoutBody-container', this.win).filter((element) =>
         this._looksLikeSelfCheck(element),
       ),
-    );
+      ...queryAll(target, '[data-btntype="exitTicket"]', this.win),
+    ]);
     // 7. 量表评分 / 滑块自我评估（`.pc-question-evaluation`）
     containers.push(queryAll(target, '.pc-question-evaluation', this.win));
     // 8. 阅读问答
@@ -1025,20 +1033,22 @@ export class V2QuestionParser {
     //     `.layout-container` / `.layoutBody-container` 整页作用域内是否含作答控件）
     const VIDEO_WIDGET_EXCLUDE =
       '.question-common-abs-choice, .question-common-abs-banked-cloze, .question-inputbox, ' +
-      '.option, .fe-scoop, textarea, input[type="text"], .scoop-select-wrapper, [role="combobox"]';
-    const videoTier = queryAll(
-      target,
-      '.layoutBody-container, .question-video-point-read, .video-box, .video-js, ' +
-        '.question-video-player',
-      this.win,
-    ).filter((element) => {
-      if (!element.querySelector('video, .video-js, .question-video-player')) return false;
-      const scope = element.closest('.layout-container, .layoutBody-container') ?? element;
-      const widgets = [...scope.querySelectorAll(VIDEO_WIDGET_EXCLUDE)].filter(
-        (widget) => !widget.closest('.popupBox, .questionReplyBox, .video-popup'),
-      );
-      return widgets.length === 0;
-    });
+      '.option, .fe-scoop, textarea, input[type="text"], .scoop-select-wrapper, [role="combobox"], ' +
+      '[class*="sequence-pc--sequence-container"], [class*="sequence-pc-card--item"], ' +
+      '.question-inputbox [contenteditable="true"], .question-common-abs-reply [contenteditable="true"], ' +
+      '.layout-reply-container [contenteditable="true"]';
+    const pageWidgets = queryAll(target, VIDEO_WIDGET_EXCLUDE, this.win).filter(
+      (widget) => !widget.closest('.popupBox, .questionReplyBox, .video-popup'),
+    );
+    const videoTier =
+      pageWidgets.length > 0
+        ? []
+        : queryAll(
+            target,
+            '.layoutBody-container, .question-video-point-read, .video-box, .video-js, ' +
+              '.question-video-player',
+            this.win,
+          ).filter((element) => Boolean(element.querySelector('video, .video-js, .question-video-player')));
     // 只保留最外层容器（`.video-box` 嵌在 `.layoutBody-container` 时不要重复解析）
     containers.push(
       videoTier.filter(
@@ -1063,6 +1073,34 @@ export class V2QuestionParser {
     containers.push(
       queryAll(target, '.question-common-abs-reply', this.win).filter(
         (element) => element.querySelector('textarea, .fe-scoop input'),
+      ),
+    );
+    // 16. CSS Modules 题面容器（如 `questions--question-*` / `questions--questionDefault-*` / `pclayout--main-*` 内含 textarea、填空 input 或单选/多选）
+    const cssModuleContainers = queryAll(
+      target,
+      '[class*="questions--question"], .questions, [class*="pclayout--main-"]',
+      this.win,
+    ).filter((element) => {
+      if (element.querySelector(FILL_TEXTAREA_SELECTOR)) return true;
+      if (element.querySelector('input[type="radio"], input[type="checkbox"], ul[class*="single-choice"]')) {
+        return true;
+      }
+      const inputs = queryAll(element, FILL_INPUT_SELECTOR, this.win);
+      return inputs.some((inp) => !inp.closest('.video-js, .popupBox'));
+    });
+    containers.push(
+      cssModuleContainers.filter(
+        (element) =>
+          !cssModuleContainers.some((other) => other !== element && element.contains(other)),
+      ),
+    );
+
+    // 17. 独立挂载的单词闪卡容器（如 `#main-top` 内的 `.vocaluarContaner`）
+    containers.push(
+      queryAll(
+        target,
+        '.vocaluarContaner, .vocContainer, .vocabulary-flashcard, .flashcard-container',
+        this.win,
       ),
     );
 
@@ -1512,6 +1550,18 @@ export class V2QuestionParser {
   }
 
   private _parseSelfCheck(container: Element): ParseResult {
+    const exitTicket = matchesAny(container, '[data-btntype="exitTicket"]')
+      ? container
+      : container.querySelector('[data-btntype="exitTicket"]');
+    if (exitTicket && exitTicket.querySelector('[class*="exit-ticket-pc--checked-div"]')) {
+      return {
+        number: 0,
+        text: textOf(exitTicket).slice(0, 900),
+        q_type: QuestionType.SELF_CHECK,
+        element: container,
+        blank_count: 1,
+      };
+    }
     const table = container.querySelector('.ticket-view table, .ant-table-tbody');
     const pageText = `${textOf(container)} ${directionTextOf(container.ownerDocument)}`;
     if (!table || !/got it/i.test(pageText)) return null;
@@ -1594,13 +1644,18 @@ export class V2QuestionParser {
   }
 
   private _parseVocabularyFlashcard(container: Element): ParseResult {
-    const root = first(container, [
-      '.vocContainer',
-      '.vocabulary-flashcard',
-      '.flashcard-container',
-      '.vocActions',
-      '.vocabulary-actions',
-    ]);
+    const flashcardSelector =
+      '.vocaluarContaner, .vocContainer, .vocabulary-flashcard, .flashcard-container, .vocActions, .vocabulary-actions';
+    const root = container.matches?.(flashcardSelector)
+      ? container
+      : first(container, [
+          '.vocaluarContaner',
+          '.vocContainer',
+          '.vocabulary-flashcard',
+          '.flashcard-container',
+          '.vocActions',
+          '.vocabulary-actions',
+        ]);
     if (!root) return null;
     if (container.querySelector('.option-wrap, .question-common-abs-choice')) return null;
     return {
@@ -1850,7 +1905,13 @@ export class V2QuestionParser {
   }
 
   private _parseListeningFillIn(container: Element, directions: string): ParseResult | null {
-    const inputs = sortInputs(queryAll(container, '.fe-scoop input:not([type="hidden"])', this.win));
+    const inputs = sortInputs(
+      queryAll(
+        container,
+        '.fe-scoop input:not([type="hidden"]), input.fill-blank--bc-input-DelG1, [class*="fill-blank"] input:not([type="hidden"])',
+        this.win,
+      ),
+    );
     if (!inputs.length) return null;
     if (container.querySelector('.option-wrapper .option, .banked-options .option')) return null;
     // B-11：用子串匹配（`Listening` / `Hearing` / `Watching` 都要命中）
@@ -2038,9 +2099,20 @@ export class V2QuestionParser {
   }
 
   private _parseTextInput(container: Element, directions: string): ParseResult {
-    const textareas = queryAll(container, FILL_TEXTAREA_SELECTOR, this.win).filter(
+    let textareas = queryAll(container, FILL_TEXTAREA_SELECTOR, this.win).filter(
       (element) => element.tagName === 'TEXTAREA',
     );
+    if (!textareas.length) {
+      const doc = container.ownerDocument;
+      const hasMedia = Boolean(doc.querySelector('video, audio'));
+      textareas = queryAll(
+        container,
+        hasMedia
+          ? '[contenteditable="true"], [role="textbox"]'
+          : '.question-inputbox [contenteditable="true"], .question-common-abs-reply [contenteditable="true"], .layout-reply-container [contenteditable="true"]',
+        this.win,
+      );
+    }
     if (!textareas.length) return null;
     const doc = container.ownerDocument;
     // 材料只用于写作模式的提纲片段。阅读材料已由 `orchestrator._addPageContext`
@@ -2187,6 +2259,21 @@ export class V2QuestionParser {
         q_type: QuestionType.TEXT,
         element: container,
         inputs: [scoopInput],
+        blank_count: 1,
+        directions,
+      };
+    }
+    const editable = first<HTMLElement>(container, [
+      '[contenteditable="true"]',
+      '[role="textbox"]',
+    ]);
+    if (editable && isReallyVisible(editable, this.win)) {
+      return {
+        number: 0,
+        text: containerText(container),
+        q_type: QuestionType.TEXT,
+        element: container,
+        inputs: [editable as unknown as HTMLTextAreaElement],
         blank_count: 1,
         directions,
       };
@@ -2362,7 +2449,16 @@ export class V2QuestionParser {
     const hasAnalysis =
       /答案解析|评分评语/.test(bodyText) &&
       queryAll(target, '.component-analysis, [class*="analysis"]', this.win).length > 0;
-    if (!hasSummary && !hasAnalysis) return false;
+    const currentUrl = (() => {
+      try {
+        return target.defaultView?.location?.href ?? '';
+      } catch {
+        return '';
+      }
+    })();
+    const isReviewUrl = /[?&#]sequence=review\b/i.test(currentUrl);
+    const hasReference = /\bReference\s*:/i.test(bodyText);
+    if (!hasSummary && !hasAnalysis && !isReviewUrl && !hasReference) return false;
     // 仍可编辑 → 用户还没提交，不能当成解析视图。
     if (
       queryAll(
