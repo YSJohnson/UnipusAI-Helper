@@ -30,6 +30,7 @@ import {
 import { DEFAULT_CONFIG } from '../src/core/config';
 import { isLayoutAvailable } from '../src/browser/domUtils';
 import { installSubmitNetworkHook } from '../src/browser/bootstrap';
+import { generateQuestionsSignature } from '../src/browser/navigator';
 
 // --------------------------------------------------------------------------- //
 // helpers
@@ -4156,5 +4157,54 @@ describe('Issue #82 · banked-cloze block splitting and video-to-next-page tasks
     expect(result.outcome).toBe('done');
     expect(result.pages).toBe(1);
     expect((doc.querySelector('textarea') as HTMLTextAreaElement).value).toBe('Cliff painting');
+  });
+
+  it('waits for DOM signature change even if href changes immediately on header tab switch', async () => {
+    const { win, doc } = createWindow(
+      `
+      <div class="headerbar">
+        <ul class="TabsBox">
+          <li class="active"><a class="topTab" href="javascript:void(0)">Words in context</a></li>
+          <li class="default"><a class="topTab" href="javascript:void(0)" id="speaking-tab">Speaking</a></li>
+        </ul>
+      </div>
+      <div id="main-top" class="pclayout--main-top-xcg9I">
+        <div class="vocContainer"><div>1/9 New words</div><div>historical</div></div>
+      </div>
+      `,
+      'https://ucontent.unipus.cn/_pc_default/pc.html#/unit1/words',
+    );
+    const parser = new V2QuestionParser({ win });
+    const prevSig = generateQuestionsSignature(parser.parseAll(doc), doc);
+    let ticks = 0;
+    const clock = fakeClock();
+    const orchestrator = new TaskOrchestrator({
+      config: baseConfig({ api_key: 'k', base_url: 'https://api.test/v1', model: 'm' }),
+      win,
+      answerProvider: null,
+      now: clock.now,
+      sleepFn: async (ms) => {
+        ticks += 1;
+        await clock.sleepFn(ms);
+        if (ticks === 1) {
+          win.history.replaceState({}, '', '#/unit1/speaking');
+        }
+        if (ticks === 2) {
+          doc.getElementById('main-top')!.innerHTML = `
+            <div class="layoutBody-container">
+              <div class="question-common-abs-choice">
+                <div class="ques-title">1. Role choice</div>
+                <div class="option"><span class="caption">A</span><div class="content">Host</div></div>
+                <div class="option"><span class="caption">B</span><div class="content">Mr. Li</div></div>
+              </div>
+            </div>
+          `;
+        }
+      },
+    });
+    const changed = await orchestrator.waitForContentChange(doc, prevSig, 2000, 100);
+    expect(changed).toBe(true);
+    expect(ticks).toBeGreaterThanOrEqual(2);
+    expect(generateQuestionsSignature(parser.parseAll(doc), doc)).not.toBe(prevSig);
   });
 });

@@ -459,15 +459,12 @@ export class TaskOrchestrator {
     const timeout = Math.max(0, timeoutMs);
     const interval = Math.max(1, Math.trunc(pollMs));
     const maxAttempts = Math.max(1, Math.ceil(timeout / interval) + 1);
-    const prevHref = doc.defaultView?.location?.href ?? '';
     const start = this.now();
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       if (this._stop(signal)) return false;
       const parsed = this.v2Parser.parseAll(doc);
       const signature = generateQuestionsSignature(parsed, doc);
       if (signature !== prevSignature && signature !== 'empty') return true;
-      const currentHref = doc.defaultView?.location?.href ?? '';
-      if (prevHref && currentHref && currentHref !== prevHref && parsed.length > 0) return true;
       if (this.now() - start >= timeout) return false;
       try {
         await this.sleepFn(interval);
@@ -1115,7 +1112,7 @@ export class TaskOrchestrator {
       }
 
       const nextSubpage =
-        !selfSubmittingPage && page < maxPages - 1
+        page < maxPages - 1
           ? findNextUncompletedCircle() ?? findNextHeaderTab(doc)
           : null;
       if (nextSubpage) {
