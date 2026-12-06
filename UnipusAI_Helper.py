@@ -82,6 +82,10 @@ from unipus_helper.course_catalog import describe_directory_page_state, select_c
 from unipus_helper.record_skip import (normalize_skip_record_mode,
                                        should_skip_publish_group_fast,
                                        should_skip_record_question)
+from unipus_helper.task_grading import (READ_GRADING_JS, build_leaf_index, leaf_detail_rows,
+                                        leaf_excluded_text, leaf_pending_text, row_status_text,
+                                        summarize_automatable_completion,
+                                        summarize_leaf_completion, task_key)
 from openai import OpenAI
 from selenium.common.exceptions import (InvalidSessionIdException, NoSuchDriverException,
                                         NoSuchElementException, NoSuchWindowException,
@@ -219,6 +223,7 @@ class Config:
     answer_api_secret: str = ""
     answer_api_host: str = ""
     answer_api_timeout: float = 30.0
+    update_check: bool = True
 
     @property
     def ai_configured(self) -> bool:
@@ -275,6 +280,7 @@ class Config:
             answer_api_secret=(data.get("answer_api_secret") or "").strip(),
             answer_api_host=(data.get("answer_api_host") or "").strip(),
             answer_api_timeout=answer_api_timeout,
+            update_check=_as_bool(data.get("update_check"), True),
         )
 
 
@@ -7683,6 +7689,10 @@ class PublishQuestionParser:
         self.driver = driver
         self.unsupported: List[str] = []
         self.passages: List[str] = []
+        # 采集日志：本次 collect_groups 中因缺少题组类型属性被跳过的元素
+        self.missing_group_type_count = 0
+        self.missing_group_type_sample: Dict[str, str] = {}
+        self.missing_group_type_logged = False
 
     @classmethod
     def classify_group(cls, group_type: str) -> str:
@@ -7690,6 +7700,8 @@ class PublishQuestionParser:
 
     def collect_groups(self) -> List[Dict[str, Any]]:
         groups = []
+        missing_type = 0
+        missing_sample: Dict[str, str] = {}
         try:
             elements = self.driver.find_elements(By.CSS_SELECTOR, PublishPlayer.GROUP_CSS)
         except Exception:
@@ -7697,6 +7709,17 @@ class PublishQuestionParser:
         for element in elements:
             group_type = (element.get_attribute('data-ipublish-question-group-type') or '').strip()
             if not group_type:
+                missing_type += 1
+                if not missing_sample and not self.missing_group_type_logged:
+                    try:
+                        sample_class = (element.get_attribute('class') or '').strip()[:80]
+                    except Exception:
+                        sample_class = ''
+                    try:
+                        sample_text = self.element_text(element, 40)
+                    except Exception:
+                        sample_text = ''
+                    missing_sample = {'class': sample_class, 'text': sample_text}
                 continue
             try:
                 visible = element.is_displayed()
@@ -7708,6 +7731,16 @@ class PublishQuestionParser:
                 'kind': self.classify_group(group_type),
                 'visible': visible,
             })
+        self.missing_group_type_count = missing_type
+        if missing_sample:
+            self.missing_group_type_sample = missing_sample
+        if missing_type and not self.missing_group_type_logged:
+            self.missing_group_type_logged = True
+            sample = self.missing_group_type_sample or {}
+            print(f"    [采集] collect_groups 跳过 {missing_type} 个缺 "
+                  f"data-ipublish-question-group-type 的容器"
+                  f"（样例 class={sample.get('class') or '(空)'} "
+                  f"文本={sample.get('text') or '(空)'}）")
         return groups
 
     def submit_button(self, group):
@@ -8528,10 +8561,11 @@ class PublishAnswerExecutor(AnswerExecutor):
 
     LINK_ONCE_JS = """
     const group = arguments[0];
-    const sourceId = arguments[1];
-    const targetId = arguments[2];
+    const sourceId = String(arguments[1] || '');
+    const targetId = String(arguments[2] || '');
     const steps = 12;
-    const nodeOf = (id) => group.querySelector('.react-flow__node[data-id="' + id + '"]');
+    const allNodes = [...group.querySelectorAll('.react-flow__node')];
+    const nodeOf = (id) => allNodes.find((n) => (n.getAttribute('data-id') || '') === id);
     const sourceNode = nodeOf(sourceId);
     const targetNode = nodeOf(targetId);
     if (!sourceNode || !targetNode) return 'no-node';
@@ -8564,6 +8598,10 @@ class PublishAnswerExecutor(AnswerExecutor):
     """
 
     LINK_EDGES_JS = "return arguments[0].querySelectorAll('.react-flow__edge').length;"
+    LINK_EDGE_WAIT_SECONDS = 1.5
+    LINK_EDGE_POLL_INTERVAL = 0.15
+    LINK_RETRY_DELAY_SECONDS = 0.25
+    LINK_MAX_ATTEMPTS = 2
 
     def _link_stub(self) -> None:
         try:
@@ -8576,6 +8614,35 @@ class PublishAnswerExecutor(AnswerExecutor):
             return int(self.driver.execute_script(self.LINK_EDGES_JS, group) or 0)
         except Exception:
             return 0
+
+    def _wait_link_delay(self, seconds: float) -> bool:
+        if seconds <= 0:
+            return self.stop_requested is not None and self.stop_requested.is_set()
+        if self.stop_requested is not None:
+            return bool(self.stop_requested.wait(seconds))
+        time.sleep(seconds)
+        return False
+
+    def _wait_link_edge_growth(self, group, before: int,
+                               timeout: float = LINK_EDGE_WAIT_SECONDS,
+                               interval: float = LINK_EDGE_POLL_INTERVAL) -> Tuple[int, bool]:
+        now = self._link_edge_count(group)
+        if now > before:
+            return now, False
+        if timeout <= 0 or interval <= 0:
+            return now, False
+        deadline = time.monotonic() + timeout
+        max_polls = max(1, int((timeout + interval - 1e-9) // interval))
+        for _ in range(max_polls):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if self._wait_link_delay(min(interval, remaining)):
+                return now, True
+            now = self._link_edge_count(group)
+            if now > before:
+                return now, False
+        return now, False
 
     @staticmethod
     def _parse_link_answer(answer: str, prompt_count: int,
@@ -8614,18 +8681,39 @@ class PublishAnswerExecutor(AnswerExecutor):
         before = self._link_edge_count(group)
         linked = 0
         for index, letter in pairs:
+            if self.stop_requested is not None and self.stop_requested.is_set():
+                return False
             source = prompts[index]
             target = letter_to_item.get(letter)
             if not target:
                 continue
-            try:
-                result = self.driver.execute_script(
-                    self.LINK_ONCE_JS, group, source.get('id'), target.get('id'))
-            except Exception as exc:
-                print(f"\t连线匹配：{index + 1}→{letter} 异常 {type(exc).__name__}")
+            source_id = str(source.get('id') or '')
+            target_id = str(target.get('id') or '')
+            if not source_id or not target_id:
                 continue
-            time.sleep(0.35)
-            now = self._link_edge_count(group)
+            result = 'error'
+            now = before
+            for link_attempt in range(self.LINK_MAX_ATTEMPTS):
+                if self.stop_requested is not None and self.stop_requested.is_set():
+                    return False
+                try:
+                    result = self.driver.execute_script(
+                        self.LINK_ONCE_JS, group, source_id, target_id)
+                except Exception as exc:
+                    result = f'error:{type(exc).__name__}'
+                    print(f"\t连线匹配：{index + 1}→{letter} 第 {link_attempt + 1}/{self.LINK_MAX_ATTEMPTS} 次异常 {type(exc).__name__}")
+                else:
+                    if result == 'ok':
+                        now, stopped = self._wait_link_edge_growth(group, before)
+                        if stopped:
+                            return False
+                        if now > before:
+                            break
+                    else:
+                        print(f"\t连线匹配：{index + 1}→{letter} 第 {link_attempt + 1}/{self.LINK_MAX_ATTEMPTS} 次未完成拖拽（{result}）")
+                if link_attempt + 1 < self.LINK_MAX_ATTEMPTS:
+                    if self._wait_link_delay(self.LINK_RETRY_DELAY_SECONDS):
+                        return False
             if result == 'ok' and now > before:
                 linked += 1
                 before = now
@@ -10713,9 +10801,13 @@ class AISolver:
         self._publish_processed_groups: set = set()
         self._publish_scope: Optional[PublishTaskScope] = None
         self._publish_scope_url: str = ''
+        # 已处理的音视频节点（按锚点去重），支持多轮遍历时只处理新增节点
+        self._publish_played_media_keys: set = set()
+        self._publish_media_failed = False
         self._retry_hint: str = ''
         self._last_question_types: set = set()
         self._last_tab_outcome: str = ''
+        self._last_tab_upload_notes: List[str] = []
         self.accuracy_controller = AccuracyController(
             getattr(config, 'target_accuracy_min', 100.0),
             getattr(config, 'target_accuracy_max', 100.0),
@@ -10760,6 +10852,8 @@ class AISolver:
 
     def _tab_failure_status(self) -> str:
         outcome = getattr(self, '_last_tab_outcome', '')
+        if outcome == 'needs_upload':
+            return 'needs_upload'
         if outcome == 'skipped_record':
             return 'skipped_record'
         if outcome == 'skipped_no_ai':
@@ -10833,7 +10927,8 @@ class AISolver:
 
     def process_selected_tabs(self, selected_tabs: List[Dict], chapter_name: str = "",
                               on_task_done: Optional[Callable[[Dict], None]] = None,
-                              on_task_skipped: Optional[Callable[[Dict], None]] = None):
+                              on_task_skipped: Optional[Callable[[Dict], None]] = None,
+                              on_task_unconfirmed: Optional[Callable[[Dict], None]] = None):
         if not chapter_name:
             chapter_name = "selected_chapter"
 
@@ -10857,6 +10952,8 @@ class AISolver:
         done_count = 0
         skipped_tasks: List[str] = []
         failed_tasks: List[str] = []
+        pending_done: List[Dict] = []
+        upload_tasks: List[Dict] = []
         aborted = False
         consecutive_driver_timeouts = 0
 
@@ -10988,7 +11085,6 @@ class AISolver:
                         failed_tasks.append(task_label)
                         print("  重做未完成，已保留勾选，继续处理剩余任务")
                 else:
-                    done_count += 1
                     tab['status'] = 'done'
                     tab['status_text'] = '已完成'
                     tab['session_score'] = score
@@ -11007,6 +11103,8 @@ class AISolver:
                             on_task_done(tab)
                         except Exception as exc:
                             print(f"  完成回调异常: {str(exc)[:60]}")
+                    # 本地处理完成不等于平台记为完成：批量结束后按叶子进度回读核对。
+                    pending_done.append(tab)
             elif status == 'skipped_no_answer':
                 tab['skip_reason'] = 'no_answer'
                 skipped_tasks.append(task_label)
@@ -11037,6 +11135,23 @@ class AISolver:
             elif status == 'skipped':
                 skipped_tasks.append(task_label)
                 print("  已跳过当前任务，继续处理剩余任务")
+            elif status == 'needs_upload':
+                # 需用户手动上传录音/文件：独立状态，不进入未确认，也不保留本轮勾选。
+                tab['status'] = 'needs_upload'
+                tab['status_text'] = '待上传'
+                tab['skip_reason'] = 'upload'
+                notes = list(getattr(self, '_last_tab_upload_notes', None) or [])
+                if notes:
+                    tab['upload_notes'] = notes
+                upload_tasks.append(tab)
+                print(f"  待上传（助手无法完成，需你手动上传录音/文件）：{task_label}")
+                if notes:
+                    print(f"    其他未完成原因：{'；'.join(notes)}")
+                if on_task_skipped:
+                    try:
+                        on_task_skipped(tab)
+                    except Exception as exc:
+                        print(f"  跳过回调异常: {str(exc)[:60]}")
             elif status == 'stopped':
                 break
             elif status == 'error':
@@ -11046,6 +11161,8 @@ class AISolver:
             if self.stop_requested.wait(0.5):
                 break
 
+        done_count = self._apply_leaf_completion(
+            pending_done, course_home_url, on_task_unconfirmed, failed_tasks)
         self._release_transcriber()
 
         print(f"\n{'=' * 60}")
@@ -11055,14 +11172,308 @@ class AISolver:
             print("已中断批量处理；剩余勾选保持原样，可直接从这里继续")
         else:
             print(f"全部 {len(selected_tabs)} 个任务处理完毕"
-                  f"（完成 {done_count} / 跳过 {len(skipped_tasks)} / 未确认 {len(failed_tasks)}）")
+                  f"（完成 {done_count} / 跳过 {len(skipped_tasks)} / "
+                  f"待上传 {len(upload_tasks)} / 未确认 {len(failed_tasks)}）")
         if skipped_tasks:
             print(f"  已跳过 {len(skipped_tasks)} 项: {'；'.join(skipped_tasks[:8])}"
                   f"{' …' if len(skipped_tasks) > 8 else ''}")
+        if upload_tasks:
+            print(f"  需你手动上传：{len(upload_tasks)} 个任务（已取消本轮勾选，上传后可再勾选重跑）")
+            for tab in upload_tasks:
+                unit = tab.get('unit_label') or tab.get('unit_name') or '当前单元'
+                title = tab.get('l1_title') or tab.get('display', '')
+                section = tab.get('section') or tab.get('l2_title') or '课程任务'
+                print(f"    · {unit} / {title} / {section}")
+                notes = tab.get('upload_notes') or []
+                if notes:
+                    print(f"      其他未完成原因：{'；'.join(notes)}")
         if failed_tasks:
             print(f"  未确认完成 {len(failed_tasks)} 项（已保留勾选）: {'；'.join(failed_tasks[:8])}"
                   f"{' …' if len(failed_tasks) > 8 else ''}")
         print(f"{'=' * 60}")
+
+    def _apply_leaf_completion(self, pending_done, course_home_url,
+                               on_task_unconfirmed, failed_tasks):
+        """批量处理结束后按平台行状态/叶子进度核对，避免“只浏览正文”被本地记为完成。"""
+        if not pending_done:
+            return 0
+        if self._should_stop():
+            self._mark_leaves_unverified(
+                pending_done, on_task_unconfirmed, failed_tasks, 'stopped')
+            return 0
+        try:
+            verdicts = self._leaf_verdicts(pending_done, course_home_url)
+        except Exception as exc:
+            print(f"  平台行状态/叶子进度核对异常，全部记为待确认: {str(exc)[:80]}")
+            logger.warning("平台行状态/叶子进度核对异常，全部记为待确认: %s",
+                           exc, exc_info=True)
+            self._mark_leaves_unverified(
+                pending_done, on_task_unconfirmed, failed_tasks, 'error')
+            return 0
+        if self._should_stop():
+            # 核对过程中用户点了停止：不采信半途读数，一律记为待确认。
+            self._mark_leaves_unverified(
+                pending_done, on_task_unconfirmed, failed_tasks, 'stopped')
+            return 0
+        confirmed = 0
+        excluded_total = 0
+        for verdict in verdicts:
+            tab = verdict['tab']
+            excluded_total += int((tab.get('_leaf_summary') or {}).get('excludedCount') or 0)
+            if verdict.get('confirmed'):
+                confirmed += 1
+                continue
+            self._mark_leaf_unconfirmed(tab, on_task_unconfirmed, failed_tasks, 'platform')
+        if excluded_total:
+            print(f"  因不可自动化而未计入必须完成：{excluded_total} 个叶子"
+                  f"（discussion/多媒体上传等，详见各任务叶子明细）")
+        return confirmed
+
+    def _mark_leaf_unconfirmed(self, tab, on_task_unconfirmed, failed_tasks, reason):
+        """统一把待核对任务降级为“待确认”，并保留用户勾选。"""
+        tab['status'] = 'unknown'
+        tab['status_text'] = '待确认'
+        tab['skip_reason'] = 'unverified'
+        tab['unverified_reason'] = reason
+        failed_tasks.append(tab.get('display') or tab.get('l1_title', ''))
+        if reason == 'platform':
+            print(f"  平台未记录本行完成，保留为未确认：{tab.get('l1_title', '')}")
+        elif reason == 'stopped':
+            print(f"  未确认（因停止未核对平台）：{tab.get('l1_title', '')}")
+        else:
+            print(f"  未确认（因异常未核对平台）：{tab.get('l1_title', '')}")
+        if on_task_unconfirmed:
+            try:
+                on_task_unconfirmed(tab)
+            except Exception as exc:
+                print(f"  未确认回调异常: {str(exc)[:60]}")
+
+    def _mark_leaves_unverified(self, tabs, on_task_unconfirmed, failed_tasks, reason):
+        if reason == 'stopped':
+            print(f"  已请求停止，未核对平台行状态/叶子进度："
+                  f"{len(tabs)} 项全部记为待确认（保留勾选）")
+        else:
+            print(f"  平台行状态/叶子进度核对异常："
+                  f"{len(tabs)} 项全部记为待确认（保留勾选）")
+        for tab in tabs:
+            self._attach_unverified_leaf_summary(tab, reason)
+            self._mark_leaf_unconfirmed(tab, on_task_unconfirmed, failed_tasks, reason)
+
+    def _attach_unverified_leaf_summary(self, tab, reason):
+        leaves = tab.get('_leaf_nodes')
+        basis_text = '因停止未核对' if reason == 'stopped' else '因异常未核对'
+        rows = leaf_detail_rows(leaves or [])
+        excluded = summarize_automatable_completion(leaves or [])['excluded']
+        tab['_leaf_summary'] = self._leaf_summary_payload(
+            rows, excluded, False, 'unverified', basis_text)
+
+    @staticmethod
+    def _leaf_summary_payload(rows, excluded, confirmed, basis, basis_text,
+                              row_status=None):
+        counted = [row for row in rows if row.get('counted')]
+        completed = sum(1 for row in rows if row.get('complete'))
+        return {
+            'leaves': rows,
+            'total': len(rows),
+            'completed': completed,
+            'pending': len(rows) - completed,
+            'complete': bool(rows) and completed == len(rows),
+            'requiredTotal': len(counted),
+            'requiredCompleted': sum(1 for row in counted if row.get('complete')),
+            'excluded': excluded,
+            'excludedCount': len(excluded),
+            'automatableComplete': bool(counted) and all(row.get('complete') for row in counted),
+            'confirmed': bool(confirmed),
+            'basis': basis,
+            'basisText': basis_text,
+            'rowStatus': row_status,
+            'rowStatusText': row_status_text(row_status) if row_status else '',
+        }
+
+    def _leaf_verdicts(self, pending_done, course_home_url):
+        unit_ids = list(dict.fromkeys(
+            tab.get('_unit_id') for tab in pending_done if tab.get('_unit_id')))
+        need_fresh = any(tab.get('_leaf_nodes') for tab in pending_done)
+        fresh = None
+        # 平台行状态才能唯一对上“这一行”，先读；叶子进度只用于补充明细。
+        row_statuses = self._read_row_statuses_from_platform(course_home_url, unit_ids)
+        if row_statuses is None:
+            print("  平台目录行状态未取到，改用叶子进度判定")
+        if need_fresh:
+            fresh = self._read_leaf_progress_from_platform(course_home_url, unit_ids)
+            if fresh is None:
+                print("  平台叶子进度未取到，按扫描时的快照判定")
+        verdicts = []
+        for tab in pending_done:
+            tab.pop('unverified_reason', None)
+            label = tab.get('display') or tab.get('l1_title', '')
+            leaves = tab.get('_leaf_nodes')
+            key = task_key(tab.get('_unit_id'), tab.get('section'), tab.get('l1_title'))
+            progress = fresh.get(key) if fresh is not None else None
+            row_status = row_statuses.get(key) if row_statuses is not None else None
+            if row_status in ('done', 'doing', 'todo'):
+                # 方案 A：平台行级状态优先，即使无叶子映射/叶子为空也以它为准。
+                confirmed = row_status == 'done'
+                rows = leaf_detail_rows(leaves or [], progress)
+                automatable = summarize_automatable_completion(leaves or [], progress)
+                if leaves:
+                    summary = summarize_leaf_completion(leaves, progress)
+                    detail = (f"叶子 {summary['total']}，已完成 {summary['completed']}"
+                              f"，未完成 {len(summary['pending'])}")
+                    pending_text = leaf_pending_text(summary['pending'])
+                    if pending_text:
+                        detail += f"（{pending_text}）"
+                    if automatable['excludedCount']:
+                        detail += (f"，因不可自动化未计入 {automatable['excludedCount']} 个"
+                                   f"（{leaf_excluded_text(automatable['excluded'])}）")
+                    print(f"  叶子进度核对：{label}：{detail}")
+                    if (not confirmed and automatable['complete']
+                            and not summary['complete']):
+                        print(f"  说明：本行仅剩 {automatable['excludedCount']} 个不可自动化叶子"
+                              f"未完成；放宽口径会判完成，但平台仍为"
+                              f"{row_status_text(row_status)}，保持待确认")
+                else:
+                    print(f"  叶子进度核对：{label}：无叶子明细，以平台行状态为准")
+                print(f"  判定：{'完成' if confirmed else '未确认'}"
+                      f"（平台行状态={row_status_text(row_status)}）")
+                tab['_leaf_summary'] = self._leaf_summary_payload(
+                    rows, automatable['excluded'], confirmed, 'platform',
+                    f'平台行状态：{row_status_text(row_status)}', row_status)
+                verdicts.append({'tab': tab, 'confirmed': confirmed})
+                continue
+            if leaves is None:
+                print(f"  叶子进度核对：{label}：无叶子映射，沿用本地完成判定")
+                tab['_leaf_summary'] = self._leaf_summary_payload(
+                    [], [], True, 'no_leaf', '无叶子映射')
+                verdicts.append({'tab': tab, 'confirmed': True})
+                continue
+            if not leaves:
+                print(f"  叶子进度核对：{label}：该行无叶子，沿用正文已浏览判定")
+                tab['_leaf_summary'] = self._leaf_summary_payload(
+                    [], [], True, 'no_leaf', '该行无叶子')
+                verdicts.append({'tab': tab, 'confirmed': True})
+                continue
+            note = ''
+            if fresh is not None and progress is None:
+                note = '（平台未返回该行，按扫描快照判定）'
+            elif fresh is None:
+                note = '（按扫描快照判定）'
+            summary = summarize_leaf_completion(leaves, progress)
+            automatable = summarize_automatable_completion(leaves, progress)
+            rows = leaf_detail_rows(leaves, progress)
+            detail = (f"叶子 {summary['total']}，已完成 {summary['completed']}"
+                      f"，未完成 {len(summary['pending'])}")
+            pending_text = leaf_pending_text(summary['pending'])
+            if pending_text:
+                detail += f"（{pending_text}）"
+            if automatable['excludedCount']:
+                detail += (f"，因不可自动化未计入 {automatable['excludedCount']} 个"
+                           f"（{leaf_excluded_text(automatable['excluded'])}）")
+            print(f"  叶子进度核对：{label}：{detail}{note}")
+            # 读不到行状态时退回原有“全部叶子 100”口径，避免放宽造成误判。
+            confirmed = summary['complete']
+            print(f"  判定：{'完成' if confirmed else '未确认'}"
+                  f"（按叶子进度，平台行状态未取到）")
+            tab['_leaf_summary'] = self._leaf_summary_payload(
+                rows, automatable['excluded'], confirmed, 'leaves',
+                '叶子进度（平台行状态未取到）')
+            verdicts.append({'tab': tab, 'confirmed': confirmed})
+        return verdicts
+
+    def _read_leaf_progress_from_platform(self, course_home_url, unit_ids):
+        """读取单元任务树叶子进度，返回 {(单元, 分节路径, 行名): {nodeId: progress}}。"""
+        if not course_home_url or not unit_ids:
+            return None
+        route = urlsplit(course_home_url)
+        resource = re.fullmatch(r'/app/cmgt/resource-detail/(\d+)/?', route.path or '')
+        if route.hostname != 'ucloud.unipus.cn' or not resource:
+            return None
+        try:
+            if not self._ensure_active_window():
+                return None
+            current = urlsplit(self.driver.current_url or '')
+            if (current.hostname != 'ucloud.unipus.cn'
+                    or (current.path or '').rstrip('/') != route.path.rstrip('/')):
+                self.driver.get(course_home_url)
+                if self.stop_requested.wait(0.8):
+                    return None
+            result = self.driver.execute_async_script(
+                READ_GRADING_JS, resource.group(1), list(unit_ids)) or {}
+        except Exception as exc:
+            print(f"  平台叶子进度读取失败：{str(exc)[:80]}")
+            logger.warning("平台叶子进度读取失败: %s", exc, exc_info=True)
+            return None
+        units = result.get('units') if isinstance(result, dict) else None
+        if not units:
+            failed = result.get('failed') if isinstance(result, dict) else '?'
+            print(f"  平台叶子进度读取失败：接口未返回任务树（失败 {failed} 个单元）")
+            return None
+        index = build_leaf_index(units)
+        fresh = {}
+        for key, leaves in index.items():
+            if leaves is None:
+                continue
+            fresh[key] = {leaf.get('nodeId'): leaf.get('finishProgress') for leaf in leaves}
+        return fresh
+
+    def _read_row_statuses_from_platform(self, course_home_url, unit_ids):
+        """读取目录页平台行级状态，返回 {(单元, 分节路径, 行名): done/doing/todo}。
+
+        方案 A 的最终依据：平台目录行自己的“已完成/进行中/未开始”状态。
+        只切换单元标签读取可见行，不点击任务、不提交。
+        """
+        if not course_home_url or not unit_ids:
+            return None
+        route = urlsplit(course_home_url)
+        resource = re.fullmatch(r'/app/cmgt/resource-detail/(\d+)/?', route.path or '')
+        if route.hostname != 'ucloud.unipus.cn' or not resource:
+            return None
+        wanted = set(unit_ids)
+        try:
+            if not self._ensure_active_window():
+                return None
+            current = urlsplit(self.driver.current_url or '')
+            if (current.hostname != 'ucloud.unipus.cn'
+                    or (current.path or '').rstrip('/') != route.path.rstrip('/')):
+                self.driver.get(course_home_url)
+                if self.stop_requested.wait(0.8):
+                    return None
+            tabs = WebDriverWait(self.driver, 8).until(
+                EC.presence_of_all_elements_located(
+                    (By.CSS_SELECTOR, '[class*="unitTabScrollContainer"] > *')))
+            from unipus_helper.course_catalog import CourseCatalogMixin
+            collected = {}
+            for tab in tabs:
+                if self._should_stop():
+                    return None
+                tab_id = tab.get_attribute('id') or ''
+                match = re.fullmatch(r'id-(.+)-tab', tab_id)
+                unit_id = match.group(1) if match else ''
+                if unit_id not in wanted:
+                    continue
+                try:
+                    select_course_unit(self.driver, tab, self.stop_requested,
+                                       settle_timeout=2.0)
+                    rows = self.driver.execute_script(
+                        CourseCatalogMixin.READ_TASKS_JS) or []
+                except Exception as exc:
+                    logger.warning("读取单元 %s 行状态失败: %s", unit_id, exc)
+                    continue
+                for row in rows:
+                    name = str(row.get('name') or '').strip()
+                    if not name:
+                        continue
+                    key = task_key(unit_id, str(row.get('section') or '').strip(), name)
+                    collected.setdefault(key, []).append(
+                        CourseCatalogMixin._status_key(row.get('status')))
+        except Exception as exc:
+            print(f"  平台目录行状态读取失败：{str(exc)[:80]}")
+            logger.warning("平台目录行状态读取失败: %s", exc, exc_info=True)
+            return None
+        # 只有唯一匹配到一行时采用平台状态；同名同分节的多行回退到叶子判定。
+        statuses = {key: values[0] for key, values in collected.items()
+                    if len(values) == 1}
+        return statuses or None
 
     def _score_is_abnormal(self, score: float) -> bool:
         types = getattr(self, '_last_question_types', set())
@@ -11103,6 +11514,7 @@ class AISolver:
     def _process_selected_tab(self, tab: Dict, task_idx: int, total: int,
                               chapter_name: str, course_home_url: str) -> str:
         tab_name = tab.get('l1_title', 'unknown')
+        self._current_task_section = str(tab.get('section') or tab.get('l2_title') or '')
 
         if self._should_stop():
             return 'stopped'
@@ -12409,6 +12821,7 @@ class AISolver:
                                      prefetch_signature: str = "",
                                      api_prepared: bool = False) -> bool:
         self._last_tab_outcome = ''
+        self._last_tab_upload_notes = []
         if self._should_stop():
             return False
         direction_part = self._generate_content_hash_from_direction()
@@ -12881,6 +13294,11 @@ class AISolver:
 
     def _process_publish_content(self, task_name: str = '') -> bool:
         print("    检测到新版 ipublish 播放器（course-v3），启用专用适配流程")
+        self._publish_diag_reset()
+        self._publish_played_media_keys = set()
+        self._publish_media_failed = False
+        self._publish_scope_recoveries = 0
+        self._publish_empty_scope_revealed = False
         self.publish_executor.dismiss_rules_popup()
         if not self._publish_prepare_scope(task_name):
             return False
@@ -12903,6 +13321,8 @@ class AISolver:
                 else:
                     self._pending_reading_context = None
 
+        # 阅读器按滚动懒加载；进入任务后先滚一遍，避免锚点在题组/视频渲染前就固定范围
+        self._publish_expand_task_content(max_steps=10, wait=0.2)
         quiz_result = self._publish_process_quiz()
         if quiz_result is not None:
             return quiz_result
@@ -12915,8 +13335,11 @@ class AISolver:
         if reading is None:
             return False
 
+        self._publish_log_task_snapshot(task_name)
+
         handled = 0
         skipped = 0
+        upload_skipped = 0
         record_skipped = 0
         ai_skipped = 0
         rejected = 0
@@ -12931,6 +13354,12 @@ class AISolver:
                 if handled >= 80:
                     print("    已处理 80 个题目组，停止当前任务")
                     break
+                continue
+            if result == 'skipped_upload':
+                upload_skipped += 1
+                # 这类任务助手无法完成，单独标记为“待上传”，不再当作普通未确认。
+                self._last_tab_outcome = 'needs_upload'
+                idle_reveals = 0
                 continue
             if result == 'skipped_record':
                 record_skipped += 1
@@ -12955,6 +13384,15 @@ class AISolver:
                 continue
             break
 
+        # 题组处理会滚动页面，后续视频可能此时才渲染出来；再补播一轮
+        extra_media = self._publish_play_task_media()
+        if extra_media is None:
+            return False
+        if extra_media:
+            self._last_question_types = (
+                set(getattr(self, '_last_question_types', None) or ()) | {QuestionType.VIDEO})
+        videos += extra_media
+
         if handled:
             print(f"    新版播放器共提交 {handled} 个题目组")
         if record_skipped:
@@ -12963,88 +13401,387 @@ class AISolver:
             print(f"    另有 {ai_skipped} 个题目组需 AI 作答但未配置 AI 接口，已跳过")
         if rejected:
             print(f"    另有 {rejected} 个题目组因正确率不足 60% 被平台拒绝提交")
+        if upload_skipped:
+            print(f"    另有 {upload_skipped} 个需手动上传附件的题目组，已跳过")
+            other = []
+            if record_skipped:
+                other.append(f'{record_skipped} 个跟读/录音题目组已按配置跳过')
+            if ai_skipped:
+                other.append(f'{ai_skipped} 个题目组需 AI 作答但未配置 AI 接口')
+            if rejected:
+                other.append(f'{rejected} 个题目组因正确率不足被平台拒绝')
+            if skipped:
+                other.append(f'{skipped} 个题目组题型暂不支持或未渲染')
+            self._last_tab_upload_notes = other
         if skipped:
             print(f"    另有 {skipped} 个题目组题型暂不支持或未渲染，已跳过")
         self._answer_api_report()
-        if ai_skipped and not skipped and not rejected:
+        if ai_skipped and not skipped and not upload_skipped and not rejected:
             self._last_tab_outcome = 'skipped_no_ai'
             return False
-        if record_skipped and not skipped and not rejected:
+        if record_skipped and not skipped and not upload_skipped and not rejected:
             self._last_tab_outcome = 'skipped_record'
             return False
-        if not handled and not skipped and not rejected and not record_skipped and not ai_skipped:
+        if (not handled and not skipped and not upload_skipped and not rejected
+                and not record_skipped and not ai_skipped):
             if not videos and not reading:
-                print("    当前任务没有可处理的题目或视频，请检查课程目录中的实际进度")
+                print(f"    {self._publish_no_content_reason()}")
+                self._publish_print_skip_diagnostics()
                 return False
             print("    本任务正文已浏览，请以课程目录显示的进度为准")
-        return not self._should_stop() and not skipped and not rejected and not record_skipped and not ai_skipped
+        if getattr(self, "_publish_media_failed", False):
+            print("    有音视频节点未能播放，本任务保留未完成")
+            return False
+        return (not self._should_stop() and not skipped and not upload_skipped
+                and not rejected and not record_skipped and not ai_skipped)
+
+    PUBLISH_READ_NODE_CSS = (
+        '.editor-content [data-lexical-node-type="base-paragraph"], '
+        '.editor-content [data-lexical-node-type="highlight-block"], '
+        '.editor-content ul.editor-unordered-list > li, '
+        '.editor-content ol.editor-ordered-list > li'
+    )
+    # 静态阅读/讨论区的正文也算“已阅读”，不应因为范围内没有可作答题组而误判为空
+    PUBLISH_READ_SKIP_GROUP_TYPES = frozenset({'rich_text_read_group', 'discussion_group'})
 
     def _publish_read_task(self):
         with PublishFrameContext(self.driver) as context:
             if not context.entered:
                 return None
-            nodes = self.driver.find_elements(
-                By.CSS_SELECTOR, '.editor-content > [data-lexical-node-type="base-paragraph"], '
-                                 '.editor-content > [data-lexical-node-type="highlight-block"]')
+            try:
+                nodes = self.driver.find_elements(By.CSS_SELECTOR, self.PUBLISH_READ_NODE_CSS)
+            except Exception:
+                nodes = []
+            if not nodes:
+                # 长正文/列表可能还没渲染，滚动一次再取
+                self._publish_expand_task_content(max_steps=6, wait=0.2)
+                try:
+                    nodes = self.driver.find_elements(
+                        By.CSS_SELECTOR, self.PUBLISH_READ_NODE_CSS)
+                except Exception:
+                    nodes = []
+            if not nodes:
+                return 0
             scoped = self._publish_scoped_groups([{'element': node} for node in nodes])
             count = 0
             for state in scoped:
                 node = state['element']
-                if not (node.get_attribute('textContent') or '').strip():
+                if len((node.get_attribute('textContent') or '').strip()) < 2:
                     continue
-                if self.driver.execute_script('return !!arguments[0].closest("[data-ipublish-question-group-type]")', node):
+                try:
+                    group_type = self.driver.execute_script("""
+                        const group = arguments[0].closest(
+                            '[data-ipublish-question-group-type]');
+                        return group ? (group.getAttribute(
+                            'data-ipublish-question-group-type') || '') : '';
+                    """, node) or ''
+                except Exception:
+                    group_type = ''
+                if group_type and group_type not in self.PUBLISH_READ_SKIP_GROUP_TYPES:
                     continue
-                self.driver.execute_script('arguments[0].scrollIntoView({block:"center"});', node)
+                try:
+                    self.driver.execute_script(
+                        'arguments[0].scrollIntoView({block:"center"});', node)
+                except Exception:
+                    pass
                 if self.stop_requested.wait(3):
                     return None
                 count += 1
             return count
 
-    def _publish_play_task_media(self):
+    # 只按词汇容器/发音控件识别短音频，不能仅凭时长判断，否则普通短听力会被误跳过
+    PUBLISH_VOCAB_CONTEXT_HINTS = (
+        'vocabulary', 'vocab', 'pronounc', 'phonetic', 'word-audio', 'word_audio',
+        'audio-icon', 'speaker',
+    )
+    # 懒加载场景下多轮遍历，直到没有新的音视频节点
+    PUBLISH_MEDIA_MAX_PASSES = 3
+
+    def _publish_media_anchor(self, wrapper) -> str:
+        for attr in ('data-lexical-node-anchor', 'id'):
+            try:
+                value = (wrapper.get_attribute(attr) or '').strip()
+            except Exception:
+                value = ''
+            if value:
+                return value
+        return ''
+
+    def _publish_mark_media_seen(self, key: str, wrapper=None) -> None:
+        if key:
+            self._publish_played_media_keys.add(key)
+        if wrapper is not None:
+            try:
+                self.driver.execute_script(
+                    'arguments[0].setAttribute("data-uc-media-played","1");', wrapper)
+            except Exception:
+                pass
+
+    def _publish_media_is_vocab_audio(self, wrapper) -> bool:
+        try:
+            return bool(self.driver.execute_script("""
+                const el = arguments[0];
+                if (!el) return false;
+                const hints = arguments[1];
+                for (let p = el; p && p.nodeType === 1; p = p.parentElement) {
+                    const raw = ((p.className && String(p.className)) || '') + ' ' +
+                        (p.id || '') + ' ' + (p.getAttribute('data-lexical-node-type') || '');
+                    const low = raw.toLowerCase();
+                    if (hints.some(h => low.includes(h))) return true;
+                }
+                return false;
+            """, wrapper, list(self.PUBLISH_VOCAB_CONTEXT_HINTS)))
+        except Exception:
+            return False
+
+    def _publish_try_play(self, media) -> str:
+        return str(self.driver.execute_async_script(
+            'const v=arguments[0], done=arguments[arguments.length-1];'
+            'try{v.muted=true;'
+            'if(!v.playbackRate||v.playbackRate<2)v.playbackRate=2;}catch(e){}'
+            'v.play().then(function(){done("ok");})'
+            '.catch(function(e){done("rejected:"+((e&&e.name)||"unknown"));});',
+            media) or '')
+
+    def _publish_click_media_play(self, wrapper, media) -> None:
+        # 被自动播放策略拒绝时，模拟一次用户点击再重新播放（先静音）
+        try:
+            self.driver.execute_script('arguments[0].click();', wrapper)
+        except Exception:
+            pass
+        try:
+            self.driver.execute_script(
+                'arguments[0].muted=true; arguments[0].play();', media)
+        except Exception:
+            pass
+
+    def _publish_expand_task_content(self, max_steps: int = 12,
+                                     wait: float = 0.25) -> bool:
+        """在任务范围内逐步滚动，触发阅读器的懒加载（题组/视频/长正文）。"""
+        try:
+            with PublishFrameContext(self.driver) as context:
+                if not context.entered:
+                    return False
+                anchor = (getattr(self._publish_scope, 'start_anchor', '')
+                          if getattr(self, '_publish_scope', None) else '')
+                moved = self.driver.execute_script("""
+                    const anchor = arguments[0];
+                    const find = id => document.getElementById(id) ||
+                        [...document.querySelectorAll('[data-lexical-node-anchor]')]
+                            .find(el => el.dataset.lexicalNodeAnchor === id);
+                    let start = anchor ? find(anchor) : null;
+                    if (!start) start = document.querySelector('.editor-content');
+                    if (!start) return 0;
+                    let box = null;
+                    for (let p = start; p; p = p.parentElement) {
+                        if (p.scrollHeight > p.clientHeight + 20) {
+                            const style = getComputedStyle(p);
+                            if (/auto|scroll/.test(style.overflowY)) { box = p; break; }
+                        }
+                    }
+                    box = box || document.scrollingElement || document.documentElement;
+                    window.__ucExpand = {box: box, origin: box.scrollTop || 0};
+                    return 1;
+                """, anchor)
+                if not moved:
+                    return False
+                for _ in range(max(1, max_steps)):
+                    if self._should_stop():
+                        return True
+                    self.driver.execute_script("""
+                        const state = window.__ucExpand;
+                        if (!state) return;
+                        const box = state.box;
+                        box.scrollTop = (box.scrollTop || 0) +
+                            Math.max(box.clientHeight * 0.85, 500);
+                    """)
+                    if self.stop_requested.wait(max(0.05, wait)):
+                        return True
+                try:
+                    self.driver.execute_script("""
+                        const state = window.__ucExpand;
+                        if (state) state.box.scrollTop = state.origin || 0;
+                        delete window.__ucExpand;
+                    """)
+                except Exception:
+                    pass
+                return True
+        except Exception as exc:
+            if self._is_window_closed_error(exc) or self._is_fatal_driver_error(exc):
+                raise
+            return False
+
+    def _publish_play_one_media(self, wrapper, key: str, index: int, total: int) -> int:
+        """播放单个音视频节点；返回 1 表示成功，0 表示跳过/失败。"""
+        media = None
+        tag = ('audio' if (wrapper.get_attribute('data-lexical-node-type') or '')
+               == 'insert-audio' else 'video')
+        label = '音频' if tag == 'audio' else '视频'
+        try:
+            declared_ms = float((wrapper.get_attribute('data-media-duration') or '0') or 0)
+        except Exception:
+            declared_ms = 0.0
+        try:
+            self.driver.execute_script(
+                'arguments[0].scrollIntoView({block:"center"});', wrapper)
+            try:
+                media = WebDriverWait(self.driver, 8).until(
+                    lambda d: wrapper.find_elements(By.TAG_NAME, tag) or False)[0]
+            except TimeoutException:
+                # 有些视频节点只渲染封面图，点击后才在弹层里生成 <video>
+                try:
+                    self.driver.execute_script('arguments[0].click();', wrapper)
+                except Exception:
+                    pass
+                try:
+                    media = WebDriverWait(self.driver, 5).until(
+                        lambda d: (wrapper.find_elements(By.TAG_NAME, tag)
+                                   or d.find_elements(By.TAG_NAME, tag)) or False)[0]
+                except TimeoutException:
+                    print(f'    [{label}] 第 {index}/{total} 个：页面内未找到 <{tag}>，'
+                          f'本轮跳过（可能仍在加载）')
+                    return 0
+            try:
+                duration = float(WebDriverWait(self.driver, 10).until(
+                    lambda d: d.execute_script(
+                        'return Number.isFinite(arguments[0].duration) && '
+                        'arguments[0].duration || 0', media)) or 0)
+            except TimeoutException:
+                duration = 0.0
+            if duration <= 0 and declared_ms > 0:
+                duration = declared_ms / 1000.0
+            vocab_audio = tag == 'audio' and self._publish_media_is_vocab_audio(wrapper)
+            if vocab_audio:
+                self._publish_mark_media_seen(key, wrapper)
+                print(f'    [音频] 第 {index}/{total} 个（时长 {int(round(duration))} 秒）：'
+                      f'跳过（词汇容器内的发音控件）')
+                return 0
+            play_state = self._publish_try_play(media)
+            if play_state.startswith('rejected'):
+                print(f'    [{label}] 第 {index}/{total} 个：自动播放被拒绝（{play_state}），重试')
+                if self.stop_requested.wait(0.8):
+                    return 0
+                self._publish_click_media_play(wrapper, media)
+                play_state = self._publish_try_play(media)
+                if play_state.startswith('rejected'):
+                    self._publish_click_media_play(wrapper, media)
+                    if self.stop_requested.wait(0.6):
+                        return 0
+                    play_state = self._publish_try_play(media)
+            deadline = time.monotonic() + (duration if duration > 0 else 60) + 90
+            last_time = -1.0
+            last_move = time.monotonic()
+            stalled = 0
+            result = ''
+            while not self._should_stop() and time.monotonic() < deadline:
+                progress = self.driver.execute_script(
+                    'const v=arguments[0]; return {ended:!!v.ended, error:!!v.error, '
+                    'code:(v.error&&v.error.code)||0, t:v.currentTime||0, '
+                    'paused:!!v.paused, ready:v.readyState};', media)
+                if progress['ended']:
+                    # 接近终点不算结束：必须由 ended 或后续平台完成状态确认
+                    result = '播放完成'
+                    break
+                if progress['error']:
+                    print(f'    [{label}] 第 {index}/{total} 个：解码失败'
+                          f'（错误码 {progress["code"]}）')
+                    self._publish_media_failed = True
+                    self._publish_mark_media_seen(key, wrapper)
+                    return 0
+                current_time = progress['t'] or 0
+                if current_time > last_time + 0.2:
+                    last_time = current_time
+                    last_move = time.monotonic()
+                elif time.monotonic() - last_move > 8.0:
+                    stalled += 1
+                    if stalled <= 3:
+                        print(f'    [{label}] 第 {index}/{total} 个：无进度'
+                              f'（paused={progress["paused"]}，ready={progress["ready"]}），'
+                              f'尝试恢复（第 {stalled} 次）')
+                        self._publish_click_media_play(wrapper, media)
+                        last_move = time.monotonic()
+                    else:
+                        break
+                if self.stop_requested.wait(0.5):
+                    return 0
+            if not result:
+                result = '未播放完成'
+                self._publish_media_failed = True
+            self._publish_mark_media_seen(key, wrapper)
+            print(f'    [{label}] 第 {index}/{total} 个（时长 {int(round(duration))} 秒）：{result}')
+            return 1 if result == '播放完成' else 0
+        except Exception as exc:
+            if self._is_window_closed_error(exc) or self._is_fatal_driver_error(exc):
+                raise
+            detail = ' '.join(str(exc).split()) or f'未找到 {tag} 元素或读取时长超时'
+            print(f'    [{label}] 第 {index}/{total} 个：播放失败'
+                  f'（{type(exc).__name__}） {detail[:100]}')
+            self._publish_media_failed = True
+            self._publish_mark_media_seen(key, wrapper)
+            return 0
+        finally:
+            try:
+                if media is not None:
+                    self.driver.execute_script('arguments[0].pause()', media)
+            except Exception:
+                pass
+
+    def _publish_play_task_media(self, reset_failed: bool = False):
+        # 视频页的「单元学习规则」弹窗常在正文渲染后才出现，会挡住页面；
+        # 进入播放前连续尝试关闭，避免用户看到页面一直停在弹窗上。
+        for _ in range(3):
+            if self.publish_executor.dismiss_rules_popup():
+                break
+            if self.stop_requested.wait(0.4):
+                return None
+        if reset_failed:
+            self._publish_media_failed = False
+        played = 0
         with PublishFrameContext(self.driver) as context:
             if not context.entered:
                 return None
-            wrappers = self.driver.find_elements(By.CSS_SELECTOR,
-                '[data-lexical-node-type="insert-video"], [data-lexical-node-type="insert-audio"]')
-            scoped = self._publish_scoped_groups([{'element': wrapper} for wrapper in wrappers])
-            played = 0
-            for state in scoped:
-                wrapper = state['element']
-                if self.driver.execute_script('return !!arguments[0].closest("[data-ipublish-question-group-type]")', wrapper):
-                    group = self.driver.execute_script('return arguments[0].closest("[data-ipublish-question-group-type]")', wrapper)
-                    if not self.publish_parser.group_submitted(group):
-                        continue
-                video = None
+            for pass_index in range(self.PUBLISH_MEDIA_MAX_PASSES):
                 try:
-                    self.driver.execute_script('arguments[0].scrollIntoView({block:"center"});', wrapper)
-                    tag = 'audio' if wrapper.get_attribute('data-lexical-node-type') == 'insert-audio' else 'video'
-                    video = WebDriverWait(self.driver, 15).until(
-                        lambda d: wrapper.find_elements(By.TAG_NAME, tag) or False)[0]
-                    self.driver.execute_script('arguments[0].muted=true; arguments[0].playbackRate=2; arguments[0].play();', video)
-                    duration = WebDriverWait(self.driver, 15).until(
-                        lambda d: d.execute_script('return Number.isFinite(arguments[0].duration) && arguments[0].duration || 0', video))
-                    print(f'    播放当前任务音视频（{int(duration)} 秒）')
-                    deadline = time.monotonic() + duration + 60
-                    while not self._should_stop() and time.monotonic() < deadline:
-                        progress = self.driver.execute_script(
-                            'return {ended:arguments[0].ended, error:!!arguments[0].error}', video)
-                        if progress['ended']:
-                            break
-                        if progress['error'] or self.stop_requested.wait(0.5):
-                            return None
-                    else:
-                        print('    视频未播放完成')
-                        return None
-                    played += 1
+                    wrappers = self.driver.find_elements(By.CSS_SELECTOR,
+                        '[data-lexical-node-type="insert-video"], '
+                        '[data-lexical-node-type="insert-audio"]')
+                    scoped = self._publish_scoped_groups(
+                        [{'element': wrapper} for wrapper in wrappers])
                 except Exception as exc:
-                    print(f'    视频播放失败: {str(exc)[:100]}')
+                    if self._is_window_closed_error(exc) or self._is_fatal_driver_error(exc):
+                        raise
+                    print(f'    读取任务音视频节点失败：{str(exc)[:100]}')
                     return None
-                finally:
+                pending = []
+                for state in scoped:
+                    wrapper = state['element']
+                    key = self._publish_media_anchor(wrapper)
+                    if key and key in self._publish_played_media_keys:
+                        continue
                     try:
-                        if video is not None:
-                            self.driver.execute_script('arguments[0].pause()', video)
+                        if (wrapper.get_attribute('data-uc-media-played') or '') == '1':
+                            continue
                     except Exception:
                         pass
+                    if self.driver.execute_script(
+                            'return !!arguments[0].closest('
+                            '"[data-ipublish-question-group-type]")', wrapper):
+                        group = self.driver.execute_script(
+                            'return arguments[0].closest('
+                            '"[data-ipublish-question-group-type]")', wrapper)
+                        if group is not None and not self.publish_parser.group_submitted(group):
+                            continue
+                    pending.append((wrapper, key))
+                if not pending:
+                    if pass_index == 0:
+                        self._publish_expand_task_content(max_steps=6, wait=0.2)
+                    break
+                for index, (wrapper, key) in enumerate(pending, 1):
+                    if self._should_stop():
+                        return None
+                    played += self._publish_play_one_media(wrapper, key, index, len(pending))
+                if pass_index + 1 < self.PUBLISH_MEDIA_MAX_PASSES:
+                    self._publish_expand_task_content(max_steps=6, wait=0.25)
         return None if self._should_stop() else played
 
     QUIZ_SUPPORTED_KINDS = {
@@ -13320,6 +14057,25 @@ class AISolver:
             return groups
         return scope.select(self.driver, groups)
 
+    def _publish_recover_scope(self, groups: List[Dict]) -> List[Dict]:
+        """范围内 0 组但页面确有题组时，滚动触发懒加载后重新确定范围。"""
+        scope = getattr(self, '_publish_scope', None)
+        start = (re.sub(r'\s+', ' ', str(getattr(scope, 'start_anchor', '') or '')).strip()[:40]
+                 if scope is not None else '无')
+        print(f"    [范围] 范围内 0 个题组，但页面有 {len(groups)} 个；"
+              f"滚动加载后重新确定范围（start={start or '无'}）")
+        if getattr(self, '_publish_scope_recoveries', 0) < 2:
+            self._publish_scope_recoveries = getattr(self, '_publish_scope_recoveries', 0) + 1
+            self._publish_expand_task_content(max_steps=10, wait=0.3)
+        try:
+            latest = self.publish_parser.collect_groups()
+            scoped = self._publish_scoped_groups(latest)
+        except Exception as exc:
+            print(f"    [范围] 重新确定范围失败：{str(exc)[:100]}")
+            return []
+        print(f"    [范围] 重新确定后范围 {len(scoped)}/{len(latest)}")
+        return scoped
+
     def _publish_group_in_scope(self, group) -> bool:
         try:
             return bool(self._publish_scoped_groups([{'element': group}]))
@@ -13335,7 +14091,11 @@ class AISolver:
                 groups = self._publish_scoped_groups(self.publish_parser.collect_groups())
                 before = len(groups)
                 if not groups:
-                    return False
+                    # 范围内还没有题组：滚动一段触发懒加载，让下一轮重新取范围
+                    if getattr(self, '_publish_empty_scope_revealed', False):
+                        return False
+                    self._publish_empty_scope_revealed = True
+                    return self._publish_expand_task_content(max_steps=4, wait=0.25)
                 self.driver.execute_script(
                     "arguments[0].scrollIntoView({block: 'end', inline: 'nearest'});",
                     groups[-1]['element'])
@@ -13349,17 +14109,195 @@ class AISolver:
                 return True
             return False
 
+    def _publish_diag_reset(self) -> None:
+        self._publish_diag = {
+            'iframe_failed': False,
+            'no_groups': False,
+            'body_not_rendered': False,
+            'parse_empty': [],
+            'unknown_type': [],
+            'render_failed': [],
+        }
+        self._publish_logged_events = set()
+        parser = getattr(self, 'publish_parser', None)
+        if parser is not None:
+            parser.missing_group_type_logged = False
+
+    def _publish_diag_add(self, bucket: str, group_type: str, key: str) -> None:
+        if getattr(self, '_publish_diag', None) is None:
+            self._publish_diag_reset()
+        item = {'type': group_type or '(无类型)', 'key': self._publish_diag_key(key)}
+        target = self._publish_diag.setdefault(bucket, [])
+        if item not in target:
+            target.append(item)
+
+    def _publish_diag_flag(self, name: str) -> None:
+        if getattr(self, '_publish_diag', None) is None:
+            self._publish_diag_reset()
+        self._publish_diag[name] = True
+
+    @staticmethod
+    def _publish_diag_key(key: str) -> str:
+        return re.sub(r'\s+', ' ', key or '').strip()[:120] or '未知'
+
+    @staticmethod
+    def _publish_diag_item_text(item: Dict[str, str]) -> str:
+        return f"{item.get('type') or '(无类型)'}（容器 {item.get('key') or '未知'}）"
+
+    @staticmethod
+    def _publish_log_short(text: str, limit: int = 80) -> str:
+        if not isinstance(text, str):
+            text = '' if text is None else str(text)
+        return re.sub(r'\s+', ' ', text).strip()[:limit]
+
+    def _publish_group_container(self, group) -> str:
+        """题组容器标识：优先元素 id，没有 id 时退回题组 key；统一截断，避免日志过长。"""
+        try:
+            group_id = (group.get_attribute('id') or '').strip()
+        except Exception:
+            group_id = ''
+        if group_id:
+            return self._publish_log_short(group_id, 60)
+        try:
+            return self._publish_log_short(self.publish_parser.group_key(group), 60) or '未知'
+        except Exception:
+            return '未知'
+
+    def _publish_log_group_event(self, tag: str, group, group_type: str,
+                                 detail: str = '') -> None:
+        """记录一次静默跳过事件；同一任务内同一类型事件只打一次，避免重复刷屏。"""
+        try:
+            container = self._publish_group_container(group)
+            event_key = (tag, container)
+            seen = getattr(self, '_publish_logged_events', None)
+            if seen is None:
+                seen = set()
+                self._publish_logged_events = seen
+            if event_key in seen:
+                return
+            seen.add(event_key)
+            suffix = f"，{detail}" if detail else ''
+            print(f"    [采集] {tag}：题组类型={group_type or '(无类型)'} "
+                  f"容器={container}{suffix}")
+        except Exception:
+            return
+
+    def _publish_log_task_snapshot(self, task_name: str = '') -> None:
+        """任务级题组快照：只打印一行聚合摘要，用于区分“真没内容”和“题组被静默跳过”。"""
+        try:
+            with PublishFrameContext(self.driver) as context:
+                if not context.entered:
+                    return
+                parser = self.publish_parser
+                groups = parser.collect_groups()
+                scope = getattr(self, '_publish_scope', None)
+                scoped = groups
+                if scope is not None:
+                    try:
+                        scoped = scope.select(self.driver, groups)
+                    except Exception:
+                        scoped = groups
+                type_counts: Dict[str, int] = {}
+                for state in groups:
+                    group_type = state.get('type') or '(无类型)'
+                    type_counts[group_type] = type_counts.get(group_type, 0) + 1
+                distribution = '，'.join(
+                    f"{group_type}:{count}" for group_type, count in type_counts.items()) or '无'
+                try:
+                    qid_counts = self.driver.execute_script(
+                        "return arguments[0].map(g => g.querySelectorAll('[data-question-id]').length);",
+                        [state['element'] for state in groups]) or []
+                except Exception:
+                    qid_counts = []
+                details = []
+                for index, state in enumerate(groups):
+                    qid_count = qid_counts[index] if index < len(qid_counts) else 0
+                    details.append(
+                        f"{state.get('type') or '(无类型)'}"
+                        f"(qid={qid_count},容器={self._publish_group_container(state['element'])})")
+                anchors = f"start={self._publish_log_short(getattr(scope, 'start_anchor', ''), 40) or '无'}"
+                start_text = self._publish_log_short(getattr(scope, 'title', ''), 30)
+                if start_text:
+                    anchors += f"({start_text})"
+                end_anchor = getattr(scope, 'end_anchor', '') or ''
+                if end_anchor:
+                    end_text = ''
+                    try:
+                        end_text = self.driver.execute_script("""
+                            const id = arguments[0];
+                            const el = document.getElementById(id) ||
+                                [...document.querySelectorAll('[data-lexical-node-anchor]')]
+                                    .find(item => item.dataset.lexicalNodeAnchor === id);
+                            return el ? (el.innerText || el.textContent || '') : '';
+                        """, end_anchor) or ''
+                    except Exception:
+                        end_text = ''
+                    anchors += (f",end={self._publish_log_short(end_anchor, 40)}"
+                                f"({self._publish_log_short(end_text, 30) or '无文本'})")
+                truncated = '是' if len(scoped) < len(groups) else '否'
+                print(
+                    f"    [题组快照] 任务={self._publish_log_short(task_name, 80) or '未知'}"
+                    f"/section={self._publish_log_short(getattr(self, '_current_task_section', ''), 60) or '未知'}"
+                    f" | 题组总数={len(groups)} | 类型分布={distribution}"
+                    f" | 明细={'；'.join(details) if details else '无'}"
+                    f" | 锚点 {anchors} | 范围截断={truncated}"
+                    f"（范围 {len(scoped)}/{len(groups)}）"
+                )
+        except Exception as exc:
+            print(f"    [采集] 题组快照生成失败：{str(exc)[:120]}")
+
+    def _publish_frame_body_rendered(self) -> bool:
+        try:
+            return bool(self.driver.execute_script("""
+                const root = document.querySelector('.editor-content') || document.body;
+                if (!root) return false;
+                const text = (root.innerText || root.textContent || '').trim();
+                return !!text || !!root.querySelector('[data-lexical-node-type], [data-question-id]');
+            """))
+        except Exception:
+            return False
+
+    def _publish_print_skip_diagnostics(self) -> None:
+        diag = getattr(self, '_publish_diag', None) or {}
+        for item in diag.get('unknown_type', []):
+            print(f"      题组类型不认识：{self._publish_diag_item_text(item)}")
+        for item in diag.get('parse_empty', []):
+            print(f"      有题组但解析出 0 道题：{self._publish_diag_item_text(item)}")
+        for item in diag.get('render_failed', []):
+            print(f"      题组正文未渲染出来：{self._publish_diag_item_text(item)}")
+
+    def _publish_no_content_reason(self) -> str:
+        diag = getattr(self, '_publish_diag', None) or {}
+        if diag.get('iframe_failed'):
+            return "当前任务没有可处理内容：未能进入 ipublish 内容 iframe（iframe 未渲染）"
+        if diag.get('body_not_rendered'):
+            return "当前任务没有可处理内容：iframe 已进入但正文内容没渲染出来"
+        if diag.get('no_groups'):
+            return "当前任务没有可处理内容：正文已渲染，但页面里没有任何题组"
+        if diag.get('parse_empty'):
+            return "当前任务没有可处理内容：有题组但解析出 0 道题"
+        if diag.get('unknown_type'):
+            return "当前任务没有可处理内容：题组类型不认识"
+        if diag.get('render_failed'):
+            return "当前任务没有可处理内容：有题组但正文内容没渲染出来"
+        return "当前任务没有可处理的题目或视频，请检查课程目录中的实际进度"
+
     def _publish_process_next_group(self) -> str:
         self.publish_executor.dismiss_rules_popup()
         with PublishFrameContext(self.driver) as context:
             if not context.entered:
-                print("    未能进入 ipublish 内容 iframe")
+                self._publish_diag_flag('iframe_failed')
+                print(f"    {self._publish_no_content_reason()}")
                 return 'error'
 
             parser = self.publish_parser
             groups = parser.collect_groups()
             if not groups:
-                print("    内容层没有找到题目组（可能仍在加载）")
+                if self._publish_frame_body_rendered():
+                    self._publish_diag_flag('no_groups')
+                else:
+                    self._publish_diag_flag('body_not_rendered')
+                print(f"    {self._publish_no_content_reason()}")
                 return 'done'
 
             try:
@@ -13367,6 +14305,22 @@ class AISolver:
             except ValueError as exc:
                 print(f"    {exc}")
                 return 'error'
+
+            if not scoped_groups:
+                # 锚点识别时题组可能还没渲染完；先滚动再取一次，避免误判为空
+                scoped_groups = self._publish_recover_scope(groups)
+            scoped_ids = {id(state) for state in scoped_groups}
+            scope = getattr(self, '_publish_scope', None)
+            scope_detail = ''
+            if scope is not None:
+                scope_detail = (f"任务范围 start="
+                                f"{self._publish_log_short(getattr(scope, 'start_anchor', ''), 40) or '无'}"
+                                f" end={self._publish_log_short(getattr(scope, 'end_anchor', ''), 40) or '无'}")
+            for state in groups:
+                if id(state) not in scoped_ids:
+                    self._publish_log_group_event(
+                        '题组被任务范围过滤', state['element'], state.get('type', ''),
+                        scope_detail)
 
             for passage in parser.collect_passages(groups):
                 self.ai_client.add_passage_if_new(passage)
@@ -13377,8 +14331,17 @@ class AISolver:
                 if state['kind'] in self.ANSWER_API_ITEM_KINDS:
                     answer_index += 1
                 if state['kind'] == 'skip':
+                    self._publish_log_group_event(
+                        '题组被分类为 skip（静态阅读/讨论区）',
+                        state['element'], state.get('type', ''))
                     continue
+                if state['kind'] == 'unknown':
+                    self._publish_diag_add(
+                        'unknown_type', state.get('type', ''),
+                        self._publish_group_container(state['element']))
                 if parser.group_submitted(state['element']):
+                    self._publish_log_group_event(
+                        '题组已提交，跳过', state['element'], state.get('type', ''))
                     continue
                 key = parser.group_key(state['element'])
                 if key in self._publish_processed_groups:
@@ -13386,7 +14349,7 @@ class AISolver:
                 if state['kind'] == 'upload':
                     print(f"    需要手动上传附件的题目组: {state['type']}")
                     self._publish_processed_groups.add(key)
-                    return 'skipped'
+                    return 'skipped_upload'
                 if state['kind'] == 'ai_oral':
                     print('    AI 口语对话需要在平台内完成')
                     self._publish_processed_groups.add(key)
@@ -13436,6 +14399,8 @@ class AISolver:
 
         if not self._publish_wait_group_rendered(group):
             print("    题目组滚动后仍未渲染，跳过该组（下次再处理）")
+            self._publish_diag_add(
+                'render_failed', group_type, self._publish_group_container(group))
             self._publish_processed_groups.add(key)
             return 'skipped'
 
@@ -13448,6 +14413,8 @@ class AISolver:
         print(f"\n    题目组 {group_type}：{len(questions)} 道题")
         if not questions:
             print("    该题目组没有可解析的题目，跳过")
+            self._publish_diag_add(
+                'parse_empty', group_type, self._publish_group_container(group))
             self._publish_processed_groups.add(key)
             return 'skipped'
         self._last_question_types = set(getattr(self, '_last_question_types', None) or ()) | {q.q_type for q in questions}

@@ -3,15 +3,21 @@ from __future__ import annotations
 import logging
 import json
 import os
+import queue
 import signal
+import socket
 import sys
+import threading
+import time
+import urllib.error
+import urllib.request
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from PySide6.QtCore import (QAbstractListModel, QModelIndex, QObject, Property,
+from PySide6.QtCore import (QAbstractListModel, QFileSystemWatcher, QModelIndex, QObject, Property,
                             QTimer, Qt, QUrl, Signal, Slot, QtMsgType, qInstallMessageHandler)
 from PySide6.QtGui import QFont, QFontDatabase, QGuiApplication, QIcon
-from PySide6.QtQml import QQmlApplicationEngine
+from PySide6.QtQml import QQmlApplicationEngine, QQmlComponent, QQmlEngine
 from PySide6.QtQuickControls2 import QQuickStyle
 from shiboken6 import delete as delete_qt_object
 
@@ -43,6 +49,7 @@ DEFAULT_CONFIG = {
     "browser": "edge",
     "screenshot": False,
     "answer_api_enabled": True,
+    "update_check": True,
 }
 
 
@@ -86,8 +93,181 @@ def save_config(path, data: dict):
     return True
 
 
+API_PROBE_TIMEOUT = 10
+
+
+def _api_url(base, suffix):
+    base = str(base or "").strip().rstrip("/")
+    return base + suffix if base else ""
+
+
+def _api_headers(api_key):
+    headers = {"Accept": "application/json"}
+    key = str(api_key or "").strip()
+    if key:
+        headers["Authorization"] = "Bearer " + key
+    return headers
+
+
+def _error_body(exc, limit=512):
+    try:
+        raw = exc.read(limit)
+    except Exception:  # noqa: BLE001
+        return ""
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", "replace")
+    return str(raw).casefold()
+
+
+def parse_model_ids(payload):
+    """兼容 {"data": [{"id": ...}]} 与直接数组两种模型清单结构。"""
+    if isinstance(payload, dict) and isinstance(payload.get("data"), list):
+        items = payload["data"]
+    elif isinstance(payload, list):
+        items = payload
+    else:
+        raise ValueError("unsupported models payload")
+    ids, seen = [], set()
+    for item in items:
+        value = item.get("id") if isinstance(item, dict) else item
+        if not isinstance(value, str):
+            continue
+        value = value.strip()
+        if value and value not in seen:
+            seen.add(value)
+            ids.append(value)
+    return ids
+
+
+def _get_models(base, api_key):
+    request = urllib.request.Request(_api_url(base, "/models"), method="GET",
+                                     headers=_api_headers(api_key))
+    with urllib.request.urlopen(request, timeout=API_PROBE_TIMEOUT) as response:
+        raw = response.read(2 * 1024 * 1024)
+    return json.loads(raw.decode("utf-8", "replace"))
+
+
+def _chat_probe(base, api_key, model):
+    payload = json.dumps({
+        "model": model,
+        "messages": [{"role": "user", "content": "ping"}],
+        "max_tokens": 1,
+    }).encode("utf-8")
+    headers = _api_headers(api_key)
+    headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(
+        _api_url(base, "/chat/completions"), data=payload, method="POST", headers=headers)
+    started = time.monotonic()
+    with urllib.request.urlopen(request, timeout=API_PROBE_TIMEOUT) as response:
+        response.read(256)
+    return time.monotonic() - started
+
+
+def _network_reason(exc):
+    reason = getattr(exc, "reason", exc)
+    text = str(reason or "").casefold()
+    if isinstance(reason, (TimeoutError, socket.timeout)) or "timed out" in text or "timeout" in text:
+        return "网络不通（连接超时）"
+    if isinstance(reason, socket.gaierror) or "getaddrinfo" in text or "name or service" in text:
+        return "网络不通（无法解析域名）"
+    return "网络不通"
+
+
+def _http_error_status(exc):
+    code = int(getattr(exc, "code", 0) or 0)
+    body = _error_body(exc)
+    if code in (401, 403):
+        return "鉴权失败（API Key 无效或未授权 · HTTP %d）" % code
+    if code in (400, 404, 422) and ("model" in body or "模型" in body):
+        return "模型名不存在（HTTP %d）" % code
+    if code == 404:
+        return "接口地址错误（HTTP 404）"
+    return "接口异常（HTTP %d）" % code
+
+
+def _probe_api_worker(base, api_key, model, results):
+    """后台检测连通性：优先 /models，必要时用极短 chat 请求确认模型或地址。"""
+    base, model = str(base or "").strip(), str(model or "").strip()
+    if not base:
+        results.put({"kind": "probe", "status": "请先填写 API 地址", "ok": False})
+        return
+    started = time.monotonic()
+    model_count = None
+    try:
+        models = parse_model_ids(_get_models(base, api_key))
+        model_count = len(models)
+        if not model or model in models:
+            elapsed = time.monotonic() - started
+            results.put({"kind": "probe", "ok": True,
+                         "status": "连接正常 · %.1f s · %d 个模型" % (elapsed, model_count)})
+            return
+    except urllib.error.HTTPError as exc:
+        if int(getattr(exc, "code", 0) or 0) not in (404, 405):
+            results.put({"kind": "probe", "status": _http_error_status(exc), "ok": False})
+            return
+    except ValueError:
+        pass
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        results.put({"kind": "probe", "status": _network_reason(exc), "ok": False})
+        return
+    if not model:
+        results.put({"kind": "probe", "ok": False,
+                     "status": "接口不支持 /models 检测，请填写模型名后重试"})
+        return
+    try:
+        elapsed = _chat_probe(base, api_key, model)
+    except urllib.error.HTTPError as exc:
+        results.put({"kind": "probe", "status": _http_error_status(exc), "ok": False})
+        return
+    except ValueError:
+        # 地址缺少 http(s):// 时 urlopen 会抛 ValueError；必须回写失败结果，否则界面一直 busy。
+        results.put({"kind": "probe", "ok": False,
+                     "status": "API 地址无效，请填写以 http:// 或 https:// 开头的完整地址"})
+        return
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        results.put({"kind": "probe", "status": _network_reason(exc), "ok": False})
+        return
+    status = "连接正常 · %.1f s" % elapsed
+    if model_count is not None:
+        status += " · %d 个模型" % model_count
+    results.put({"kind": "probe", "status": status, "ok": True})
+
+
+def _fetch_models_worker(base, api_key, results):
+    base = str(base or "").strip()
+    if not base:
+        results.put({"kind": "models", "ids": [], "status": "请先填写 API 地址"})
+        return
+    try:
+        ids = parse_model_ids(_get_models(base, api_key))
+    except urllib.error.HTTPError as exc:
+        code = int(getattr(exc, "code", 0) or 0)
+        if code in (401, 403):
+            status = "拉取失败：API Key 无效或未授权（HTTP %d），可手动填写模型名" % code
+        elif code == 404:
+            status = "拉取失败：接口不支持 /models（HTTP 404），可手动填写模型名"
+        else:
+            status = "拉取失败：接口异常（HTTP %d），可手动填写模型名" % code
+        results.put({"kind": "models", "ids": [], "status": status})
+    except ValueError:
+        results.put({"kind": "models", "ids": [],
+                     "status": "拉取失败：返回格式无法识别，可手动填写模型名"})
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        results.put({"kind": "models", "ids": [],
+                     "status": "拉取失败：%s，可手动填写模型名" % _network_reason(exc)})
+    else:
+        if not ids:
+            results.put({"kind": "models", "ids": [],
+                         "status": "拉取成功但模型列表为空，可手动填写模型名"})
+        else:
+            results.put({"kind": "models", "ids": ids,
+                         "status": "已获取 %d 个模型，选择后自动填入模型名称" % len(ids)})
+
+
 class ConfigEditor(QObject):
     saved = Signal(str, bool)
+    apiProbeChanged = Signal()
+    modelListChanged = Signal()
 
     def __init__(self, path, first_run=False):
         super().__init__()
@@ -95,6 +275,17 @@ class ConfigEditor(QObject):
         self.first_run = first_run
         self.completed = False
         self.cfg = load_config(path)
+        self._api_results = queue.Queue()
+        self._api_probe_status = ""
+        self._api_probe_ok = False
+        self._api_probe_busy = False
+        self._model_list = []
+        self._model_list_status = ""
+        self._model_list_busy = False
+        self._api_timer = QTimer(self)
+        self._api_timer.setInterval(100)
+        self._api_timer.timeout.connect(self._drain_api_results)
+        self._api_timer.start()
 
     @Property("QVariantMap", constant=True)
     def values(self):
@@ -104,12 +295,88 @@ class ConfigEditor(QObject):
     def firstRun(self):
         return self.first_run
 
+    @Property(str, notify=apiProbeChanged)
+    def apiProbeStatus(self):
+        return self._api_probe_status
+
+    @Property(bool, notify=apiProbeChanged)
+    def apiProbeOk(self):
+        return self._api_probe_ok
+
+    @Property(bool, notify=apiProbeChanged)
+    def apiProbeBusy(self):
+        return self._api_probe_busy
+
+    @Property("QVariantList", notify=modelListChanged)
+    def modelList(self):
+        return self._model_list
+
+    @Property(str, notify=modelListChanged)
+    def modelListStatus(self):
+        return self._model_list_status
+
+    @Property(bool, notify=modelListChanged)
+    def modelListBusy(self):
+        return self._model_list_busy
+
+    def _drain_api_results(self):
+        probe_changed = models_changed = False
+        while True:
+            try:
+                result = self._api_results.get_nowait()
+            except queue.Empty:
+                break
+            if result.get("kind") == "probe":
+                self._api_probe_busy = False
+                self._api_probe_status = str(result.get("status", ""))
+                self._api_probe_ok = bool(result.get("ok"))
+                probe_changed = True
+            elif result.get("kind") == "models":
+                self._model_list = list(result.get("ids") or [])
+                self._model_list_busy = False
+                self._model_list_status = str(result.get("status", ""))
+                models_changed = True
+        if probe_changed:
+            self.apiProbeChanged.emit()
+        if models_changed:
+            self.modelListChanged.emit()
+
+    @Slot("QVariantMap")
+    def probeApi(self, values):
+        """用当前填写值发起后台连通性检测，失败不修改配置。"""
+        if self._api_probe_busy:
+            return
+        values = values or {}
+        self._api_probe_busy = True
+        self._api_probe_ok = False
+        self._api_probe_status = "检测中…"
+        self.apiProbeChanged.emit()
+        threading.Thread(
+            target=_probe_api_worker,
+            args=(values.get("base_url", ""), values.get("api_key", ""), values.get("model", ""),
+                  self._api_results),
+            daemon=True, name="config-api-probe").start()
+
+    @Slot("QVariantMap")
+    def fetchModels(self, values):
+        """后台拉取 /models 列表，失败时保留手动输入。"""
+        if self._model_list_busy:
+            return
+        values = values or {}
+        self._model_list_busy = True
+        self._model_list_status = "拉取中…"
+        self.modelListChanged.emit()
+        threading.Thread(
+            target=_fetch_models_worker,
+            args=(values.get("base_url", ""), values.get("api_key", ""), self._api_results),
+            daemon=True, name="config-model-list").start()
+
     @Slot("QVariantMap")
     def save(self, values):
         data = dict(self.cfg)
         data.update(values)
         for key in DEFAULT_CONFIG:
-            if key in ("debug_mode", "screenshot", "answer_api_enabled"):
+            if key in ("debug_mode", "screenshot", "answer_api_enabled", "update_check"):
                 continue
             if key in data:
                 data[key] = str(data[key]).strip()
@@ -126,6 +393,7 @@ class ConfigEditor(QObject):
         data["debug_mode"] = bool(data.get("debug_mode", False))
         data["screenshot"] = bool(data.get("screenshot", False))
         data["answer_api_enabled"] = config_bool(data.get("answer_api_enabled", True), True)
+        data["update_check"] = config_bool(data.get("update_check", True), True)
         try:
             data["max_tokens"] = int(data["max_tokens"])
         except (ValueError, TypeError):
@@ -196,7 +464,8 @@ def configure_ui_font(app):
 
 class TaskListModel(QAbstractListModel):
     fields = ("taskId", "title", "isRequired", "status", "chosen", "scored", "statusName",
-              "sectionHeader", "selectable", "scoreText", "scoreAbnormal")
+              "sectionHeader", "selectable", "scoreText", "scoreAbnormal",
+              "leaves", "leafSummary")
     roles = {Qt.UserRole + i + 1: name.encode() for i, name in enumerate(fields)}
 
     def __init__(self, parent=None):
@@ -402,7 +671,8 @@ class NativeBridge(QObject):
             self._filter == "all" or self._filter == "pending" and t["status"] != "done"
             or self._filter == "done" and t["status"] == "done"
             or self._filter == "required" and t["required"])]
-        statuses = {"done": "已完成", "doing": "进行中", "todo": "未开始", "unknown": "待确认"}
+        statuses = {"done": "已完成", "doing": "进行中", "todo": "未开始", "unknown": "待确认",
+                    "needs_upload": "待上传"}
         rows = [dict(t, taskId=t["id"], chosen=t["selected"], isRequired=t["required"],
                      statusName=statuses.get(t["status"], "待确认"),
                      scoreText=f'{score_text(t.get("score"))} 分' if t.get("score") is not None else "",
@@ -420,6 +690,20 @@ class NativeBridge(QObject):
         selected = [t for t in tasks if t["selected"]]
         selectable = [t for t in visible if not (state["excludeUngraded"] and t["scored"] is False)]
         selected_visible = sum(t["selected"] for t in visible)
+        leaf_done = leaf_pending = leaf_total = leaf_excluded = 0
+        leaf_confirmed_rows = leaf_unconfirmed_rows = 0
+        for task in tasks:
+            summary = task.get("leafSummary") or {}
+            if not summary:
+                continue
+            leaf_total += int(summary.get("total") or 0)
+            leaf_done += int(summary.get("completed") or 0)
+            leaf_pending += int(summary.get("pending") or 0)
+            leaf_excluded += int(summary.get("excludedCount") or 0)
+            if summary.get("confirmed"):
+                leaf_confirmed_rows += 1
+            elif summary.get("total"):
+                leaf_unconfirmed_rows += 1
         self._summary = {
             "counts": counts, "visible": len(visible), "selected": len(selected),
             "selectedUnits": len(set(t["unit"] for t in selected)),
@@ -429,9 +713,251 @@ class NativeBridge(QObject):
             "someChecked": any(t["selected"] for t in selectable),
             "total": len(tasks),
             "unitTitle": scoped[0]["unitName"] if self._unit != "all" and scoped else "",
+            "uploadTasks": [{"unit": t["unit"], "title": t["title"], "section": t["section"],
+                             "notes": list(t.get("uploadNotes") or [])}
+                            for t in tasks if t["status"] == "needs_upload"],
+            "leaves": {"done": leaf_done, "pending": leaf_pending, "total": leaf_total,
+                       "excluded": leaf_excluded, "confirmedRows": leaf_confirmed_rows,
+                       "unconfirmedRows": leaf_unconfirmed_rows},
         }
         self._state = state
         self.changed.emit()
+
+
+class UiReloader(QObject):
+    """开发模式下的界面热重载：看护 QML/Python 文件并重建窗口。
+
+    重载前先离线编译全部 QML；失败时保留原窗口并提示，避免白屏退出。
+    重建只替换 QML 窗口，工作台状态与后台任务由 NativeBridge/Controller 持有，
+    因此任务运行中也能安全换窗口（任务运行中触发的自动重载会延后到空闲时）。
+    """
+
+    statusChanged = Signal()
+    configOpenChanged = Signal()
+
+    def __init__(self, engine, bridge, config_editor, main_qml, watch=True, parent=None):
+        super().__init__(parent)
+        self._engine = engine
+        self._bridge = bridge
+        self._config_editor = config_editor
+        self._main_qml = Path(main_qml)
+        self._status = ""
+        self._failed = False
+        self._reloading = False
+        self._config_open = False
+        self._pending_kind = ""
+        self._changed_kind = ""
+        self._connected = False
+        self._watcher = QFileSystemWatcher(self)
+        self._debounce = QTimer(self)
+        self._debounce.setSingleShot(True)
+        self._debounce.setInterval(500)
+        self._debounce.timeout.connect(self._on_files_settled)
+        self._status_timer = QTimer(self)
+        self._status_timer.setSingleShot(True)
+        self._status_timer.timeout.connect(self.dismissStatus)
+        if watch:
+            self._watcher.fileChanged.connect(self._on_file_changed)
+            self._watcher.directoryChanged.connect(self._on_directory_changed)
+            for directory in (QML_DIR, PROJECT_ROOT / "unipus_helper"):
+                if directory.is_dir():
+                    self._watcher.addPath(str(directory))
+            self._refresh_watched_files()
+            self._bridge.changed.connect(self._apply_pending)
+            self._connected = True
+
+    @Property(str, notify=statusChanged)
+    def status(self):
+        return self._status
+
+    @Property(bool, notify=statusChanged)
+    def failed(self):
+        return self._failed
+
+    @Property(bool, notify=configOpenChanged)
+    def configOpen(self):
+        return self._config_open
+
+    @Slot(bool)
+    def setConfigOpen(self, value):
+        """配置窗口打开时禁止换窗，避免未保存编辑随旧窗口一起销毁。"""
+        value = bool(value)
+        if value == self._config_open:
+            return
+        self._config_open = value
+        self.configOpenChanged.emit()
+
+    def current_engine(self):
+        return self._engine
+
+    def _set_status(self, text, failed=False, timeout=6000):
+        self._status = text
+        self._failed = failed
+        self.statusChanged.emit()
+        self._status_timer.stop()
+        if timeout:
+            self._status_timer.start(timeout)
+
+    @Slot()
+    def dismissStatus(self):
+        self._status_timer.stop()
+        if self._status:
+            self._status = ""
+            self._failed = False
+            self.statusChanged.emit()
+
+    def _watched_files(self):
+        paths = [str(path) for path in sorted(QML_DIR.glob("*.qml"))]
+        paths.extend(str(path) for path in sorted((PROJECT_ROOT / "unipus_helper").glob("*.py")))
+        entry = PROJECT_ROOT / "UnipusAI_Helper.py"
+        if entry.exists():
+            paths.append(str(entry))
+        return paths
+
+    def _refresh_watched_files(self):
+        try:
+            current = set(self._watcher.files())
+            desired = set(self._watched_files())
+            stale = current - desired
+            if stale:
+                self._watcher.removePaths(sorted(stale))
+            missing = desired - current
+            if missing:
+                self._watcher.addPaths(sorted(missing))
+        except RuntimeError:
+            pass
+
+    def _on_directory_changed(self, _path):
+        self._refresh_watched_files()
+
+    def _on_file_changed(self, path):
+        # 编辑器原子保存会替换文件，重挂一次以免丢失监听。
+        self._refresh_watched_files()
+        suffix = Path(path).suffix.lower()
+        if suffix not in (".qml", ".py"):
+            return
+        self._changed_kind = suffix
+        self._debounce.start()
+
+    def _on_files_settled(self):
+        if not self._changed_kind:
+            return
+        if self._bridge.state.get("busy"):
+            self._pending_kind = self._changed_kind
+            note = ("检测到 Python 文件变更；当前任务结束后自动重载窗口，"
+                    "Python 逻辑仍需重启进程生效") if self._changed_kind == ".py" else \
+                "检测到 QML 文件变更；当前任务结束后自动重载界面"
+            self._set_status(note, timeout=0)
+            return
+        self._trigger(self._changed_kind)
+
+    def _apply_pending(self):
+        if not self._pending_kind or self._bridge.state.get("busy"):
+            return
+        kind = self._pending_kind
+        self._pending_kind = ""
+        self._trigger(kind)
+
+    def _trigger(self, kind):
+        note = "（Python 逻辑需重启进程生效）" if kind == ".py" else ""
+        self._reload(prefix="检测到文件变更，已重载界面", note=note)
+
+    @Slot()
+    def reload(self):
+        self._reload(prefix="界面已重载")
+
+    def _validate(self):
+        engine = QQmlEngine()
+        try:
+            engine.addImportPath(str(QML_DIR))
+            for path in sorted(QML_DIR.glob("*.qml")):
+                component = QQmlComponent(engine, QUrl.fromLocalFile(str(path)))
+                try:
+                    if component.status() != QQmlComponent.Status.Ready:
+                        messages = [error.toString() for error in component.errors()]
+                        detail = messages[0] if messages else "编译失败"
+                        return "%s: %s" % (path.name, " ".join(detail.split()))
+                finally:
+                    delete_qt_object(component)
+            return ""
+        finally:
+            delete_qt_object(engine)
+
+    def _reload(self, prefix, note=""):
+        if self._reloading:
+            return False
+        if self._config_open:
+            self._set_status("配置窗口未关闭，请先保存并关闭配置窗口后再重载界面",
+                             failed=True, timeout=0)
+            return False
+        if self._bridge.state.get("busy"):
+            self._set_status("当前任务运行中，请等任务结束后再重载界面",
+                             failed=True, timeout=0)
+            return False
+        self._reloading = True
+        try:
+            error = self._validate()
+            if error:
+                self._set_status("界面重载失败，已保留当前窗口：%s" % error, failed=True, timeout=0)
+                return False
+            new_engine = QQmlApplicationEngine()
+            try:
+                context = new_engine.rootContext()
+                context.setContextProperty("configEditor", self._config_editor)
+                context.setContextProperty("workbench", self._bridge)
+                context.setContextProperty("taskModel", self._bridge.task_model)
+                context.setContextProperty("uiReloader", self)
+                new_engine.load(QUrl.fromLocalFile(str(self._main_qml)))
+                roots = new_engine.rootObjects()
+            except Exception as exc:  # noqa: BLE001
+                delete_qt_object(new_engine)
+                self._set_status("界面重载失败，已保留当前窗口：%s" % exc, failed=True, timeout=0)
+                return False
+            if not roots:
+                delete_qt_object(new_engine)
+                self._set_status("界面重载失败，已保留当前窗口（详见 logs/native-ui.log）",
+                                 failed=True, timeout=0)
+                return False
+            old_engine, self._engine = self._engine, new_engine
+            old_roots = old_engine.rootObjects()
+            if old_roots:
+                try:
+                    roots[0].setGeometry(old_roots[0].geometry())
+                except Exception:  # noqa: BLE001
+                    pass
+                for old in old_roots:
+                    old.setVisible(False)
+            QTimer.singleShot(0, lambda engine=old_engine: self._dispose_engine(engine))
+            self._set_status(prefix + note)
+            return True
+        finally:
+            self._reloading = False
+
+    @staticmethod
+    def _dispose_engine(engine):
+        try:
+            delete_qt_object(engine)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def shutdown(self):
+        self._debounce.stop()
+        self._status_timer.stop()
+        if self._connected:
+            try:
+                self._bridge.changed.disconnect(self._apply_pending)
+            except (RuntimeError, TypeError):
+                pass
+            self._connected = False
+        try:
+            files = self._watcher.files()
+            if files:
+                self._watcher.removePaths(files)
+            directories = self._watcher.directories()
+            if directories:
+                self._watcher.removePaths(directories)
+        except RuntimeError:
+            pass
 
 
 class NativeModernGUI(WorkbenchController):
@@ -461,9 +987,15 @@ class NativeModernGUI(WorkbenchController):
         engine = QQmlApplicationEngine()
         bridge = NativeBridge(self)
         config_editor = ConfigEditor(PROJECT_ROOT / "config.json")
+        auto_reload = (not getattr(sys, "frozen", False)
+                       and os.environ.get("UNIPUS_UI_AUTORELOAD", "1") != "0")
+        reloader = UiReloader(engine, bridge, config_editor, QML_DIR / "Main.qml",
+                              watch=auto_reload)
+        self.check_for_update()
         engine.rootContext().setContextProperty("configEditor", config_editor)
         engine.rootContext().setContextProperty("workbench", bridge)
         engine.rootContext().setContextProperty("taskModel", bridge.task_model)
+        engine.rootContext().setContextProperty("uiReloader", reloader)
         pulse = QTimer()
         pulse.timeout.connect(lambda: None)
         pulse.start(100)
@@ -492,7 +1024,9 @@ class NativeModernGUI(WorkbenchController):
                 def capture():
                     destination = Path(screenshot).resolve()
                     destination.parent.mkdir(parents=True, exist_ok=True)
-                    if not window.grabWindow().save(str(destination)):
+                    roots = reloader.current_engine().rootObjects()
+                    target = roots[0] if roots else window
+                    if not target.grabWindow().save(str(destination)):
                         qt_logger.warning("截图保存失败：%s", destination)
                 schedule(1000, capture)
             if close_after:
@@ -508,7 +1042,9 @@ class NativeModernGUI(WorkbenchController):
             for sig, previous in previous_signals.items():
                 signal.signal(sig, previous)
             self.close()
-            delete_qt_object(engine)
+            reloader.shutdown()
+            delete_qt_object(reloader.current_engine())
+            delete_qt_object(reloader)
             delete_qt_object(bridge)
             qInstallMessageHandler(previous_handler)
             qt_logger.removeHandler(log_file)

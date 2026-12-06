@@ -26,7 +26,7 @@ import {
   type SelectUnitOptions,
 } from './courseCatalog';
 import { withOpenCapture, type OpenCaptureState, type SubmitMonitor } from './bootstrap';
-import { hasDirectoryContainers } from './playerDetect';
+import { hasDirectoryContainers, hasLegacyMenuCatalog } from './playerDetect';
 import { sleep } from '../core/py';
 import {
   elementText,
@@ -240,7 +240,7 @@ function openObserved(
   if (capture && capture.urls.length > 0) return true;
   if (win && currentHref(win) !== hrefBefore) return true;
   try {
-    if (!hasDirectoryContainers(doc)) return true;
+    if (!hasDirectoryContainers(doc) && !hasLegacyMenuCatalog(doc)) return true;
   } catch {
     // ignore
   }
@@ -426,15 +426,20 @@ export async function openCatalogTask(
   const hasUnitRef =
     String(task._unit_id ?? '').length > 0 ||
     (typeof task._unit_idx === 'number' && Number.isInteger(task._unit_idx));
+  let isLegacyMenuOnly = !doc.querySelector(UNIT_TAB_CONTAINER) && hasLegacyMenuCatalog(doc);
   const poll = pollContext(options);
-  if (hasUnitRef) {
+  if (hasUnitRef && !isLegacyMenuOnly) {
     // SPA 首屏：`DOMContentLoaded` 时 React 还没渲染出单元容器，先等它出现
     const waitUnitsMs = Math.max(
       0,
       Math.trunc(options.waitForUnitsMs ?? DEFAULT_WAIT_FOR_UNITS_MS),
     );
     const ready = await pollFor(
-      () => (unitTabCandidates(doc).length ? true : null),
+      () => {
+        if (unitTabCandidates(doc).length) return 'tabs' as const;
+        if (hasLegacyMenuCatalog(doc)) return 'legacy' as const;
+        return null;
+      },
       waitUnitsMs,
       poll,
     );
@@ -447,33 +452,37 @@ export async function openCatalogTask(
       );
       return 'not_ready';
     }
-    const tab = findUnitTab(task, doc);
-    if (!tab) {
-      emitCatalogLog(
-        logger,
-        `找不到目标单元（${task.unit_label || task._unit_id || task._unit_idx}），跳过任务: ${task.l1_title}`,
-        'warning',
-      );
-      return 'skipped';
-    }
-    try {
-      await selectCourseUnit(tab, {
-        doc,
-        win,
-        signal: options.signal,
-        nowFn: options.nowFn,
-        sleepFn: options.sleepFn,
-        ...(options.selectUnitOptions ?? {}),
-      });
-    } catch (error) {
-      emitCatalogLog(
-        logger,
-        `切换到单元失败，跳过任务: ${task.l1_title}（${
-          error instanceof Error ? error.message : String(error)
-        }）`,
-        'warning',
-      );
-      return 'skipped';
+    if (ready === 'legacy') {
+      isLegacyMenuOnly = true;
+    } else {
+      const tab = findUnitTab(task, doc);
+      if (!tab) {
+        emitCatalogLog(
+          logger,
+          `找不到目标单元（${task.unit_label || task._unit_id || task._unit_idx}），跳过任务: ${task.l1_title}`,
+          'warning',
+        );
+        return 'skipped';
+      }
+      try {
+        await selectCourseUnit(tab, {
+          doc,
+          win,
+          signal: options.signal,
+          nowFn: options.nowFn,
+          sleepFn: options.sleepFn,
+          ...(options.selectUnitOptions ?? {}),
+        });
+      } catch (error) {
+        emitCatalogLog(
+          logger,
+          `切换到单元失败，跳过任务: ${task.l1_title}（${
+            error instanceof Error ? error.message : String(error)
+          }）`,
+          'warning',
+        );
+        return 'skipped';
+      }
     }
   }
 
@@ -505,9 +514,24 @@ export async function openCatalogTask(
   // 对齐 Python `_open_catalog_task`（11053-11078）：计数口径按整个 Unit 内的同名任务，
   // 校验口径按章节解耦。先取同名第 `_name_occurrence` 个，再校验其章节是否与扫描一致；
   // 顺序颠倒（先按 section 过滤再取序号）会让跨章节同名任务的序号整体错位。
+  const expectedUnitIdx =
+    typeof task._unit_idx === 'number' && Number.isInteger(task._unit_idx)
+      ? task._unit_idx
+      : null;
   let mismatchReported = false;
   const pick = (): ReadTaskItem | null => {
-    const sameName = tasks.filter((item) => item.name.trim() === expectedName);
+    const sameName = tasks.filter((item) => {
+      if (item.name.trim() !== expectedName) return false;
+      if (
+        isLegacyMenuOnly &&
+        expectedUnitIdx !== null &&
+        typeof item.unitIdx === 'number' &&
+        item.unitIdx !== expectedUnitIdx
+      ) {
+        return false;
+      }
+      return true;
+    });
     const candidate = sameName[occurrence] ?? null;
     if (!candidate) return null;
     if (expectedSection && candidate.section.trim() !== expectedSection) {
@@ -699,7 +723,7 @@ export function handleConfirmDialog(doc?: Document | null): DialogKind {
   const win = target.defaultView ?? null;
   let containers: Element[] = [];
   try {
-    containers = [
+    const rawContainers = [
       ...target.querySelectorAll(
         '[role="dialog"], .ant-modal, .ant-modal-confirm, [class*="modal"], [class*="dialog"]',
       ),
@@ -707,6 +731,20 @@ export function handleConfirmDialog(doc?: Document | null): DialogKind {
       (element) =>
         isReallyVisible(element, win) && !element.classList.contains('ant-modal-mask'),
     );
+    // 兼容 Material-UI v0 弹窗：外层卡片无 class，仅顶部有 `.dialog-header-pc--dialog-header-*`，
+    // 需要沿 parentElement 上提一级才能覆盖正文与「确认/取消」按钮。
+    const seen = new Set<Element>();
+    for (const element of rawContainers) {
+      const cls = String(element.className ?? '');
+      const promoted =
+        cls.includes('dialog-header') && element.parentElement
+          ? element.parentElement
+          : element;
+      if (!seen.has(promoted) && isReallyVisible(promoted, win)) {
+        seen.add(promoted);
+        containers.push(promoted);
+      }
+    }
   } catch {
     return 'none';
   }
@@ -1057,6 +1095,18 @@ export function findNextPageButton(doc?: Document | null): HTMLElement | null {
   return null;
 }
 
+/** 顶部任务栏页签（如 `Get the skills` → `Use the skills` → `Think and speak`）。 */
+export function findNextHeaderTab(doc?: Document | null): HTMLElement | null {
+  const target = resolveDocument(doc);
+  if (!target) return null;
+  const win = target.defaultView ?? null;
+  const tabs = [...target.querySelectorAll('.headerbar ul.TabsBox > li')];
+  const activeIdx = tabs.findIndex((li) => li.classList.contains('active'));
+  if (activeIdx < 0 || activeIdx + 1 >= tabs.length) return null;
+  const link = tabs[activeIdx + 1].querySelector('a.topTab');
+  return link && isReallyVisible(link, win) ? (link as HTMLElement) : null;
+}
+
 /** `_generate_questions_signature`（`md5(...) .slice(0,16)`）。 */
 export function generateQuestionsSignature(
   questions: readonly Question[],
@@ -1073,9 +1123,33 @@ export function generateQuestionsSignature(
     let textPreview = String(question.text ?? '').replace(/\s+/g, ' ').trim();
     if (type === QuestionType.RECORD || type === QuestionType.ORAL_ALOUD) {
       const stable = (question.record_items ?? [])
-        .map((item) => String(item.prompt ?? item.text ?? '').trim())
+        .map((item) => String(item.text || item.prompt || '').trim())
         .filter(Boolean);
-      textPreview = stable.join('|');
+      if (stable.length) textPreview = stable.join('|');
+    }
+    if (type === QuestionType.VIDEO || type === QuestionType.AUDIO) {
+      const mediaEl = question.element?.querySelector?.('video, audio') ??
+        (question.element?.matches?.('video, audio') ? question.element : null);
+      const mediaSrc = String(
+        mediaEl?.getAttribute('src') ??
+          (mediaEl as { currentSrc?: string } | null)?.currentSrc ??
+          '',
+      )
+        .split('#')[0]
+        .trim();
+      if (mediaSrc) textPreview = `${textPreview}|${mediaSrc}`;
+    }
+    if (type === QuestionType.VIDEO || type === QuestionType.AUDIO) {
+      const mediaEl = question.element?.querySelector?.('video, audio') ??
+        (question.element?.matches?.('video, audio') ? question.element : null);
+      const mediaSrc = String(
+        mediaEl?.getAttribute('src') ??
+          (mediaEl as { currentSrc?: string } | null)?.currentSrc ??
+          '',
+      )
+        .split('#')[0]
+        .trim();
+      if (mediaSrc) textPreview = `${textPreview}|${mediaSrc}`;
     }
     const optionPreview = (question.options ?? [])
       .slice(0, 4)
