@@ -29,6 +29,7 @@ import {
   parseNumberedMap,
 } from '../core/answerParser';
 import { DEFAULT_CONFIG, isAiConfigured } from '../core/config';
+import { gmRequestPromise } from '../core/gm';
 import { Logger } from '../core/logger';
 import { sleep } from '../core/py';
 import { shouldSkipPublishGroupFast, shouldSkipRecordQuestion } from '../core/recordSkip';
@@ -143,6 +144,8 @@ export interface TaskOrchestratorOptions {
   now?: () => number;
   sleepFn?: (ms: number) => Promise<void>;
   signal?: AbortSignal;
+  /** 可选纯文本拉取器（用于拉取视频内置 `.vtt`/`.srt` 字幕；测试可注入）。 */
+  fetchText?: (url: string) => Promise<string>;
   /** 低分重做时平台给出的答案解析；非空时追加到 AI prompt 并禁用预取。 */
   retryHint?: string;
 }
@@ -267,11 +270,94 @@ const SKIP_ANSWER_API_TYPES: ReadonlySet<string> = new Set([
 
 const RECORD_TYPES: ReadonlySet<string> = new Set(['RECORD', 'ORAL_ALOUD']);
 
-const MEDIA_ELEMENT_SELECTOR =
-  '[data-lexical-node-type="insert-video"] video, [data-lexical-node-type="insert-audio"] audio';
+const MEDIA_WRAPPER_SELECTOR =
+  '[data-lexical-node-type="insert-video"], [data-lexical-node-type="insert-audio"]';
 
 function attrOf(element: Element | null | undefined, name: string): string {
   return String(element?.getAttribute(name) ?? '').trim();
+}
+
+/** 词典 / Word bank 行内生词朗读音频（`data-media-inline="true"`）不是任务或题组听力材料。 */
+function isInlineWordAudio(element: Element | null | undefined): boolean {
+  if (!element) return false;
+  const wrapper =
+    element.closest('[data-lexical-node-type="insert-audio"]') ?? element;
+  return attrOf(wrapper, 'data-media-inline').toLowerCase() === 'true';
+}
+
+/** 从 `data-subtitle-array` 中提取官方字幕地址（优先 WebVTT / SRT）。 */
+function extractSubtitleUrl(wrapper: Element): string {
+  const raw =
+    attrOf(wrapper, 'data-subtitle-array') ||
+    attrOf(wrapper.querySelector('[data-subtitle-array]'), 'data-subtitle-array');
+  if (!raw) return '';
+  try {
+    const list = JSON.parse(raw);
+    if (!Array.isArray(list)) return '';
+    const items = list.filter(
+      (item): item is Record<string, unknown> =>
+        Boolean(item) &&
+        typeof item === 'object' &&
+        typeof (item as Record<string, unknown>).fileUrl === 'string',
+    );
+    if (!items.length) return '';
+    const preferred =
+      items.find((item) => {
+        const suffix = String(item.suffix ?? '').toLowerCase();
+        const type = String(item.fileType ?? '').toLowerCase();
+        const url = String(item.fileUrl ?? '').toLowerCase();
+        return suffix === 'vtt' || type.includes('vtt') || /\.vtt(?:$|[?#])/i.test(url);
+      }) ??
+      items.find((item) => {
+        const suffix = String(item.suffix ?? '').toLowerCase();
+        const url = String(item.fileUrl ?? '').toLowerCase();
+        return suffix === 'srt' || /\.srt(?:$|[?#])/i.test(url);
+      }) ??
+      items[0];
+    return String(preferred.fileUrl ?? '').trim();
+  } catch {
+    return '';
+  }
+}
+
+/** 清洗 WebVTT / SRT 字幕为纯文本稿（去除时间轴、序号、头信息与标签）。 */
+export function parseSubtitleText(raw: string): string {
+  const lines = String(raw ?? '')
+    .replace(/^\uFEFF/, '')
+    .replace(/\r\n?/g, '\n')
+    .split('\n');
+  const out: string[] = [];
+  let inNote = false;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      inNote = false;
+      continue;
+    }
+    if (inNote) continue;
+    if (/^WEBVTT\b/i.test(trimmed)) continue;
+    if (/^(?:NOTE|STYLE|REGION)\b/i.test(trimmed)) {
+      inNote = true;
+      continue;
+    }
+    if (/^(?:Kind|Language)\s*:/i.test(trimmed)) continue;
+    if (/^\d+$/.test(trimmed)) continue;
+    if (/^\d{1,2}:\d{2}(?::\d{2})?[.,]\d{3}\s*-->\s*\d{1,2}:\d{2}/.test(trimmed)) continue;
+    const cleaned = trimmed
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/&amp;/gi, '&')
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;/gi, "'")
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!cleaned) continue;
+    if (out[out.length - 1] === cleaned) continue;
+    out.push(cleaned);
+  }
+  return out.join(' ').replace(/\s+/g, ' ').trim();
 }
 
 function normalizeConfig(config: Partial<UserConfig> | UserConfig | undefined): UserConfig {
@@ -319,6 +405,7 @@ export class TaskOrchestrator {
   private readonly _win: Window | null;
   private readonly _signal?: AbortSignal;
   private readonly _retryHint: string;
+  private readonly _fetchText?: (url: string) => Promise<string>;
   private readonly _logHook?: (
     message: string,
     level?: 'info' | 'warning' | 'error' | 'success' | 'debug',
@@ -340,6 +427,7 @@ export class TaskOrchestrator {
     this._win = options.win ?? null;
     this._signal = options.signal;
     this._retryHint = String(options.retryHint ?? '').trim();
+    this._fetchText = options.fetchText;
     this._logHook = options.log;
     this.logger = options.logger ?? new Logger({ config: this.config });
     this.aiClient =
@@ -1590,9 +1678,92 @@ export class TaskOrchestrator {
     }
   }
 
+  /** 拉取纯文本资源（例如视频内置 `.vtt`/`.srt` 字幕），优先走 GM 跨域请求。 */
+  private async _loadTextUrl(url: string): Promise<string> {
+    if (this._fetchText) {
+      try {
+        return String((await this._fetchText(url)) ?? '');
+      } catch {
+        return '';
+      }
+    }
+    try {
+      const response = await gmRequestPromise({
+        method: 'GET',
+        url,
+        headers: { Referer: 'https://ucontent.unipus.cn/' },
+        responseType: 'text',
+        timeout: 15000,
+      });
+      if (response.status >= 200 && response.status < 300) {
+        return String(response.text ?? '');
+      }
+    } catch {
+      // 降级到原生 fetch（例如无 GM API 环境）
+    }
+    if (typeof fetch === 'function') {
+      try {
+        const res = await fetch(url);
+        if (res.ok) return await res.text();
+      } catch {
+        // ignore
+      }
+    }
+    return '';
+  }
+
+  /** 若视频容器尚未挂载 `<video>`（如懒加载封面），滚动并点击封面触发挂载。 */
+  private async _ensureMediaElement(
+    wrapper: Element,
+    isVideo: boolean,
+    signal?: AbortSignal,
+    timeoutMs = 8000,
+  ): Promise<HTMLMediaElement | null> {
+    const tag = isVideo ? 'video' : 'audio';
+    const existing = wrapper.querySelector(tag) as HTMLMediaElement | null;
+    if (existing) return existing;
+    if (!isVideo) return null;
+    const findPoster = (): Element | null =>
+      wrapper.querySelector(
+        '[class*="i-adaptive-video_container"], [class*="videoNodeView"], [class*="poster"], ' +
+          '.vjs-big-play-button, [class*="play"], img, button',
+      );
+    const poster = findPoster();
+    if (!poster) return null;
+    const win = wrapper.ownerDocument.defaultView ?? this._win;
+    try {
+      wrapper.scrollIntoView?.({ block: 'center' });
+    } catch {
+      // ignore
+    }
+    safeClick(poster, win);
+    const start = this.now();
+    const pollMs = 200;
+    const maxAttempts = Math.max(1, Math.ceil(timeoutMs / pollMs) + 1);
+    let retriedClick = false;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      if (this._stop(signal)) return null;
+      const mounted = wrapper.querySelector('video') as HTMLMediaElement | null;
+      if (mounted) return mounted;
+      if (!retriedClick && this.now() - start >= 2500) {
+        retriedClick = true;
+        const again = findPoster();
+        if (again) safeClick(again, win);
+      }
+      if (this.now() - start >= timeoutMs) break;
+      try {
+        await this.sleepFn(pollMs);
+      } catch {
+        return null;
+      }
+    }
+    return wrapper.querySelector('video') as HTMLMediaElement | null;
+  }
+
   /**
-   * `_publish_play_task_media`：播放任务内 `insert-video` / `insert-audio` 媒体，
-   * 跳过已提交题组，等到 `ended === true` 才算完成；任一媒体失败返回 `null`。
+   * `_publish_play_task_media`：播放当前任务范围内的 `insert-video` / `insert-audio` 媒体，
+   * 跳过已提交题组、跨小节媒体与行内生词发音，唤醒懒加载封面并等到自然 `ended === true`；
+   * 任一媒体播放失败返回 `null`。
    */
   private async _playTaskMedia(
     doc: Document,
@@ -1600,12 +1771,13 @@ export class TaskOrchestrator {
     signal?: AbortSignal,
     options: { mediaTimeoutMs?: number; mediaPollMs?: number } = {},
   ): Promise<number | null> {
-    const media = [...doc.querySelectorAll(MEDIA_ELEMENT_SELECTOR)] as HTMLMediaElement[];
+    const wrappers = [...doc.querySelectorAll(MEDIA_WRAPPER_SELECTOR)];
     let played = 0;
-    for (const element of media) {
+    for (const wrapper of wrappers) {
       if (this._stop(signal)) return null;
-      if (this._playedMediaElements.has(element)) continue;
-      const group = element.closest('[data-ipublish-question-group-type]');
+      if (isInlineWordAudio(wrapper)) continue;
+      const isVideo = attrOf(wrapper, 'data-lexical-node-type') === 'insert-video';
+      const group = wrapper.closest('[data-ipublish-question-group-type]');
       if (group) {
         const key = this.v3Parser.groupKey(group);
         if (
@@ -1616,47 +1788,77 @@ export class TaskOrchestrator {
         ) {
           continue;
         }
+      } else if (scope && (scope.select(doc, [wrapper]) ?? []).length === 0) {
+        continue;
       }
-      if (!(await this._playMediaElement(element, signal, options))) return null;
+      const element = await this._ensureMediaElement(wrapper, isVideo, signal);
+      if (!element) continue;
+      if (this._playedMediaElements.has(element)) continue;
+      if (!(await this._playMediaElement(element, signal, options, wrapper))) return null;
       this._playedMediaElements.add(element);
       played += 1;
     }
     return played;
   }
 
-  /** 单个任务媒体元素：play → 轮询 ended → pause。 */
+  /** 单个任务媒体元素：play → 轮询自然 ended → pause（支持停滞重试与动态 duration 超时）。 */
   private async _playMediaElement(
     element: HTMLMediaElement,
     signal?: AbortSignal,
     options: { mediaTimeoutMs?: number; mediaPollMs?: number } = {},
+    wrapper?: Element | null,
   ): Promise<boolean> {
     const pollMs = Math.max(20, Math.trunc(options.mediaPollMs ?? 500));
+    const rate = Math.max(0.5, Number(this.config.video_playback_rate) || 2);
+    const win = (wrapper ?? element).ownerDocument?.defaultView ?? this._win;
     try {
       element.scrollIntoView?.({ block: 'center' });
     } catch {
       // ignore
     }
-    try {
-      element.muted = true;
-      element.playbackRate = Number(this.config.video_playback_rate) || 2;
-      // P2-4：首次 `play()` 被拒（自动播放策略 / `AbortError`）不上抛，
-      // 降级为 warning 后进入下方停滞重试循环（靠 `ended` / timeout 收口）。
-      const playing = element.play();
-      if (playing && typeof (playing as Promise<void>).then === 'function') {
-        (playing as Promise<void>).catch(() => {
-          this._log('   任务媒体播放启动被拒，进入停滞重试', 'warning');
-        });
+    const kickPlay = (clickTrigger = false): void => {
+      if (clickTrigger && wrapper) {
+        const trigger =
+          wrapper.querySelector(
+            '.vjs-big-play-button, [class*="playBtn"], [class*="play-btn"], ' +
+              '[class*="i-adaptive-video_container"], [class*="play"], button',
+          ) ?? element;
+        safeClick(trigger, win);
       }
-    } catch {
-      this._log('   任务媒体播放启动被拒，进入停滞重试', 'warning');
-    }
-    const duration = Number((element as unknown as { duration?: unknown }).duration);
-    const timeout = Math.max(
-      1000,
-      options.mediaTimeoutMs ??
-        (Number.isFinite(duration) && duration > 0 ? duration * 1000 + 60000 : 60000),
-    );
+      try {
+        element.muted = true;
+        element.playbackRate = rate;
+        // P2-4：首次 `play()` 被拒（自动播放策略 / `AbortError`）不上抛，
+        // 降级为 warning 后进入下方停滞重试循环（靠 `ended` / timeout 收口）。
+        const playing = element.play();
+        if (playing && typeof (playing as Promise<void>).then === 'function') {
+          (playing as Promise<void>).catch(() => {
+            if (!clickTrigger) {
+              this._log('   任务媒体播放启动被拒，进入停滞重试', 'warning');
+            }
+          });
+        }
+      } catch {
+        if (!clickTrigger) {
+          this._log('   任务媒体播放启动被拒，进入停滞重试', 'warning');
+        }
+      }
+    };
+    kickPlay(false);
+
+    const hasExplicitTimeout = typeof options.mediaTimeoutMs === 'number';
+    const computeTimeout = (): number => {
+      if (hasExplicitTimeout) return Math.max(1000, options.mediaTimeoutMs!);
+      const dur = Number((element as unknown as { duration?: unknown }).duration);
+      if (Number.isFinite(dur) && dur > 0) {
+        return Math.max(60000, Math.ceil((dur / rate) * 1000) + 90000);
+      }
+      return 120000;
+    };
     const start = this.now();
+    let lastCurrent = Number((element as unknown as { currentTime?: unknown }).currentTime) || 0;
+    let lastProgressAt = start;
+    let lastKickAt = start;
     let attempts = 0;
     let finished = false;
     for (;;) {
@@ -1670,10 +1872,26 @@ export class TaskOrchestrator {
         finished = true;
         break;
       }
+      const curTime = Number((element as unknown as { currentTime?: unknown }).currentTime) || 0;
+      const now = this.now();
+      if (curTime > lastCurrent + 0.05) {
+        lastCurrent = curTime;
+        lastProgressAt = now;
+      } else if (now - lastProgressAt >= 2500 && now - lastKickAt >= 3000) {
+        lastKickAt = now;
+        kickPlay(true);
+      }
+      const timeout = computeTimeout();
+      const stalledTooLong =
+        !hasExplicitTimeout &&
+        isLayoutAvailable(win) &&
+        now - lastProgressAt >= 30000 &&
+        curTime <= 0.1;
       if (
         attempts > 100000 ||
-        this.now() - start >= timeout ||
-        attempts * pollMs > timeout + pollMs
+        now - start >= timeout ||
+        attempts * pollMs > timeout + pollMs ||
+        stalledTooLong
       ) {
         break;
       }
@@ -1695,21 +1913,23 @@ export class TaskOrchestrator {
     return true;
   }
 
-  /** 题组内（含任务级）的 `insert-audio` / `insert-video` 包装元素。 */
-  private _groupMediaWrappers(groupEl: Element): Element[] {
+  /** 题组内（含当前任务范围内）的 `insert-audio` / `insert-video` 包装元素（排除行内生词发音）。 */
+  private _groupMediaWrappers(groupEl: Element, scope?: PublishTaskScope | null): Element[] {
     const wrappers = [
-      ...groupEl.querySelectorAll(
-        '[data-lexical-node-type="insert-audio"], [data-lexical-node-type="insert-video"]',
-      ),
-    ];
+      ...groupEl.querySelectorAll(MEDIA_WRAPPER_SELECTOR),
+    ].filter((wrapper) => !isInlineWordAudio(wrapper));
     const seen = new Set(wrappers);
-    for (const wrapper of groupEl.ownerDocument.querySelectorAll(
-      '[data-lexical-node-type="insert-audio"], [data-lexical-node-type="insert-video"]',
-    )) {
+    const externalCandidates: Element[] = [];
+    for (const wrapper of groupEl.ownerDocument.querySelectorAll(MEDIA_WRAPPER_SELECTOR)) {
       if (seen.has(wrapper)) continue;
+      if (isInlineWordAudio(wrapper)) continue;
       if (wrapper.closest('[data-ipublish-question-group-type]')) continue;
-      wrappers.push(wrapper);
+      externalCandidates.push(wrapper);
     }
+    const scopedExternal = scope
+      ? scope.select(groupEl.ownerDocument, externalCandidates) ?? []
+      : externalCandidates;
+    wrappers.push(...scopedExternal);
     return wrappers;
   }
 
@@ -1728,12 +1948,13 @@ export class TaskOrchestrator {
   }
 
   /**
-   * C-01：`_publish_prepare_media` 移植 —— 播放题组内的音视频并转写注入 AI 上下文。
+   * C-01：`_publish_prepare_media` 移植 —— 播放当前任务范围内的题组音视频并提取内置字幕/转写注入 AI 上下文。
    * 返回 `null` 表示成功，否则返回失败原因（调用方据此保留未完成）。
    */
   private async _prepareGroupMedia(
     groupEl: Element,
     options: {
+      scope?: PublishTaskScope | null;
       skipTranscription?: boolean;
       signal?: AbortSignal;
       mediaTimeoutMs?: number;
@@ -1741,31 +1962,49 @@ export class TaskOrchestrator {
     } = {},
   ): Promise<string | null> {
     const signal = options.signal;
-    for (const wrapper of this._groupMediaWrappers(groupEl)) {
+    for (const wrapper of this._groupMediaWrappers(groupEl, options.scope)) {
       if (this._stop(signal)) return '已停止';
       const isVideo = attrOf(wrapper, 'data-lexical-node-type') === 'insert-video';
-      const media = wrapper.querySelector(
-        isVideo ? 'video' : 'audio',
-      ) as HTMLMediaElement | null;
+      const media = await this._ensureMediaElement(wrapper, isVideo, signal);
       if (!media) {
         this._log('   音视频播放器未加载，不提交', 'error');
         return '音视频播放器未加载';
       }
       if (!this._playedMediaElements.has(media)) {
-        const played = await this._playMediaElement(media, signal, {
-          mediaTimeoutMs: options.mediaTimeoutMs,
-          mediaPollMs: options.mediaPollMs,
-        });
+        const played = await this._playMediaElement(
+          media,
+          signal,
+          {
+            mediaTimeoutMs: options.mediaTimeoutMs,
+            mediaPollMs: options.mediaPollMs,
+          },
+          wrapper,
+        );
         if (!played) return '音视频播放失败';
         this._playedMediaElements.add(media);
       }
       if (options.skipTranscription) continue;
       const url = this._mediaSrc(wrapper, isVideo);
+      const cleanUrl = url.split('#')[0];
+      // 优先读取视频节点内置官方字幕（data-subtitle-array 的 .vtt/.srt），免在线转写
+      if (isVideo) {
+        const subtitleUrl = extractSubtitleUrl(wrapper);
+        const subtitleKey = cleanUrl || subtitleUrl;
+        if (subtitleUrl && (!subtitleKey || !this._transcribedMediaUrls.has(subtitleKey))) {
+          const rawSubtitle = await this._loadTextUrl(subtitleUrl);
+          const subtitleText = parseSubtitleText(rawSubtitle);
+          if (subtitleText.length >= 20) {
+            if (subtitleKey) this._transcribedMediaUrls.add(subtitleKey);
+            this._log(`   已读取视频内置字幕（${subtitleText.length} 字），跳过在线转写`);
+            this.aiClient?.addVideoTranscriptIfNew?.(subtitleText);
+            continue;
+          }
+        }
+      }
       if (!url) {
         this._log('   未找到可下载的音视频材料，不提交', 'error');
         return '未找到可下载的音视频材料';
       }
-      const cleanUrl = url.split('#')[0];
       if (!cleanUrl || this._transcribedMediaUrls.has(cleanUrl)) continue;
       const transcriber = this.transcriber;
       if (
@@ -2044,6 +2283,7 @@ export class TaskOrchestrator {
         if (!answers.length && group.kind === 'record') {
           // C-01：先播放题组内音视频（录音题一般无转写需要，但可能带材料）
           const mediaError = await this._prepareGroupMedia(group.element, {
+            scope,
             skipTranscription: false,
             signal,
             mediaTimeoutMs: options.mediaTimeoutMs,
@@ -2093,6 +2333,7 @@ export class TaskOrchestrator {
           }
           // C-01：播放并转写题组内音视频，把转写注入 AI 上下文后再提问
           const mediaError = await this._prepareGroupMedia(group.element, {
+            scope,
             skipTranscription: options.skipTranscription === true,
             signal,
             mediaTimeoutMs: options.mediaTimeoutMs,
@@ -2120,6 +2361,7 @@ export class TaskOrchestrator {
         } else if (group.kind !== 'record') {
           // 官方答案命中：只播放题组音视频，跳过转写
           const mediaError = await this._prepareGroupMedia(group.element, {
+            scope,
             skipTranscription: true,
             signal,
             mediaTimeoutMs: options.mediaTimeoutMs,
