@@ -2637,4 +2637,131 @@ describe('v3 batch-2 parity regressions', () => {
     expect(ok).toBe(true);
     expect(display.querySelector('img')?.getAttribute('src')).toBe('https://cdn.example/b.png');
   });
+
+  it('keeps parsed explicit blank order when executing dropdowns whose DOM order is reversed', async () => {
+    const { win, doc } = createWindow(`
+      <div data-ipublish-question-group-type="fill_blanks_dropdown_group" id="g-dd-reorder">
+        <div data-question-id="qd-reorder" data-ipublish-question-type="fill_blanks_dropdown">
+          <table>
+            <tr>
+              <td>
+                <span data-dig-empty-id="dd-2">
+                  <span class="digEmptyIndexIcon">(2)</span>
+                  <div class="selectTrigger" data-slot="2"><span class="selection-item">请选择</span></div>
+                </span>
+              </td>
+              <td>
+                <span data-dig-empty-id="dd-1">
+                  <span class="digEmptyIndexIcon">(1)</span>
+                  <div class="selectTrigger" data-slot="1"><span class="selection-item">请选择</span></div>
+                </span>
+              </td>
+            </tr>
+          </table>
+        </div>
+      </div>
+    `);
+    for (const trigger of doc.querySelectorAll('.selectTrigger')) {
+      trigger.addEventListener('click', () => {
+        for (const existing of doc.querySelectorAll('.digEmptySelectView_dropdownContent')) {
+          existing.remove();
+        }
+        const popup = doc.createElement('div');
+        popup.className = 'digEmptySelectView_dropdownContent';
+        popup.innerHTML =
+          '<div class="optionItem">alpha</div><div class="optionItem">beta</div>';
+        for (const option of popup.querySelectorAll('.optionItem')) {
+          option.addEventListener('click', () => {
+            trigger.querySelector('.selection-item')!.textContent = option.textContent;
+            popup.remove();
+          });
+        }
+        doc.body.appendChild(popup);
+      });
+    }
+
+    const parsed = parser(win).parseGroup(groupOf(doc, 'g-dd-reorder'));
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].blank_ids).toEqual(['dd-1', 'dd-2']);
+
+    const clock = fakeClock();
+    const exec = new PublishAnswerExecutor({
+      win,
+      now: clock.now,
+      sleepFn: (ms) => clock.sleepFn(ms),
+      dropdownTimeoutMs: 500,
+    });
+    const ok = await exec.executeGroup(groupOf(doc, 'g-dd-reorder'), parsed, ['1.alpha 2.beta']);
+    expect(ok).toBe(true);
+    expect(doc.querySelector('[data-slot="1"] .selection-item')?.textContent).toBe('alpha');
+    expect(doc.querySelector('[data-slot="2"] .selection-item')?.textContent).toBe('beta');
+  });
+
+  it('fails image dropdown confirmation when clicking option B renders a different image', async () => {
+    const { win, doc } = createWindow(`
+      <div data-ipublish-question-group-type="fill_blanks_dropdown_group" id="g-img-dd-wrong">
+        <div data-question-id="qd-img-wrong" data-ipublish-question-type="fill_blanks_dropdown">
+          <span data-dig-empty-id="dd-img-wrong">
+            <div class="selectTrigger">
+              <div class="ant-dropdown-trigger" role="combobox">
+                <span class="user-answer-text">请选择</span>
+              </div>
+            </div>
+          </span>
+        </div>
+      </div>
+    `);
+    const triggerBtn = doc.querySelector('.ant-dropdown-trigger')!;
+    const display = doc.querySelector('.user-answer-text')!;
+    triggerBtn.addEventListener('click', () => {
+      const popup = doc.createElement('div');
+      popup.className = 'digEmptySelectView_dropdownContent';
+      popup.innerHTML =
+        '<div class="optionItem" id="opt-a"><img src="https://cdn.example/a.png" /></div>' +
+        '<div class="optionItem" id="opt-b"><img src="https://cdn.example/b.png" /></div>';
+      popup.querySelector('#opt-b')!.addEventListener('click', () => {
+        display.innerHTML = '<img src="https://cdn.example/wrong.png" />';
+        popup.remove();
+      });
+      doc.body.appendChild(popup);
+    });
+
+    const parsed = parser(win).parseGroup(groupOf(doc, 'g-img-dd-wrong'));
+    const clock = fakeClock();
+    const exec = new PublishAnswerExecutor({
+      win,
+      now: clock.now,
+      sleepFn: (ms) => clock.sleepFn(ms),
+      dropdownTimeoutMs: 200,
+    });
+    const ok = await exec.executeGroup(groupOf(doc, 'g-img-dd-wrong'), parsed, ['1.B']);
+    expect(ok).toBe(false);
+    expect(display.querySelector('img')?.getAttribute('src')).toBe('https://cdn.example/wrong.png');
+  });
+
+  it('does not treat an unanswered single-choice group as submitted when it contains hidden submitted labels', () => {
+    const { win, doc } = createWindow(`
+      <div data-ipublish-question-group-type="single_choice_group" id="g-unanswered-choice">
+        <div data-question-id="qs-1" data-ipublish-question-type="single_choice">
+          <div class="editor-content">Pick one option.</div>
+          <div class="answer_option" data-option-value="A">A. Alpha</div>
+          <div class="answer_option" data-option-value="B">B. Beta</div>
+        </div>
+        <span class="status-tag" style="display: none">已提交</span>
+        <div class="state-badge" hidden>已提交</div>
+        <span class="status-tip" aria-hidden="true">重新作答</span>
+        <div style="display: none"><button type="button">已提交</button></div>
+        <button type="button" data-ipublish-event-type="question-submit">提交</button>
+      </div>
+      <div data-ipublish-question-group-type="single_choice_group" id="g-submitted-choice">
+        <div data-question-id="qs-2" data-ipublish-question-type="single_choice">
+          <div class="editor-content">Already submitted.</div>
+        </div>
+        <span class="status-tag">已提交</span>
+      </div>
+    `);
+    const p = parser(win);
+    expect(p.groupSubmitted(doc.getElementById('g-unanswered-choice')!)).toBe(false);
+    expect(p.groupSubmitted(doc.getElementById('g-submitted-choice')!)).toBe(true);
+  });
 });

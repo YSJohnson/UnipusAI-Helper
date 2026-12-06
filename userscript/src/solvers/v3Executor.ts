@@ -482,13 +482,20 @@ export class PublishAnswerExecutor {
   // 下拉候选抓取
   // ----------------------------------------------------------------------- //
 
+  private _resolveDropdownTrigger(item: Element): Element {
+    if (item.tagName === 'SELECT') return item;
+    if (item.matches(DROPDOWN_TRIGGER_SELECTORS.join(', '))) return item;
+    return first(item, DROPDOWN_TRIGGER_SELECTORS, this.win) ?? item;
+  }
+
   private _dropdownTriggers(groupEl: Element): Element[] {
-    const blanks = [...groupEl.querySelectorAll('span[data-dig-empty-id]')];
+    const blanks = [...groupEl.querySelectorAll('[data-dig-empty-id]')].filter(
+      (el) => !el.closest('[data-dig-empty-id] [data-dig-empty-id]'),
+    );
     const out: Element[] = [];
     const seen = new Set<Element>();
     for (const blank of blanks) {
-      const local = first(blank, DROPDOWN_TRIGGER_SELECTORS, this.win);
-      const trigger = local ?? blank;
+      const trigger = this._resolveDropdownTrigger(blank);
       if (!seen.has(trigger)) {
         seen.add(trigger);
         out.push(trigger);
@@ -831,12 +838,76 @@ export class PublishAnswerExecutor {
     return textOf(trigger);
   }
 
+  private _elementImageTokens(el: Element): string[] {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const img of el.querySelectorAll('img')) {
+      for (const candidate of [
+        String(img.getAttribute('src') ?? '').trim(),
+        String((img as HTMLImageElement).src ?? '').trim(),
+      ]) {
+        if (!candidate || seen.has(candidate)) continue;
+        seen.add(candidate);
+        out.push(candidate);
+      }
+    }
+    return out;
+  }
+
+  private _optionIdentityTokens(el: Element): string[] {
+    const attrs = ['data-option-value', 'data-value', 'data-option-id', 'data-key', 'aria-label', 'title'];
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const push = (raw: string) => {
+      const token = normalizeDropdownText(raw);
+      if (!token || isDropdownPlaceholder(token) || seen.has(token)) return;
+      seen.add(token);
+      out.push(token);
+    };
+    const nodes: Element[] = [
+      el,
+      ...el.querySelectorAll(
+        'img, [class*="selection-item"], [class*="digEmptySelectView_content"], [class*="selectValue"], .user-answer-text',
+      ),
+    ];
+    for (const node of nodes) {
+      for (const name of attrs) {
+        push(attr(node, name));
+      }
+      if (node.tagName === 'IMG') {
+        push(attr(node, 'alt'));
+      }
+    }
+    return out;
+  }
+
+  private _svgSignatures(el: Element): string[] {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const svg of el.querySelectorAll('svg')) {
+      const useEl = svg.querySelector('use');
+      const href =
+        String(useEl?.getAttribute('href') ?? useEl?.getAttribute('xlink:href') ?? '').trim();
+      const signature = href || String(svg.outerHTML ?? '').replace(/\s+/g, '');
+      if (!signature || seen.has(signature)) continue;
+      seen.add(signature);
+      out.push(signature);
+    }
+    return out;
+  }
+
   private async _answerDropdown(
     question: PublishQuestion,
     answer: string,
     signal?: AbortSignal,
   ): Promise<boolean> {
-    const triggers = this._dropdownTriggers(question.element as Element);
+    const parsedInputs = (question.inputs ?? []).filter(
+      (item): item is Element =>
+        Boolean(item) && typeof item === 'object' && (item as Node).nodeType === 1,
+    );
+    const triggers = parsedInputs.length
+      ? parsedInputs.map((item) => this._resolveDropdownTrigger(item))
+      : this._dropdownTriggers(question.element as Element);
     const count = questionAnswerCount(question) || triggers.length;
     const values = parseBankedAnswer(answer, count).map((value) => cleanText(value));
     if (
@@ -860,9 +931,6 @@ export class PublishAnswerExecutor {
       }
 
       const before = this._answeredTriggerText(trigger);
-      const beforeImgs = [...trigger.querySelectorAll('img')]
-        .map((img) => String(img.getAttribute('src') || (img as HTMLImageElement).src || '').trim())
-        .filter(Boolean);
       if (!isDropdownPlaceholder(before) && normalizeDropdownText(before) === normalizeDropdownText(choice)) {
         continue;
       }
@@ -877,6 +945,7 @@ export class PublishAnswerExecutor {
         signal,
       );
       const popup = popupReady ? this._findPopup(trigger) : null;
+      let clickedMediaOption = false;
       if (popup) {
         const options = queryAll(popup, DROPDOWN_OPTION_SELECTORS.join(', '), this.win);
         const normalizedChoice = normalizeDropdownText(choice);
@@ -900,41 +969,54 @@ export class PublishAnswerExecutor {
             );
           });
         if (target) {
-          const optionImgs = [...target.querySelectorAll('img')]
-            .map((img) => String(img.getAttribute('src') || (img as HTMLImageElement).src || '').trim())
-            .filter(Boolean);
+          const optionText = normalizeDropdownText(textOf(target));
+          const optionImgs = this._elementImageTokens(target);
+          const optionIds = this._optionIdentityTokens(target);
+          const optionSvgs = this._svgSignatures(target);
           const isMediaOption =
-            optionImgs.length > 0 || (!textOf(target) && Boolean(target.querySelector('img, svg, canvas')));
+            optionImgs.length > 0 || (!optionText && Boolean(target.querySelector('img, svg, canvas')));
+          clickedMediaOption = isMediaOption;
           safeClick(target, this.win);
           const selected = await this._waitUntil(
             () => {
               const curText = this._answeredTriggerText(trigger);
+              const normalizedCur = normalizeDropdownText(curText);
+              if (!isMediaOption) {
+                return Boolean(
+                  normalizedChoice &&
+                    (normalizedCur === normalizedChoice ||
+                      (!isDropdownPlaceholder(curText) &&
+                        normalizedCur.includes(normalizedChoice))),
+                );
+              }
               if (
-                normalizedChoice &&
-                (normalizeDropdownText(curText) === normalizedChoice ||
-                  (!isDropdownPlaceholder(curText) &&
-                    normalizeDropdownText(curText).includes(normalizedChoice)))
+                optionText &&
+                (normalizedCur === optionText ||
+                  (!isDropdownPlaceholder(curText) && normalizedCur.includes(optionText)))
               ) {
                 return true;
               }
-              if (isMediaOption) {
-                const afterImgs = [...trigger.querySelectorAll('img')]
-                  .map((img) => String(img.getAttribute('src') || (img as HTMLImageElement).src || '').trim())
-                  .filter(Boolean);
-                if (
-                  optionImgs.some((src) => afterImgs.includes(src)) ||
-                  afterImgs.length !== beforeImgs.length ||
-                  afterImgs.some((src, idx) => src !== beforeImgs[idx])
-                ) {
-                  return true;
+              if (!optionText && normalizedChoice && normalizedCur === normalizedChoice) {
+                return true;
+              }
+              if (optionImgs.length > 0) {
+                const afterImgs = this._elementImageTokens(trigger);
+                if (afterImgs.length > 0) {
+                  return optionImgs.some((src) => afterImgs.includes(src));
                 }
-                if (
-                  isDropdownPlaceholder(before) &&
-                  curText !== before &&
-                  Boolean(trigger.querySelector('img, svg, canvas'))
-                ) {
-                  return true;
+                if (optionIds.length > 0) {
+                  const triggerIds = this._optionIdentityTokens(trigger);
+                  return optionIds.some((id) => triggerIds.includes(id));
                 }
+                return false;
+              }
+              if (optionIds.length > 0) {
+                const triggerIds = this._optionIdentityTokens(trigger);
+                if (optionIds.some((id) => triggerIds.includes(id))) return true;
+              }
+              if (optionSvgs.length > 0) {
+                const afterSvgs = this._svgSignatures(trigger);
+                if (optionSvgs.some((sig) => afterSvgs.includes(sig))) return true;
               }
               return false;
             },
@@ -944,6 +1026,11 @@ export class PublishAnswerExecutor {
           );
           if (selected) continue;
         }
+      }
+
+      if (clickedMediaOption) {
+        this.log(`  下拉空 ${index + 1} 媒体选项未能确认与目标一致`);
+        return false;
       }
 
       // React onChange 回落（只认 onChange，不认 DOM 改写）。

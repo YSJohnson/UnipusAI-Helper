@@ -365,13 +365,44 @@ export class PublishQuestionParser {
     return `${groupType}:${id}:${questionIds}`;
   }
 
-  /** 组提交按钮或任意按钮文本命中已提交关键字。 */
+  /** 判断元素在题组内是否真正可见（含隐藏祖先与 aria-hidden）。 */
+  private _isVisibleWithin(el: Element, root: Element): boolean {
+    let node: Element | null = el;
+    while (node) {
+      const html = node as HTMLElement;
+      if (html.hidden === true || node.hasAttribute('hidden')) return false;
+      if (attr(node, 'aria-hidden').toLowerCase() === 'true') return false;
+      const inlineDisplay = String(html.style?.display ?? '').toLowerCase();
+      const inlineVisibility = String(html.style?.visibility ?? '').toLowerCase();
+      if (inlineDisplay === 'none' || inlineVisibility === 'hidden' || inlineVisibility === 'collapse') {
+        return false;
+      }
+      try {
+        const win = this.win ?? node.ownerDocument?.defaultView ?? null;
+        const style = win && typeof win.getComputedStyle === 'function' ? win.getComputedStyle(node) : null;
+        if (style) {
+          const display = String(style.display ?? '').toLowerCase();
+          const visibility = String(style.visibility ?? '').toLowerCase();
+          if (display === 'none' || visibility === 'hidden' || visibility === 'collapse') {
+            return false;
+          }
+        }
+      } catch {
+        // ignore
+      }
+      if (node === root) break;
+      node = node.parentElement;
+    }
+    return el.isConnected ? isReallyVisible(el, this.win) : true;
+  }
+
+  /** 组提交按钮或可见状态节点命中已提交关键字。 */
   groupSubmitted(element: Element): boolean {
     const buttons = [
       ...element.querySelectorAll(
         '[data-ipublish-event-type="question-submit"], button, [role="button"], [class*="submit"], [class*="btn"]',
       ),
-    ];
+    ].filter((button) => this._isVisibleWithin(button, element));
     if (
       buttons.some((button) =>
         SUBMITTED_KEYWORDS.some((keyword) => textOf(button).replace(/\s+/g, '').includes(keyword)),
@@ -379,8 +410,20 @@ export class PublishQuestionParser {
     ) {
       return true;
     }
-    return [...element.querySelectorAll('span, div')].some((el) => {
+    // 若仍存在可见的待提交按钮，说明题组尚未提交，避免被普通状态占位节点误判。
+    const hasPendingSubmitButton = buttons.some((button) => {
+      const compact = textOf(button).replace(/\s+/g, '');
+      return compact === '提交' || compact === '交卷' || compact === '提交答案';
+    });
+    if (hasPendingSubmitButton) return false;
+    return [
+      ...element.querySelectorAll(
+        '[class*="status"], [class*="state"], [class*="tag"], [class*="badge"], [class*="tip"], [class*="submit"], [class*="redo"], [class*="retry"]',
+      ),
+    ].some((el) => {
       if (el.children.length > 2) return false;
+      if (el.closest('.editor-content, [class*="option"], [class*="answer_option"]')) return false;
+      if (!this._isVisibleWithin(el, element)) return false;
       const compact = textOf(el).replace(/\s+/g, '');
       return compact === '重新作答' || compact === '已提交';
     });
@@ -520,20 +563,31 @@ export class PublishQuestionParser {
     return false;
   }
 
-  /** 下拉空位触发器（v3 选择器顺序）。 */
-  dropdownTriggers(groupEl: Element): Element[] {
-    const blanks = [...groupEl.querySelectorAll('span[data-dig-empty-id]')];
-    const triggers: Element[] = [];
-    const seen = new Set<Element>();
-    for (const blank of blanks) {
-      const local = first(blank, [
+  /** 提取单个填空位内的下拉触发器。 */
+  private _dropdownTriggerInBlank(blank: Element): Element {
+    const local = first(
+      blank,
+      [
         '[class*="selectTrigger"]',
         '[class*="digEmptySelectView"]',
         '[role="combobox"]',
         '[class*="select"]',
         'select',
-      ], this.win);
-      const fallback = local ?? blank;
+      ],
+      this.win,
+    );
+    return local ?? blank;
+  }
+
+  /** 下拉空位触发器（v3 选择器顺序）。 */
+  dropdownTriggers(groupEl: Element): Element[] {
+    const blanks = [...groupEl.querySelectorAll('[data-dig-empty-id]')].filter(
+      (el) => !el.closest('[data-dig-empty-id] [data-dig-empty-id]'),
+    );
+    const triggers: Element[] = [];
+    const seen = new Set<Element>();
+    for (const blank of blanks) {
+      const fallback = this._dropdownTriggerInBlank(blank);
       if (!seen.has(fallback)) {
         seen.add(fallback);
         triggers.push(fallback);
@@ -893,7 +947,8 @@ export class PublishQuestionParser {
       for (let index = 0; index < blankCount; index += 1) {
         const blank = blanks[index];
         if (dropdown) {
-          rawEntries.push({ blank, input: triggers[index] ?? blank ?? group.element });
+          const trigger = blank ? this._dropdownTriggerInBlank(blank) : triggers[index];
+          rawEntries.push({ blank, input: trigger ?? blank ?? group.element });
           continue;
         }
         const local =
@@ -946,7 +1001,7 @@ export class PublishQuestionParser {
         for (let index = 0; index < count; index += 1) {
           const blank = blanks[index];
           const input = dropdown
-            ? (triggers[index] ?? blank)
+            ? (blank ? this._dropdownTriggerInBlank(blank) : triggers[index])
             : ((blank
                 ? first(blank, ['input:not([type="hidden"])', 'textarea'], this.win)
                 : null) ?? blank ?? fields[index]);
