@@ -2438,7 +2438,7 @@ export class WorkbenchUI {
     };
     const prevOrigin = normalize(prevUrl);
     const nextOrigin = normalize(nextUrl);
-    return Boolean(prevOrigin && nextOrigin && prevOrigin !== nextOrigin);
+    return !prevOrigin || !nextOrigin || prevOrigin !== nextOrigin;
   }
 
   private _applyAiPreset(preset: string): void {

@@ -4038,4 +4038,53 @@ describe('AppRunner · v3 content iframe readiness', () => {
     }
     ui.destroy();
   });
+
+  it('clears previous AI/STT/TTS keys even when URL inputs were cleared before picking a preset', () => {
+    const { win, doc } = createWindow();
+    const runner = new AppRunner({
+      win,
+      doc,
+      config: makeConfig({
+        base_url: 'https://api.deepseek.com/v1',
+        api_key: 'sk-old-ai',
+        stt_enabled: true,
+        stt_engine: 'openai',
+        stt_base_url: 'https://api.openai.com/v1',
+        stt_api_key: 'sk-old-stt',
+        tts_engine: 'openai',
+        tts_base_url: 'https://api.openai.com/v1',
+        tts_api_key: 'sk-old-tts',
+      }),
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+    });
+    const ui = new WorkbenchUI({ win, doc, runner });
+    const shadow = doc.getElementById(PANEL_HOST_ID)!.shadowRoot!;
+    shadow.querySelector<HTMLButtonElement>('[data-tab="settings"]')!.click();
+
+    for (const field of ['base_url', 'stt_base_url', 'tts_base_url']) {
+      const input = shadow.querySelector<HTMLInputElement>(`[data-field="${field}"]`)!;
+      input.value = '';
+      input.dispatchEvent(new win.Event('input', { bubbles: true }));
+    }
+
+    const aiPreset = shadow.querySelector<HTMLSelectElement>('[data-role="ai-preset"]')!;
+    aiPreset.value = 'openai';
+    aiPreset.dispatchEvent(new win.Event('change', { bubbles: true }));
+
+    const sttPreset = shadow.querySelector<HTMLSelectElement>('[data-role="stt-preset"]')!;
+    sttPreset.value = 'cloud_groq';
+    sttPreset.dispatchEvent(new win.Event('change', { bubbles: true }));
+
+    const ttsPreset = shadow.querySelector<HTMLSelectElement>('[data-role="tts-preset"]')!;
+    ttsPreset.value = 'cloud_siliconflow';
+    ttsPreset.dispatchEvent(new win.Event('change', { bubbles: true }));
+
+    const cfg = runner.snapshot().config;
+    expect(cfg.api_key).toBe('');
+    expect(cfg.stt_api_key).toBe('');
+    expect(cfg.tts_api_key).toBe('');
+    ui.destroy();
+  });
 });
