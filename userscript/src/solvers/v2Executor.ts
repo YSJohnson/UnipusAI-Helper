@@ -786,13 +786,74 @@ export class V2AnswerExecutor {
       .replace(/#.*$/, '');
   }
 
+  /**
+   * 规范化图片 URL 用于等价比对：
+   * - 保留所有标识图片资源的查询参数（如 `id`、`file`、`key` 等）并稳定排序；
+   * - 仅剥离明确的云存储签名/过期/防缓存瞬态参数，绝不整段丢弃查询串。
+   */
+  private _canonicalImageSrc(raw: string): string {
+    const normalized = this._normalizeImageSrc(raw);
+    if (!normalized) return '';
+    if (/^(?:data|blob):/i.test(normalized)) return normalized;
+    const transientParams = new Set([
+      'ossaccesskeyid',
+      'expires',
+      'signature',
+      'security-token',
+      'x-oss-expires',
+      'x-oss-signature',
+      'x-oss-access-key-id',
+      'x-oss-security-token',
+      'x-oss-credential',
+      'x-oss-date',
+      'x-amz-expires',
+      'x-amz-signature',
+      'x-amz-credential',
+      'x-amz-date',
+      'x-amz-security-token',
+      'q-sign-algorithm',
+      'q-ak',
+      'q-sign-time',
+      'q-key-time',
+      'q-header-list',
+      'q-url-param-list',
+      'q-signature',
+      'auth_key',
+      'sign',
+      'sig',
+      'token',
+      'timestamp',
+      '_ts',
+      'nonce',
+    ]);
+    try {
+      const base =
+        (this.win?.location?.href && /^https?:/i.test(this.win.location.href)
+          ? this.win.location.href
+          : null) ?? 'https://unipus.local/';
+      const parsed = new URL(normalized, base);
+      const kept: Array<[string, string]> = [];
+      for (const [key, value] of parsed.searchParams.entries()) {
+        if (transientParams.has(key.toLowerCase())) continue;
+        kept.push([key, value]);
+      }
+      kept.sort((left, right) => {
+        if (left[0] !== right[0]) return left[0].localeCompare(right[0]);
+        return left[1].localeCompare(right[1]);
+      });
+      const query = kept.length ? `?${new URLSearchParams(kept).toString()}` : '';
+      return `${parsed.origin}${parsed.pathname}${query}`;
+    } catch {
+      return normalized;
+    }
+  }
+
   private _sameImageSrc(left: string, right: string): boolean {
     const a = this._normalizeImageSrc(left);
     const b = this._normalizeImageSrc(right);
     if (!a || !b) return false;
     if (a === b) return true;
-    const stripQuery = (value: string): string => value.replace(/\?.*$/, '');
-    return stripQuery(a) === stripQuery(b);
+    return this._canonicalImageSrc(a) === this._canonicalImageSrc(b);
   }
 
   private _imageSrcList(root: Element): string[] {
@@ -1204,11 +1265,18 @@ export class V2AnswerExecutor {
               afterImgs.some((curSrc) => this._sameImageSrc(curSrc, optSrc)),
             );
             if (matchedOptionImg) {
-              const alreadyHadSameImg = context.optionImgs.some((optSrc) =>
-                context.beforeImgs.some((prevSrc) => this._sameImageSrc(prevSrc, optSrc)),
-              );
-              if (!alreadyHadSameImg || popupClosed || !this._isDropdownPlaceholder(text)) {
-                return true;
+              const triggerIds = this._optionIdentityTokens(trigger);
+              const idConflicts =
+                Boolean(context.optionIds?.length) &&
+                triggerIds.length > 0 &&
+                !context.optionIds!.some((id) => triggerIds.includes(id));
+              if (!idConflicts) {
+                const alreadyHadSameImg = context.optionImgs.some((optSrc) =>
+                  context.beforeImgs.some((prevSrc) => this._sameImageSrc(prevSrc, optSrc)),
+                );
+                if (!alreadyHadSameImg || popupClosed || !this._isDropdownPlaceholder(text)) {
+                  return true;
+                }
               }
             }
           } else if (context.optionIds?.length) {

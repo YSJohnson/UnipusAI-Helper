@@ -4202,4 +4202,94 @@ describe('v2 image dropdown & mixed dropdown regressions', () => {
     expect(ok).toBe(false);
     expect(display.querySelector('img')?.getAttribute('src')).toBe('https://cdn.example.com/c.jpg');
   });
+
+  it('同路径不同图片查询参数（/img?id=B 与 /img?id=C）选错必须返回 false，仅瞬态签名不同仍判匹配', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layoutBody-container">
+        <div class="scoop-select-wrapper" id="img-query-wrong">
+          <div class="ant-dropdown-trigger"><span class="user-answer-text">点击选择</span></div>
+        </div>
+        <div class="scoop-select-wrapper" id="img-query-signed">
+          <div class="ant-dropdown-trigger"><span class="user-answer-text">点击选择</span></div>
+        </div>
+      </div>
+    `);
+    const wrongWrapper = doc.querySelector('#img-query-wrong')!;
+    const wrongTrigger = wrongWrapper.querySelector('.ant-dropdown-trigger')!;
+    const wrongDisplay = wrongWrapper.querySelector('.user-answer-text')!;
+    wrongTrigger.addEventListener('click', () => {
+      const popup = doc.createElement('div');
+      popup.className = 'ant-dropdown';
+      popup.innerHTML =
+        '<ul class="ant-dropdown-menu">' +
+        '<li class="ant-dropdown-menu-item" id="q-opt-a"><img src="/img?id=A" /></li>' +
+        '<li class="ant-dropdown-menu-item" id="q-opt-b"><img src="/img?id=B" /></li>' +
+        '<li class="ant-dropdown-menu-item" id="q-opt-c"><img src="/img?id=C" /></li>' +
+        '</ul>';
+      popup.querySelector('#q-opt-b')!.addEventListener('click', () => {
+        // 同路径但 id 参数不同（选 B 实际展示 C），必须判定失败
+        wrongDisplay.innerHTML = '<img src="/img?id=C" />';
+        popup.remove();
+      });
+      doc.body.appendChild(popup);
+    });
+
+    const signedWrapper = doc.querySelector('#img-query-signed')!;
+    const signedTrigger = signedWrapper.querySelector('.ant-dropdown-trigger')!;
+    const signedDisplay = signedWrapper.querySelector('.user-answer-text')!;
+    signedTrigger.addEventListener('click', () => {
+      const popup = doc.createElement('div');
+      popup.className = 'ant-dropdown';
+      popup.innerHTML =
+        '<ul class="ant-dropdown-menu">' +
+        '<li class="ant-dropdown-menu-item" id="s-opt-a"><img src="https://cdn.example.com/img?id=A&Expires=100&Signature=sig1" /></li>' +
+        '<li class="ant-dropdown-menu-item" id="s-opt-b"><img src="https://cdn.example.com/img?id=B&Expires=100&Signature=sig1" /></li>' +
+        '</ul>';
+      popup.querySelector('#s-opt-b')!.addEventListener('click', () => {
+        // 相同资源 id=B，仅云存储签名参数刷新，应判定成功
+        signedDisplay.innerHTML = '<img src="https://cdn.example.com/img?id=B&Expires=200&Signature=sig2" />';
+        popup.remove();
+      });
+      doc.body.appendChild(popup);
+    });
+
+    const clock = fakeClock();
+    const exec = new V2AnswerExecutor({
+      win,
+      now: clock.now,
+      sleepFn: (ms) => clock.sleepFn(ms),
+      dropdownTimeoutMs: 300,
+    });
+    const sameSrc = (exec as unknown as { _sameImageSrc: (a: string, b: string) => boolean })._sameImageSrc.bind(exec);
+    expect(sameSrc('/img?id=B', '/img?id=C')).toBe(false);
+    expect(
+      sameSrc(
+        'https://cdn.example.com/img?id=B&Expires=100&Signature=sig1',
+        'https://cdn.example.com/img?id=B&Expires=200&Signature=sig2',
+      ),
+    ).toBe(true);
+
+    const wrongQuestion: Question = {
+      number: 1,
+      text: '',
+      q_type: QuestionType.DROPDOWN_SELECT,
+      element: doc.querySelector('.layoutBody-container'),
+      inputs: [wrongWrapper],
+      banked_blanks: [{ options: [] }],
+      blank_count: 1,
+    };
+    expect(await exec.execute(wrongQuestion, '1.B')).toBe(false);
+    expect(wrongDisplay.querySelector('img')?.getAttribute('src')).toBe('/img?id=C');
+
+    const signedQuestion: Question = {
+      number: 2,
+      text: '',
+      q_type: QuestionType.DROPDOWN_SELECT,
+      element: doc.querySelector('.layoutBody-container'),
+      inputs: [signedWrapper],
+      banked_blanks: [{ options: [] }],
+      blank_count: 1,
+    };
+    expect(await exec.execute(signedQuestion, '1.B')).toBe(true);
+  });
 });
