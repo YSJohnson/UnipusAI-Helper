@@ -795,7 +795,8 @@ const LOADING_INDICATOR_SELECTOR =
 
 /** 纯展示（导语 / 名言 / 阅读）页可能用的内容容器。 */
 const DISPLAY_CONTAINER_SELECTOR =
-  '.layoutBody-container, .layout-container, .question-common-course-page, .component-htmlview';
+  '.layoutBody-container, .layout-container, .question-common-course-page, .component-htmlview, ' +
+  '[class*="pclayout--main-"], [class*="pclayout--flowLayoutScroll"], .html-view';
 
 function isInteractionVisible(element: Element, win?: Window | null): boolean {
   if (!isReallyVisible(element, win)) return false;

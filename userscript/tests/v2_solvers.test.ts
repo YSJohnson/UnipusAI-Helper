@@ -4072,4 +4072,17 @@ describe('Issue #82 · banked-cloze block splitting and video-to-next-page tasks
     expect(questions[0].options).toHaveLength(4);
     expect(questions[0].options?.[0]?.text).toContain('In a bar.');
   });
+
+  it('recognizes CSS-Module pclayout display pages as nonAnswerContainers instead of empty', () => {
+    const { win, doc } = createWindow(`
+      <div class="pclayout--flowLayoutScroll-1kc7C">
+        <div class="pclayout--main-top-xcg9I">
+          <div class="html-view">In this unit, you will learn how to talk about the past.</div>
+        </div>
+      </div>
+    `);
+    const probe = new V2QuestionParser({ win }).pageNeedsAnswer(doc);
+    expect(probe.needsAnswer).toBe(false);
+    expect(probe.nonAnswerContainers).toBeGreaterThan(0);
+  });
 });
