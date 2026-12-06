@@ -7,6 +7,7 @@ import py_compile
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -15,6 +16,7 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtQml import QQmlComponent, QQmlEngine
 from PySide6.QtQuickControls2 import QQuickStyle
 
+from unipus_helper import native_ui as ui
 from unipus_helper.paths import PROJECT_ROOT, QML_DIR
 
 
@@ -45,6 +47,22 @@ class SyntaxAndQmlSmokeTests(unittest.TestCase):
                 errors = [err.toString() for err in component.errors()]
                 self.assertEqual(errors, [], f"{qml_file.name} 编译报错: {errors}")
                 self.assertEqual(component.status(), QQmlComponent.Status.Ready)
+
+    def test_ui_reloader_blocks_reload_while_config_open_or_task_running(self):
+        QQuickStyle.setStyle("Basic")
+        _app = QGuiApplication.instance() or QGuiApplication(sys.argv[:1])
+        bridge = SimpleNamespace(state={"busy": False})
+        reloader = ui.UiReloader(None, bridge, None, Path("Main.qml"), watch=False)
+        self.addCleanup(reloader.shutdown)
+
+        reloader.setConfigOpen(True)
+        self.assertFalse(reloader._reload("界面已重载"))
+        self.assertIn("配置窗口", reloader.status)
+
+        reloader.setConfigOpen(False)
+        bridge.state["busy"] = True
+        self.assertFalse(reloader._reload("界面已重载"))
+        self.assertIn("任务运行中", reloader.status)
 
 
 if __name__ == "__main__":  # pragma: no cover

@@ -1044,4 +1044,99 @@ describe('page hook target', () => {
     // `setBackgroundGuardEventAllowance` 的兜底读取不得抛错
     expect(() => setBackgroundGuardEventAllowance(null, true)).not.toThrow();
   });
+
+  it('uses Firefox exportFunction when available and falls back to direct assignment on error', async () => {
+    const exported: string[] = [];
+    const mediaDevicesA: Record<string, unknown> = {};
+    const fakeStream = { id: 'stream-a' } as unknown as MediaStream;
+    class FakeAudioContext {
+      createMediaStreamDestination() {
+        return { stream: fakeStream };
+      }
+      decodeAudioData(buf: ArrayBuffer) {
+        return Promise.resolve({
+          duration: buf.byteLength / 1000,
+          sampleRate: 44100,
+          numberOfChannels: 1,
+          length: buf.byteLength,
+        } as unknown as AudioBuffer);
+      }
+    }
+    const pageA: Record<string, any> = {
+      navigator: { mediaDevices: mediaDevicesA },
+      AudioContext: FakeAudioContext,
+      Promise,
+      Uint8Array,
+    };
+    vi.stubGlobal('exportFunction', (fn: unknown, target: Record<string, unknown>, opts?: { defineAs?: string }) => {
+      if (opts?.defineAs) {
+        exported.push(opts.defineAs);
+        target[opts.defineAs] = fn;
+      }
+      return fn;
+    });
+
+    const micA = installVirtualMicHook(pageA as unknown as Window)!;
+    expect(exported).toEqual(['getUserMedia', 'getDisplayMedia']);
+    expect(typeof mediaDevicesA.getUserMedia).toBe('function');
+    const decoded = await micA.decodeAudioBytes?.(new Uint8Array([1, 2, 3, 4]));
+    expect(decoded?.duration).toBeCloseTo(0.004, 6);
+
+    // exportFunction 抛错时必须回退直接赋值并打 warn 日志，不能让虚拟麦静默失效
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const mediaDevicesB: Record<string, unknown> = {};
+    const pageB: Record<string, any> = {
+      navigator: { mediaDevices: mediaDevicesB },
+      AudioContext: FakeAudioContext,
+      Promise,
+      Uint8Array,
+    };
+    vi.stubGlobal('exportFunction', () => {
+      throw new Error('Xray export denied');
+    });
+
+    const micB = installVirtualMicHook(pageB as unknown as Window)!;
+    expect(typeof mediaDevicesB.getUserMedia).toBe('function');
+    expect(typeof mediaDevicesB.getDisplayMedia).toBe('function');
+    expect(warnSpy).toHaveBeenCalled();
+    micB.arm(true);
+    const displayStream = await (mediaDevicesB.getDisplayMedia as () => Promise<MediaStream>)();
+    expect(displayStream).toBe(fakeStream);
+    warnSpy.mockRestore();
+  });
+
+  it('decodeAudioBytes prefers 1-arg Promise decodeAudioData and falls back to callback form', async () => {
+    const calls: number[] = [];
+    class CallbackOnlyAudioContext {
+      createMediaStreamDestination() {
+        return { stream: {} };
+      }
+      decodeAudioData(
+        _buf: ArrayBuffer,
+        onSuccess?: (b: AudioBuffer) => void,
+        _onError?: (e: unknown) => void,
+      ) {
+        calls.push(arguments.length);
+        if (arguments.length < 2) {
+          throw new TypeError('callback required');
+        }
+        onSuccess?.({
+          duration: 1.5,
+          sampleRate: 48000,
+          numberOfChannels: 1,
+          length: 72000,
+        } as unknown as AudioBuffer);
+      }
+    }
+    const page: Record<string, any> = {
+      navigator: { mediaDevices: {} },
+      AudioContext: CallbackOnlyAudioContext,
+      Promise,
+      Uint8Array,
+    };
+    const mic = installVirtualMicHook(page as unknown as Window)!;
+    const decoded = await mic.decodeAudioBytes?.(new Uint8Array([9, 8, 7, 6]).buffer);
+    expect(decoded?.duration).toBe(1.5);
+    expect(calls).toEqual([1, 3]);
+  });
 });

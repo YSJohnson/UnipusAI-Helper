@@ -18,5 +18,6 @@
   "tts_proxy": "",
   "screenshot": false,
   "answer_api_enabled": true,
+  "update_check": true,
   "browser": "edge"
 }

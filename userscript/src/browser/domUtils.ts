@@ -290,6 +290,20 @@ export function setReactInputValue(
     }
   }
 
+  const isNativeInput = el.tagName === 'INPUT' || el.tagName === 'TEXTAREA';
+  if (!isNativeInput) {
+    try {
+      (el as HTMLElement).textContent = next;
+    } catch {
+      // ignore
+    }
+    fireInputEvent(el, resolved, next);
+    fireEvent(el, resolved, 'compositionend');
+    fireEvent(el, resolved, 'change');
+    fireEvent(el, resolved, 'blur');
+    return String((el as HTMLElement).textContent ?? '');
+  }
+
   const prev = el.value;
   // 取元素自身 realm 的原型：Tampermonkey 沙箱里的 `HTMLInputElement.prototype`
   // 与页面元素不同 realm，`desc.set.call` 会抛 `Illegal invocation`。
