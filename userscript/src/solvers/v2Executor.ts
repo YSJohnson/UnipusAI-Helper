@@ -999,6 +999,7 @@ export class V2AnswerExecutor {
       const clickTarget = this._dropdownClickTarget(trigger);
       safeClick(clickTarget, this.win);
       const popup = await this._pollPopup(trigger, signal, beforePopups);
+      let clickedMediaOption = false;
       if (popup) {
         let option = this._findDropdownOption(popup, choice);
         if (!option && /^[A-Za-z]$/.test(choice)) {
@@ -1011,13 +1012,20 @@ export class V2AnswerExecutor {
           option = selectableNodes[choice.toUpperCase().charCodeAt(0) - 65] ?? null;
         }
         if (option) {
+          const optionText = normalizeComparable(textOf(option));
           const optionImgs = this._imageSrcList(option);
+          const optionIds = this._optionIdentityTokens(option);
+          const optionSvgs = this._svgSignatures(option);
           const isMediaOption = optionImgs.length > 0 || this._isMediaOptionNode(option);
+          clickedMediaOption = isMediaOption;
           safeClick(option, this.win);
           const confirmed = await this._pollSelected(trigger, choice, signal, {
             beforeText: initial,
             beforeImgs,
+            optionText,
             optionImgs,
+            optionIds,
+            optionSvgs,
             isMediaOption,
             popup,
           });
@@ -1027,6 +1035,11 @@ export class V2AnswerExecutor {
             continue;
           }
         }
+      }
+
+      if (clickedMediaOption) {
+        this.log(`  下拉空 ${index + 1} 媒体选项未能确认与目标一致，保留未完成`);
+        return false;
       }
 
       // 真实点击失败 → React `onChange` 回落（必须确认触发器选中文本或图片状态真实变化，禁止假成功）。
@@ -1091,6 +1104,49 @@ export class V2AnswerExecutor {
     return afterImgs.some((src, idx) => !this._sameImageSrc(src, beforeImgs[idx] ?? ''));
   }
 
+  private _optionIdentityTokens(el: Element): string[] {
+    const attrs = ['data-option-value', 'data-value', 'data-option-id', 'data-key', 'aria-label', 'title'];
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const push = (raw: string) => {
+      const token = normalizeComparable(raw);
+      if (!token || this._isDropdownPlaceholder(token) || seen.has(token)) return;
+      seen.add(token);
+      out.push(token);
+    };
+    const nodes: Element[] = [
+      el,
+      ...el.querySelectorAll(
+        'img, .user-answer-text, .ant-select-selection-item, [class*="selectValue"], [class*="selected"]',
+      ),
+    ];
+    for (const node of nodes) {
+      for (const name of attrs) {
+        push(String(node.getAttribute(name) ?? '').trim());
+      }
+      if (node.tagName === 'IMG') {
+        push(String(node.getAttribute('alt') ?? '').trim());
+      }
+    }
+    return out;
+  }
+
+  private _svgSignatures(el: Element): string[] {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const svg of el.querySelectorAll('svg')) {
+      const useEl = svg.querySelector('use');
+      const href = String(
+        useEl?.getAttribute('href') ?? useEl?.getAttribute('xlink:href') ?? '',
+      ).trim();
+      const signature = href || String(svg.outerHTML ?? '').replace(/\s+/g, '');
+      if (!signature || seen.has(signature)) continue;
+      seen.add(signature);
+      out.push(signature);
+    }
+    return out;
+  }
+
   private async _pollSelected(
     trigger: Element,
     choice: string,
@@ -1098,7 +1154,10 @@ export class V2AnswerExecutor {
     context?: {
       beforeText: string;
       beforeImgs: readonly string[];
+      optionText?: string;
       optionImgs: readonly string[];
+      optionIds?: readonly string[];
+      optionSvgs?: readonly string[];
       isMediaOption: boolean;
       popup: Element;
     },
@@ -1110,46 +1169,61 @@ export class V2AnswerExecutor {
       attempts += 1;
       if (signal?.aborted) return false;
       const text = this._selectedText(trigger);
-      if (normalizedChoice && text && normalizeComparable(text) === normalizedChoice) return true;
-      if (
-        normalizedChoice &&
-        text &&
-        !this._isDropdownPlaceholder(text) &&
-        normalizeComparable(text).includes(normalizedChoice)
-      ) {
-        return true;
-      }
-      if (context?.isMediaOption) {
+      const normalizedText = normalizeComparable(text);
+      if (!context?.isMediaOption) {
+        if (normalizedChoice && normalizedText === normalizedChoice) return true;
+        if (
+          normalizedChoice &&
+          text &&
+          !this._isDropdownPlaceholder(text) &&
+          normalizedText.includes(normalizedChoice)
+        ) {
+          return true;
+        }
+      } else {
+        const optionText = context.optionText ?? '';
+        if (
+          optionText &&
+          (normalizedText === optionText ||
+            (text && !this._isDropdownPlaceholder(text) && normalizedText.includes(optionText)))
+        ) {
+          return true;
+        }
+        if (!optionText && normalizedChoice && normalizedText === normalizedChoice) {
+          return true;
+        }
         const afterImgs = this._imageSrcList(trigger);
         const popupClosed =
           !context.popup.isConnected ||
           context.popup.classList.contains('ant-dropdown-hidden') ||
           context.popup.classList.contains('ant-select-dropdown-hidden') ||
           !isReallyVisible(context.popup, this.win);
-        const matchedOptionImg =
-          context.optionImgs.length > 0 &&
-          context.optionImgs.some((optSrc) =>
-            afterImgs.some((curSrc) => this._sameImageSrc(curSrc, optSrc)),
-          );
-        if (matchedOptionImg) {
-          const alreadyHadSameImg = context.optionImgs.some((optSrc) =>
-            context.beforeImgs.some((prevSrc) => this._sameImageSrc(prevSrc, optSrc)),
-          );
-          if (!alreadyHadSameImg || popupClosed || !this._isDropdownPlaceholder(text)) {
-            return true;
+        if (context.optionImgs.length > 0) {
+          if (afterImgs.length > 0) {
+            const matchedOptionImg = context.optionImgs.some((optSrc) =>
+              afterImgs.some((curSrc) => this._sameImageSrc(curSrc, optSrc)),
+            );
+            if (matchedOptionImg) {
+              const alreadyHadSameImg = context.optionImgs.some((optSrc) =>
+                context.beforeImgs.some((prevSrc) => this._sameImageSrc(prevSrc, optSrc)),
+              );
+              if (!alreadyHadSameImg || popupClosed || !this._isDropdownPlaceholder(text)) {
+                return true;
+              }
+            }
+          } else if (context.optionIds?.length) {
+            const triggerIds = this._optionIdentityTokens(trigger);
+            if (context.optionIds.some((id) => triggerIds.includes(id))) return true;
           }
-        }
-        if (this._hasImagesChanged(context.beforeImgs, afterImgs)) {
-          return true;
-        }
-        // 纯图片/图标下拉框选中后，原本的「点击选择」占位文字消失，trigger 内变为图像元素且弹层关闭
-        const placeholderCleared =
-          Boolean(context.beforeText) &&
-          this._isDropdownPlaceholder(context.beforeText) &&
-          text !== context.beforeText &&
-          !this._isDropdownPlaceholder(text || 'media-selected');
-        if (placeholderCleared && (popupClosed || Boolean(trigger.querySelector('img, svg, canvas')))) {
-          return true;
+        } else {
+          if (context.optionIds?.length) {
+            const triggerIds = this._optionIdentityTokens(trigger);
+            if (context.optionIds.some((id) => triggerIds.includes(id))) return true;
+          }
+          if (context.optionSvgs?.length) {
+            const afterSvgs = this._svgSignatures(trigger);
+            if (context.optionSvgs.some((sig) => afterSvgs.includes(sig))) return true;
+          }
         }
       }
       if (attempts > 2000 || this._now() - start >= 1000) return false;

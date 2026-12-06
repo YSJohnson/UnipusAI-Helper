@@ -4153,4 +4153,53 @@ describe('v2 image dropdown & mixed dropdown regressions', () => {
     expect(ok).toBe(false);
     expect(logs.some((line) => line.includes('React onChange 未改变占位文本'))).toBe(true);
   });
+
+  it('图片下拉选 B 后控件实际展示图片 C 时，_pollSelected 必须返回 false', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layoutBody-container">
+        <div class="scoop-select-wrapper" id="img-wrong-w1">
+          <div class="ant-dropdown-trigger"><span class="user-answer-text">点击选择</span></div>
+        </div>
+      </div>
+    `);
+    const wrapper = doc.querySelector('#img-wrong-w1')!;
+    const triggerBtn = wrapper.querySelector('.ant-dropdown-trigger')!;
+    const display = wrapper.querySelector('.user-answer-text')!;
+    triggerBtn.addEventListener('click', () => {
+      const popup = doc.createElement('div');
+      popup.className = 'ant-dropdown';
+      popup.innerHTML =
+        '<ul class="ant-dropdown-menu">' +
+        '<li class="ant-dropdown-menu-item" id="opt-a"><img src="https://cdn.example.com/a.jpg" /></li>' +
+        '<li class="ant-dropdown-menu-item" id="opt-b"><img src="https://cdn.example.com/b.jpg" /></li>' +
+        '<li class="ant-dropdown-menu-item" id="opt-c"><img src="https://cdn.example.com/c.jpg" /></li>' +
+        '</ul>';
+      popup.querySelector('#opt-b')!.addEventListener('click', () => {
+        // 故意渲染错误图片 C 并关闭弹层
+        display.innerHTML = '<img src="https://cdn.example.com/c.jpg" />';
+        popup.remove();
+      });
+      doc.body.appendChild(popup);
+    });
+
+    const question: Question = {
+      number: 1,
+      text: '',
+      q_type: QuestionType.DROPDOWN_SELECT,
+      element: doc.querySelector('.layoutBody-container'),
+      inputs: [wrapper],
+      banked_blanks: [{ options: [] }],
+      blank_count: 1,
+    };
+    const clock = fakeClock();
+    const exec = new V2AnswerExecutor({
+      win,
+      now: clock.now,
+      sleepFn: (ms) => clock.sleepFn(ms),
+      dropdownTimeoutMs: 300,
+    });
+    const ok = await exec.execute(question, '1.B');
+    expect(ok).toBe(false);
+    expect(display.querySelector('img')?.getAttribute('src')).toBe('https://cdn.example.com/c.jpg');
+  });
 });
