@@ -52,6 +52,7 @@ DEFAULT_CONFIG = {
     "screenshot": False,
     "answer_api_enabled": True,
     "update_check": True,
+    "low_score_retry": True,
 }
 
 
@@ -389,7 +390,8 @@ class ConfigEditor(QObject):
         data = dict(self.cfg)
         data.update(values)
         for key in DEFAULT_CONFIG:
-            if key in ("debug_mode", "screenshot", "answer_api_enabled", "update_check"):
+            if key in ("debug_mode", "screenshot", "answer_api_enabled",
+                       "update_check", "low_score_retry"):
                 continue
             if key in data:
                 data[key] = str(data[key]).strip()
@@ -407,6 +409,7 @@ class ConfigEditor(QObject):
         data["screenshot"] = bool(data.get("screenshot", False))
         data["answer_api_enabled"] = config_bool(data.get("answer_api_enabled", True), True)
         data["update_check"] = config_bool(data.get("update_check", True), True)
+        data["low_score_retry"] = config_bool(data.get("low_score_retry", True), True)
         try:
             data["max_tokens"] = int(data["max_tokens"])
         except (ValueError, TypeError):

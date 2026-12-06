@@ -19,5 +19,6 @@
   "screenshot": false,
   "answer_api_enabled": true,
   "update_check": true,
+  "low_score_retry": true,
   "browser": "edge"
 }

@@ -2006,5 +2006,204 @@ class PublishQuizFlowTests(QuietQuizTests):
         solver.driver.find_elements.assert_not_called()
 
 
+class RetakeAnswerExtractionTests(QuietQuizTests):
+    """低分重做：答案按题目容器逐题抽取，不依赖页面题号。"""
+
+    @staticmethod
+    def _choice_options():
+        return [Option(letter, letter.lower(), MagicMock()) for letter in 'ABCD']
+
+    @staticmethod
+    def _group(group_type='multi_choice_group'):
+        group = MagicMock()
+
+        def get_attribute(name):
+            if name == 'data-ipublish-question-group-type':
+                return group_type
+            if name == 'id':
+                return 'group-1'
+            return ''
+
+        group.get_attribute.side_effect = get_attribute
+        return group
+
+    def _solver(self, group_type, questions, answer_texts):
+        solver = object.__new__(AISolver)
+        solver.driver = MagicMock()
+        solver.driver.execute_script.return_value = True
+        solver.executor = MagicMock()
+        solver.executor._parse_choice_letters.side_effect = (
+            lambda answer, valid: [char for char in (answer or '').upper() if char in valid])
+        solver.publish_parser = MagicMock()
+        solver.publish_parser.classify_group.side_effect = (
+            lambda value: PublishQuestionParser.classify_group(value))
+        solver.publish_parser._parse_choices.return_value = questions
+        group = self._group(group_type)
+        solver._publish_retake_group_in = lambda container: group
+        solver._publish_revealed_answer_text = (
+            lambda element: answer_texts.get(element, ''))
+        return solver
+
+    def test_parse_revealed_answers_supports_labelled_and_fill_blocks(self):
+        choice_text = '答案\n你的答案: B\n正确答案: BC'
+        self.assertEqual(AISolver._parse_revealed_answers(choice_text), ['BC'])
+        fill_text = ('答案\n(1)\nrisk-taking\n(2)\nentrepreneurship-friendly\n'
+                     '(3)\nproblem-solving')
+        self.assertEqual(
+            AISolver._parse_revealed_answers(fill_text),
+            ['risk-taking', 'entrepreneurship-friendly', 'problem-solving'],
+        )
+
+    def test_choice_plan_reads_each_question_answer_in_dom_order(self):
+        q1_element, q2_element = object(), object()
+        q1 = Question(1, 'Q1', QuestionType.MULTIPLE_CHOICE, q1_element,
+                      options=self._choice_options())
+        q2 = Question(2, 'Q2', QuestionType.MULTIPLE_CHOICE, q2_element,
+                      options=self._choice_options())
+        solver = self._solver(
+            'multi_choice_group', [q1, q2],
+            {q1_element: '答案\n你的答案: A\n正确答案: CD',
+             q2_element: '答案\n你的答案: D\n正确答案: BC'})
+        is_choice, plan, reason = AISolver._publish_retake_choice_plan(
+            solver, MagicMock())
+        self.assertTrue(is_choice)
+        self.assertEqual(reason, '')
+        self.assertEqual(plan['expected'], [['C', 'D'], ['B', 'C']])
+
+    def test_fill_plan_reads_each_question_answer_in_dom_order(self):
+        q1_element, q2_element = object(), object()
+        q1 = Question(1, '(1)', QuestionType.FILL_IN, q1_element, blank_count=1)
+        q2 = Question(2, '(1) and (2)', QuestionType.FILL_IN, q2_element, blank_count=2)
+        solver = self._solver('fill_blanks_group', [], {})
+        solver.publish_parser._parse_fill_blanks.return_value = [q1, q2]
+        solver._publish_revealed_answer_text = lambda element: {
+            q1_element: '答案\n(1)\nrisk-taking',
+            q2_element: '答案\n(1)\nproblem-solving\n(2)\nworld-class',
+        }[element]
+        answers = AISolver._publish_retake_fill_answers(solver, MagicMock())
+        self.assertEqual(
+            answers, ['risk-taking', 'problem-solving', 'world-class'])
+
+    def test_missing_answer_on_one_question_does_not_shift_next_answer(self):
+        q1_element, q2_element = object(), object()
+        q1 = Question(1, 'Q1', QuestionType.MULTIPLE_CHOICE, q1_element,
+                      options=self._choice_options())
+        q2 = Question(2, 'Q2', QuestionType.MULTIPLE_CHOICE, q2_element,
+                      options=self._choice_options())
+        solver = self._solver(
+            'multi_choice_group', [q1, q2],
+            {q1_element: '答案\n你的答案: A',
+             q2_element: '答案\n正确答案: BC'})
+        is_choice, plan, reason = AISolver._publish_retake_choice_plan(
+            solver, MagicMock())
+        self.assertTrue(is_choice)
+        self.assertIsNone(plan)
+        self.assertEqual(reason, AISolver.REDO_REASON_NO_ANSWER)
+
+    def test_single_choice_with_multiple_letters_is_option_mismatch(self):
+        element = object()
+        question = Question(1, 'Q1', QuestionType.SINGLE_CHOICE, element,
+                            options=self._choice_options())
+        solver = self._solver(
+            'single_choice_group', [question],
+            {element: '答案\n你的答案: B\n正确答案: BC'})
+        is_choice, plan, reason = AISolver._publish_retake_choice_plan(
+            solver, MagicMock())
+        self.assertTrue(is_choice)
+        self.assertIsNone(plan)
+        self.assertEqual(reason, AISolver.REDO_REASON_OPTION_MISMATCH)
+
+    def test_submitted_group_is_skipped_but_question_types_are_retained(self):
+        solver = object.__new__(AISolver)
+        solver.driver = MagicMock()
+        solver._publish_diag = {}
+        solver._publish_processed_groups = set()
+        solver._publish_submitted_type_scans = set()
+        solver._last_question_types = set()
+        solver.publish_executor = MagicMock()
+        solver.publish_parser = MagicMock()
+        group = MagicMock()
+        state = {'element': group, 'type': 'multi_choice_group', 'kind': 'choice'}
+        solver.publish_parser.collect_groups.return_value = [state]
+        solver.publish_parser.collect_passages.return_value = []
+        solver.publish_parser.group_submitted.return_value = True
+        solver.publish_parser.group_key.return_value = 'group-key'
+        solver.publish_parser.classify_group.side_effect = (
+            lambda value: PublishQuestionParser.classify_group(value))
+        solver.publish_parser.parse_group.return_value = [
+            Question(1, 'Q1', QuestionType.MULTIPLE_CHOICE, MagicMock())]
+        solver._publish_scoped_groups = lambda groups: groups
+        solver._publish_log_group_event = MagicMock()
+
+        with patch('UnipusAI_Helper.PublishFrameContext') as ctx:
+            ctx.return_value.__enter__.return_value = SimpleNamespace(entered=True)
+            first = solver._publish_process_next_group()
+            second = solver._publish_process_next_group()
+
+        self.assertEqual((first, second), ('done', 'done'))
+        self.assertEqual(solver._last_question_types, {QuestionType.MULTIPLE_CHOICE})
+        self.assertTrue(AISolver._low_score_redo_supported(solver))
+        solver.publish_executor.execute.assert_not_called()
+        # 同一已提交题组只解析一次题型
+        self.assertEqual(solver.publish_parser.parse_group.call_count, 1)
+
+
+class PublishRetakeScoreGateTests(QuietQuizTests):
+    """页内重做：按目标正确率判定阈值，目标 100 时保持原有非满分重做。"""
+
+    class _FrameContext:
+        def __init__(self, _driver):
+            self.entered = True
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    def _solver(self, target_accuracy, score):
+        solver = object.__new__(AISolver)
+        solver.config = SimpleNamespace(
+            score_threshold=80, record_score_threshold=70, low_score_retry=True)
+        solver._last_question_types = {QuestionType.SINGLE_CHOICE}
+        solver.accuracy_controller = AccuracyController(
+            target_accuracy, target_accuracy)
+        solver.driver = MagicMock()
+        solver.driver.find_element.return_value.text = f'得分：{score}'
+        solver.stop_requested = MagicMock()
+        solver.stop_requested.wait.return_value = False
+        solver._publish_scope = None
+        solver._publish_scope_url = ''
+        solver._publish_retake_done = False
+        solver._current_task_key = 'task-1'
+        solver._redo_attempted_tasks = set()
+        solver._publish_find_question_actions = MagicMock(return_value=[])
+        return solver
+
+    def _retake(self, solver):
+        with patch('UnipusAI_Helper.PublishFrameContext', self._FrameContext):
+            AISolver._publish_retake_with_revealed_answers(solver)
+
+    def test_target_85_score_90_does_not_retake(self):
+        solver = self._solver(85, 90)
+        self._retake(solver)
+        solver._publish_find_question_actions.assert_not_called()
+
+    def test_target_85_score_60_retakes(self):
+        solver = self._solver(85, 60)
+        self._retake(solver)
+        solver._publish_find_question_actions.assert_called_once_with('重新作答')
+
+    def test_target_100_keeps_legacy_non_full_score_retake(self):
+        solver = self._solver(100, 90)
+        self._retake(solver)
+        solver._publish_find_question_actions.assert_called_once_with('重新作答')
+
+    def test_target_100_full_score_does_not_retake(self):
+        solver = self._solver(100, 100)
+        self._retake(solver)
+        solver._publish_find_question_actions.assert_not_called()
+
+
 if __name__ == '__main__':
     unittest.main()
