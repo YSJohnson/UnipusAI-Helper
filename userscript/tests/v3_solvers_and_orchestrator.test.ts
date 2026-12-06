@@ -2842,4 +2842,73 @@ describe('v3 batch-2 parity regressions', () => {
     expect(staleSubmitted).toBe(false);
     expect(targetSubmitted).toBe(true);
   });
+
+  it('does not treat /quiz/12 and /quiz/123 as matching URLs and leaves the other paper untouched', async () => {
+    const { win, doc } = createWindow(`
+      <div class="editor-content">
+        <h2 data-lexical-node-type="heading" data-lexical-node-anchor="sec-ut12" id="sec-ut12">Unit test 12</h2>
+        <div data-lexical-node-type="quiz-paper-link" id="ut12-link" data-url="https://ipub.unipus.cn/learner/testing/quiz/12">
+          <div class="decorator_coverContainer__x">Start Unit test 12</div>
+        </div>
+      </div>
+    `);
+    const otherQuiz = createWindow(
+      `
+      <div data-ipublish-question-group-type="single_choice_group" id="q123-g1">
+        <div data-question-id="q123-q1" data-ipublish-question-type="single_choice">
+          <div class="editor-content">Quiz 123 question</div>
+          <div class="strongListView"><span class="strongItem" id="q123-opt-a">A</span><div class="editor-content">Alpha</div></div>
+        </div>
+      </div>
+      <div class="card">答题卡共计 1 题 1/1</div>
+      <button id="q123-submit">提交</button>
+      `,
+      'https://ipub.unipus.cn/learner/testing/quiz/123',
+    );
+    let otherAnswered = false;
+    let otherSubmitted = false;
+    otherQuiz.doc.getElementById('q123-opt-a')!.addEventListener('click', () => {
+      otherAnswered = true;
+    });
+    otherQuiz.doc.getElementById('q123-submit')!.addEventListener('click', () => {
+      otherSubmitted = true;
+    });
+
+    const otherIframe = doc.createElement('iframe');
+    otherIframe.setAttribute('src', 'https://ipub.unipus.cn/learner/testing/quiz/123');
+    Object.defineProperty(otherIframe, 'contentDocument', {
+      get: () => otherQuiz.doc,
+      configurable: true,
+    });
+    Object.defineProperty(otherIframe, 'contentWindow', {
+      get: () => otherQuiz.win,
+      configurable: true,
+    });
+    doc.body.appendChild(otherIframe);
+
+    const aiAsk = vi.fn(async () => 'A');
+    const clock = fakeClock();
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      doc,
+      aiClient: { enabled: true, ask: aiAsk },
+      sleepFn: (ms) => clock.sleepFn(ms),
+      now: clock.now,
+    });
+
+    // 即使点击封面未打开 /quiz/12，也绝不能复用并操作前缀相同的 /quiz/123
+    const ok = await orchestrator.solvePublishQuizInDocument({
+      doc,
+      win,
+      scope: PublishTaskScope.capture(doc, 'sec-ut12'),
+      ackTimeoutMs: 50,
+      iframeTimeoutMs: 50,
+      quizPollMs: 25,
+    });
+    expect(ok).toBe(false);
+    expect(aiAsk).not.toHaveBeenCalled();
+    expect(otherAnswered).toBe(false);
+    expect(otherSubmitted).toBe(false);
+  });
 });

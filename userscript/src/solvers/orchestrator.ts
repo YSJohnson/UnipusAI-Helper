@@ -2381,16 +2381,42 @@ export class TaskOrchestrator {
     return { urls, ids };
   }
 
+  /** 将测验 URL 规范化为完整可精确比较的键（origin + 去尾斜杠 pathname + 排序后的查询参数）。 */
+  private _normalizeQuizUrl(raw: string, baseHref?: string): string {
+    const text = String(raw ?? '').trim();
+    if (!text) return '';
+    try {
+      const parsed = new URL(text, baseHref || 'https://ipub.unipus.cn');
+      const pathname = parsed.pathname.replace(/\/+$/, '') || '/';
+      const entries = [...parsed.searchParams.entries()].sort(
+        ([ak, av], [bk, bv]) => ak.localeCompare(bk) || av.localeCompare(bv),
+      );
+      const query = entries.length
+        ? `?${entries.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&')}`
+        : '';
+      return `${parsed.origin.toLowerCase()}${pathname}${query}`;
+    } catch {
+      return '';
+    }
+  }
+
   private _quizIframeOwnership(
     iframe: HTMLIFrameElement,
     link?: Element | null,
   ): 'owned' | 'conflict' | 'unknown' {
     const src = String(iframe.getAttribute('src') ?? '').trim();
     if (!link) return 'unknown';
+    const baseHref = this._documentHref(iframe.ownerDocument) || 'https://ipub.unipus.cn';
     const { urls, ids } = this._quizLinkIdentifiers(link);
     const frameIds = this._extractQuizIdentifiers(src);
+    const normalizedSrc = this._normalizeQuizUrl(src, baseHref);
     if (urls.length || ids.length) {
-      const urlMatched = urls.some((u) => src === u || src.includes(u) || u.includes(src));
+      const urlMatched =
+        Boolean(normalizedSrc) &&
+        urls.some((u) => {
+          const normalizedLinkUrl = this._normalizeQuizUrl(u, baseHref);
+          return Boolean(normalizedLinkUrl) && normalizedSrc === normalizedLinkUrl;
+        });
       const idMatched = ids.some((id) => frameIds.includes(id));
       if (urlMatched || idMatched) return 'owned';
       if (src) return 'conflict';
