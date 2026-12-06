@@ -218,6 +218,11 @@ def _probe_api_worker(base, api_key, model, results):
     except urllib.error.HTTPError as exc:
         results.put({"kind": "probe", "status": _http_error_status(exc), "ok": False})
         return
+    except ValueError:
+        # 地址缺少 http(s):// 时 urlopen 会抛 ValueError；必须回写失败结果，否则界面一直 busy。
+        results.put({"kind": "probe", "ok": False,
+                     "status": "API 地址无效，请填写以 http:// 或 https:// 开头的完整地址"})
+        return
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         results.put({"kind": "probe", "status": _network_reason(exc), "ok": False})
         return
