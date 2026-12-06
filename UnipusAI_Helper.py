@@ -7683,6 +7683,10 @@ class PublishQuestionParser:
         self.driver = driver
         self.unsupported: List[str] = []
         self.passages: List[str] = []
+        # 采集日志：本次 collect_groups 中因缺少题组类型属性被跳过的元素
+        self.missing_group_type_count = 0
+        self.missing_group_type_sample: Dict[str, str] = {}
+        self.missing_group_type_logged = False
 
     @classmethod
     def classify_group(cls, group_type: str) -> str:
@@ -7690,6 +7694,8 @@ class PublishQuestionParser:
 
     def collect_groups(self) -> List[Dict[str, Any]]:
         groups = []
+        missing_type = 0
+        missing_sample: Dict[str, str] = {}
         try:
             elements = self.driver.find_elements(By.CSS_SELECTOR, PublishPlayer.GROUP_CSS)
         except Exception:
@@ -7697,6 +7703,17 @@ class PublishQuestionParser:
         for element in elements:
             group_type = (element.get_attribute('data-ipublish-question-group-type') or '').strip()
             if not group_type:
+                missing_type += 1
+                if not missing_sample and not self.missing_group_type_logged:
+                    try:
+                        sample_class = (element.get_attribute('class') or '').strip()[:80]
+                    except Exception:
+                        sample_class = ''
+                    try:
+                        sample_text = self.element_text(element, 40)
+                    except Exception:
+                        sample_text = ''
+                    missing_sample = {'class': sample_class, 'text': sample_text}
                 continue
             try:
                 visible = element.is_displayed()
@@ -7708,6 +7725,16 @@ class PublishQuestionParser:
                 'kind': self.classify_group(group_type),
                 'visible': visible,
             })
+        self.missing_group_type_count = missing_type
+        if missing_sample:
+            self.missing_group_type_sample = missing_sample
+        if missing_type and not self.missing_group_type_logged:
+            self.missing_group_type_logged = True
+            sample = self.missing_group_type_sample or {}
+            print(f"    [采集] collect_groups 跳过 {missing_type} 个缺 "
+                  f"data-ipublish-question-group-type 的容器"
+                  f"（样例 class={sample.get('class') or '(空)'} "
+                  f"文本={sample.get('text') or '(空)'}）")
         return groups
 
     def submit_button(self, group):
@@ -11103,6 +11130,7 @@ class AISolver:
     def _process_selected_tab(self, tab: Dict, task_idx: int, total: int,
                               chapter_name: str, course_home_url: str) -> str:
         tab_name = tab.get('l1_title', 'unknown')
+        self._current_task_section = str(tab.get('section') or tab.get('l2_title') or '')
 
         if self._should_stop():
             return 'stopped'
@@ -12881,6 +12909,7 @@ class AISolver:
 
     def _process_publish_content(self, task_name: str = '') -> bool:
         print("    检测到新版 ipublish 播放器（course-v3），启用专用适配流程")
+        self._publish_diag_reset()
         self.publish_executor.dismiss_rules_popup()
         if not self._publish_prepare_scope(task_name):
             return False
@@ -12914,6 +12943,8 @@ class AISolver:
         reading = self._publish_read_task()
         if reading is None:
             return False
+
+        self._publish_log_task_snapshot(task_name)
 
         handled = 0
         skipped = 0
@@ -12974,7 +13005,8 @@ class AISolver:
             return False
         if not handled and not skipped and not rejected and not record_skipped and not ai_skipped:
             if not videos and not reading:
-                print("    当前任务没有可处理的题目或视频，请检查课程目录中的实际进度")
+                print(f"    {self._publish_no_content_reason()}")
+                self._publish_print_skip_diagnostics()
                 return False
             print("    本任务正文已浏览，请以课程目录显示的进度为准")
         return not self._should_stop() and not skipped and not rejected and not record_skipped and not ai_skipped
@@ -13349,6 +13381,174 @@ class AISolver:
                 return True
             return False
 
+    def _publish_diag_reset(self) -> None:
+        self._publish_diag = {
+            'iframe_failed': False,
+            'no_groups': False,
+            'body_not_rendered': False,
+            'parse_empty': [],
+            'unknown_type': [],
+            'render_failed': [],
+        }
+        self._publish_logged_events = set()
+        parser = getattr(self, 'publish_parser', None)
+        if parser is not None:
+            parser.missing_group_type_logged = False
+
+    def _publish_diag_add(self, bucket: str, group_type: str, key: str) -> None:
+        if getattr(self, '_publish_diag', None) is None:
+            self._publish_diag_reset()
+        item = {'type': group_type or '(无类型)', 'key': self._publish_diag_key(key)}
+        target = self._publish_diag.setdefault(bucket, [])
+        if item not in target:
+            target.append(item)
+
+    @staticmethod
+    def _publish_diag_key(key: str) -> str:
+        return re.sub(r'\s+', ' ', key or '').strip()[:120] or '未知'
+
+    @staticmethod
+    def _publish_diag_item_text(item: Dict[str, str]) -> str:
+        return f"{item.get('type') or '(无类型)'}（容器 {item.get('key') or '未知'}）"
+
+    @staticmethod
+    def _publish_log_short(text: str, limit: int = 80) -> str:
+        if not isinstance(text, str):
+            text = '' if text is None else str(text)
+        return re.sub(r'\s+', ' ', text).strip()[:limit]
+
+    def _publish_group_container(self, group) -> str:
+        """题组容器标识：优先元素 id，没有 id 时退回题组 key；统一截断，避免日志过长。"""
+        try:
+            group_id = (group.get_attribute('id') or '').strip()
+        except Exception:
+            group_id = ''
+        if group_id:
+            return self._publish_log_short(group_id, 60)
+        try:
+            return self._publish_log_short(self.publish_parser.group_key(group), 60) or '未知'
+        except Exception:
+            return '未知'
+
+    def _publish_log_group_event(self, tag: str, group, group_type: str,
+                                 detail: str = '') -> None:
+        """记录一次静默跳过事件；同一任务内同一类型事件只打一次，避免重复刷屏。"""
+        try:
+            container = self._publish_group_container(group)
+            event_key = (tag, container)
+            seen = getattr(self, '_publish_logged_events', None)
+            if seen is None:
+                seen = set()
+                self._publish_logged_events = seen
+            if event_key in seen:
+                return
+            seen.add(event_key)
+            suffix = f"，{detail}" if detail else ''
+            print(f"    [采集] {tag}：题组类型={group_type or '(无类型)'} "
+                  f"容器={container}{suffix}")
+        except Exception:
+            return
+
+    def _publish_log_task_snapshot(self, task_name: str = '') -> None:
+        """任务级题组快照：只打印一行聚合摘要，用于区分“真没内容”和“题组被静默跳过”。"""
+        try:
+            with PublishFrameContext(self.driver) as context:
+                if not context.entered:
+                    return
+                parser = self.publish_parser
+                groups = parser.collect_groups()
+                scope = getattr(self, '_publish_scope', None)
+                scoped = groups
+                if scope is not None:
+                    try:
+                        scoped = scope.select(self.driver, groups)
+                    except Exception:
+                        scoped = groups
+                type_counts: Dict[str, int] = {}
+                for state in groups:
+                    group_type = state.get('type') or '(无类型)'
+                    type_counts[group_type] = type_counts.get(group_type, 0) + 1
+                distribution = '，'.join(
+                    f"{group_type}:{count}" for group_type, count in type_counts.items()) or '无'
+                try:
+                    qid_counts = self.driver.execute_script(
+                        "return arguments[0].map(g => g.querySelectorAll('[data-question-id]').length);",
+                        [state['element'] for state in groups]) or []
+                except Exception:
+                    qid_counts = []
+                details = []
+                for index, state in enumerate(groups):
+                    qid_count = qid_counts[index] if index < len(qid_counts) else 0
+                    details.append(
+                        f"{state.get('type') or '(无类型)'}"
+                        f"(qid={qid_count},容器={self._publish_group_container(state['element'])})")
+                anchors = f"start={self._publish_log_short(getattr(scope, 'start_anchor', ''), 40) or '无'}"
+                start_text = self._publish_log_short(getattr(scope, 'title', ''), 30)
+                if start_text:
+                    anchors += f"({start_text})"
+                end_anchor = getattr(scope, 'end_anchor', '') or ''
+                if end_anchor:
+                    end_text = ''
+                    try:
+                        end_text = self.driver.execute_script("""
+                            const id = arguments[0];
+                            const el = document.getElementById(id) ||
+                                [...document.querySelectorAll('[data-lexical-node-anchor]')]
+                                    .find(item => item.dataset.lexicalNodeAnchor === id);
+                            return el ? (el.innerText || el.textContent || '') : '';
+                        """, end_anchor) or ''
+                    except Exception:
+                        end_text = ''
+                    anchors += (f",end={self._publish_log_short(end_anchor, 40)}"
+                                f"({self._publish_log_short(end_text, 30) or '无文本'})")
+                truncated = '是' if len(scoped) < len(groups) else '否'
+                print(
+                    f"    [题组快照] 任务={self._publish_log_short(task_name, 80) or '未知'}"
+                    f"/section={self._publish_log_short(getattr(self, '_current_task_section', ''), 60) or '未知'}"
+                    f" | 题组总数={len(groups)} | 类型分布={distribution}"
+                    f" | 明细={'；'.join(details) if details else '无'}"
+                    f" | 锚点 {anchors} | 范围截断={truncated}"
+                    f"（范围 {len(scoped)}/{len(groups)}）"
+                )
+        except Exception as exc:
+            print(f"    [采集] 题组快照生成失败：{str(exc)[:120]}")
+
+    def _publish_frame_body_rendered(self) -> bool:
+        try:
+            return bool(self.driver.execute_script("""
+                const root = document.querySelector('.editor-content') || document.body;
+                if (!root) return false;
+                const text = (root.innerText || root.textContent || '').trim();
+                return !!text || !!root.querySelector('[data-lexical-node-type], [data-question-id]');
+            """))
+        except Exception:
+            return False
+
+    def _publish_print_skip_diagnostics(self) -> None:
+        diag = getattr(self, '_publish_diag', None) or {}
+        for item in diag.get('unknown_type', []):
+            print(f"      题组类型不认识：{self._publish_diag_item_text(item)}")
+        for item in diag.get('parse_empty', []):
+            print(f"      有题组但解析出 0 道题：{self._publish_diag_item_text(item)}")
+        for item in diag.get('render_failed', []):
+            print(f"      题组正文未渲染出来：{self._publish_diag_item_text(item)}")
+
+    def _publish_no_content_reason(self) -> str:
+        diag = getattr(self, '_publish_diag', None) or {}
+        if diag.get('iframe_failed'):
+            return "当前任务没有可处理内容：未能进入 ipublish 内容 iframe（iframe 未渲染）"
+        if diag.get('body_not_rendered'):
+            return "当前任务没有可处理内容：iframe 已进入但正文内容没渲染出来"
+        if diag.get('no_groups'):
+            return "当前任务没有可处理内容：正文已渲染，但页面里没有任何题组"
+        if diag.get('parse_empty'):
+            return "当前任务没有可处理内容：有题组但解析出 0 道题"
+        if diag.get('unknown_type'):
+            return "当前任务没有可处理内容：题组类型不认识"
+        if diag.get('render_failed'):
+            return "当前任务没有可处理内容：有题组但正文内容没渲染出来"
+        return "当前任务没有可处理的题目或视频，请检查课程目录中的实际进度"
+
     def _publish_process_next_group(self) -> str:
         self.publish_executor.dismiss_rules_popup()
         with PublishFrameContext(self.driver) as context:
@@ -13368,6 +13568,19 @@ class AISolver:
                 print(f"    {exc}")
                 return 'error'
 
+            scoped_ids = {id(state) for state in scoped_groups}
+            scope = getattr(self, '_publish_scope', None)
+            scope_detail = ''
+            if scope is not None:
+                scope_detail = (f"任务范围 start="
+                                f"{self._publish_log_short(getattr(scope, 'start_anchor', ''), 40) or '无'}"
+                                f" end={self._publish_log_short(getattr(scope, 'end_anchor', ''), 40) or '无'}")
+            for state in groups:
+                if id(state) not in scoped_ids:
+                    self._publish_log_group_event(
+                        '题组被任务范围过滤', state['element'], state.get('type', ''),
+                        scope_detail)
+
             for passage in parser.collect_passages(groups):
                 self.ai_client.add_passage_if_new(passage)
 
@@ -13377,8 +13590,13 @@ class AISolver:
                 if state['kind'] in self.ANSWER_API_ITEM_KINDS:
                     answer_index += 1
                 if state['kind'] == 'skip':
+                    self._publish_log_group_event(
+                        '题组被分类为 skip（静态阅读/讨论区）',
+                        state['element'], state.get('type', ''))
                     continue
                 if parser.group_submitted(state['element']):
+                    self._publish_log_group_event(
+                        '题组已提交，跳过', state['element'], state.get('type', ''))
                     continue
                 key = parser.group_key(state['element'])
                 if key in self._publish_processed_groups:
