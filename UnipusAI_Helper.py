@@ -11524,8 +11524,43 @@ class AISolver:
             return round(float(value), 1)
         return None
 
-    def _wait_task_page_opened(self, course_home_url: str, timeout: float = 12.0) -> bool:
-        """等待任务页真正打开；目录页原地不动说明点击没有生效。"""
+    # 任务页标记：只认题面/题组容器、阅读正文容器或实际播放器，
+    # 不能把过渡页里的裸 <audio>/<video> 或正文任意位置出现的标题当成任务页。
+    TASK_PAGE_MARKER_JS = """
+        const name = (arguments[0] || '').trim();
+        if (document.querySelector(
+                '[data-question-id], [data-ipublish-question-group-type]')) {
+            return true;
+        }
+        if (document.querySelector('.editor-content')) {
+            return true;
+        }
+        const players = document.querySelectorAll(
+            '.video-js, .video-box, .question-video-player');
+        if (!players.length) {
+            return false;
+        }
+        if (!name) {
+            return true;
+        }
+        const titles = Array.from(document.querySelectorAll(
+            'h1, h2, h3, h4, [class*="taskTypeName"], '
+            + '[class*="task-title"], [class*="taskTitle"]'));
+        if (titles.some(el => (el.innerText || el.textContent || '').includes(name))) {
+            return true;
+        }
+        return (document.title || '').includes(name);
+    """
+
+    def _task_page_has_marker(self, task_name: str = '') -> bool:
+        try:
+            return bool(self.driver.execute_script(self.TASK_PAGE_MARKER_JS, task_name or ''))
+        except Exception:
+            return False
+
+    def _wait_task_page_opened(self, course_home_url: str, timeout: float = 12.0,
+                               task_name: str = '') -> bool:
+        """等待任务页真正打开；仅 URL 离开目录可能是登录页/错误页，需有任务或播放器标记。"""
         home = (course_home_url or '').split('#')[0].rstrip('/')
         deadline = time.monotonic() + timeout
         while not self._should_stop() and time.monotonic() < deadline:
@@ -11533,7 +11568,7 @@ class AISolver:
                 url = (self.driver.current_url or '').split('#')[0].rstrip('/')
             except Exception:
                 url = ''
-            if url and home and url != home:
+            if url and home and url != home and self._task_page_has_marker(task_name):
                 return True
             if PublishPlayer.find_frame(self.driver) is not None:
                 return True
@@ -11621,7 +11656,8 @@ class AISolver:
                 except Exception:
                     continue
                 clicked = True
-                if self._wait_task_page_opened(home_url, timeout=timeout):
+                if self._wait_task_page_opened(home_url, timeout=timeout,
+                                               task_name=tab_name):
                     return True
             # 点击已发出但页面还没打开：交给调用方继续等；调用方等不到会回目录重试一次。
             return clicked
@@ -11713,7 +11749,9 @@ class AISolver:
             if not chapter_clicked:
                 print("  点击章节失败，跳过")
                 return 'skipped'
-            if not self._wait_task_page_opened(course_home_url, timeout=12.0 if _retry else 8.0):
+            if not self._wait_task_page_opened(course_home_url,
+                                               timeout=12.0 if _retry else 8.0,
+                                               task_name=tab_name):
                 if _retry:
                     print("    任务页未打开，重新定位后重试...")
                     try:
