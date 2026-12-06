@@ -1665,7 +1665,7 @@ describe('course-v3 answerApi enhancements (Lexical / paired T-F / course tree)'
     expect(index.byExternalNodeId.get('grp-choice-01')).toBe('u4g646');
     expect(index.byExternalNodeId.get('grp-tf-01')).toBe('u4g701');
     expect(index.taskChildrenByParent.get('u4g644')).toEqual(['u4g646']);
-    expect(index.parentByNode.get('u4g645')).toBe('u4g644');
+    expect(index.externalNodeIdByNode.get('u4g646')).toBe('grp-choice-01');
 
     const v3Instance = 'course-v3:Unipus+demo_2026+202601';
     const choiceItems = [{ answer: JSON.stringify({ children: [{ answers: ['B'] }] }) }];
@@ -1727,5 +1727,54 @@ describe('course-v3 answerApi enhancements (Lexical / paired T-F / course tree)'
     expect(await failing.resolveCourseNodeIndex()).toBeNull();
     expect(await failing.fetchGroupAnswers('grp-choice-01')).toBeNull();
     expect(treeCalls).toBe(1);
+  });
+
+  it('does not borrow a sibling exercise answer for a reading passage node or mismatched DOM group', async () => {
+    const v3Instance = 'course-v3:Unipus+sibling_2026+202601';
+    const choiceItems = [{ answer: JSON.stringify({ children: [{ answers: ['B'] }] }) }];
+    const requestedUrls: string[] = [];
+    const transport: AnswerTransport = async (req: AnswerTransportRequest) => {
+      requestedUrls.push(req.url);
+      if (req.url.includes('/course/api/course/')) {
+        return {
+          status: 200,
+          text: JSON.stringify(SANITIZED_V3_COURSE_TREE),
+          json: () => SANITIZED_V3_COURSE_TREE,
+        };
+      }
+      if (req.url.includes('/u4g645/default') || req.url.includes('/u4g644/default')) {
+        const body = { code: 2, msg: 'No record in db' };
+        return { status: 200, text: JSON.stringify(body), json: () => body };
+      }
+      if (req.url.includes('/u4g646/default')) {
+        const body = { code: 0, k: K, data: encryptItems(choiceItems, K) };
+        return { status: 200, text: JSON.stringify(body), json: () => body };
+      }
+      return { status: 404, text: '{}' };
+    };
+
+    // 反例 1：当前页面是阅读材料 u4g645（tab_type='text'），同级只有一道练习 u4g646 → 绝不关联 u4g646 的答案
+    const readingProvider = freshProvider({ answer_api_enabled: true }, { transport });
+    const readingOk = await readingProvider.prepare(
+      `https://ucontent.unipus.cn/pc.html#/${v3Instance}/courseware/u4g645`,
+    );
+    expect(readingOk).toBe(false);
+    expect(readingProvider.active).toBe(false);
+    expect(requestedUrls.some((u) => u.includes('/u4g646/default'))).toBe(false);
+
+    // 反例 2：即使 URL 指向父容器 u4g644，若当前文档已挂载的题组 ID 与 u4g646 的 externalNodeId 不匹配，也拒绝关联
+    const dom = new JSDOM(
+      '<!doctype html><html><body><div data-ipublish-question-group-type="single_choice_group" id="grp-other-99"></div></body></html>',
+    );
+    const mismatchProvider = freshProvider(
+      { answer_api_enabled: true },
+      { transport, document: dom.window.document },
+    );
+    const mismatchOk = await mismatchProvider.prepare(
+      `https://ucontent.unipus.cn/pc.html#/${v3Instance}/courseware/u4g644`,
+    );
+    expect(mismatchOk).toBe(false);
+    expect(mismatchProvider.active).toBe(false);
+    expect(requestedUrls.some((u) => u.includes('/u4g646/default'))).toBe(false);
   });
 });

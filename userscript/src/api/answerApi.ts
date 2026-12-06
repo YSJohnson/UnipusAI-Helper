@@ -803,10 +803,10 @@ export async function fetchAnswers(
 export interface CourseNodeIndex {
   /** DOM 题组 `id` / `externalNodeId` → 真正挂官方答案的课程树节点 ID（如 `u4g646`）。 */
   byExternalNodeId: Map<string, string>;
+  /** 课程树节点 ID → 对应的 `externalNodeId`（用于下钻归属校验）。 */
+  externalNodeIdByNode: Map<string, string>;
   /** 父节点 ID（如 `u4g644`）→ 直接子节点中 `task` / `ut` 类型节点 ID 列表。 */
   taskChildrenByParent: Map<string, string[]>;
-  /** 任意子节点 ID（如题干段 `u4g645`）→ 直接父节点 ID（如 `u4g644`）。 */
-  parentByNode: Map<string, string>;
 }
 
 const sharedCourseNodeIndexes = new Map<string, CourseNodeIndex | null>();
@@ -824,15 +824,15 @@ function isTaskLikeCourseNode(node: Record<string, unknown>): boolean {
 /** 从 `/course/api/course/{instance}/default` 返回的 `course` 树构建 v3 答案节点索引。 */
 export function buildCourseNodeIndex(course: unknown): CourseNodeIndex {
   const byExternalNodeId = new Map<string, string>();
+  const externalNodeIdByNode = new Map<string, string>();
   const taskChildrenByParent = new Map<string, string[]>();
-  const parentByNode = new Map<string, string>();
 
   let root: unknown = course;
   if (typeof root === 'string') {
     try {
       root = JSON.parse(root);
     } catch {
-      return { byExternalNodeId, taskChildrenByParent, parentByNode };
+      return { byExternalNodeId, externalNodeIdByNode, taskChildrenByParent };
     }
   }
 
@@ -848,16 +848,18 @@ export function buildCourseNodeIndex(course: unknown): CourseNodeIndex {
     const externalId = String(value.externalNodeId ?? value.external_node_id ?? '').trim();
     const taskLike = isTaskLikeCourseNode(value);
 
-    if (nodeId && parentId && !parentByNode.has(nodeId)) {
-      parentByNode.set(nodeId, parentId);
-    }
     if (nodeId && parentId && taskLike) {
       const list = taskChildrenByParent.get(parentId) ?? [];
       if (!list.includes(nodeId)) list.push(nodeId);
       taskChildrenByParent.set(parentId, list);
     }
-    if (nodeId && externalId && (taskLike || !byExternalNodeId.has(externalId))) {
-      byExternalNodeId.set(externalId, nodeId);
+    if (nodeId && externalId) {
+      if (!externalNodeIdByNode.has(nodeId)) {
+        externalNodeIdByNode.set(nodeId, externalId);
+      }
+      if (taskLike || !byExternalNodeId.has(externalId)) {
+        byExternalNodeId.set(externalId, nodeId);
+      }
     }
 
     const nextParent = nodeId || parentId;
@@ -870,7 +872,7 @@ export function buildCourseNodeIndex(course: unknown): CourseNodeIndex {
   };
 
   walk(root, '');
-  return { byExternalNodeId, taskChildrenByParent, parentByNode };
+  return { byExternalNodeId, externalNodeIdByNode, taskChildrenByParent };
 }
 
 /** 拉取课程树结构并构建 `CourseNodeIndex`；失败时缓存空结果并返回 `null`（避免反复请求）。 */
@@ -1421,8 +1423,8 @@ export class OfficialAnswerProvider {
     }
 
     if (!result.ok) {
-      // course-v3 外壳 URL 往往指向父容器节点（No record in db）或首段题干文字（question instance not exist）。
-      // 借助课程树自动下钻到该小节下唯一的 task / ut 叶子节点，避免单题组任务漏命中官方答案。
+      // course-v3 外壳 URL 指向小节父容器（No record in db）时，仅允许下钻到当前节点自身的唯一直接
+      // task / ut 子节点，绝不向上借父节点偷取同级兄弟练习的答案；若当前文档已挂载题组则进一步校验归属。
       if (
         instance.startsWith('course-v3:') &&
         (result.code === 2 || /No record in db|question instance not exist/i.test(result.message))
@@ -1430,68 +1432,75 @@ export class OfficialAnswerProvider {
         const index = await this.resolveCourseNodeIndex();
         if (index) {
           const directTasks = index.taskChildrenByParent.get(node) ?? [];
-          const parentId = index.parentByNode.get(node) ?? '';
-          const candidateTasks = directTasks.length
-            ? directTasks
-            : parentId
-              ? index.taskChildrenByParent.get(parentId) ?? []
+          if (directTasks.length === 1 && directTasks[0] !== node) {
+            const leafNode = directTasks[0];
+            const leafExternalId = index.externalNodeIdByNode.get(leafNode) ?? '';
+            const domGroups = this._document
+              ? [...this._document.querySelectorAll('[data-ipublish-question-group-type]')]
               : [];
-          if (candidateTasks.length === 1 && candidateTasks[0] !== node) {
-            const leafNode = candidateTasks[0];
-            const leafCached = this.cache.get(instance, leafNode);
-            if (leafCached) {
-              this.node = leafNode;
-              this.items = Array.isArray(leafCached.items)
-                ? leafCached.items.filter(isPlainObject)
-                : [];
-              this.flat = flattenItems(this.items);
-              this.k = String(leafCached.k ?? '');
-              this.publishVersion = leafCached.publish_version;
-              this.active = this.items.length > 0;
-              this.reason = this.active ? '命中本地缓存（课程树定位）' : '缓存内容为空';
-              this.stats.cache_hits += 1;
-              if (this.active) {
-                this.log(
-                  `    官方答案已就绪（课程树定位 ${node}→${leafNode}，命中缓存）：${this.items.length} 个大题 / ${this.flat.length} 个小题`,
-                );
-              }
-              return this.active;
-            }
-            await this._throttle();
-            this.stats.requests += 1;
-            try {
-              const leafResult = await fetchAnswers(instance, leafNode, this.openId, {
-                secret: this.secret,
-                host: this.host,
-                timeout: this.timeout,
-                transport: this._transport,
-                log: this.log,
-                sleep: this._sleep,
-              });
-              if (leafResult.ok) {
+            const domGroupIds = domGroups
+              .map((el) => String(el.id || el.getAttribute('data-group-id') || '').trim())
+              .filter(Boolean);
+            const ownershipMismatch =
+              Boolean(leafExternalId) &&
+              domGroupIds.length > 0 &&
+              !domGroupIds.includes(leafExternalId);
+            if (!ownershipMismatch) {
+              const leafCached = this.cache.get(instance, leafNode);
+              if (leafCached) {
                 this.node = leafNode;
-                this.items = leafResult.items.filter(isPlainObject);
-                this.flat = [...leafResult.flat];
-                this.k = String(leafResult.k ?? '');
-                this.publishVersion = leafResult.publish_version;
+                this.items = Array.isArray(leafCached.items)
+                  ? leafCached.items.filter(isPlainObject)
+                  : [];
+                this.flat = flattenItems(this.items);
+                this.k = String(leafCached.k ?? '');
+                this.publishVersion = leafCached.publish_version;
                 this.active = this.items.length > 0;
-                this.reason = this.active ? '已取到答案（课程树定位）' : '接口返回空答案';
+                this.reason = this.active ? '命中本地缓存（课程树定位）' : '缓存内容为空';
+                this.stats.cache_hits += 1;
                 if (this.active) {
-                  this.cache.put(instance, leafNode, {
-                    k: this.k,
-                    items: this.items,
-                    publish_version: this.publishVersion,
-                  });
                   this.log(
-                    `    官方答案已就绪（课程树定位 ${node}→${leafNode}）：${this.items.length} 个大题 / ${this.flat.length} 个小题`,
+                    `    官方答案已就绪（课程树定位 ${node}→${leafNode}，命中缓存）：${this.items.length} 个大题 / ${this.flat.length} 个小题`,
                   );
                 }
                 return this.active;
               }
-            } catch {
-              // 下钻失败则回落原错误原因
+              await this._throttle();
+              this.stats.requests += 1;
+              try {
+                const leafResult = await fetchAnswers(instance, leafNode, this.openId, {
+                  secret: this.secret,
+                  host: this.host,
+                  timeout: this.timeout,
+                  transport: this._transport,
+                  log: this.log,
+                  sleep: this._sleep,
+                });
+                if (leafResult.ok) {
+                  this.node = leafNode;
+                  this.items = leafResult.items.filter(isPlainObject);
+                  this.flat = [...leafResult.flat];
+                  this.k = String(leafResult.k ?? '');
+                  this.publishVersion = leafResult.publish_version;
+                  this.active = this.items.length > 0;
+                  this.reason = this.active ? '已取到答案（课程树定位）' : '接口返回空答案';
+                  if (this.active) {
+                    this.cache.put(instance, leafNode, {
+                      k: this.k,
+                      items: this.items,
+                      publish_version: this.publishVersion,
+                    });
+                    this.log(
+                      `    官方答案已就绪（课程树定位 ${node}→${leafNode}）：${this.items.length} 个大题 / ${this.flat.length} 个小题`,
+                    );
+                  }
+                  return this.active;
+                }
+              } catch {
+                // 下钻失败则回落原错误原因
+              }
             }
-          } else if (candidateTasks.length > 1) {
+          } else if (directTasks.length > 1) {
             this.reason = '多题组小节，将按题组 ID 匹配官方答案';
             this.active = false;
             return false;
