@@ -3,7 +3,7 @@
  * 存取走 `gm.ts` 抽象层，Vitest 下自动使用内存存储。
  */
 
-import type { TtsEngine, UserConfig } from '../types/models';
+import type { SttEngine, TtsEngine, UserConfig } from '../types/models';
 import { parseTargetAccuracy } from './accuracyControl';
 import { gmGetValue, gmSetValue } from './gm';
 import { truthy } from './py';
@@ -32,9 +32,14 @@ export const DEFAULT_CONFIG: UserConfig = {
   answer_api_timeout: 30,
 
   stt_enabled: false,
+  stt_engine: 'openai',
   stt_base_url: '',
   stt_api_key: '',
   stt_model: 'whisper-1',
+  stt_tencent_app_id: '',
+  stt_tencent_secret_id: '',
+  stt_tencent_secret_key: '',
+  stt_tencent_engine_type: '16k_en',
   tts_engine: 'off',
   tts_base_url: '',
   tts_api_key: '',
@@ -47,6 +52,7 @@ export const DEFAULT_CONFIG: UserConfig = {
   vocab_record_enabled: true,
 };
 
+const STT_ENGINES: readonly SttEngine[] = ['openai', 'tencent'];
 const TTS_ENGINES: readonly TtsEngine[] = ['openai', 'custom', 'off'];
 
 function asRecord(raw: unknown): Record<string, unknown> {
@@ -84,6 +90,11 @@ export function validateConfig(raw: unknown): UserConfig {
 
   const targetAccuracy = parseTargetAccuracy(data.target_accuracy ?? DEFAULT_CONFIG.target_accuracy)[2];
   const skipMode = normalizeSkipRecordMode(data.skip_record_mode ?? DEFAULT_CONFIG.skip_record_mode);
+
+  const sttEngineRaw = asString(data.stt_engine, DEFAULT_CONFIG.stt_engine).toLowerCase();
+  const sttEngine = (STT_ENGINES as readonly string[]).includes(sttEngineRaw)
+    ? (sttEngineRaw as SttEngine)
+    : DEFAULT_CONFIG.stt_engine;
 
   const ttsEngineRaw = asString(data.tts_engine, DEFAULT_CONFIG.tts_engine).toLowerCase();
   const ttsEngine = (TTS_ENGINES as readonly string[]).includes(ttsEngineRaw)
@@ -130,9 +141,16 @@ export function validateConfig(raw: unknown): UserConfig {
     answer_api_timeout: answerApiTimeout,
 
     stt_enabled: truthy(data.stt_enabled ?? DEFAULT_CONFIG.stt_enabled, DEFAULT_CONFIG.stt_enabled),
+    stt_engine: sttEngine,
     stt_base_url: asString(data.stt_base_url, DEFAULT_CONFIG.stt_base_url),
     stt_api_key: asString(data.stt_api_key, DEFAULT_CONFIG.stt_api_key),
     stt_model: asString(data.stt_model, DEFAULT_CONFIG.stt_model),
+    stt_tencent_app_id: asString(data.stt_tencent_app_id, DEFAULT_CONFIG.stt_tencent_app_id),
+    stt_tencent_secret_id: asString(data.stt_tencent_secret_id, DEFAULT_CONFIG.stt_tencent_secret_id),
+    stt_tencent_secret_key: asString(data.stt_tencent_secret_key, DEFAULT_CONFIG.stt_tencent_secret_key),
+    stt_tencent_engine_type:
+      asString(data.stt_tencent_engine_type, DEFAULT_CONFIG.stt_tencent_engine_type) ||
+      DEFAULT_CONFIG.stt_tencent_engine_type,
     tts_engine: ttsEngine,
     tts_base_url: asString(data.tts_base_url, DEFAULT_CONFIG.tts_base_url),
     tts_api_key: asString(data.tts_api_key, DEFAULT_CONFIG.tts_api_key),

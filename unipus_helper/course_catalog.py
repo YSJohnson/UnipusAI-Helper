@@ -7,8 +7,9 @@ from selenium.common.exceptions import StaleElementReferenceException, TimeoutEx
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 
-from .task_grading import (READ_GRADING_JS, assign_task_records, build_record_index,
-                           build_unit_names, grading_text, score_text)
+from .task_grading import (READ_GRADING_JS, assign_task_records, attach_task_leaves,
+                           build_leaf_index, build_record_index, build_unit_names,
+                           grading_text, score_text)
 
 
 def describe_directory_page_state(driver) -> dict:
@@ -435,6 +436,7 @@ class CourseCatalogMixin:
                 unit_display, unit_is_preview = self._resolve_unit_display(
                     info, duplicate_label=duplicate_label
                 )
+                unit_task_start = len(tabs)
                 tasks = self.driver.execute_script(self.READ_TASKS_JS) or []
                 elements = self.driver.find_elements(self.By.CSS_SELECTOR, self.TASK_ITEM_SELECTOR)
                 for task in tasks:
@@ -476,6 +478,16 @@ class CourseCatalogMixin:
                         "_name_occurrence": occurrence,
                         "_directory_url": directory_url,
                     })
+                visible_candidates = len(tasks) if isinstance(tasks, (list, tuple)) else 0
+                hidden_candidates = max(0, len(elements) - visible_candidates)
+                scan_message = (
+                    f"单元 {unit_display}：扫描到 {len(tabs) - unit_task_start} 个任务"
+                    f"（候选元素 {len(elements)} 个，"
+                    f"因 getClientRects()=0 跳过 {hidden_candidates} 个）"
+                )
+                self.gui_log_queue.put(scan_message)
+                if self.logger:
+                    self.logger.info(scan_message)
 
             if current_unit_only:
                 info = active_info or {
@@ -510,6 +522,7 @@ class CourseCatalogMixin:
 
     def _enrich_task_grading(self, tabs):
         index = {}
+        leaf_index = {}
         unit_names = {}
         try:
             route = urlsplit(self.driver.current_url)
@@ -520,12 +533,20 @@ class CourseCatalogMixin:
                 result = self.driver.execute_async_script(READ_GRADING_JS, resource.group(1), unit_ids) or {}
                 units = result.get('units') or []
                 index = build_record_index(units)
+                leaf_index = build_leaf_index(units)
                 unit_names = build_unit_names(units)
         except Exception:
             self.gui_log_queue.put('学习记录计分标记读取失败，保留任务并标记为计分未知')
         before_status_texts = [t.get('status_text', '') for t in tabs]
         before_unit_labels = [t.get('unit_label', '') for t in tabs]
         assign_task_records(tabs, index)
+        attach_task_leaves(tabs, leaf_index)
+        leaf_rows = sum(1 for t in tabs if t.get('_leaf_nodes'))
+        empty_rows = sum(1 for t in tabs if t.get('_leaf_nodes') == [])
+        unmapped = sum(1 for t in tabs if t.get('_leaf_nodes') is None)
+        if leaf_index:
+            self.gui_log_queue.put(
+                f'叶子映射：{leaf_rows} 个任务行有子任务点，{empty_rows} 个无叶子，{unmapped} 个未匹配')
         for tab, old_status_text, old_unit_label in zip(tabs, before_status_texts, before_unit_labels):
             raw_unit_label = tab.get('unit_label', '')
             if (raw_unit_label.startswith('预备单元 · ')

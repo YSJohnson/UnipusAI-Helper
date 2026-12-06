@@ -87,6 +87,7 @@ export interface VirtualMicController {
     error?: string;
   }>;
   arm(flag: boolean): VirtualMicState;
+  decodeAudioBytes?(data: ArrayBuffer | Uint8Array): Promise<AudioBuffer | null>;
   pushRolePlayBuffers(buffers: AudioBuffer[]): VirtualMicState;
   clearRolePlayQueue(): VirtualMicState;
   getState(): VirtualMicState;
@@ -609,6 +610,104 @@ export function installVirtualMicHook(win?: Window | null): VirtualMicController
       ? mediaDevices.getDisplayMedia.bind(mediaDevices)
       : null;
 
+  const exportFn = (
+    globalThis as unknown as {
+      exportFunction?: <F extends (...args: never[]) => unknown>(
+        fn: F,
+        targetScope: object,
+        options?: { defineAs?: string },
+      ) => F;
+    }
+  ).exportFunction;
+
+  const exportCallback = <F extends (...args: never[]) => unknown>(fn: F): F => {
+    if (typeof exportFn !== 'function') return fn;
+    try {
+      return exportFn(fn, page);
+    } catch {
+      return fn;
+    }
+  };
+
+  const defineMediaMethod = <K extends 'getUserMedia' | 'getDisplayMedia'>(
+    name: K,
+    impl: MediaDevices[K],
+  ): void => {
+    if (typeof exportFn === 'function') {
+      try {
+        exportFn(impl as (...args: never[]) => unknown, mediaDevices, { defineAs: name });
+        return;
+      } catch (error) {
+        try {
+          console.warn(
+            `[UnipusAI-Helper] exportFunction(${name}) 失败，回退直接赋值:`,
+            error instanceof Error ? error.message : String(error),
+          );
+        } catch {
+          // ignore
+        }
+      }
+    }
+    try {
+      mediaDevices[name] = impl;
+    } catch {
+      // ignore
+    }
+  };
+
+  const decodePageAudio = async (data: ArrayBuffer | Uint8Array): Promise<AudioBuffer> => {
+    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data as ArrayBuffer);
+    const ctx = api.ctxOf();
+    const PageUint8Array =
+      (page as unknown as { Uint8Array?: typeof Uint8Array }).Uint8Array ?? Uint8Array;
+    const pageBytes = new PageUint8Array(bytes.byteLength);
+    pageBytes.set(bytes);
+    const arrayBuffer = pageBytes.buffer.slice(
+      pageBytes.byteOffset,
+      pageBytes.byteOffset + pageBytes.byteLength,
+    ) as ArrayBuffer;
+    return await new Promise<AudioBuffer>((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        reject(new Error('音频解码超时'));
+      }, 15000);
+      const done = (buffer: AudioBuffer): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(buffer);
+      };
+      const fail = (error: unknown): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(error);
+      };
+      try {
+        // 优先用单参数 Promise 调用，避免 Firefox Xray 拦截跨 realm 回调函数
+        const maybePromise = ctx.decodeAudioData(arrayBuffer);
+        if (maybePromise && typeof (maybePromise as Promise<AudioBuffer>).then === 'function') {
+          (maybePromise as Promise<AudioBuffer>).then(done, fail);
+          return;
+        }
+      } catch {
+        // 部分旧实现要求传回调，回退至回调形式
+      }
+      try {
+        const safeDone = exportCallback(done);
+        const safeFail = exportCallback(fail);
+        const maybe = ctx.decodeAudioData(arrayBuffer, safeDone, safeFail);
+        if (maybe && typeof (maybe as Promise<AudioBuffer>).then === 'function') {
+          (maybe as Promise<AudioBuffer>).then(done, fail);
+        }
+      } catch (error) {
+        fail(error);
+      }
+    });
+  };
+
   const api: VirtualMicController = {
     armed: false,
     buf: null,
@@ -713,32 +812,7 @@ export function installVirtualMicHook(win?: Window | null): VirtualMicController
         };
       }
       try {
-        const ctx = api.ctxOf();
-        const arrayBuffer = bytes.buffer.slice(
-          bytes.byteOffset,
-          bytes.byteOffset + bytes.byteLength,
-        ) as ArrayBuffer;
-        const decoded = await new Promise<AudioBuffer>((resolve, reject) => {
-          let settled = false;
-          const done = (buffer: AudioBuffer): void => {
-            if (settled) return;
-            settled = true;
-            resolve(buffer);
-          };
-          const fail = (error: unknown): void => {
-            if (settled) return;
-            settled = true;
-            reject(error);
-          };
-          try {
-            const maybe = ctx.decodeAudioData(arrayBuffer, done, fail);
-            if (maybe && typeof (maybe as Promise<AudioBuffer>).then === 'function') {
-              (maybe as Promise<AudioBuffer>).then(done, fail);
-            }
-          } catch (error) {
-            fail(error);
-          }
-        });
+        const decoded = await decodePageAudio(bytes);
         api.buf = decoded;
         api.srcDur = decoded.duration;
         const usable = maxSeconds > 0 ? Math.min(decoded.duration, maxSeconds) : decoded.duration;
@@ -756,6 +830,15 @@ export function installVirtualMicHook(win?: Window | null): VirtualMicController
           ok: false,
           error: error instanceof Error ? error.message : String(error),
         };
+      }
+    },
+    async decodeAudioBytes(data: ArrayBuffer | Uint8Array): Promise<AudioBuffer | null> {
+      try {
+        const bytes = data instanceof Uint8Array ? data : new Uint8Array(data as ArrayBuffer);
+        if (!bytes.byteLength) return null;
+        return await decodePageAudio(bytes);
+      } catch {
+        return null;
       }
     },
     arm(flag: boolean): VirtualMicState {
@@ -787,27 +870,28 @@ export function installVirtualMicHook(win?: Window | null): VirtualMicController
     },
   };
 
+  const PagePromise = (page as unknown as { Promise?: PromiseConstructor }).Promise ?? Promise;
+
   const getUserMedia = function getUserMedia(
     this: MediaDevices,
     ...args: unknown[]
   ): Promise<MediaStream> {
     if (api.armed && (api.buf || api.rolePlayQueue.length > 0)) {
       try {
-        return Promise.resolve(api.stream());
+        return PagePromise.resolve(api.stream());
       } catch (error) {
-        return Promise.reject(error);
+        return PagePromise.reject(error);
       }
     }
     if (nativeGetUserMedia) {
       return (nativeGetUserMedia as (...rest: unknown[]) => Promise<MediaStream>)(...args);
     }
-    return Promise.reject(new Error('getUserMedia is not available'));
+    return PagePromise.reject(new Error('getUserMedia is not available'));
   };
-  try {
-    mediaDevices.getUserMedia = getUserMedia as typeof navigator.mediaDevices.getUserMedia;
-  } catch {
-    // ignore
-  }
+  defineMediaMethod(
+    'getUserMedia',
+    getUserMedia as typeof navigator.mediaDevices.getUserMedia,
+  );
 
   const getDisplayMedia = function getDisplayMedia(
     this: MediaDevices,
@@ -815,21 +899,20 @@ export function installVirtualMicHook(win?: Window | null): VirtualMicController
   ): Promise<MediaStream> {
     if (api.armed) {
       try {
-        return Promise.resolve(api.ctxOf().createMediaStreamDestination().stream);
+        return PagePromise.resolve(api.ctxOf().createMediaStreamDestination().stream);
       } catch (error) {
-        return Promise.reject(error);
+        return PagePromise.reject(error);
       }
     }
     if (nativeGetDisplayMedia) {
       return (nativeGetDisplayMedia as (...rest: unknown[]) => Promise<MediaStream>)(...args);
     }
-    return Promise.reject(new Error('getDisplayMedia is not available'));
+    return PagePromise.reject(new Error('getDisplayMedia is not available'));
   };
-  try {
-    mediaDevices.getDisplayMedia = getDisplayMedia as typeof navigator.mediaDevices.getDisplayMedia;
-  } catch {
-    // ignore
-  }
+  defineMediaMethod(
+    'getDisplayMedia',
+    getDisplayMedia as typeof navigator.mediaDevices.getDisplayMedia,
+  );
 
   page.__ucRec = api;
   return api;

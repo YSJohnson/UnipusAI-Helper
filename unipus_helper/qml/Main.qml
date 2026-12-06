@@ -26,9 +26,11 @@ ApplicationWindow {
     readonly property var appState: workbench.state
     readonly property var summary: workbench.summary
     readonly property bool busy: !!appState.busy
+    readonly property var reloader: typeof uiReloader !== "undefined" ? uiReloader : null
     ConfigEditor { id: settingsWindow; visible: false }
 
     property bool returnToTasksWhenIdle: false
+    property bool updateNoticeDismissed: false
 
     function finishProcessingNavigation() {
         if (!returnToTasksWhenIdle || !appState || appState.busy) return
@@ -63,6 +65,8 @@ ApplicationWindow {
 
     Shortcut { sequences: [StandardKey.Find]; onActivated: { window.currentPage = 0; searchInput.forceActiveFocus(); searchInput.selectAll() } }
     Shortcut { sequence: StandardKey.Quit; onActivated: window.close() }
+    Shortcut { sequence: "F5"; enabled: window.reloader !== null; onActivated: window.reloader.reload() }
+    Shortcut { sequence: "Ctrl+R"; enabled: window.reloader !== null; onActivated: window.reloader.reload() }
 
     RowLayout {
         anchors.fill: parent; spacing: 0
@@ -184,10 +188,60 @@ ApplicationWindow {
                     onTestApiRequested: workbench.testApi()
                 }
             }
+            Rectangle {
+                objectName: "updateBanner"
+                visible: !!window.appState.updateAvailable && !window.updateNoticeDismissed
+                Layout.fillWidth: true; Layout.bottomMargin: window.compactHeight ? 12 : 16
+                implicitHeight: updateBannerText.implicitHeight + 20
+                color: Theme.surface; radius: 8; border.color: Theme.accent
+                RowLayout {
+                    anchors.fill: parent; anchors.margins: 10; spacing: 12
+                    UiText {
+                        id: updateBannerText
+                        objectName: "updateBannerText"
+                        text: "发现新版本 v" + window.appState.latestVersion + "（当前 v" + window.appState.version
+                              + "），请 git pull 更新 · " + window.appState.updateUrl
+                        color: Theme.secondary; font.pixelSize: 13; wrapMode: Text.Wrap; Layout.fillWidth: true
+                    }
+                    ActionButton {
+                        objectName: "dismissUpdateBanner"; iconName: "close"; quiet: true
+                        Accessible.name: "关闭更新提示"
+                        onClicked: window.updateNoticeDismissed = true
+                    }
+                }
+            }
             CourseOverview {
                 objectName: "courseOverview"; visible: window.currentPage === 0
                 Layout.fillWidth: true; Layout.bottomMargin: window.compactHeight ? 12 : 16
-                counts: summary.counts; compact: window.width < 1100 || window.compactHeight
+                counts: summary.counts
+                compact: window.width < 1100 || window.compactHeight
+            }
+            Rectangle {
+                objectName: "uploadSummary"
+                visible: window.currentPage === 0 && window.uploadTasks.length > 0
+                Layout.fillWidth: true; Layout.bottomMargin: window.compactHeight ? 12 : 16
+                implicitHeight: uploadColumn.implicitHeight + 20
+                color: Theme.surface; radius: 10; border.color: Theme.warning
+                ColumnLayout {
+                    id: uploadColumn
+                    anchors.fill: parent; anchors.margins: 10; spacing: 4
+                    UiText {
+                        objectName: "uploadSummaryTitle"
+                        text: "需你手动上传：" + window.uploadTasks.length + " 个任务"
+                        color: Theme.warning; font.pixelSize: 14; font.weight: Font.DemiBold
+                        Layout.fillWidth: true
+                    }
+                    Repeater {
+                        model: window.uploadTasks
+                        UiText {
+                            Layout.fillWidth: true; Layout.minimumWidth: 0
+                            text: modelData.unit + " / " + modelData.title + " / " + modelData.section
+                                  + ((modelData.notes && modelData.notes.length > 0)
+                                     ? "　其他未完成：" + modelData.notes.join("；") : "")
+                            color: Theme.secondary; font.pixelSize: 12
+                        }
+                    }
+                }
             }
             RowLayout {
                 Layout.fillWidth: true; Layout.bottomMargin: window.compactHeight ? 12 : 16; spacing: 12
@@ -207,6 +261,13 @@ ApplicationWindow {
                 UiText { visible: window.currentPage === 1; text: (window.appState.logs || []).length + " 条日志"; font.pixelSize: 13; color: Theme.muted }
                 Item { Layout.fillWidth: true }
                 ActionButton {
+                    objectName: "reloadUiButton"; visible: window.currentPage === 0; text: "重载界面"; iconName: "refresh"; quiet: true
+                    implicitHeight: window.compactHeight ? 36 : 40
+                    enabled: window.reloader !== null
+                    hint: "重新加载 QML 界面（F5 / Ctrl+R）；开发模式下 QML/Python 变更也会自动重载"
+                    onClicked: window.reloader.reload()
+                }
+                ActionButton {
                     objectName: "restartBrowser"; visible: window.currentPage === 0; text: "重启浏览器"; iconName: "refresh"; quiet: true
                     implicitHeight: window.compactHeight ? 36 : 40
                     enabled: !window.busy; onClicked: workbench.restartBrowser()
@@ -214,13 +275,22 @@ ApplicationWindow {
                 ActionButton { objectName: "copyLogs"; visible: window.currentPage === 1; enabled: (window.appState.logs || []).length > 0; text: "复制日志"; iconName: "copy"; implicitHeight: 40; onClicked: workbench.copyLogs() }
             }
             Rectangle {
-                visible: !!window.appState.error || workbench.notice !== ""
+                visible: !!window.appState.error || workbench.notice !== "" || (window.reloader !== null && window.reloader.status !== "")
                 Layout.fillWidth: true; implicitHeight: noticeText.implicitHeight + 24; Layout.bottomMargin: 12
                 color: Theme.surface; radius: 8; border.color: Theme.line
                 RowLayout {
                     anchors.fill: parent; anchors.margins: 12; spacing: 12
-                    UiText { id: noticeText; text: workbench.notice || window.appState.error || ""; color: window.appState.error ? Theme.error : Theme.secondary; font.pixelSize: 13; wrapMode: Text.Wrap; Layout.fillWidth: true }
-                    ActionButton { visible: workbench.notice !== ""; iconName: "close"; quiet: true; Accessible.name: "关闭提示"; onClicked: workbench.dismissNotice() }
+                    UiText {
+                        id: noticeText
+                        text: workbench.notice || window.appState.error || (window.reloader !== null ? window.reloader.status : "")
+                        color: window.appState.error || (window.reloader !== null && window.reloader.failed) ? Theme.error : Theme.secondary
+                        font.pixelSize: 13; wrapMode: Text.Wrap; Layout.fillWidth: true
+                    }
+                    ActionButton {
+                        visible: workbench.notice !== "" || (window.reloader !== null && window.reloader.status !== "")
+                        iconName: "close"; quiet: true; Accessible.name: "关闭提示"
+                        onClicked: { workbench.dismissNotice(); if (window.reloader !== null) window.reloader.dismissStatus() }
+                    }
                 }
             }
             Rectangle {
