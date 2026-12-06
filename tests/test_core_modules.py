@@ -364,6 +364,32 @@ class BrowserAndControllerTests(unittest.TestCase):
         self.assertEqual(log_level("任务已完成"), "success")
         self.assertEqual(log_level("正在读取页面内容"), "info")
 
+    def test_snapshot_exposes_leaf_details_and_summary(self):
+        bot = SimpleNamespace(config=SimpleNamespace(username="13800138000", model="test-model"))
+        ctrl = WorkbenchController(bot=bot)
+        self.addCleanup(ctrl.close)
+        ctrl._tasks = [{
+            "id": "task-0", "l1_title": "Row", "display": "Row", "section": "Sec",
+            "is_compulsory": True, "status": "unknown", "status_text": "待确认",
+            "_leaf_summary": {
+                "leaves": [{
+                    "nodeId": "g1", "tabType": "text", "typeText": "文本", "name": "A",
+                    "finishProgress": 100, "progressText": "100", "counted": True,
+                    "countedText": "计入", "excludedReason": "", "complete": True,
+                    "reason": "", "stateText": "已完成",
+                }],
+                "total": 1, "completed": 1, "pending": 0, "complete": True,
+                "requiredTotal": 1, "requiredCompleted": 1, "excluded": [],
+                "excludedCount": 0, "automatableComplete": True, "confirmed": False,
+                "basis": "platform", "basisText": "平台行状态：进行中",
+                "rowStatus": "doing", "rowStatusText": "进行中",
+            },
+        }]
+        task = ctrl.snapshot()["tasks"][0]
+        self.assertEqual(task["leaves"][0]["nodeId"], "g1")
+        self.assertEqual(task["leafSummary"]["basisText"], "平台行状态：进行中")
+        self.assertNotIn("leaves", task["leafSummary"])
+
     def test_workbench_controller_redact_and_unconfigured_api_probe(self):
         bot = SimpleNamespace(
             config=SimpleNamespace(

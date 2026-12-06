@@ -187,7 +187,35 @@ ApplicationWindow {
             CourseOverview {
                 objectName: "courseOverview"; visible: window.currentPage === 0
                 Layout.fillWidth: true; Layout.bottomMargin: window.compactHeight ? 12 : 16
-                counts: summary.counts; compact: window.width < 1100 || window.compactHeight
+                counts: summary.counts
+                compact: window.width < 1100 || window.compactHeight
+            }
+            Rectangle {
+                objectName: "uploadSummary"
+                visible: window.currentPage === 0 && window.uploadTasks.length > 0
+                Layout.fillWidth: true; Layout.bottomMargin: window.compactHeight ? 12 : 16
+                implicitHeight: uploadColumn.implicitHeight + 20
+                color: Theme.surface; radius: 10; border.color: Theme.warning
+                ColumnLayout {
+                    id: uploadColumn
+                    anchors.fill: parent; anchors.margins: 10; spacing: 4
+                    UiText {
+                        objectName: "uploadSummaryTitle"
+                        text: "需你手动上传：" + window.uploadTasks.length + " 个任务"
+                        color: Theme.warning; font.pixelSize: 14; font.weight: Font.DemiBold
+                        Layout.fillWidth: true
+                    }
+                    Repeater {
+                        model: window.uploadTasks
+                        UiText {
+                            Layout.fillWidth: true; Layout.minimumWidth: 0
+                            text: modelData.unit + " / " + modelData.title + " / " + modelData.section
+                                  + ((modelData.notes && modelData.notes.length > 0)
+                                     ? "　其他未完成：" + modelData.notes.join("；") : "")
+                            color: Theme.secondary; font.pixelSize: 12
+                        }
+                    }
+                }
             }
             RowLayout {
                 Layout.fillWidth: true; Layout.bottomMargin: window.compactHeight ? 12 : 16; spacing: 12
