@@ -7606,8 +7606,18 @@ class PublishTaskScope:
                 [...document.querySelectorAll('[data-lexical-node-anchor]')]
                     .find(el => el.dataset.lexicalNodeAnchor === id);
             if (location.href.split('#')[0] !== url) return null;
-            const start = startId ? find(startId) : null, end = endId ? find(endId) : null;
+            const start = startId ? find(startId) : null;
+            let end = endId ? find(endId) : null;
             if ((startId && !start) || (endId && !end)) return null;
+            // 若捕获范围时下一同级/上级标题尚未懒加载（endId 为空），选择时动态补算上界，防止跨节误触（如 Vocabulary 越界到 Unit test）
+            if (!end && start && !blockOnly && /^H[1-6]$/.test(start.tagName)) {
+                const root = start.closest('.editor-content') || document.body;
+                const rank = Number(start.tagName.slice(1));
+                end = [...root.querySelectorAll('h1,h2,h3,h4,h5,h6')].find(el =>
+                    !el.closest('[data-ipublish-question-group-type]') &&
+                    Number(el.tagName.slice(1)) <= rank &&
+                    (start.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)) || null;
+            }
             if (end && !(start.compareDocumentPosition(end) & Node.DOCUMENT_POSITION_FOLLOWING))
                 return null;
             return groups.map(group => {
@@ -13085,12 +13095,50 @@ class AISolver:
                         continue
         return False
 
+    def _publish_quiz_link_belongs_to_scope(self, link_elem) -> bool:
+        """二次校验 quiz-paper-link 归属的最近章节标题，防止末尾章节越界误触发 Unit test。"""
+        scope = getattr(self, '_publish_scope', None)
+        if scope is None or getattr(scope, 'block_only', False):
+            return True
+        start_anchor = str(getattr(scope, 'start_anchor', '') or '').strip()
+        if not start_anchor:
+            return True
+        try:
+            probe = self.driver.execute_script("""
+                const [startId, link] = arguments;
+                if (!startId || !link) return {belongs: true};
+                const find = id => document.getElementById(id) ||
+                    [...document.querySelectorAll('[data-lexical-node-anchor]')]
+                        .find(el => el.dataset.lexicalNodeAnchor === id);
+                const start = find(startId);
+                if (!start || !/^H[1-6]$/.test(start.tagName)) return {belongs: true};
+                const root = start.closest('.editor-content') || document.body;
+                const startRank = Number(start.tagName.slice(1));
+                const prevSameOrHigher = [...root.querySelectorAll('h1,h2,h3,h4,h5,h6')].filter(h =>
+                    !h.closest('[data-ipublish-question-group-type]') &&
+                    Number(h.tagName.slice(1)) <= startRank &&
+                    (h.compareDocumentPosition(link) & Node.DOCUMENT_POSITION_FOLLOWING)
+                );
+                const owner = prevSameOrHigher[prevSameOrHigher.length - 1] || null;
+                if (!owner) return {belongs: true};
+                const ownerTitle = (owner.innerText || owner.textContent || '').trim();
+                return {belongs: owner === start, ownerTitle};
+            """, start_anchor, link_elem)
+        except Exception:
+            return True
+        if isinstance(probe, dict) and probe.get('belongs') is False:
+            owner_title = str(probe.get('ownerTitle') or '').strip()
+            print(f"    测验卡片实际归属「{owner_title or '其他章节'}」而非当前任务「{scope.title}」，已拦截以防误交")
+            return False
+        return True
+
     def _publish_process_quiz(self):
         with PublishFrameContext(self.driver) as context:
             if not context.entered:
                 return False
             links = self.driver.find_elements(By.CSS_SELECTOR, '[data-lexical-node-type="quiz-paper-link"]')
             scoped = self._publish_scoped_groups([{'element': link} for link in links])
+            scoped = [item for item in scoped if self._publish_quiz_link_belongs_to_scope(item['element'])]
             if not scoped:
                 return None
             if len(scoped) != 1:

@@ -12,6 +12,7 @@ from UnipusAI_Helper import (
     PublishAnswerExecutor,
     PublishPlayer,
     PublishQuestionParser,
+    PublishTaskScope,
     Question,
     QuestionType,
 )
@@ -524,6 +525,46 @@ class PublishQuizFlowTests(QuietQuizTests):
 
         self.assertTrue(result)
         solver.publish_executor.execute.assert_called_once_with(q_link, '1.A')
+
+    def test_scope_select_dynamically_computes_lazy_heading_upper_bound(self):
+        driver = MagicMock()
+        driver.execute_script.return_value = [True, False]
+        scope = PublishTaskScope(
+            document_url='https://ipub.unipus.cn/learner/textbook/1',
+            start_anchor='anchor-vocab',
+            end_anchor='',
+            title='Vocabulary',
+        )
+        groups = [{'element': MagicMock()}, {'element': MagicMock()}]
+        selected = scope.select(driver, groups)
+        self.assertEqual(len(selected), 1)
+        js = driver.execute_script.call_args.args[0]
+        self.assertIn('!end && start && !blockOnly', js)
+        self.assertIn("querySelectorAll('h1,h2,h3,h4,h5,h6')", js)
+
+    def test_process_quiz_blocks_quiz_link_owned_by_next_heading(self):
+        solver = self._build_solver()
+        solver._publish_scope = PublishTaskScope(
+            document_url='https://ipub.unipus.cn/learner/textbook/1',
+            start_anchor='anchor-vocab',
+            end_anchor='',
+            title='Vocabulary',
+        )
+        quiz_link = MagicMock()
+        solver.driver.find_elements.side_effect = lambda by, sel: (
+            [quiz_link] if sel == '[data-lexical-node-type="quiz-paper-link"]' else []
+        )
+        solver._publish_scoped_groups = MagicMock(return_value=[{'element': quiz_link}])
+        solver.driver.execute_script.return_value = {'belongs': False, 'ownerTitle': 'Unit test'}
+
+        with patch('UnipusAI_Helper.PublishFrameContext') as ctx, \
+                patch('UnipusAI_Helper.WebDriverHelper.safe_click') as safe_click:
+            ctx.return_value.__enter__.return_value = SimpleNamespace(entered=True)
+            result = solver._publish_process_quiz()
+
+        self.assertIsNone(result)
+        safe_click.assert_not_called()
+        solver.ai_client.ask.assert_not_called()
 
 
 if __name__ == '__main__':
