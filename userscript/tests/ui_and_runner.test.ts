@@ -3915,4 +3915,176 @@ describe('AppRunner · v3 content iframe readiness', () => {
     expect(polls).toBe(0);
     runner.dispose();
   });
+
+  it('supports universal AI/STT/TTS cloud & local presets and toggles engine-specific fields', () => {
+    const { win, doc } = createWindow('<!doctype html><html><body></body></html>');
+    const runner = new FakeRunner(makeSnapshot({}));
+    const ui = new WorkbenchUI({ win, doc, runner: runner as unknown as AppRunner });
+    const shadow = doc.getElementById(PANEL_HOST_ID)!.shadowRoot!;
+
+    const aiPreset = shadow.querySelector<HTMLSelectElement>('[data-role="ai-preset"]')!;
+    aiPreset.value = 'aliyun';
+    aiPreset.dispatchEvent(new win.Event('change', { bubbles: true }));
+    expect(runner.snapshot().config.base_url).toBe('https://dashscope.aliyuncs.com/compatible-mode/v1');
+    expect(runner.snapshot().config.model).toBe('qwen-plus');
+    expect(aiPreset.value).toBe('aliyun');
+
+    const sttPreset = shadow.querySelector<HTMLSelectElement>('[data-role="stt-preset"]')!;
+    sttPreset.value = 'cloud_tencent';
+    sttPreset.dispatchEvent(new win.Event('change', { bubbles: true }));
+    expect(runner.snapshot().config.stt_engine).toBe('tencent');
+    expect(sttPreset.value).toBe('cloud_tencent');
+    expect(shadow.querySelector('[data-field="stt_tencent_app_id"]')!.closest<HTMLElement>('.uph-field')!.hidden).toBe(false);
+    expect(shadow.querySelector('[data-field="stt_base_url"]')!.closest<HTMLElement>('.uph-field')!.hidden).toBe(true);
+
+    sttPreset.value = 'local_whisper';
+    sttPreset.dispatchEvent(new win.Event('change', { bubbles: true }));
+    expect(runner.snapshot().config.stt_engine).toBe('openai');
+    expect(runner.snapshot().config.stt_base_url).toBe('http://127.0.0.1:8866/v1');
+    expect(sttPreset.value).toBe('local_whisper');
+    expect(shadow.querySelector('[data-field="stt_tencent_app_id"]')!.closest<HTMLElement>('.uph-field')!.hidden).toBe(true);
+
+    const ttsPreset = shadow.querySelector<HTMLSelectElement>('[data-role="tts-preset"]')!;
+    ttsPreset.value = 'local_kokoro';
+    ttsPreset.dispatchEvent(new win.Event('change', { bubbles: true }));
+    expect(runner.snapshot().config.tts_engine).toBe('openai');
+    expect(runner.snapshot().config.tts_model).toBe('kokoro');
+    expect(ttsPreset.value).toBe('local_kokoro');
+    ui.destroy();
+  });
+
+  it('clears previous API keys when switching AI/STT/TTS presets to a different service origin', async () => {
+    const { win, doc } = createWindow();
+    const runner = new AppRunner({
+      win,
+      doc,
+      config: makeConfig({
+        base_url: 'https://api.deepseek.com/v1',
+        api_key: 'sk-old-ai-secret',
+        stt_enabled: true,
+        stt_engine: 'openai',
+        stt_base_url: 'https://api.openai.com/v1',
+        stt_api_key: 'sk-old-stt-secret',
+        tts_engine: 'openai',
+        tts_base_url: 'https://api.openai.com/v1',
+        tts_api_key: 'sk-old-tts-secret',
+      }),
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+    });
+    const ui = new WorkbenchUI({ win, doc, runner });
+    const shadow = doc.getElementById(PANEL_HOST_ID)!.shadowRoot!;
+    const settingsBtn = shadow.querySelector<HTMLButtonElement>('[data-tab="settings"]')!;
+    settingsBtn.click();
+
+    const aiPreset = shadow.querySelector<HTMLSelectElement>('[data-role="ai-preset"]')!;
+    aiPreset.value = 'openai';
+    aiPreset.dispatchEvent(new win.Event('change', { bubbles: true }));
+
+    const sttPreset = shadow.querySelector<HTMLSelectElement>('[data-role="stt-preset"]')!;
+    sttPreset.value = 'cloud_siliconflow';
+    sttPreset.dispatchEvent(new win.Event('change', { bubbles: true }));
+
+    const ttsPreset = shadow.querySelector<HTMLSelectElement>('[data-role="tts-preset"]')!;
+    ttsPreset.value = 'cloud_siliconflow';
+    ttsPreset.dispatchEvent(new win.Event('change', { bubbles: true }));
+
+    const nextCfg = runner.snapshot().config;
+    expect(nextCfg.base_url).toBe('https://api.openai.com/v1');
+    expect(nextCfg.api_key).toBe('');
+    expect(nextCfg.stt_base_url).toBe('https://api.siliconflow.cn/v1');
+    expect(nextCfg.stt_api_key).toBe('');
+    expect(nextCfg.tts_base_url).toBe('https://api.siliconflow.cn/v1');
+    expect(nextCfg.tts_api_key).toBe('');
+
+    // 模拟真实请求发送：新域名绝不能收到旧密钥
+    const sentHeaders: Array<{ url: string; auth: string }> = [];
+    const { OpenAICompatibleClient } = await import('../src/api/aiClient');
+    const { AudioTranscriber, SpeechSynthesizer } = await import('../src/api/speechApi');
+
+    const aiClient = new OpenAICompatibleClient({
+      config: nextCfg,
+      transport: async (req) => {
+        sentHeaders.push({ url: req.url, auth: String(req.headers?.Authorization ?? '') });
+        return { ok: true, status: 200, text: '{}', json: {} };
+      },
+    });
+    await aiClient.ask('hello');
+
+    const transcriber = new AudioTranscriber(nextCfg, {
+      transport: async (req) => {
+        sentHeaders.push({ url: req.url, auth: String(req.headers?.Authorization ?? '') });
+        if (req.url.endsWith('.mp3')) {
+          return { status: 200, text: '', arrayBuffer: new ArrayBuffer(16) };
+        }
+        return { status: 200, text: '{"text":"ok"}' };
+      },
+    });
+    await transcriber.transcribe('https://cdn.test/a.mp3', 'en');
+
+    const synthesizer = new SpeechSynthesizer(nextCfg, {
+      transport: async (req) => {
+        sentHeaders.push({ url: req.url, auth: String(req.headers?.Authorization ?? '') });
+        return { status: 200, text: '', arrayBuffer: new ArrayBuffer(16) };
+      },
+    });
+    await synthesizer.synthesize('hello');
+
+    for (const entry of sentHeaders) {
+      expect(entry.auth).not.toContain('sk-old-ai-secret');
+      expect(entry.auth).not.toContain('sk-old-stt-secret');
+      expect(entry.auth).not.toContain('sk-old-tts-secret');
+    }
+    ui.destroy();
+  });
+
+  it('clears previous AI/STT/TTS keys even when URL inputs were cleared before picking a preset', () => {
+    const { win, doc } = createWindow();
+    const runner = new AppRunner({
+      win,
+      doc,
+      config: makeConfig({
+        base_url: 'https://api.deepseek.com/v1',
+        api_key: 'sk-old-ai',
+        stt_enabled: true,
+        stt_engine: 'openai',
+        stt_base_url: 'https://api.openai.com/v1',
+        stt_api_key: 'sk-old-stt',
+        tts_engine: 'openai',
+        tts_base_url: 'https://api.openai.com/v1',
+        tts_api_key: 'sk-old-tts',
+      }),
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+    });
+    const ui = new WorkbenchUI({ win, doc, runner });
+    const shadow = doc.getElementById(PANEL_HOST_ID)!.shadowRoot!;
+    shadow.querySelector<HTMLButtonElement>('[data-tab="settings"]')!.click();
+
+    for (const field of ['base_url', 'stt_base_url', 'tts_base_url']) {
+      const input = shadow.querySelector<HTMLInputElement>(`[data-field="${field}"]`)!;
+      input.value = '';
+      input.dispatchEvent(new win.Event('input', { bubbles: true }));
+    }
+
+    const aiPreset = shadow.querySelector<HTMLSelectElement>('[data-role="ai-preset"]')!;
+    aiPreset.value = 'openai';
+    aiPreset.dispatchEvent(new win.Event('change', { bubbles: true }));
+
+    const sttPreset = shadow.querySelector<HTMLSelectElement>('[data-role="stt-preset"]')!;
+    sttPreset.value = 'cloud_groq';
+    sttPreset.dispatchEvent(new win.Event('change', { bubbles: true }));
+
+    const ttsPreset = shadow.querySelector<HTMLSelectElement>('[data-role="tts-preset"]')!;
+    ttsPreset.value = 'cloud_siliconflow';
+    ttsPreset.dispatchEvent(new win.Event('change', { bubbles: true }));
+
+    const cfg = runner.snapshot().config;
+    expect(cfg.api_key).toBe('');
+    expect(cfg.stt_api_key).toBe('');
+    expect(cfg.tts_api_key).toBe('');
+    ui.destroy();
+  });
 });

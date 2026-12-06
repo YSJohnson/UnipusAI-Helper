@@ -826,6 +826,144 @@ describe('AudioTranscriber', () => {
       ).transcribe('https://a.test/x.mp3'),
     ).resolves.toBe('');
   });
+
+  it('uses Tencent CreateRecTask + DescribeTaskStatus for mp4 URLs', async () => {
+    const calls: Array<Parameters<SpeechTransport>[0]> = [];
+    let pollCount = 0;
+    const transport: SpeechTransport = async (request) => {
+      calls.push(request);
+      const action = request.headers['X-TC-Action'];
+      if (action === 'CreateRecTask') {
+        return {
+          status: 200,
+          text: JSON.stringify({ Response: { Data: { TaskId: 9527 } } }),
+        };
+      }
+      if (action === 'DescribeTaskStatus') {
+        pollCount += 1;
+        return {
+          status: 200,
+          text: JSON.stringify({
+            Response: {
+              Data:
+                pollCount === 1
+                  ? { Status: 1 }
+                  : { Status: 2, Result: '[0:0.000,0:2.000]  Hello video.\n[0:2.100,0:4.000]  Welcome.' },
+            },
+          }),
+        };
+      }
+      return { status: 404, text: '' };
+    };
+
+    const transcriber = new AudioTranscriber(
+      {
+        stt_enabled: true,
+        stt_engine: 'tencent',
+        stt_tencent_secret_id: 'AKID_TEST',
+        stt_tencent_secret_key: 'SECRET_TEST',
+        stt_tencent_engine_type: '16k_en',
+      },
+      { transport, pollIntervalMs: 0 },
+    );
+    expect(transcriber.enabled).toBe(true);
+
+    await expect(transcriber.transcribe('https://cdn.test/clip.mp4?sign=1#t=2')).resolves.toBe(
+      'Hello video. Welcome.',
+    );
+    expect(calls).toHaveLength(3);
+    expect(calls[0].url).toBe('https://asr.tencentcloudapi.com');
+    expect(calls[0].headers['X-TC-Action']).toBe('CreateRecTask');
+    expect(calls[0].headers.Authorization).toMatch(/^TC3-HMAC-SHA256 Credential=AKID_TEST\//);
+    expect(JSON.parse(String(calls[0].data))).toMatchObject({
+      EngineModelType: '16k_en',
+      SourceType: 0,
+      Url: 'https://cdn.test/clip.mp4?sign=1',
+    });
+    expect(calls[1].headers['X-TC-Action']).toBe('DescribeTaskStatus');
+    expect(calls[2].headers['X-TC-Action']).toBe('DescribeTaskStatus');
+  });
+
+  it('falls back to mp4 download + Flash ASR when CreateRecTask fails and appId is set', async () => {
+    const calls: Array<Parameters<SpeechTransport>[0]> = [];
+    const transport: SpeechTransport = async (request) => {
+      calls.push(request);
+      if (request.headers['X-TC-Action'] === 'CreateRecTask') {
+        return {
+          status: 200,
+          text: JSON.stringify({
+            Response: { Error: { Code: 'FailedOperation.ErrorDownFile', Message: '403 Forbidden' } },
+          }),
+        };
+      }
+      if (request.method === 'GET') {
+        return { status: 200, text: '', response: new Uint8Array([9, 8, 7]).buffer };
+      }
+      if (request.url.startsWith('https://asr.cloud.tencent.com/asr/flash/v1/1250001')) {
+        return {
+          status: 200,
+          text: JSON.stringify({
+            code: 0,
+            flash_result: [{ text: 'Fallback' }, { text: 'transcript.' }],
+          }),
+        };
+      }
+      return { status: 500, text: '' };
+    };
+
+    const transcriber = new AudioTranscriber(
+      {
+        stt_enabled: true,
+        stt_engine: 'tencent',
+        stt_tencent_app_id: '1250001',
+        stt_tencent_secret_id: 'AKID_TEST',
+        stt_tencent_secret_key: 'SECRET_TEST',
+      },
+      {
+        transport,
+        pollIntervalMs: 0,
+        decodeMp4ToWav: async () => new Uint8Array([1, 2, 3, 4]).buffer,
+      },
+    );
+
+    await expect(transcriber.transcribe('https://cdn.test/protected.mp4')).resolves.toBe(
+      'Fallback transcript.',
+    );
+    expect(calls).toHaveLength(3);
+    expect(calls[1].method).toBe('GET');
+    expect(calls[2].url).toContain('voice_format=wav');
+    expect(calls[2].headers.Authorization).toBeTruthy();
+  });
+
+  it('uses Tencent Flash ASR directly for non-mp4 audio when appId is configured', async () => {
+    const calls: Array<Parameters<SpeechTransport>[0]> = [];
+    const transport: SpeechTransport = async (request) => {
+      calls.push(request);
+      if (request.method === 'GET') {
+        return { status: 200, text: '', response: new Uint8Array([1, 2]).buffer };
+      }
+      return {
+        status: 200,
+        text: JSON.stringify({ code: 0, flash_result: [{ text: 'MP3 ok' }] }),
+      };
+    };
+
+    const transcriber = new AudioTranscriber(
+      {
+        stt_enabled: true,
+        stt_engine: 'tencent',
+        stt_tencent_app_id: '1250001',
+        stt_tencent_secret_id: 'AKID_TEST',
+        stt_tencent_secret_key: 'SECRET_TEST',
+      },
+      { transport },
+    );
+
+    await expect(transcriber.transcribe('https://cdn.test/audio.mp3')).resolves.toBe('MP3 ok');
+    expect(calls).toHaveLength(2);
+    expect(calls[1].url).toContain('https://asr.cloud.tencent.com/asr/flash/v1/1250001?');
+    expect(calls[1].url).toContain('voice_format=mp3');
+  });
 });
 
 describe('SpeechSynthesizer', () => {
