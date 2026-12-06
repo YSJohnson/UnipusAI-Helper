@@ -22,7 +22,7 @@ def log_level(message):
     text = message.casefold()
     if any(word in text for word in ("失败", "异常", "错误", "阻断")) or re.search(r"\b(error|exception|traceback|fatal)\b", text):
         return "error"
-    if (any(word in text for word in ("警告", "重试", "超时", "跳过", "未找到", "未能", "没有找到", "请手动"))
+    if (any(word in text for word in ("警告", "重试", "超时", "跳过", "待上传", "手动上传", "未找到", "未能", "没有找到", "请手动"))
             or re.search(r"(未|没有).{0,6}(完成|成功|提交|就绪)", text)
             or re.search(r"\b(warning|warn|retry|timeout|skipped)\b", text)):
         return "warning"
@@ -174,6 +174,10 @@ class WorkbenchController(CourseCatalogMixin):
                       "scored": t.get("is_scored"), "score": t.get("score"),
                       "score_abnormal": bool(t.get("score_abnormal")),
                       "progress": t.get("progress"), "status": t.get("status", "unknown"),
+                      "uploadNotes": list(t.get("upload_notes") or []),
+                      "leaves": (t.get("_leaf_summary") or {}).get("leaves") or [],
+                      "leafSummary": {k: v for k, v in (t.get("_leaf_summary") or {}).items()
+                                      if k != "leaves"},
                       "selected": t["id"] in self._selected} for t in self._tasks]
             config = getattr(self.bot, "config", SimpleNamespace(username="", model=""))
             username = str(getattr(config, "username", ""))
@@ -270,7 +274,8 @@ class WorkbenchController(CourseCatalogMixin):
                     with self._lock:
                         selected = [t for t in self._tasks if t["id"] in self._selected]
                     self.solver.process_selected_tabs(
-                        selected, on_task_done=self._task_done, on_task_skipped=self._task_skipped)
+                        selected, on_task_done=self._task_done, on_task_skipped=self._task_skipped,
+                        on_task_unconfirmed=self._task_unconfirmed)
                 else:
                     self.solver.processed_hashes.clear()
                     if not self.solver.solve_current_page() and not self.solver._should_stop():
@@ -306,10 +311,21 @@ class WorkbenchController(CourseCatalogMixin):
             self._completed += 1
         if task.get("skip_reason") == "record":
             self._add_log(f"已跳过（跟读/录音任务，保留未完成）：{task.get('l1_title', '')}", "warning")
+        elif task.get("skip_reason") == "upload":
+            self._add_log(f"待你手动上传（助手无法完成，已取消勾选）：{task.get('l1_title', '')}", "warning")
         elif task.get("skip_reason") == "no_ai":
             self._add_log(f"已跳过（未配置 AI 接口，保留未完成）：{task.get('l1_title', '')}", "warning")
         else:
             self._add_log(f"已跳过（无需作答）：{task.get('l1_title', '')}", "info")
+
+    def _task_unconfirmed(self, task):
+        with self._lock:
+            task["status"] = "unknown"
+            task["status_text"] = "待确认"
+            if task.get("id"):
+                self._selected.add(task["id"])
+        self._add_log(
+            f"未确认完成（平台叶子进度未全部达标，已重新勾选）：{task.get('l1_title', '')}", "warning")
 
     def stop(self):
         self._stop_requested.set()

@@ -262,10 +262,11 @@ TAB_TYPE_TEXT = {
     'ut': '单元测试',
 }
 
-# 助手不处理的叶子：讨论区需要人工参与，task 中的多媒体/附件类需要手动上传。
+# 助手不处理的叶子：讨论区需要人工参与，task 中的附件/上传类需要手动上传。
+# 只按明确的附件/上传语义识别，避免“听音频后选择”这类普通听力客观题被误判。
 # 这组叶子只用于“可自动化”口径的诊断与展示，不改变平台行状态的最终判定。
 NON_AUTOMATABLE_TAB_TYPES = frozenset({'discussion'})
-MANUAL_UPLOAD_TASK_PATTERN = re.compile(r'上传|附件|多媒体|录音|跟读|语音|音频|拍照')
+MANUAL_UPLOAD_TASK_PATTERN = re.compile(r'上传|附件|拍照')
 
 
 def leaf_type_text(tab_type):

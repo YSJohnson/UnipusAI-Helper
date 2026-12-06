@@ -196,7 +196,8 @@ def configure_ui_font(app):
 
 class TaskListModel(QAbstractListModel):
     fields = ("taskId", "title", "isRequired", "status", "chosen", "scored", "statusName",
-              "sectionHeader", "selectable", "scoreText", "scoreAbnormal")
+              "sectionHeader", "selectable", "scoreText", "scoreAbnormal",
+              "leaves", "leafSummary")
     roles = {Qt.UserRole + i + 1: name.encode() for i, name in enumerate(fields)}
 
     def __init__(self, parent=None):
@@ -402,7 +403,8 @@ class NativeBridge(QObject):
             self._filter == "all" or self._filter == "pending" and t["status"] != "done"
             or self._filter == "done" and t["status"] == "done"
             or self._filter == "required" and t["required"])]
-        statuses = {"done": "已完成", "doing": "进行中", "todo": "未开始", "unknown": "待确认"}
+        statuses = {"done": "已完成", "doing": "进行中", "todo": "未开始", "unknown": "待确认",
+                    "needs_upload": "待上传"}
         rows = [dict(t, taskId=t["id"], chosen=t["selected"], isRequired=t["required"],
                      statusName=statuses.get(t["status"], "待确认"),
                      scoreText=f'{score_text(t.get("score"))} 分' if t.get("score") is not None else "",
@@ -420,6 +422,20 @@ class NativeBridge(QObject):
         selected = [t for t in tasks if t["selected"]]
         selectable = [t for t in visible if not (state["excludeUngraded"] and t["scored"] is False)]
         selected_visible = sum(t["selected"] for t in visible)
+        leaf_done = leaf_pending = leaf_total = leaf_excluded = 0
+        leaf_confirmed_rows = leaf_unconfirmed_rows = 0
+        for task in tasks:
+            summary = task.get("leafSummary") or {}
+            if not summary:
+                continue
+            leaf_total += int(summary.get("total") or 0)
+            leaf_done += int(summary.get("completed") or 0)
+            leaf_pending += int(summary.get("pending") or 0)
+            leaf_excluded += int(summary.get("excludedCount") or 0)
+            if summary.get("confirmed"):
+                leaf_confirmed_rows += 1
+            elif summary.get("total"):
+                leaf_unconfirmed_rows += 1
         self._summary = {
             "counts": counts, "visible": len(visible), "selected": len(selected),
             "selectedUnits": len(set(t["unit"] for t in selected)),
@@ -429,6 +445,12 @@ class NativeBridge(QObject):
             "someChecked": any(t["selected"] for t in selectable),
             "total": len(tasks),
             "unitTitle": scoped[0]["unitName"] if self._unit != "all" and scoped else "",
+            "uploadTasks": [{"unit": t["unit"], "title": t["title"], "section": t["section"],
+                             "notes": list(t.get("uploadNotes") or [])}
+                            for t in tasks if t["status"] == "needs_upload"],
+            "leaves": {"done": leaf_done, "pending": leaf_pending, "total": leaf_total,
+                       "excluded": leaf_excluded, "confirmedRows": leaf_confirmed_rows,
+                       "unconfirmedRows": leaf_unconfirmed_rows},
         }
         self._state = state
         self.changed.emit()

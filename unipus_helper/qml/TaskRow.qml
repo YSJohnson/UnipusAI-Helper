@@ -16,8 +16,17 @@ Item {
     required property bool selectable
     required property string scoreText
     required property bool scoreAbnormal
+    required property var leaves
+    required property var leafSummary
     property bool editable: true
-    height: sectionHeader ? 84 : 48
+    property bool leavesExpanded: false
+    readonly property var summaryInfo: row.leafSummary || ({})
+    readonly property var leafItems: row.leaves || []
+    readonly property int leafCount: row.summaryInfo.total !== undefined && row.summaryInfo.total !== null
+                                    ? row.summaryInfo.total : row.leafItems.length
+    readonly property int detailHeight: row.leavesExpanded && row.leafCount > 0
+                                        ? leafDetailColumn.implicitHeight + 24 : 0
+    height: (row.sectionHeader ? 36 : 0) + 48 + row.detailHeight
 
     function toggleSelection(keyboard) {
         if (!row.editable || !row.selectable) return
@@ -56,7 +65,9 @@ Item {
     ItemDelegate {
         id: taskControl
         objectName: "task_" + row.taskId
-        anchors.fill: parent; anchors.topMargin: row.sectionHeader ? 36 : 0
+        anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+        anchors.topMargin: row.sectionHeader ? 36 : 0
+        height: 48
         enabled: row.editable; hoverEnabled: true
         checkable: false; checked: row.chosen
         focusPolicy: Qt.StrongFocus
@@ -125,16 +136,121 @@ Item {
             }
             Rectangle {
                 Layout.preferredWidth: 72; Layout.preferredHeight: 24; radius: 6
-                color: row.status === "done" ? Theme.successSurface : row.status === "doing" ? Theme.navigation : Theme.raised
-                border.width: row.status === "done" ? 0 : 1; border.color: Theme.line
+                color: row.status === "done" ? Theme.successSurface
+                       : row.status === "doing" ? Theme.navigation
+                       : row.status === "needs_upload" ? "#4a3a20"
+                       : Theme.raised
+                border.width: row.status === "done" || row.status === "needs_upload" ? 0 : 1
+                border.color: Theme.line
                 UiText {
                     anchors.centerIn: parent; text: row.statusName; font.pixelSize: 13
-                    color: row.status === "done" ? Theme.success : row.status === "doing" ? Theme.accent : Theme.secondary
+                    color: row.status === "done" ? Theme.success
+                           : row.status === "doing" ? Theme.accent
+                           : row.status === "needs_upload" ? Theme.warning
+                           : Theme.secondary
                 }
+            }
+            Button {
+                id: leafToggle
+                objectName: "leafToggle_" + row.taskId
+                visible: row.leafCount > 0
+                Layout.preferredWidth: 26; Layout.preferredHeight: 26
+                flat: true; hoverEnabled: true
+                text: row.leavesExpanded ? "▾" : "▸"
+                onClicked: row.leavesExpanded = !row.leavesExpanded
+                HoverHandler { cursorShape: Qt.PointingHandCursor }
+                background: Rectangle { radius: 4; color: leafToggle.hovered ? Theme.hover : "transparent" }
+                contentItem: UiText {
+                    text: leafToggle.text; horizontalAlignment: Text.AlignHCenter
+                    color: Theme.secondary; font.pixelSize: 14
+                }
+                ToolTip.visible: hovered
+                ToolTip.text: row.leavesExpanded ? "收起叶子明细" : "查看叶子明细"
+                ToolTip.delay: 650
             }
         }
         ToolTip.visible: hovered && (!row.selectable || taskTitle.truncated)
         ToolTip.text: row.selectable ? row.title : "已排除不计分题目，关闭底部选项后可勾选"
         ToolTip.delay: 650
+    }
+    Rectangle {
+        id: leafDetail
+        objectName: "leafDetail_" + row.taskId
+        anchors.left: parent.left; anchors.right: parent.right
+        anchors.top: taskControl.bottom
+        height: row.detailHeight
+        visible: row.detailHeight > 0
+        clip: true
+        color: Theme.raised; radius: 7
+        border.width: 1; border.color: Theme.line
+        ColumnLayout {
+            id: leafDetailColumn
+            anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+            anchors.leftMargin: 16; anchors.rightMargin: 16; anchors.topMargin: 12
+            spacing: 6
+            RowLayout {
+                Layout.fillWidth: true; spacing: 12
+                UiText {
+                    Layout.fillWidth: true; Layout.minimumWidth: 0
+                    text: "叶子 " + (row.summaryInfo.total || 0)
+                          + " · 已完成 " + (row.summaryInfo.completed || 0)
+                          + " · 未确认 " + (row.summaryInfo.pending || 0)
+                          + " · 不可自动化未计入 " + (row.summaryInfo.excludedCount || 0)
+                    color: Theme.secondary; font.pixelSize: 12
+                }
+                UiText {
+                    text: row.summaryInfo.basisText || ""
+                    color: row.summaryInfo.confirmed ? Theme.success : Theme.warning
+                    font.pixelSize: 12
+                }
+            }
+            Rectangle { Layout.fillWidth: true; height: 1; color: Theme.line }
+            Repeater {
+                model: row.leafItems
+                RowLayout {
+                    Layout.fillWidth: true; spacing: 8
+                    UiText {
+                        text: modelData.typeText || modelData.tabType || "?"
+                        Layout.preferredWidth: 44; color: Theme.secondary; font.pixelSize: 12
+                    }
+                    UiText {
+                        Layout.fillWidth: true; Layout.minimumWidth: 0
+                        text: modelData.name || modelData.nodeId || ""
+                        color: modelData.complete ? Theme.ink : Theme.error
+                        font.pixelSize: 12
+                        HoverHandler { id: leafNameHover }
+                        ToolTip.visible: leafNameHover.hovered && truncated
+                        ToolTip.text: modelData.name || ""
+                        ToolTip.delay: 650
+                    }
+                    UiText {
+                        text: modelData.nodeId || ""
+                        Layout.preferredWidth: 76; color: Theme.muted; font.pixelSize: 11
+                    }
+                    UiText {
+                        text: modelData.progressText || "—"
+                        Layout.preferredWidth: 44; horizontalAlignment: Text.AlignRight
+                        color: modelData.complete ? Theme.success : Theme.secondary
+                        font.pixelSize: 12; font.features: { "tnum": 1 }
+                    }
+                    UiText {
+                        text: modelData.countedText || ""
+                        Layout.preferredWidth: 52
+                        color: modelData.counted ? Theme.secondary : Theme.muted
+                        font.pixelSize: 11
+                    }
+                    UiText {
+                        Layout.fillWidth: true; Layout.minimumWidth: 0
+                        text: modelData.stateText || ""
+                        color: modelData.complete ? Theme.success : Theme.error
+                        font.pixelSize: 12
+                        HoverHandler { id: leafStateHover }
+                        ToolTip.visible: leafStateHover.hovered && truncated
+                        ToolTip.text: modelData.stateText || ""
+                        ToolTip.delay: 650
+                    }
+                }
+            }
+        }
     }
 }

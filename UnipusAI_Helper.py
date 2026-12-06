@@ -10775,6 +10775,7 @@ class AISolver:
         self._retry_hint: str = ''
         self._last_question_types: set = set()
         self._last_tab_outcome: str = ''
+        self._last_tab_upload_notes: List[str] = []
         self.accuracy_controller = AccuracyController(
             getattr(config, 'target_accuracy_min', 100.0),
             getattr(config, 'target_accuracy_max', 100.0),
@@ -10819,6 +10820,8 @@ class AISolver:
 
     def _tab_failure_status(self) -> str:
         outcome = getattr(self, '_last_tab_outcome', '')
+        if outcome == 'needs_upload':
+            return 'needs_upload'
         if outcome == 'skipped_record':
             return 'skipped_record'
         if outcome == 'skipped_no_ai':
@@ -10918,6 +10921,7 @@ class AISolver:
         skipped_tasks: List[str] = []
         failed_tasks: List[str] = []
         pending_done: List[Dict] = []
+        upload_tasks: List[Dict] = []
         aborted = False
         consecutive_driver_timeouts = 0
 
@@ -11099,6 +11103,23 @@ class AISolver:
             elif status == 'skipped':
                 skipped_tasks.append(task_label)
                 print("  已跳过当前任务，继续处理剩余任务")
+            elif status == 'needs_upload':
+                # 需用户手动上传录音/文件：独立状态，不进入未确认，也不保留本轮勾选。
+                tab['status'] = 'needs_upload'
+                tab['status_text'] = '待上传'
+                tab['skip_reason'] = 'upload'
+                notes = list(getattr(self, '_last_tab_upload_notes', None) or [])
+                if notes:
+                    tab['upload_notes'] = notes
+                upload_tasks.append(tab)
+                print(f"  待上传（助手无法完成，需你手动上传录音/文件）：{task_label}")
+                if notes:
+                    print(f"    其他未完成原因：{'；'.join(notes)}")
+                if on_task_skipped:
+                    try:
+                        on_task_skipped(tab)
+                    except Exception as exc:
+                        print(f"  跳过回调异常: {str(exc)[:60]}")
             elif status == 'stopped':
                 break
             elif status == 'error':
@@ -11119,10 +11140,21 @@ class AISolver:
             print("已中断批量处理；剩余勾选保持原样，可直接从这里继续")
         else:
             print(f"全部 {len(selected_tabs)} 个任务处理完毕"
-                  f"（完成 {done_count} / 跳过 {len(skipped_tasks)} / 未确认 {len(failed_tasks)}）")
+                  f"（完成 {done_count} / 跳过 {len(skipped_tasks)} / "
+                  f"待上传 {len(upload_tasks)} / 未确认 {len(failed_tasks)}）")
         if skipped_tasks:
             print(f"  已跳过 {len(skipped_tasks)} 项: {'；'.join(skipped_tasks[:8])}"
                   f"{' …' if len(skipped_tasks) > 8 else ''}")
+        if upload_tasks:
+            print(f"  需你手动上传：{len(upload_tasks)} 个任务（已取消本轮勾选，上传后可再勾选重跑）")
+            for tab in upload_tasks:
+                unit = tab.get('unit_label') or tab.get('unit_name') or '当前单元'
+                title = tab.get('l1_title') or tab.get('display', '')
+                section = tab.get('section') or tab.get('l2_title') or '课程任务'
+                print(f"    · {unit} / {title} / {section}")
+                notes = tab.get('upload_notes') or []
+                if notes:
+                    print(f"      其他未完成原因：{'；'.join(notes)}")
         if failed_tasks:
             print(f"  未确认完成 {len(failed_tasks)} 项（已保留勾选）: {'；'.join(failed_tasks[:8])}"
                   f"{' …' if len(failed_tasks) > 8 else ''}")
@@ -12756,6 +12788,7 @@ class AISolver:
                                      prefetch_signature: str = "",
                                      api_prepared: bool = False) -> bool:
         self._last_tab_outcome = ''
+        self._last_tab_upload_notes = []
         if self._should_stop():
             return False
         direction_part = self._generate_content_hash_from_direction()
@@ -13264,6 +13297,7 @@ class AISolver:
 
         handled = 0
         skipped = 0
+        upload_skipped = 0
         record_skipped = 0
         ai_skipped = 0
         rejected = 0
@@ -13278,6 +13312,12 @@ class AISolver:
                 if handled >= 80:
                     print("    已处理 80 个题目组，停止当前任务")
                     break
+                continue
+            if result == 'skipped_upload':
+                upload_skipped += 1
+                # 这类任务助手无法完成，单独标记为“待上传”，不再当作普通未确认。
+                self._last_tab_outcome = 'needs_upload'
+                idle_reveals = 0
                 continue
             if result == 'skipped_record':
                 record_skipped += 1
@@ -13310,21 +13350,35 @@ class AISolver:
             print(f"    另有 {ai_skipped} 个题目组需 AI 作答但未配置 AI 接口，已跳过")
         if rejected:
             print(f"    另有 {rejected} 个题目组因正确率不足 60% 被平台拒绝提交")
+        if upload_skipped:
+            print(f"    另有 {upload_skipped} 个需手动上传附件的题目组，已跳过")
+            other = []
+            if record_skipped:
+                other.append(f'{record_skipped} 个跟读/录音题目组已按配置跳过')
+            if ai_skipped:
+                other.append(f'{ai_skipped} 个题目组需 AI 作答但未配置 AI 接口')
+            if rejected:
+                other.append(f'{rejected} 个题目组因正确率不足被平台拒绝')
+            if skipped:
+                other.append(f'{skipped} 个题目组题型暂不支持或未渲染')
+            self._last_tab_upload_notes = other
         if skipped:
             print(f"    另有 {skipped} 个题目组题型暂不支持或未渲染，已跳过")
         self._answer_api_report()
-        if ai_skipped and not skipped and not rejected:
+        if ai_skipped and not skipped and not upload_skipped and not rejected:
             self._last_tab_outcome = 'skipped_no_ai'
             return False
-        if record_skipped and not skipped and not rejected:
+        if record_skipped and not skipped and not upload_skipped and not rejected:
             self._last_tab_outcome = 'skipped_record'
             return False
-        if not handled and not skipped and not rejected and not record_skipped and not ai_skipped:
+        if (not handled and not skipped and not upload_skipped and not rejected
+                and not record_skipped and not ai_skipped):
             if not videos and not reading:
                 print("    当前任务没有可处理的题目或视频，请检查课程目录中的实际进度")
                 return False
             print("    本任务正文已浏览，请以课程目录显示的进度为准")
-        return not self._should_stop() and not skipped and not rejected and not record_skipped and not ai_skipped
+        return (not self._should_stop() and not skipped and not upload_skipped
+                and not rejected and not record_skipped and not ai_skipped)
 
     def _publish_read_task(self):
         with PublishFrameContext(self.driver) as context:
@@ -13733,7 +13787,7 @@ class AISolver:
                 if state['kind'] == 'upload':
                     print(f"    需要手动上传附件的题目组: {state['type']}")
                     self._publish_processed_groups.add(key)
-                    return 'skipped'
+                    return 'skipped_upload'
                 if state['kind'] == 'ai_oral':
                     print('    AI 口语对话需要在平台内完成')
                     self._publish_processed_groups.add(key)

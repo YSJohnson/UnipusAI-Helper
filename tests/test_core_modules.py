@@ -231,6 +231,19 @@ class TaskGradingTests(unittest.TestCase):
         self.assertIn("讨论区需人工参与", by_id["g3"]["stateText"])
         self.assertIn("需手动上传附件", by_id["g4"]["stateText"])
 
+    def test_listening_objective_task_is_not_manual_upload(self):
+        leaves = [
+            {"nodeId": "a", "tabType": "task", "name": "听音频后选择", "finishProgress": None},
+            {"nodeId": "b", "tabType": "task", "name": "听力音频", "finishProgress": None},
+            {"nodeId": "c", "tabType": "task", "name": "附件上传", "finishProgress": None},
+        ]
+        self.assertTrue(tg.leaf_is_automatable(leaves[0]))
+        self.assertTrue(tg.leaf_is_automatable(leaves[1]))
+        self.assertFalse(tg.leaf_is_automatable(leaves[2]))
+        self.assertEqual(tg.leaf_exclusion_reason(leaves[2]), '需手动上传附件')
+        summary = tg.summarize_automatable_completion(leaves)
+        self.assertEqual({item['nodeId'] for item in summary['excluded']}, {'c'})
+
     def test_attach_task_leaves_and_pending_text(self):
         index = {("u1", ("sec",), "row"): [
             {"nodeId": "g1", "tabType": "task", "name": "T1", "finishProgress": 100},
@@ -363,6 +376,32 @@ class BrowserAndControllerTests(unittest.TestCase):
         self.assertEqual(log_level("未检测到提交按钮"), "warning")
         self.assertEqual(log_level("任务已完成"), "success")
         self.assertEqual(log_level("正在读取页面内容"), "info")
+
+    def test_snapshot_exposes_leaf_details_and_summary(self):
+        bot = SimpleNamespace(config=SimpleNamespace(username="13800138000", model="test-model"))
+        ctrl = WorkbenchController(bot=bot)
+        self.addCleanup(ctrl.close)
+        ctrl._tasks = [{
+            "id": "task-0", "l1_title": "Row", "display": "Row", "section": "Sec",
+            "is_compulsory": True, "status": "unknown", "status_text": "待确认",
+            "_leaf_summary": {
+                "leaves": [{
+                    "nodeId": "g1", "tabType": "text", "typeText": "文本", "name": "A",
+                    "finishProgress": 100, "progressText": "100", "counted": True,
+                    "countedText": "计入", "excludedReason": "", "complete": True,
+                    "reason": "", "stateText": "已完成",
+                }],
+                "total": 1, "completed": 1, "pending": 0, "complete": True,
+                "requiredTotal": 1, "requiredCompleted": 1, "excluded": [],
+                "excludedCount": 0, "automatableComplete": True, "confirmed": False,
+                "basis": "platform", "basisText": "平台行状态：进行中",
+                "rowStatus": "doing", "rowStatusText": "进行中",
+            },
+        }]
+        task = ctrl.snapshot()["tasks"][0]
+        self.assertEqual(task["leaves"][0]["nodeId"], "g1")
+        self.assertEqual(task["leafSummary"]["basisText"], "平台行状态：进行中")
+        self.assertNotIn("leaves", task["leafSummary"])
 
     def test_workbench_controller_redact_and_unconfigured_api_probe(self):
         bot = SimpleNamespace(
