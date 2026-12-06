@@ -19,28 +19,6 @@ ApplicationWindow {
     property string notice: ""
     property bool noticeOk: true
 
-    function configBool(value, defaultValue) {
-        if (value === undefined || value === null)
-            return defaultValue
-        if (typeof value === "boolean")
-            return value
-        if (typeof value === "number")
-            return value !== 0
-        let text = String(value).trim().toLowerCase()
-        if (text === "" || text === "none" || text === "null")
-            return defaultValue
-        return ["0", "false", "no", "off", "disabled", "disable"].indexOf(text) < 0
-    }
-
-    function fieldValue(key) {
-        for (let i = 0; i < fields.count; ++i) {
-            let row = fields.itemAt(i)
-            if (row && row.fieldKey === key)
-                return row.value
-        }
-        return ""
-    }
-
     function currentApiValues() {
         return {"base_url": fieldValue("base_url"),
                 "api_key": fieldValue("api_key"),
