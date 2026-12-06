@@ -286,10 +286,14 @@ def _parse_banked_values(answer: str, expected_count: int) -> List[str]:
 
 
 def _format_numbered(values: Sequence[str]) -> str:
-    return " ".join(
-        f"{idx + 1}{'. ' if val[0].isdigit() else '.'}{val}"
-        for idx, val in enumerate(values) if val
-    )
+    parts = []
+    for idx, val in enumerate(values):
+        # 先 strip：既跳纯空白项（不输出空题号），也避免前导空格让 " 60%" 绕过数字判断
+        text = "" if val is None else str(val).strip()
+        if not text:
+            continue
+        parts.append(f"{idx + 1}{'. ' if text[0].isdigit() else '.'}{text}")
+    return " ".join(parts)
 
 
 def _perturb_free_text(value: str, hint: str, rng: random.Random) -> str:

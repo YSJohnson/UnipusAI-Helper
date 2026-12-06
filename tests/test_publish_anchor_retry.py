@@ -87,8 +87,10 @@ class ScopeStub:
         return self.errors[0] if self.errors else '未能进入内容 iframe'
 
 
-def run_prepare_scope(stub, task_name, timeout=45.0):
-    def capture(driver, anchor=''):
+def run_prepare_scope(stub, task_name, timeout=45.0, capture=None):
+    def capture_anchor(driver, anchor=''):
+        if capture is not None:
+            return capture(driver, anchor)
         raise ValueError(stub.next_error())
 
     def capture_visible(driver):
@@ -98,7 +100,7 @@ def run_prepare_scope(stub, task_name, timeout=45.0):
             patch.object(helper, 'time', stub.clock.time_module()), \
             patch.object(helper.PublishPlayer, 'find_frame', return_value=DummyFrame()), \
             patch.object(helper, 'PublishFrameContext', DummyContext), \
-            patch.object(helper.PublishTaskScope, 'capture', staticmethod(capture)), \
+            patch.object(helper.PublishTaskScope, 'capture', staticmethod(capture_anchor)), \
             patch.object(helper.PublishTaskScope, 'capture_visible', staticmethod(capture_visible)):
         return AISolver._publish_prepare_scope(stub, task_name, timeout)
 
@@ -130,9 +132,42 @@ class PrepareScopeRetryTests(unittest.TestCase):
 
     def test_quick_current_page_never_reopens(self):
         clock = FakeClock()
-        stub = ScopeStub(clock, ['没有当前任务锚点'])
-        self.assertFalse(run_prepare_scope(stub, 'quick_current_page_1'))
+        # 用真正会触发锚点重试的文案，确保测到的是 quick_current_page_ 守卫而不是确定性错误
+        stub = ScopeStub(clock, [ANCHOR_ERROR])
+        self.assertFalse(run_prepare_scope(stub, 'quick_current_page_1', timeout=200.0))
         self.assertEqual(stub.reopen_calls, 0)
+
+    def test_deterministic_anchor_errors_never_reopen(self):
+        for reason in ('没有当前任务锚点', '新版任务没有明确的正文锚点'):
+            with self.subTest(reason=reason):
+                clock = FakeClock()
+                stub = ScopeStub(clock, [reason])
+                self.assertFalse(run_prepare_scope(stub, TASK_NAME, timeout=200.0))
+                self.assertEqual(stub.reopen_calls, 0)
+
+    def test_reopen_recovers_and_captures_scope(self):
+        clock = FakeClock()
+        stub = ScopeStub(clock, [ANCHOR_ERROR])
+        captured = helper.PublishTaskScope(
+            document_url=TASK_URL.split('#')[0],
+            start_anchor='anchor-a',
+            end_anchor='',
+            title=TASK_NAME,
+        )
+
+        def capture(driver, anchor=''):
+            if stub.reopen_calls == 0:
+                raise ValueError(ANCHOR_ERROR)
+            return captured
+
+        self.assertTrue(run_prepare_scope(stub, TASK_NAME, timeout=200.0, capture=capture))
+        self.assertEqual(stub.reopen_calls, 1)
+        self.assertIs(stub._publish_scope, captured)
+        self.assertEqual(stub._publish_scope_url, TASK_URL)
+        # 捕获到的范围可正常用于后续选择（不抛错）
+        select_driver = SimpleNamespace(execute_script=lambda script, *args: [True])
+        groups = [{'element': object()}]
+        self.assertEqual(captured.select(select_driver, groups), groups)
 
     def test_empty_task_name_never_reopens(self):
         clock = FakeClock()

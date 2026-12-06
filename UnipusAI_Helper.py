@@ -10671,10 +10671,10 @@ def _describe_submit_timeout_state(driver, net_state: Optional[Dict[str, Any]] =
 
 class AISolver:
 
-    # 只有“正文锚点还没渲染出来”才适合换标签页重开；其余锚点错误属于数据问题，重开无用
+    # 只有“正文锚点还没渲染出来”才适合换标签页重开；其余锚点错误属于数据问题，重开无用。
+    # 与油猴脚本 runner.ts 的 isRetryableScopeError 语义对齐：只有瞬态的渲染缺失才重试，
+    # '新版任务没有明确的正文锚点' / '没有当前任务锚点' 是确定性错误，重开只会白等约 30 秒。
     ANCHOR_MISSING_REASONS = (
-        '新版任务没有明确的正文锚点',
-        '没有当前任务锚点',
         '找不到当前任务正文锚点',
     )
 
@@ -13866,10 +13866,12 @@ class AISolver:
     def _format_numbered_blank_answers(values: List[str]) -> str:
         parts = []
         for index, value in enumerate(values):
-            if not value:
+            # 先 strip：既跳纯空白项（不输出空题号），也避免前导空格让 " 60%" 绕过数字判断
+            text = '' if value is None else str(value).strip()
+            if not text:
                 continue
-            sep = '. ' if value[0].isdigit() else '.'
-            parts.append(f'{index + 1}{sep}{value}')
+            sep = '. ' if text[0].isdigit() else '.'
+            parts.append(f'{index + 1}{sep}{text}')
         return ' '.join(parts)
 
     def _normalize_fill_answer_capitalization(self, question: Question, answer: str) -> str:

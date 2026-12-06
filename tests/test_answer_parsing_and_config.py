@@ -600,6 +600,27 @@ class AnswerApiAlignmentTests(unittest.TestCase):
             ["suggested playlist", "60%", "14.5 million", "umbrella term"],
         )
 
+        # 前导空格不应绕过数字判断（应为 ". "），纯空白/None 项直接跳过但保留原 1-based 序号
+        self.assertEqual(
+            _format_numbered(["suggested playlist", " 60%", "   ", "", None, "umbrella term"]),
+            "1.suggested playlist 2. 60% 6.umbrella term",
+        )
+        self.assertEqual(
+            m.AISolver._format_numbered_blank_answers(
+                ["suggested playlist", " 60%", "   ", "", None, "umbrella term"]
+            ),
+            "1.suggested playlist 2. 60% 6.umbrella term",
+        )
+
+        # 经 _shift_blank_answer 走同一格式化路径：空项跳过但保留原序号（这里是 2）
+        shifted_with_spaces = m.AISolver._shift_blank_answer(
+            "1. visibility\n2.   \n3.  13 billion\n4. intelligent",
+            offset=1,
+            count=2,
+            total_blanks=4,
+        )
+        self.assertEqual(shifted_with_spaces, "2. 13 billion")
+
 
 
 if __name__ == "__main__":  # pragma: no cover

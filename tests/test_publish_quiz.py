@@ -541,6 +541,11 @@ class PublishQuizFlowTests(QuietQuizTests):
         js = driver.execute_script.call_args.args[0]
         self.assertIn('!end && start && !blockOnly', js)
         self.assertIn("querySelectorAll('h1,h2,h3,h4,h5,h6')", js)
+        self.assertEqual(
+            driver.execute_script.call_args.args[1:],
+            ('https://ipub.unipus.cn/learner/textbook/1', 'anchor-vocab', '', False,
+             [groups[0]['element'], groups[1]['element']]),
+        )
 
     def test_process_quiz_blocks_quiz_link_owned_by_next_heading(self):
         solver = self._build_solver()
