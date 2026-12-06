@@ -26,6 +26,7 @@ ApplicationWindow {
     readonly property var appState: workbench.state
     readonly property var summary: workbench.summary
     readonly property bool busy: !!appState.busy
+    readonly property var reloader: typeof uiReloader !== "undefined" ? uiReloader : null
     ConfigEditor { id: settingsWindow; visible: false }
 
     property bool returnToTasksWhenIdle: false
@@ -63,6 +64,8 @@ ApplicationWindow {
 
     Shortcut { sequences: [StandardKey.Find]; onActivated: { window.currentPage = 0; searchInput.forceActiveFocus(); searchInput.selectAll() } }
     Shortcut { sequence: StandardKey.Quit; onActivated: window.close() }
+    Shortcut { sequence: "F5"; enabled: window.reloader !== null; onActivated: window.reloader.reload() }
+    Shortcut { sequence: "Ctrl+R"; enabled: window.reloader !== null; onActivated: window.reloader.reload() }
 
     RowLayout {
         anchors.fill: parent; spacing: 0
@@ -207,6 +210,13 @@ ApplicationWindow {
                 UiText { visible: window.currentPage === 1; text: (window.appState.logs || []).length + " 条日志"; font.pixelSize: 13; color: Theme.muted }
                 Item { Layout.fillWidth: true }
                 ActionButton {
+                    objectName: "reloadUiButton"; visible: window.currentPage === 0; text: "重载界面"; iconName: "refresh"; quiet: true
+                    implicitHeight: window.compactHeight ? 36 : 40
+                    enabled: window.reloader !== null
+                    hint: "重新加载 QML 界面（F5 / Ctrl+R）；开发模式下 QML/Python 变更也会自动重载"
+                    onClicked: window.reloader.reload()
+                }
+                ActionButton {
                     objectName: "restartBrowser"; visible: window.currentPage === 0; text: "重启浏览器"; iconName: "refresh"; quiet: true
                     implicitHeight: window.compactHeight ? 36 : 40
                     enabled: !window.busy; onClicked: workbench.restartBrowser()
@@ -214,13 +224,22 @@ ApplicationWindow {
                 ActionButton { objectName: "copyLogs"; visible: window.currentPage === 1; enabled: (window.appState.logs || []).length > 0; text: "复制日志"; iconName: "copy"; implicitHeight: 40; onClicked: workbench.copyLogs() }
             }
             Rectangle {
-                visible: !!window.appState.error || workbench.notice !== ""
+                visible: !!window.appState.error || workbench.notice !== "" || (window.reloader !== null && window.reloader.status !== "")
                 Layout.fillWidth: true; implicitHeight: noticeText.implicitHeight + 24; Layout.bottomMargin: 12
                 color: Theme.surface; radius: 8; border.color: Theme.line
                 RowLayout {
                     anchors.fill: parent; anchors.margins: 12; spacing: 12
-                    UiText { id: noticeText; text: workbench.notice || window.appState.error || ""; color: window.appState.error ? Theme.error : Theme.secondary; font.pixelSize: 13; wrapMode: Text.Wrap; Layout.fillWidth: true }
-                    ActionButton { visible: workbench.notice !== ""; iconName: "close"; quiet: true; Accessible.name: "关闭提示"; onClicked: workbench.dismissNotice() }
+                    UiText {
+                        id: noticeText
+                        text: workbench.notice || window.appState.error || (window.reloader !== null ? window.reloader.status : "")
+                        color: window.appState.error || (window.reloader !== null && window.reloader.failed) ? Theme.error : Theme.secondary
+                        font.pixelSize: 13; wrapMode: Text.Wrap; Layout.fillWidth: true
+                    }
+                    ActionButton {
+                        visible: workbench.notice !== "" || (window.reloader !== null && window.reloader.status !== "")
+                        iconName: "close"; quiet: true; Accessible.name: "关闭提示"
+                        onClicked: { workbench.dismissNotice(); if (window.reloader !== null) window.reloader.dismissStatus() }
+                    }
                 }
             }
             Rectangle {

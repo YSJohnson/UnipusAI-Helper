@@ -43,6 +43,12 @@ ApplicationWindow {
     Shortcut { sequences: [StandardKey.Save]; onActivated: window.saveSettings() }
     Shortcut { sequence: "Escape"; onActivated: window.close() }
     Shortcut { sequences: [StandardKey.Close]; onActivated: window.close() }
+    // 主界面提供 uiReloader；首次运行单独打开配置窗口时该入口自动禁用
+    Shortcut {
+        sequence: "F5"
+        enabled: typeof uiReloader !== "undefined"
+        onActivated: uiReloader.reload()
+    }
 
     ColumnLayout {
         anchors.fill: parent
@@ -207,9 +213,12 @@ ApplicationWindow {
                                                 closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
                                                 contentItem: ListView {
                                                     clip: true
+                                                    // 高度封顶：几百个模型时不能让弹层高过窗口，否则会被定位错位/裁切
+                                                    implicitHeight: Math.min(contentHeight, Math.max(160, Math.min(360, window.height * 0.5)))
                                                     model: modelCombo.popup.visible ? modelCombo.delegateModel : null
                                                     currentIndex: modelCombo.highlightedIndex
                                                     boundsBehavior: Flickable.StopAtBounds
+                                                    ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
                                                 }
                                                 background: Rectangle {
                                                     radius: 8; color: Theme.surface; border.color: Theme.line

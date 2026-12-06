@@ -14,10 +14,10 @@ import urllib.request
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from PySide6.QtCore import (QAbstractListModel, QModelIndex, QObject, Property,
+from PySide6.QtCore import (QAbstractListModel, QFileSystemWatcher, QModelIndex, QObject, Property,
                             QTimer, Qt, QUrl, Signal, Slot, QtMsgType, qInstallMessageHandler)
 from PySide6.QtGui import QFont, QFontDatabase, QGuiApplication, QIcon
-from PySide6.QtQml import QQmlApplicationEngine
+from PySide6.QtQml import QQmlApplicationEngine, QQmlComponent, QQmlEngine
 from PySide6.QtQuickControls2 import QQuickStyle
 from shiboken6 import delete as delete_qt_object
 
@@ -700,6 +700,219 @@ class NativeBridge(QObject):
         self.changed.emit()
 
 
+class UiReloader(QObject):
+    """开发模式下的界面热重载：看护 QML/Python 文件并重建窗口。
+
+    重载前先离线编译全部 QML；失败时保留原窗口并提示，避免白屏退出。
+    重建只替换 QML 窗口，工作台状态与后台任务由 NativeBridge/Controller 持有，
+    因此任务运行中也能安全换窗口（任务运行中触发的自动重载会延后到空闲时）。
+    """
+
+    statusChanged = Signal()
+
+    def __init__(self, engine, bridge, config_editor, main_qml, watch=True, parent=None):
+        super().__init__(parent)
+        self._engine = engine
+        self._bridge = bridge
+        self._config_editor = config_editor
+        self._main_qml = Path(main_qml)
+        self._status = ""
+        self._failed = False
+        self._reloading = False
+        self._pending_kind = ""
+        self._changed_kind = ""
+        self._connected = False
+        self._watcher = QFileSystemWatcher(self)
+        self._debounce = QTimer(self)
+        self._debounce.setSingleShot(True)
+        self._debounce.setInterval(500)
+        self._debounce.timeout.connect(self._on_files_settled)
+        self._status_timer = QTimer(self)
+        self._status_timer.setSingleShot(True)
+        self._status_timer.timeout.connect(self.dismissStatus)
+        if watch:
+            self._watcher.fileChanged.connect(self._on_file_changed)
+            self._watcher.directoryChanged.connect(self._on_directory_changed)
+            for directory in (QML_DIR, PROJECT_ROOT / "unipus_helper"):
+                if directory.is_dir():
+                    self._watcher.addPath(str(directory))
+            self._refresh_watched_files()
+            self._bridge.changed.connect(self._apply_pending)
+            self._connected = True
+
+    @Property(str, notify=statusChanged)
+    def status(self):
+        return self._status
+
+    @Property(bool, notify=statusChanged)
+    def failed(self):
+        return self._failed
+
+    def current_engine(self):
+        return self._engine
+
+    def _set_status(self, text, failed=False, timeout=6000):
+        self._status = text
+        self._failed = failed
+        self.statusChanged.emit()
+        self._status_timer.stop()
+        if timeout:
+            self._status_timer.start(timeout)
+
+    @Slot()
+    def dismissStatus(self):
+        self._status_timer.stop()
+        if self._status:
+            self._status = ""
+            self._failed = False
+            self.statusChanged.emit()
+
+    def _watched_files(self):
+        paths = [str(path) for path in sorted(QML_DIR.glob("*.qml"))]
+        paths.extend(str(path) for path in sorted((PROJECT_ROOT / "unipus_helper").glob("*.py")))
+        entry = PROJECT_ROOT / "UnipusAI_Helper.py"
+        if entry.exists():
+            paths.append(str(entry))
+        return paths
+
+    def _refresh_watched_files(self):
+        try:
+            current = set(self._watcher.files())
+            desired = set(self._watched_files())
+            stale = current - desired
+            if stale:
+                self._watcher.removePaths(sorted(stale))
+            missing = desired - current
+            if missing:
+                self._watcher.addPaths(sorted(missing))
+        except RuntimeError:
+            pass
+
+    def _on_directory_changed(self, _path):
+        self._refresh_watched_files()
+
+    def _on_file_changed(self, path):
+        # 编辑器原子保存会替换文件，重挂一次以免丢失监听。
+        self._refresh_watched_files()
+        suffix = Path(path).suffix.lower()
+        if suffix not in (".qml", ".py"):
+            return
+        self._changed_kind = suffix
+        self._debounce.start()
+
+    def _on_files_settled(self):
+        if not self._changed_kind:
+            return
+        if self._bridge.state.get("busy"):
+            self._pending_kind = self._changed_kind
+            note = ("检测到 Python 文件变更；当前任务结束后自动重载窗口，"
+                    "Python 逻辑仍需重启进程生效") if self._changed_kind == ".py" else \
+                "检测到 QML 文件变更；当前任务结束后自动重载界面"
+            self._set_status(note, timeout=0)
+            return
+        self._trigger(self._changed_kind)
+
+    def _apply_pending(self):
+        if not self._pending_kind or self._bridge.state.get("busy"):
+            return
+        kind = self._pending_kind
+        self._pending_kind = ""
+        self._trigger(kind)
+
+    def _trigger(self, kind):
+        note = "（Python 逻辑需重启进程生效）" if kind == ".py" else ""
+        self._reload(prefix="检测到文件变更，已重载界面", note=note)
+
+    @Slot()
+    def reload(self):
+        self._reload(prefix="界面已重载")
+
+    def _validate(self):
+        engine = QQmlEngine()
+        try:
+            engine.addImportPath(str(QML_DIR))
+            for path in sorted(QML_DIR.glob("*.qml")):
+                component = QQmlComponent(engine, QUrl.fromLocalFile(str(path)))
+                try:
+                    if component.status() != QQmlComponent.Status.Ready:
+                        messages = [error.toString() for error in component.errors()]
+                        detail = messages[0] if messages else "编译失败"
+                        return "%s: %s" % (path.name, " ".join(detail.split()))
+                finally:
+                    delete_qt_object(component)
+            return ""
+        finally:
+            delete_qt_object(engine)
+
+    def _reload(self, prefix, note=""):
+        if self._reloading:
+            return False
+        self._reloading = True
+        try:
+            error = self._validate()
+            if error:
+                self._set_status("界面重载失败，已保留当前窗口：%s" % error, failed=True, timeout=0)
+                return False
+            new_engine = QQmlApplicationEngine()
+            try:
+                context = new_engine.rootContext()
+                context.setContextProperty("configEditor", self._config_editor)
+                context.setContextProperty("workbench", self._bridge)
+                context.setContextProperty("taskModel", self._bridge.task_model)
+                context.setContextProperty("uiReloader", self)
+                new_engine.load(QUrl.fromLocalFile(str(self._main_qml)))
+                roots = new_engine.rootObjects()
+            except Exception as exc:  # noqa: BLE001
+                delete_qt_object(new_engine)
+                self._set_status("界面重载失败，已保留当前窗口：%s" % exc, failed=True, timeout=0)
+                return False
+            if not roots:
+                delete_qt_object(new_engine)
+                self._set_status("界面重载失败，已保留当前窗口（详见 logs/native-ui.log）",
+                                 failed=True, timeout=0)
+                return False
+            old_engine, self._engine = self._engine, new_engine
+            old_roots = old_engine.rootObjects()
+            if old_roots:
+                try:
+                    roots[0].setGeometry(old_roots[0].geometry())
+                except Exception:  # noqa: BLE001
+                    pass
+                for old in old_roots:
+                    old.setVisible(False)
+            QTimer.singleShot(0, lambda engine=old_engine: self._dispose_engine(engine))
+            self._set_status(prefix + note)
+            return True
+        finally:
+            self._reloading = False
+
+    @staticmethod
+    def _dispose_engine(engine):
+        try:
+            delete_qt_object(engine)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def shutdown(self):
+        self._debounce.stop()
+        self._status_timer.stop()
+        if self._connected:
+            try:
+                self._bridge.changed.disconnect(self._apply_pending)
+            except (RuntimeError, TypeError):
+                pass
+            self._connected = False
+        try:
+            files = self._watcher.files()
+            if files:
+                self._watcher.removePaths(files)
+            directories = self._watcher.directories()
+            if directories:
+                self._watcher.removePaths(directories)
+        except RuntimeError:
+            pass
+
+
 class NativeModernGUI(WorkbenchController):
     def mainloop(self, *, screenshot=None, close_after=None):
         QQuickStyle.setStyle("Basic")
@@ -727,9 +940,14 @@ class NativeModernGUI(WorkbenchController):
         engine = QQmlApplicationEngine()
         bridge = NativeBridge(self)
         config_editor = ConfigEditor(PROJECT_ROOT / "config.json")
+        auto_reload = (not getattr(sys, "frozen", False)
+                       and os.environ.get("UNIPUS_UI_AUTORELOAD", "1") != "0")
+        reloader = UiReloader(engine, bridge, config_editor, QML_DIR / "Main.qml",
+                              watch=auto_reload)
         engine.rootContext().setContextProperty("configEditor", config_editor)
         engine.rootContext().setContextProperty("workbench", bridge)
         engine.rootContext().setContextProperty("taskModel", bridge.task_model)
+        engine.rootContext().setContextProperty("uiReloader", reloader)
         pulse = QTimer()
         pulse.timeout.connect(lambda: None)
         pulse.start(100)
@@ -758,7 +976,9 @@ class NativeModernGUI(WorkbenchController):
                 def capture():
                     destination = Path(screenshot).resolve()
                     destination.parent.mkdir(parents=True, exist_ok=True)
-                    if not window.grabWindow().save(str(destination)):
+                    roots = reloader.current_engine().rootObjects()
+                    target = roots[0] if roots else window
+                    if not target.grabWindow().save(str(destination)):
                         qt_logger.warning("截图保存失败：%s", destination)
                 schedule(1000, capture)
             if close_after:
@@ -774,7 +994,9 @@ class NativeModernGUI(WorkbenchController):
             for sig, previous in previous_signals.items():
                 signal.signal(sig, previous)
             self.close()
-            delete_qt_object(engine)
+            reloader.shutdown()
+            delete_qt_object(reloader.current_engine())
+            delete_qt_object(reloader)
             delete_qt_object(bridge)
             qInstallMessageHandler(previous_handler)
             qt_logger.removeHandler(log_file)
