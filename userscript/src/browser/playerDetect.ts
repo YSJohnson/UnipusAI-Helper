@@ -33,6 +33,10 @@ const V3_QUIZ_MARKER_SELECTOR =
 export const DIRECTORY_CONTAINER_SELECTOR =
   '[class*="unitTabScrollContainer"], [class*="taskItemInnerLayout"], [class*="nodeItemInnerLayout"]';
 
+/** 旧版 U 校园课程目录（`u.unipus.cn/user/student/mycourse/courseCatalog`）。 */
+export const LEGACY_MENU_CATALOG_SELECTOR =
+  '#menuBox.student-menu-ucontent, [class*="menupage--menupageBox"] li.group.courseware, ul > li.group.courseware';
+
 /** `/app/cmgt/(resource|course)-detail/<id>`（id 不再限定纯数字，允许后续路径段）。 */
 export const DIRECTORY_ROUTE_RE = /\/app\/cmgt\/(?:resource|course)-detail\/[^/?#]+/i;
 
@@ -64,6 +68,11 @@ function hasAny(doc: Document | null, selector: string): boolean {
 /** 当前文档是否已经渲染出课程目录容器（与 URL 无关）。 */
 export function hasDirectoryContainers(doc?: Document | null): boolean {
   return hasAny(safeDocument(doc), DIRECTORY_CONTAINER_SELECTOR);
+}
+
+/** 当前文档是否为旧版 U 校园课程目录列表（`#menuBox` / `li.group.courseware`）。 */
+export function hasLegacyMenuCatalog(doc?: Document | null): boolean {
+  return hasAny(safeDocument(doc), LEGACY_MENU_CATALOG_SELECTOR);
 }
 
 /** 页面是否真实渲染了登录表单（`#username` + `#password` 同时存在）。 */
@@ -164,6 +173,14 @@ export function classifyPage(url?: string | null, doc?: Document | null): PageKi
     if (SSO_PATH_RE.test(parsed.pathname) || hasLoginForm(target)) return 'sso';
     if (DIRECTORY_ROUTE_RE.test(parsed.pathname)) return 'ucloud_directory';
     return 'ucloud_home';
+  }
+
+  if (host === 'u.unipus.cn') {
+    if (hasLegacyMenuCatalog(target) || /\/courseCatalog\b/i.test(parsed.pathname)) {
+      return 'ucloud_directory';
+    }
+    if (SSO_PATH_RE.test(parsed.pathname) || hasLoginForm(target)) return 'sso';
+    return 'other';
   }
 
   // 任意带 `publishpc_default` 的 `*.unipus.cn` 外壳（含 ipublish.unipus.cn）

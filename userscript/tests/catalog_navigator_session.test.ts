@@ -726,6 +726,21 @@ describe('navigator submit safety', () => {
 
     const empty = createWindow('<div></div>');
     expect(handleConfirmDialog(empty.doc)).toBe('none');
+
+    // Material-UI v0 弹窗：外层卡片无 class，仅 header 带 dialog-header-pc--dialog-header-*
+    const muiConfirm = createWindow(`
+      <div>
+        <div class="dialog-header-pc--dialog-header-2qsXD"><i></i></div>
+        <div>小U只记录你第一次答题的得分<br>确认要提交吗？</div>
+        <div><button>确认</button><button>取消</button></div>
+      </div>
+    `);
+    const muiClicks: string[] = [];
+    for (const button of muiConfirm.doc.querySelectorAll('button')) {
+      button.addEventListener('click', () => muiClicks.push(button.textContent ?? ''));
+    }
+    expect(handleConfirmDialog(muiConfirm.doc)).toBe('confirm');
+    expect(muiClicks).toEqual(['确认']);
   });
 
   it('waitForSubmitComplete accepts success text and missing buttons', async () => {
@@ -1763,5 +1778,66 @@ describe('courseCatalog round-5 regressions', () => {
       ),
     ).toBe(true);
     expect(tasks[0].display).toContain('计分未知');
+  });
+
+  it('recognizes, scans, and opens tasks on u.unipus.cn legacy #menuBox courseCatalog', async () => {
+    const { doc, win } = createWindow(
+      `
+      <div id="menuBox" class="menupage--menupageBox-1aCpO student-menu-ucontent">
+        <ul>
+          <li class="unit"><span class="name">Unit 1 Traces of the past</span></li>
+          <li class="section firstSection"><span class="name">Listening to the world</span></li>
+          <li class="group courseware">
+            <div class="requiredStyle"><i class="icon-bixiu"></i></div>
+            <div><span class="catalogIcon"><i class="icon-yiwancheng- passIcon"></i></span><span class="name"><a href="javascript:void(0)" title="1-2 Sharing">1-2 Sharing</a></span></div>
+          </li>
+          <li class="group courseware">
+            <div class="requiredStyle"><i class="icon-bixiu"></i></div>
+            <div><span class="catalogIcon"><i class="icon-todo passIcon"></i></span><span class="name"><a href="javascript:void(0)" title="1-4 Viewing">1-4 Viewing</a></span></div>
+          </li>
+        </ul>
+      </div>
+      `,
+      'https://u.unipus.cn/user/student/mycourse/courseCatalog?courseId=1202',
+    );
+    expect(classifyPage(win.location.href, doc)).toBe('ucloud_directory');
+
+    const tasks = await scanCourseDirectory({
+      doc,
+      win,
+      route: win.location.href,
+      enrich: false,
+    });
+    expect(tasks).toHaveLength(2);
+    expect(tasks[0]).toMatchObject({
+      l1_title: '1-2 Sharing',
+      unit_label: 'Unit 1',
+      section: 'Listening to the world',
+      is_compulsory: true,
+      status: 'done',
+      status_text: '已完成',
+      _unit_idx: 0,
+    });
+    expect(tasks[1]).toMatchObject({
+      l1_title: '1-4 Viewing',
+      status: 'todo',
+      status_text: '未开始',
+    });
+
+    const targetLi = doc.querySelectorAll('li.group.courseware')[1] as HTMLElement;
+    let opened = false;
+    targetLi.addEventListener('click', () => {
+      opened = true;
+      win.open('https://ucontent.unipus.cn/_pc_default/pc.html?cid=1#/courseware/u1', '_blank');
+    });
+    const res = await openCatalogTask(tasks[1], {
+      doc,
+      win,
+      waitForUnitsMs: 50,
+      waitForTasksMs: 50,
+      verifyOpenMs: 100,
+    });
+    expect(opened).toBe(true);
+    expect(res).toBe('opened');
   });
 });

@@ -3915,4 +3915,60 @@ describe('AppRunner · v3 content iframe readiness', () => {
     expect(polls).toBe(0);
     runner.dispose();
   });
+
+  it('skips already-done tasks when starting batch with mixed done and uncompleted selections', async () => {
+    const host = createWindow(
+      '<!doctype html><html><body></body></html>',
+      'https://ucloud.unipus.cn/app/cmgt/resource-detail/1',
+    );
+    const opened: string[] = [];
+    const session = new SessionStore();
+    const runner = new AppRunner({
+      win: host.win,
+      doc: host.doc,
+      config: makeConfig(),
+      session,
+      tabId: 'tab-skip-done',
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      openTaskFn: async (task) => {
+        opened.push(String(task.id));
+        return 'opened';
+      },
+    });
+    session.setTasks([
+      {
+        id: 't1',
+        l1_title: '1-1 Learning objectives',
+        status: 'done',
+        display: '1-1 Learning objectives',
+        is_compulsory: true,
+        _unit_idx: 0,
+        l1_idx: 0,
+        l2_idx: -1,
+        l2_title: '',
+        is_l2: false,
+        section: '',
+      },
+      {
+        id: 't2',
+        l1_title: '1-2 Sharing',
+        status: 'doing',
+        display: '1-2 Sharing',
+        is_compulsory: true,
+        _unit_idx: 0,
+        l1_idx: 1,
+        l2_idx: -1,
+        l2_title: '',
+        is_l2: false,
+        section: '',
+      },
+    ]);
+    session.setSelection(['t1', 't2'], true);
+    const res = await runner.startBatch();
+    expect(res).toEqual({ ok: true });
+    expect(opened).toEqual(['t2']);
+    expect(session.selectedIds).toEqual(['t2']);
+    runner.dispose();
+  });
 });
