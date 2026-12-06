@@ -1902,20 +1902,112 @@ export class V2QuestionParser {
   }
 
   /**
-   * P1-9 题干回退顺序：`.ques-title` → 选项子树之外的第一个 `.component-htmlview`
-   * → `directions` → 容器全文。
+   * 提取单个选择题节点中的干净题干（剥离选项、解析及媒体噪音，并将空位/下划线还原为 `____`）。
+   */
+  private _choiceStemTextWithBlanks(node: Element | null | undefined, stripOptions = false): string {
+    if (!node) return '';
+    try {
+      const clone = node.cloneNode(true) as Element;
+      const noiseSelector = stripOptions
+        ? '.option, .option-wrap, .option-wrapper, .answer_option, [data-option-value], ' +
+          '.options, .choice-list, ul[class*="single-choice"], .MultipleChoice--checkbox-item-34A_-, ' +
+          'audio, video, script, style, .component-analysis, .audio-replay'
+        : 'audio, video, script, style, .component-analysis, .audio-replay';
+      for (const noise of clone.querySelectorAll(noiseSelector)) {
+        noise.remove();
+      }
+      for (const el of clone.querySelectorAll(
+        'input, hr, u, ins, [class*="blank"], [class*="underline"], [class*="scoop"], [style*="border-bottom"]',
+      )) {
+        if (!el.parentNode) continue;
+        const inner = (el.textContent ?? '').replace(/[\s\u00a0_\uFF3F\u2581\u2582]+/g, '');
+        if (el.tagName === 'INPUT' || el.tagName === 'HR' || inner.length === 0) {
+          el.replaceWith(' ____ ');
+        }
+      }
+      const raw = cleanText(clone.textContent ?? '').replace(/[_\uFF3F\u2581\u2582]{2,}/g, ' ____ ');
+      return cleanText(raw);
+    } catch {
+      return textOf(node);
+    }
+  }
+
+  /** 判断是否为实质性题干（排除仅剩题号如 `1.`、`2)` 的空壳）。 */
+  private _isSubstantiveChoiceStem(text: string): boolean {
+    const cleaned = cleanText(text);
+    if (!cleaned) return false;
+    const withoutNum = cleaned.replace(/^\d+\s*[.、)）\]:：]?\s*/, '').trim();
+    return withoutNum.length >= 2;
+  }
+
+  /**
+   * P1-9 题干回退顺序：`.ques-title` → 选项子树之外的 `.component-htmlview`（合并全部）
+   * → 剥离选项后的 `root` 正文 → 紧邻前兄弟题干 → `directions` → 容器全文。
    */
   private _choiceStem(root: Element, container: Element, directions: string): string {
+    const optionScopeSelector =
+      '.option, .option-wrap, .option-wrapper, .answer_option, [data-option-value], .MultipleChoice--checkbox-item-34A_-';
+
     const titles = [...root.querySelectorAll('.ques-title')]
-      .map((node) => textOf(node))
+      .filter((node) => !node.closest(optionScopeSelector))
+      .map((node) => this._choiceStemTextWithBlanks(node, false))
       .filter(Boolean);
-    if (titles.length) return cleanText(titles.join(' '));
-    const htmlview = [...root.querySelectorAll('.component-htmlview')].find(
-      (node) =>
-        !node.closest('.option, .option-wrap, .answer_option, [data-option-value]'),
+    if (titles.length) {
+      const joined = cleanText(titles.join(' '));
+      if (this._isSubstantiveChoiceStem(joined)) return joined;
+    }
+
+    const rawHtmlViews = [...root.querySelectorAll('.component-htmlview')].filter(
+      (node) => !node.closest(optionScopeSelector),
     );
-    const stem = textOf(htmlview);
-    if (stem) return stem;
+    const outerHtmlViews = rawHtmlViews.filter(
+      (node) => !rawHtmlViews.some((other) => other !== node && other.contains(node)),
+    );
+    const htmlTexts = outerHtmlViews
+      .map((node) => this._choiceStemTextWithBlanks(node, false))
+      .filter(Boolean);
+    if (htmlTexts.length) {
+      const joined = cleanText(htmlTexts.join(' '));
+      if (this._isSubstantiveChoiceStem(joined)) return joined;
+    }
+
+    const strippedRoot = this._choiceStemTextWithBlanks(root, true);
+    if (this._isSubstantiveChoiceStem(strippedRoot)) return strippedRoot;
+
+    let scopeCursor: Element | null = root;
+    for (let up = 0; up < 3 && scopeCursor; up += 1) {
+      if (up > 0) {
+        const parentStem = this._choiceStemTextWithBlanks(scopeCursor, true);
+        if (this._isSubstantiveChoiceStem(parentStem)) return parentStem;
+      }
+      let prev = scopeCursor.previousElementSibling;
+      let steps = 0;
+      const siblingParts: string[] = [];
+      while (prev && steps < 3) {
+        if (
+          matchesAny(prev, '.question-common-abs-choice, .question-common-abs-banked-cloze') ||
+          prev.querySelector(optionScopeSelector)
+        ) {
+          break;
+        }
+        const part = this._choiceStemTextWithBlanks(prev, true);
+        if (part) siblingParts.unshift(part);
+        const joined = cleanText(siblingParts.join(' '));
+        if (this._isSubstantiveChoiceStem(joined)) return joined;
+        prev = prev.previousElementSibling;
+        steps += 1;
+      }
+      const parent: Element | null = scopeCursor.parentElement;
+      if (!parent || parent === container) break;
+      const choiceCount = parent.querySelectorAll(
+        '.question-common-abs-choice, .question-common-abs-banked-cloze',
+      ).length;
+      if (choiceCount !== 1) break;
+      scopeCursor = parent;
+    }
+
+    if (titles.length) return cleanText(titles.join(' '));
+    if (htmlTexts.length) return cleanText(htmlTexts.join(' '));
     if (directions) return cleanText(directions);
     return containerText(container);
   }

@@ -297,6 +297,90 @@ function maskUrlForLog(url: string): string {
   }
 }
 
+function compactText(element: Element | null | undefined): string {
+  return String(element?.textContent ?? '').replace(/\s+/g, ' ').trim();
+}
+
+interface V2PageTurnSnapshot {
+  progressWidth: string;
+  directions: string;
+  typeList: string;
+  firstEl: Element | null;
+  firstInput: Element | null;
+  hasPrevBtn: boolean;
+  hasSubmitBtn: boolean;
+  stemKey: string;
+}
+
+function captureV2PageSnapshot(
+  doc: Document,
+  questions: readonly Question[],
+): V2PageTurnSnapshot {
+  const progressEl = doc.querySelector('.comp-question-progress .percent') as HTMLElement | null;
+  const progressWidth = String(progressEl?.style?.width ?? '').trim();
+  const directions = extractDirectionsFromPage(doc);
+  const typeList = questions.map((question) => questionTypeName(question)).join(',');
+  const firstEl = (questions[0]?.element as Element | null) ?? null;
+  const firstInput =
+    firstEl?.querySelector?.('input, textarea') ??
+    doc.querySelector('.layoutBody-container input, .layoutBody-container textarea') ??
+    null;
+  const hasPrevBtn = Array.from(doc.querySelectorAll('button, a')).some((node) => {
+    if (!isReallyVisible(node, doc.defaultView)) return false;
+    const label = compactText(node);
+    return label === '上一题' || label === '上一页';
+  });
+  const hasSubmitBtn = Boolean(findVisibleSubmitButton(doc));
+  const stemKey = questions
+    .slice(0, 3)
+    .map((question) =>
+      String(question.text ?? '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 48),
+    )
+    .join('|');
+  return {
+    progressWidth,
+    directions,
+    typeList,
+    firstEl,
+    firstInput,
+    hasPrevBtn,
+    hasSubmitBtn,
+    stemKey,
+  };
+}
+
+function hasSubstantialPageTurn(
+  prev: V2PageTurnSnapshot,
+  now: V2PageTurnSnapshot,
+): boolean {
+  if (prev.progressWidth && now.progressWidth && prev.progressWidth !== now.progressWidth) {
+    return true;
+  }
+  if (prev.firstEl && !prev.firstEl.isConnected) return true;
+  if (prev.firstInput && !prev.firstInput.isConnected) return true;
+  if (prev.typeList !== now.typeList) return true;
+  if (prev.directions && now.directions && prev.directions !== now.directions) return true;
+  if (prev.hasSubmitBtn !== now.hasSubmitBtn || prev.hasPrevBtn !== now.hasPrevBtn) return true;
+  // 若旧 DOM / 进度条 / 题型 / Directions / 导航按钮全未变化，仅允许题数变化或核心题干前缀整体替换
+  // 才视为真翻页，过滤掉 blur 校验角标或输入值抖动引起的签名微调。
+  if (prev.stemKey && now.stemKey && prev.stemKey !== now.stemKey) {
+    const prevParts = prev.stemKey.split('|');
+    const nowParts = now.stemKey.split('|');
+    if (prevParts.length !== nowParts.length) return true;
+    const unchangedPrefix = prevParts.filter((part, idx) => {
+      const other = nowParts[idx] ?? '';
+      if (!part || !other) return false;
+      const headLen = Math.min(18, part.length, other.length);
+      return headLen >= 8 && part.slice(0, headLen) === other.slice(0, headLen);
+    }).length;
+    if (unchangedPrefix === 0) return true;
+  }
+  return false;
+}
+
 export class TaskOrchestrator {
   readonly config: UserConfig;
   readonly logger: Logger;
@@ -454,15 +538,33 @@ export class TaskOrchestrator {
     timeoutMs = 30000,
     pollMs = 500,
     signal?: AbortSignal,
+    ignoreSignatures?: ReadonlySet<string>,
+    initialDelayMs = 0,
+    prevSnapshot?: V2PageTurnSnapshot | null,
   ): Promise<boolean> {
     const timeout = Math.max(0, timeoutMs);
     const interval = Math.max(1, Math.trunc(pollMs));
     const maxAttempts = Math.max(1, Math.ceil(timeout / interval) + 1);
     const start = this.now();
+    const ignored = new Set<string>(ignoreSignatures ?? []);
+    if (prevSignature) ignored.add(prevSignature);
+    if (initialDelayMs > 0) {
+      if (this._stop(signal)) return false;
+      try {
+        await this.sleepFn(initialDelayMs);
+      } catch {
+        return false;
+      }
+    }
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       if (this._stop(signal)) return false;
-      const signature = generateQuestionsSignature(this.v2Parser.parseAll(doc), doc);
-      if (signature !== prevSignature && signature !== 'empty') return true;
+      const parsed = this.v2Parser.parseAll(doc);
+      const signature = generateQuestionsSignature(parsed, doc);
+      if (!ignored.has(signature) && signature !== 'empty') {
+        if (!prevSnapshot) return true;
+        const nowSnapshot = captureV2PageSnapshot(doc, parsed);
+        if (hasSubstantialPageTurn(prevSnapshot, nowSnapshot)) return true;
+      }
       if (this.now() - start >= timeout) return false;
       try {
         await this.sleepFn(interval);
@@ -744,7 +846,9 @@ export class TaskOrchestrator {
         : null;
       const coverage = official ? this._officialCoverage(textQuestionsToAnswer) : null;
       if (official && coverage) {
-        const aligned = answerApiAlign(official, textQuestionsToAnswer, null);
+        const aligned = answerApiAlign(official, textQuestionsToAnswer, null, {
+          log: (message) => this._log(message, 'info'),
+        });
         if (aligned) {
           const [index, converted] = aligned;
           answers = converted;
@@ -917,7 +1021,24 @@ export class TaskOrchestrator {
       if (this._stop(signal)) return { outcome: 'error', reason: '已停止' };
       const next = selfSubmittingPage ? null : findNextPageButton(doc);
       if (next) {
-        const preClickSignature = generateQuestionsSignature(this.v2Parser.parseAll(doc), doc);
+        // 先让当前聚焦的输入框主动 blur，使失焦校验/DOM 微调在点击「下一页」前完成，
+        // 再采样点击前签名与页面结构快照，杜绝点击瞬间 DOM 抖动触发假翻页覆写旧页。
+        try {
+          (doc.activeElement as HTMLElement | null)?.blur?.();
+        } catch {
+          // ignore
+        }
+        if (isLayoutAvailable(win)) {
+          try {
+            await this.sleepFn(50);
+          } catch {
+            return { outcome: 'error', reason: '已停止' };
+          }
+        }
+        const preClickQuestions = this.v2Parser.parseAll(doc);
+        const preClickSignature = generateQuestionsSignature(preClickQuestions, doc);
+        const preClickSnapshot = captureV2PageSnapshot(doc, preClickQuestions);
+        const ignoredSignatures = new Set<string>([signature, preClickSignature]);
         safeClick(next, win);
         const changed = await this.waitForContentChange(
           doc,
@@ -925,6 +1046,9 @@ export class TaskOrchestrator {
           pageChangeTimeoutMs,
           pageChangePollMs,
           signal,
+          ignoredSignatures,
+          isLayoutAvailable(win) ? Math.min(200, pageChangePollMs) : 0,
+          preClickSnapshot,
         );
         if (!changed) {
           this._log('存在下一页按钮但内容未变化，停止翻页', 'warning');

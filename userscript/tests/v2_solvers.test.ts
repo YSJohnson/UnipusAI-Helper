@@ -3965,3 +3965,211 @@ describe('Issue #82 · banked-cloze block splitting and video-to-next-page tasks
     expect(textInputValue(doc.getElementById('s2-one'))).toBe('T');
   });
 });
+
+// --------------------------------------------------------------------------- //
+// v2 多页防假翻页、单选题干富文本还原与 answerApiAlign lookahead 日志回归
+// --------------------------------------------------------------------------- //
+
+describe('v2 multi-page pagination & choice stem extraction regressions', () => {
+  it('re-samples pre-click signature after blur so page-1 DOM mutation does not cause false page turn', async () => {
+    const page1Html = `
+      <div class="layout-direction-container"><div class="component-htmlview">Listen and fill in the blanks.</div></div>
+      <div class="layoutBody-container">
+        <div class="question-common-abs-reply">
+          <p>1. One of the <span class="fe-scoop"><input type="text" id="b1"></span><span class="mirror"></span> I noticed.</p>
+          <p>2. There are reasons, <span class="fe-scoop"><input type="text" id="b2"></span><span class="mirror"></span>.</p>
+        </div>
+      </div>
+      <button class="next-btn">下一题</button>
+    `;
+    const page2Html = `
+      <div class="layout-direction-container"><div class="component-htmlview">Decide Fact or Opinion.</div></div>
+      <div class="layoutBody-container">
+        <div class="question-common-abs-reply">
+          ${[
+            "1. Well, one of the <u></u> I've noticed is a huge increase.",
+            '2. Well, there are several reasons, <u></u>',
+          ]
+            .map(
+              (stem, i) => `
+            <div class="question-item">
+              <div class="stem-row">${stem}</div>
+              <div class="question-common-abs-choice" data-q="${i + 1}">
+                <div class="option" data-option-value="A"><span class="caption">A</span><div class="component-htmlview content">Fact.</div></div>
+                <div class="option" data-option-value="B"><span class="caption">B</span><div class="component-htmlview content">Opinion.</div></div>
+              </div>
+            </div>`,
+            )
+            .join('')}
+        </div>
+      </div>
+      <button class="prev-btn">上一题</button>
+      <button class="submit-btn">提交</button>
+    `;
+
+    const { win, doc } = createWindow(page1Html);
+    for (const inp of doc.querySelectorAll('input')) {
+      inp.addEventListener('input', () => {
+        const mirror = inp.parentElement?.nextElementSibling;
+        if (mirror) mirror.textContent = (inp as HTMLInputElement).value;
+      });
+    }
+
+    const selectedOnPage2: string[] = [];
+    let flipPending = false;
+    let pollsAfterClick = 0;
+    doc.querySelector('.next-btn')!.addEventListener('click', () => {
+      flipPending = true;
+    });
+
+    const groups = [
+      [['changes'], ['for example']],
+      [['A'], ['B']],
+    ];
+    let cursor = 0;
+    const provider = {
+      active: true,
+      abandoned: false,
+      get cursor() {
+        return cursor;
+      },
+      itemCount: groups.length,
+      answersFor: (idx: number, count: number) =>
+        groups[idx]?.length === count ? ([idx, groups[idx]] as [number, string[][]]) : null,
+      answersAt: (idx: number) => groups[idx] ?? null,
+      peekAligned: (count: number) => {
+        for (let i = cursor; i < groups.length; i += 1) {
+          if (groups[i].length === count) return [i, groups[i]] as [number, string[][]];
+        }
+        return null;
+      },
+      consume: (idx: number) => {
+        cursor = Math.max(cursor, idx + 1);
+      },
+      prepare: async () => true,
+      markFallback: () => undefined,
+      abandon: () => undefined,
+    };
+
+    const clock = fakeClock();
+    const orchestrator = new TaskOrchestrator({
+      config: DEFAULT_CONFIG,
+      win,
+      answerProvider: provider as never,
+      sleepFn: async (ms) => {
+        await clock.sleepFn(ms);
+        if (flipPending) {
+          pollsAfterClick += 1;
+          if (pollsAfterClick === 1) {
+            // 模拟点击下一题后第 1 次轮询仍留在第 1 页（带校验角标抖动）
+            const badge = doc.createElement('span');
+            badge.textContent = 'saved';
+            doc.querySelector('.mirror')?.appendChild(badge);
+          } else if (pollsAfterClick === 2) {
+            flipPending = false;
+            doc.body.innerHTML = page2Html;
+            for (const opt of doc.querySelectorAll('.option')) {
+              opt.addEventListener('click', () => {
+                opt.classList.add('selected');
+                selectedOnPage2.push(opt.getAttribute('data-option-value') ?? '');
+              });
+            }
+            doc.querySelector('.submit-btn')!.addEventListener('click', (ev) => {
+              (ev.currentTarget as Element).remove();
+            });
+          }
+        }
+      },
+      now: clock.now,
+    });
+
+    const result = await orchestrator.solveV2Task({
+      doc,
+      win,
+      readyTimeoutMs: 0,
+      pageChangeTimeoutMs: 5000,
+      pageChangePollMs: 100,
+    });
+    expect(result.outcome).toBe('done');
+    expect(result.pages).toBe(2);
+    expect(selectedOnPage2).toEqual(['A', 'B']);
+  });
+
+  it('restores underline blanks in v2 choice stems and logs lookahead skip on mismatched official group', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layoutBody-container">
+        <div class="question-common-abs-reply">
+          <div class="question-item">
+            <div class="stem-row">1. Well, one of the <u></u> I've noticed is growth.</div>
+            <div class="question-common-abs-choice">
+              <div class="option" data-option-value="A"><span class="caption">A</span><div class="component-htmlview content">Fact</div></div>
+              <div class="option" data-option-value="B"><span class="caption">B</span><div class="component-htmlview content">Opinion</div></div>
+            </div>
+          </div>
+          <div class="question-item">
+            <div class="stem-row">2. There are <u></u> reasons for this.</div>
+            <div class="question-common-abs-choice">
+              <div class="option" data-option-value="A"><span class="caption">A</span><div class="component-htmlview content">Fact</div></div>
+              <div class="option" data-option-value="B"><span class="caption">B</span><div class="component-htmlview content">Opinion</div></div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <button class="submit-btn">提交</button>
+    `);
+    const parsed = new V2QuestionParser({ win }).parseAll(doc);
+    expect(parsed).toHaveLength(2);
+    expect(parsed[0].text).toContain('____');
+    expect(parsed[1].text).toContain('____');
+
+    const logs: string[] = [];
+    // 模拟停在第 2 页：大题 #1 是填空词组（与单选 A/B 不兼容），大题 #2 是单选 A/B
+    const groups = [
+      [['non_option_fill_1'], ['non_option_fill_2']],
+      [['A'], ['B']],
+    ];
+    let cursor = 0;
+    const provider = {
+      active: true,
+      abandoned: false,
+      get cursor() {
+        return cursor;
+      },
+      itemCount: groups.length,
+      answersFor: (idx: number, count: number) =>
+        groups[idx]?.length === count ? ([idx, groups[idx]] as [number, string[][]]) : null,
+      answersAt: (idx: number) => groups[idx] ?? null,
+      peekAligned: (count: number) =>
+        groups[0].length === count ? ([0, groups[0]] as [number, string[][]]) : null,
+      consume: (idx: number) => {
+        cursor = idx + 1;
+      },
+      prepare: async () => true,
+      markFallback: () => undefined,
+      abandon: () => undefined,
+    };
+    const picked: string[] = [];
+    for (const opt of doc.querySelectorAll('.option')) {
+      opt.addEventListener('click', () => {
+        opt.classList.add('selected');
+        picked.push(opt.getAttribute('data-option-value') ?? '');
+      });
+    }
+    doc.querySelector('.submit-btn')!.addEventListener('click', (ev) => {
+      (ev.currentTarget as Element).remove();
+    });
+
+    const orchestrator = new TaskOrchestrator({
+      config: DEFAULT_CONFIG,
+      win,
+      log: (msg) => logs.push(msg),
+      answerProvider: provider as never,
+      sleepFn: async () => undefined,
+      now: () => Date.now(),
+    });
+    const res = await orchestrator.solveV2Task({ doc, win, readyTimeoutMs: 0 });
+    expect(res.outcome).toBe('done');
+    expect(picked).toEqual(['A', 'B']);
+    expect(logs.some((line) => line.includes('lookahead 跳过'))).toBe(true);
+  });
+});

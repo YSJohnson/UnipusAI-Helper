@@ -1490,9 +1490,18 @@ export function answerApiConvert(
 
 /** 对齐：优先按总空数，再回退按题数；返回 `[大题下标, 转换后答案]`。 */
 export function answerApiAlign(
-  provider: Pick<OfficialAnswerProvider, 'answersFor' | 'peekAligned'> | null,
+  provider:
+    | (Pick<OfficialAnswerProvider, 'answersFor' | 'peekAligned'> & {
+        answersAt?: (index: number) => string[][] | null;
+        cursor?: number;
+        itemCount?: number;
+        active?: boolean;
+        abandoned?: boolean;
+      })
+    | null,
   questions: readonly Question[],
   groupIndex: number | null | undefined = null,
+  options?: { log?: (message: string) => void },
 ): [number, string[]] | null {
   if (!provider || !questions.length) return null;
   const questionCount = questions.length;
@@ -1510,6 +1519,29 @@ export function answerApiAlign(
     const [index, values] = aligned;
     const converted = answerApiConvert(questions, values);
     if (converted !== null) return [index, converted];
+
+    // 无显式大题下标时（如用户直接停在多页题的第 2 页），若首个同题数大题类型不兼容（如前一组为填空、本页为单选），
+    // 在 lookahead 范围内继续扫描后续同题数大题，并记录跳过日志避免静默消耗错位题组。
+    if (
+      (groupIndex === null || groupIndex === undefined) &&
+      typeof provider.answersAt === 'function' &&
+      typeof provider.itemCount === 'number' &&
+      !provider.abandoned
+    ) {
+      const baseCursor = typeof provider.cursor === 'number' ? provider.cursor : index;
+      const limit = Math.min(provider.itemCount, baseCursor + 3);
+      for (let nextIndex = index + 1; nextIndex < limit; nextIndex += 1) {
+        const nextValues = provider.answersAt(nextIndex);
+        if (!nextValues || nextValues.length !== count) continue;
+        const nextConverted = answerApiConvert(questions, nextValues);
+        if (nextConverted !== null) {
+          options?.log?.(
+            `官方答案大题 #${index + 1} 与本页题型不兼容，lookahead 跳过并改用大题 #${nextIndex + 1}`,
+          );
+          return [nextIndex, nextConverted];
+        }
+      }
+    }
   }
   return null;
 }
