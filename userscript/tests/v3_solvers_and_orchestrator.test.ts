@@ -2747,4 +2747,90 @@ describe('v3 batch-2 parity regressions', () => {
       'Solar power is becoming the fastest growing renewable energy source worldwide.',
     ]);
   });
+
+  it('rejects HTTP 200 HTML error pages and non-subtitle attachments, falling back to online STT', async () => {
+    // 1) 直接解析 HTML 提示页与无时间轴纯文本必须返回空串
+    expect(
+      parseSubtitleText(
+        '<!doctype html><html><head><title>Login</title></head><body>Please sign in again to access this video subtitle file.</body></html>',
+      ),
+    ).toBe('');
+    expect(
+      parseSubtitleText('Access denied: your session has expired, please refresh and log in.'),
+    ).toBe('');
+
+    // 2) 端到端：字幕 URL 返回 HTTP 200 HTML 提示页时，不得注入上下文且必须正常回退 STT
+    const htmlSubtitleJson = JSON.stringify([
+      { suffix: 'vtt', fileUrl: 'https://cdn.example/subs/expired.vtt' },
+    ]).replace(/"/g, '&quot;');
+    const { win, doc } = createWindow(`
+      <div class="editor-content">
+        <h2 data-lexical-node-type="heading" data-lexical-node-anchor="sec-html-sub" id="sec-html-sub">Viewing</h2>
+        <div data-lexical-node-type="insert-video" data-video-url="https://cdn.example/video-fallback.mp4" data-subtitle-array="${htmlSubtitleJson}">
+          <video id="html-sub-video" src="https://cdn.example/video-fallback.mp4"></video>
+        </div>
+        <div data-ipublish-question-group-type="single_choice_group" id="g-html-sub">
+          <div data-question-id="q-html-sub" data-ipublish-question-type="single_choice">
+            <div class="editor-content">What did the speaker say?</div>
+            <div class="answer_option" data-option-value="A">A. Wind energy</div>
+            <div class="answer_option" data-option-value="B">B. Nuclear</div>
+          </div>
+          <button data-ipublish-event-type="question-submit" id="html-sub-submit">提交</button>
+        </div>
+      </div>
+    `);
+    const video = doc.getElementById('html-sub-video') as HTMLMediaElement;
+    let isEnded = false;
+    video.play = (() => {
+      isEnded = true;
+      return Promise.resolve();
+    }) as HTMLMediaElement['play'];
+    video.pause = (() => undefined) as HTMLMediaElement['pause'];
+    Object.defineProperty(video, 'duration', { configurable: true, value: 5 });
+    Object.defineProperty(video, 'ended', { configurable: true, get: () => isEnded });
+    for (const opt of doc.querySelectorAll('#g-html-sub .answer_option')) {
+      opt.addEventListener('click', () => opt.classList.add('selected'));
+    }
+    doc.getElementById('html-sub-submit')!.addEventListener('click', (event) => {
+      (event.currentTarget as Element).textContent = '已提交';
+    });
+
+    const transcripts: string[] = [];
+    const transcribeSpy = vi.fn(async () => 'Wind energy provides clean electricity for coastal cities.');
+    const fetchTextSpy = vi.fn(
+      async () =>
+        '<!doctype html><html><body><div>Session expired. Please login again to continue viewing content.</div></body></html>',
+    );
+    const clock = fakeClock();
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      doc,
+      aiClient: {
+        enabled: true,
+        ask: async () => 'A',
+        addVideoTranscriptIfNew: (text: string) => {
+          transcripts.push(text);
+          return true;
+        },
+      },
+      transcriber: { enabled: true, transcribe: transcribeSpy },
+      fetchText: fetchTextSpy,
+      answerProvider: null,
+      sleepFn: (ms) => clock.sleepFn(ms),
+      now: clock.now,
+    });
+
+    const res = await orchestrator.solveV3InDocument({
+      doc,
+      win,
+      scope: PublishTaskScope.capture(doc, 'sec-html-sub'),
+      mediaTimeoutMs: 1000,
+      mediaPollMs: 50,
+    });
+    expect(res.outcome).toBe('done');
+    expect(fetchTextSpy).toHaveBeenCalledWith('https://cdn.example/subs/expired.vtt');
+    expect(transcribeSpy).toHaveBeenCalledWith('https://cdn.example/video-fallback.mp4', 'en');
+    expect(transcripts).toEqual(['Wind energy provides clean electricity for coastal cities.']);
+  });
 });

@@ -285,7 +285,7 @@ function isInlineWordAudio(element: Element | null | undefined): boolean {
   return attrOf(wrapper, 'data-media-inline').toLowerCase() === 'true';
 }
 
-/** 从 `data-subtitle-array` 中提取官方字幕地址（优先 WebVTT / SRT）。 */
+/** 从 `data-subtitle-array` 中提取官方字幕地址（仅接受明确的 WebVTT / SRT 项，不回退普通附件）。 */
 function extractSubtitleUrl(wrapper: Element): string {
   const raw =
     attrOf(wrapper, 'data-subtitle-array') ||
@@ -310,39 +310,60 @@ function extractSubtitleUrl(wrapper: Element): string {
       }) ??
       items.find((item) => {
         const suffix = String(item.suffix ?? '').toLowerCase();
+        const type = String(item.fileType ?? '').toLowerCase();
         const url = String(item.fileUrl ?? '').toLowerCase();
-        return suffix === 'srt' || /\.srt(?:$|[?#])/i.test(url);
-      }) ??
-      items[0];
-    return String(preferred.fileUrl ?? '').trim();
+        return suffix === 'srt' || type.includes('srt') || /\.srt(?:$|[?#])/i.test(url);
+      });
+    return preferred ? String(preferred.fileUrl ?? '').trim() : '';
   } catch {
     return '';
   }
 }
 
-/** 清洗 WebVTT / SRT 字幕为纯文本稿（去除时间轴、序号、头信息与标签）。 */
+const SUBTITLE_TIMESTAMP_RE =
+  /^\d{1,2}:\d{2}(?::\d{2})?[.,]\d{3}\s*-->\s*\d{1,2}:\d{2}(?::\d{2})?[.,]\d{3}(?:\s|$)/;
+
+/**
+ * 清洗 WebVTT / SRT 字幕为纯文本稿（去除时间轴、序号、头信息与标签）。
+ * 严格校验字幕格式：拒绝 HTML 文档且要求至少存在 1 条合法时间轴（`-->`），
+ * 仅提取时间轴之后的 cue 正文，防止 HTTP 200 的 HTML 提示页被误当字幕注入上下文。
+ */
 export function parseSubtitleText(raw: string): string {
-  const lines = String(raw ?? '')
-    .replace(/^\uFEFF/, '')
-    .replace(/\r\n?/g, '\n')
-    .split('\n');
+  const source = String(raw ?? '').replace(/^\uFEFF/, '');
+  const trimmedHead = source.trimStart();
+  if (!trimmedHead) return '';
+  if (
+    /^(?:<!doctype\b|<html\b|<head\b|<body\b|<\?xml\b)/i.test(trimmedHead) ||
+    /<(?:html|head|body|title|script|style)\b/i.test(source)
+  ) {
+    return '';
+  }
+  const lines = source.replace(/\r\n?/g, '\n').split('\n');
   const out: string[] = [];
   let inNote = false;
+  let inCue = false;
+  let timestampCount = 0;
   for (const line of lines) {
     const trimmed = line.trim();
     if (!trimmed) {
       inNote = false;
+      inCue = false;
       continue;
     }
     if (inNote) continue;
     if (/^WEBVTT\b/i.test(trimmed)) continue;
     if (/^(?:NOTE|STYLE|REGION)\b/i.test(trimmed)) {
       inNote = true;
+      inCue = false;
       continue;
     }
     if (/^(?:Kind|Language)\s*:/i.test(trimmed)) continue;
-    if (/^\d+$/.test(trimmed)) continue;
-    if (/^\d{1,2}:\d{2}(?::\d{2})?[.,]\d{3}\s*-->\s*\d{1,2}:\d{2}/.test(trimmed)) continue;
+    if (SUBTITLE_TIMESTAMP_RE.test(trimmed)) {
+      timestampCount += 1;
+      inCue = true;
+      continue;
+    }
+    if (!inCue) continue;
     const cleaned = trimmed
       .replace(/<[^>]+>/g, ' ')
       .replace(/&nbsp;/gi, ' ')
@@ -357,6 +378,7 @@ export function parseSubtitleText(raw: string): string {
     if (out[out.length - 1] === cleaned) continue;
     out.push(cleaned);
   }
+  if (timestampCount === 0) return '';
   return out.join(' ').replace(/\s+/g, ' ').trim();
 }
 
