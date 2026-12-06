@@ -928,6 +928,24 @@ describe('navigator submit safety', () => {
       generateQuestionsSignature([{ ...questions[0], text: 'Different' }]),
     ).not.toBe(signature);
 
+    const recordPage1 = generateQuestionsSignature([
+      {
+        number: 1,
+        text: '跟读录音',
+        q_type: QuestionType.RECORD,
+        record_items: [{ text: '1. First sentence.', prompt: '' }],
+      },
+    ]);
+    const recordPage2 = generateQuestionsSignature([
+      {
+        number: 1,
+        text: '跟读录音',
+        q_type: QuestionType.RECORD,
+        record_items: [{ text: '8. Eighth sentence.', prompt: '' }],
+      },
+    ]);
+    expect(recordPage2).not.toBe(recordPage1);
+
     const hash = generateContentHash('chapter', 'tab', 0, -1, 'Read the passage');
     expect(hash.split('|')).toHaveLength(5);
     expect(hash.split('|')[4]).toMatch(/^[0-9a-f]{16}$/);

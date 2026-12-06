@@ -1057,6 +1057,18 @@ export function findNextPageButton(doc?: Document | null): HTMLElement | null {
   return null;
 }
 
+/** 顶部任务栏页签（如 `Get the skills` → `Use the skills` → `Think and speak`）。 */
+export function findNextHeaderTab(doc?: Document | null): HTMLElement | null {
+  const target = resolveDocument(doc);
+  if (!target) return null;
+  const win = target.defaultView ?? null;
+  const tabs = [...target.querySelectorAll('.headerbar ul.TabsBox > li')];
+  const activeIdx = tabs.findIndex((li) => li.classList.contains('active'));
+  if (activeIdx < 0 || activeIdx + 1 >= tabs.length) return null;
+  const link = tabs[activeIdx + 1].querySelector('a.topTab');
+  return link && isReallyVisible(link, win) ? (link as HTMLElement) : null;
+}
+
 /** `_generate_questions_signature`（`md5(...) .slice(0,16)`）。 */
 export function generateQuestionsSignature(
   questions: readonly Question[],
@@ -1073,9 +1085,21 @@ export function generateQuestionsSignature(
     let textPreview = String(question.text ?? '').replace(/\s+/g, ' ').trim();
     if (type === QuestionType.RECORD || type === QuestionType.ORAL_ALOUD) {
       const stable = (question.record_items ?? [])
-        .map((item) => String(item.prompt ?? item.text ?? '').trim())
+        .map((item) => String(item.text || item.prompt || '').trim())
         .filter(Boolean);
-      textPreview = stable.join('|');
+      if (stable.length) textPreview = stable.join('|');
+    }
+    if (type === QuestionType.VIDEO || type === QuestionType.AUDIO) {
+      const mediaEl = question.element?.querySelector?.('video, audio') ??
+        (question.element?.matches?.('video, audio') ? question.element : null);
+      const mediaSrc = String(
+        mediaEl?.getAttribute('src') ??
+          (mediaEl as { currentSrc?: string } | null)?.currentSrc ??
+          '',
+      )
+        .split('#')[0]
+        .trim();
+      if (mediaSrc) textPreview = `${textPreview}|${mediaSrc}`;
     }
     const optionPreview = (question.options ?? [])
       .slice(0, 4)
