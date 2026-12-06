@@ -435,6 +435,7 @@ class CourseCatalogMixin:
                 unit_display, unit_is_preview = self._resolve_unit_display(
                     info, duplicate_label=duplicate_label
                 )
+                unit_task_start = len(tabs)
                 tasks = self.driver.execute_script(self.READ_TASKS_JS) or []
                 elements = self.driver.find_elements(self.By.CSS_SELECTOR, self.TASK_ITEM_SELECTOR)
                 for task in tasks:
@@ -476,6 +477,16 @@ class CourseCatalogMixin:
                         "_name_occurrence": occurrence,
                         "_directory_url": directory_url,
                     })
+                visible_candidates = len(tasks) if isinstance(tasks, (list, tuple)) else 0
+                hidden_candidates = max(0, len(elements) - visible_candidates)
+                scan_message = (
+                    f"单元 {unit_display}：扫描到 {len(tabs) - unit_task_start} 个任务"
+                    f"（候选元素 {len(elements)} 个，"
+                    f"因 getClientRects()=0 跳过 {hidden_candidates} 个）"
+                )
+                self.gui_log_queue.put(scan_message)
+                if self.logger:
+                    self.logger.info(scan_message)
 
             if current_unit_only:
                 info = active_info or {
