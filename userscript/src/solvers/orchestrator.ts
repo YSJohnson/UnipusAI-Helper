@@ -1850,20 +1850,11 @@ export class TaskOrchestrator {
     const quizLinks = [
       ...doc.querySelectorAll('[data-lexical-node-type="quiz-paper-link"]'),
     ];
-    const openQuizIframe = this._quizIframe(doc);
-    const hasOpenQuizIframe = Boolean(
-      openQuizIframe && isReallyVisible(openQuizIframe, doc.defaultView ?? this._win),
-    );
     const scope = this._scopeFor(doc, options);
     const scopedQuizLinks = scope
       ? scope.select(doc, quizLinks.map((element) => ({ element }))) ?? []
       : [];
-    if (
-      options.publishQuiz ||
-      hasOpenQuizIframe ||
-      (!scope && quizLinks.length) ||
-      scopedQuizLinks.length
-    ) {
+    if (options.publishQuiz || (!scope && quizLinks.length) || scopedQuizLinks.length) {
       const quiz = await this.solvePublishQuizInDocument({
         doc,
         win: options.win,
@@ -2298,8 +2289,141 @@ export class TaskOrchestrator {
   // 单元测试
   // ----------------------------------------------------------------------- //
 
+  private _quizIframes(doc: Document): HTMLIFrameElement[] {
+    return [
+      ...doc.querySelectorAll('iframe[src*="/learner/testing/"]'),
+    ] as HTMLIFrameElement[];
+  }
+
   private _quizIframe(doc: Document): HTMLIFrameElement | null {
-    return doc.querySelector('iframe[src*="/learner/testing/"]') as HTMLIFrameElement | null;
+    const all = this._quizIframes(doc);
+    const docWin = doc.defaultView ?? this._win;
+    return all.find((frame) => isReallyVisible(frame, docWin)) ?? all[0] ?? null;
+  }
+
+  /** 从测验链接或 URL 中提取显式试卷/测验标识，用于确认已有 iframe 的归属。 */
+  private _extractQuizIdentifiers(raw: string): string[] {
+    const text = String(raw ?? '').trim();
+    if (!text) return [];
+    const out: string[] = [];
+    const push = (value: string) => {
+      const normalized = value.trim().toLowerCase();
+      if (normalized && !out.includes(normalized)) out.push(normalized);
+    };
+    const pathMatch = /\/learner\/testing\/(?:paper|exam|quiz|test)?\/?([a-z0-9_-]+)/i.exec(text);
+    if (pathMatch?.[1] && !/^(?:index|paper|exam|quiz|test|html)$/i.test(pathMatch[1])) {
+      push(pathMatch[1]);
+    }
+    try {
+      const parsed = new URL(text, 'https://ucontent.unipus.cn');
+      for (const key of [
+        'paperId',
+        'paper_id',
+        'examId',
+        'exam_id',
+        'quizId',
+        'quiz_id',
+        'testId',
+        'test_id',
+        'taskId',
+        'task_id',
+        'resourceId',
+        'resource_id',
+      ]) {
+        const value = parsed.searchParams.get(key);
+        if (value) push(value);
+      }
+      const segments = parsed.pathname.split('/').filter(Boolean);
+      const last = segments.at(-1) ?? '';
+      if (last && !/\.(?:html?|js|css)$/i.test(last) && !/^(?:testing|learner|paper|exam|quiz)$/i.test(last)) {
+        push(last);
+      }
+    } catch {
+      // 非完整 URL 时按纯标识处理
+      if (/^[a-z0-9_-]{1,64}$/i.test(text)) push(text);
+    }
+    return out;
+  }
+
+  private _quizLinkIdentifiers(link: Element): { urls: string[]; ids: string[] } {
+    const urls: string[] = [];
+    const ids: string[] = [];
+    const pushUrl = (value: string) => {
+      const trimmed = value.trim();
+      if (trimmed && !urls.includes(trimmed)) urls.push(trimmed);
+    };
+    const pushId = (value: string) => {
+      const normalized = value.trim().toLowerCase();
+      if (normalized && !ids.includes(normalized)) ids.push(normalized);
+    };
+    const idAttrs = [
+      'data-paper-id',
+      'data-quiz-id',
+      'data-exam-id',
+      'data-test-id',
+      'data-task-id',
+      'data-resource-id',
+    ];
+    const urlAttrs = ['data-url', 'data-href', 'data-src', 'href', 'src'];
+    const nodes: Element[] = [link, ...link.querySelectorAll('a[href], [data-paper-id], [data-quiz-id], [data-exam-id], [data-test-id], [data-url], [data-href]')];
+    for (const node of nodes) {
+      for (const name of idAttrs) {
+        const val = attrOf(node, name);
+        if (val) pushId(val);
+      }
+      for (const name of urlAttrs) {
+        const val = attrOf(node, name);
+        if (!val) continue;
+        if (val.includes('/learner/testing/')) pushUrl(val);
+        for (const id of this._extractQuizIdentifiers(val)) pushId(id);
+      }
+    }
+    return { urls, ids };
+  }
+
+  private _quizIframeOwnership(
+    iframe: HTMLIFrameElement,
+    link?: Element | null,
+  ): 'owned' | 'conflict' | 'unknown' {
+    const src = String(iframe.getAttribute('src') ?? '').trim();
+    if (!link) return 'unknown';
+    const { urls, ids } = this._quizLinkIdentifiers(link);
+    const frameIds = this._extractQuizIdentifiers(src);
+    if (urls.length || ids.length) {
+      const urlMatched = urls.some((u) => src === u || src.includes(u) || u.includes(src));
+      const idMatched = ids.some((id) => frameIds.includes(id));
+      if (urlMatched || idMatched) return 'owned';
+      if (src) return 'conflict';
+    }
+    if (link.contains(iframe)) return 'owned';
+    return 'unknown';
+  }
+
+  /**
+   * 仅返回能够确认归属于当前任务对应测验的可见试卷 iframe；无法确认归属时返回 `null`。
+   */
+  private _findOwnedQuizIframe(
+    doc: Document,
+    options: {
+      links?: readonly Element[];
+      publishQuiz?: boolean;
+    },
+  ): HTMLIFrameElement | null {
+    const docWin = doc.defaultView ?? this._win;
+    const visible = this._quizIframes(doc).filter((frame) => isReallyVisible(frame, docWin));
+    if (!visible.length) return null;
+    const links = options.links ?? [];
+    if (options.publishQuiz && !links.length) {
+      return visible[0] ?? null;
+    }
+    if (links.length === 1) {
+      for (const frame of visible) {
+        if (this._quizIframeOwnership(frame, links[0]) === 'owned') {
+          return frame;
+        }
+      }
+    }
+    return null;
   }
 
   private _quizBodyText(doc: Document | null): string {
@@ -2320,9 +2444,43 @@ export class TaskOrchestrator {
     const iframeTimeout = Math.max(0, options.iframeTimeoutMs ?? 15000);
     const groupsTimeout = Math.max(0, options.groupsTimeoutMs ?? 20000);
     const docWin = doc.defaultView ?? this._win;
-    const existingIframe = this._quizIframe(doc);
-    const alreadyOpen = Boolean(existingIframe && isReallyVisible(existingIframe, docWin));
-    let iframe: HTMLIFrameElement | null = alreadyOpen ? existingIframe : null;
+    const preExistingFrames = new Map<HTMLIFrameElement, string>(
+      this._quizIframes(doc).map((frame) => [
+        frame,
+        String(frame.getAttribute('src') ?? '').trim(),
+      ]),
+    );
+    const ownedExisting = this._findOwnedQuizIframe(doc, {
+      links: link ? [link] : [],
+      publishQuiz: options.publishQuiz,
+    });
+    let iframe: HTMLIFrameElement | null = ownedExisting;
+
+    const pickActivatedQuizIframe = (): HTMLIFrameElement | null => {
+      const candidates = this._quizIframes(doc);
+      // 1) 优先新挂载、src 发生变化或可明确绑定到当前测验链接的 iframe
+      for (const frame of candidates) {
+        const src = String(frame.getAttribute('src') ?? '').trim();
+        const ownership = this._quizIframeOwnership(frame, link);
+        if (ownership === 'conflict') continue;
+        if (ownership === 'owned') return frame;
+        if (!preExistingFrames.has(frame) || preExistingFrames.get(frame) !== src) {
+          return frame;
+        }
+      }
+      // 2) 无 scope 且文档仅有单一测验卡片、无 ID 冲突时，允许接管既有 iframe（兼容直接挂载单测）
+      if (
+        !options.scope &&
+        link &&
+        doc.querySelectorAll('[data-lexical-node-type="quiz-paper-link"]').length === 1
+      ) {
+        const fallback = candidates.find(
+          (frame) => this._quizIframeOwnership(frame, link) !== 'conflict',
+        );
+        if (fallback) return fallback;
+      }
+      return null;
+    };
 
     if (!iframe) {
       if (!link) return null;
@@ -2347,7 +2505,7 @@ export class TaskOrchestrator {
       let ackClicked = false;
       for (let attempt = 0; ; attempt += 1) {
         if (this._stop(signal)) return null;
-        const foundIframe = this._quizIframe(doc);
+        const foundIframe = pickActivatedQuizIframe();
         if (foundIframe) break;
         const acknowledge = doc.querySelector('[class*="acknowledge_btn__"]');
         if (acknowledge) {
@@ -2377,7 +2535,7 @@ export class TaskOrchestrator {
       const iframeAttempts = Math.max(1, Math.ceil(iframeTimeout / pollMs) + 1);
       for (let attempt = 0; ; attempt += 1) {
         if (this._stop(signal)) return null;
-        iframe = this._quizIframe(doc);
+        iframe = pickActivatedQuizIframe();
         if (iframe) break;
         const acknowledge = doc.querySelector('[class*="acknowledge_btn__"]');
         if (acknowledge && this.now() - lastAckClickAt >= 500) {
@@ -2406,7 +2564,10 @@ export class TaskOrchestrator {
     }
 
     const readLiveFrameDoc = (): { doc: Document | null; win: Window | null } => {
-      const liveIframe = this._quizIframe(doc) ?? iframe!;
+      const liveIframe =
+        iframe && iframe.isConnected
+          ? iframe
+          : pickActivatedQuizIframe() ?? this._quizIframe(doc) ?? iframe!;
       let liveDoc: Document | null = null;
       let liveWin: Window | null = null;
       try {
@@ -2667,15 +2828,16 @@ export class TaskOrchestrator {
       if (scoped === null) return [];
       return scoped.map((item) => item.element);
     })();
-    const openQuizIframe = this._quizIframe(doc);
-    const hasOpenQuizIframe = Boolean(
-      openQuizIframe && isReallyVisible(openQuizIframe, doc.defaultView ?? this._win),
-    );
-    if (!links.length && !options.publishQuiz && !hasOpenQuizIframe) {
+    const ownedQuizIframe = this._findOwnedQuizIframe(doc, {
+      links,
+      publishQuiz: options.publishQuiz,
+    });
+    const hasOwnedQuizIframe = Boolean(ownedQuizIframe);
+    if (!links.length && !options.publishQuiz && !hasOwnedQuizIframe) {
       this._log('当前任务没有单元测试链接');
       return false;
     }
-    if (links.length > 1 && !hasOpenQuizIframe) {
+    if (links.length > 1 && !hasOwnedQuizIframe) {
       this._log('当前任务包含多个测试，请手动处理', 'warning');
       return false;
     }
@@ -2687,7 +2849,7 @@ export class TaskOrchestrator {
     }
 
     const directQuizDocument =
-      Boolean(options.quizDocument) || (options.publishQuiz && !links.length && !hasOpenQuizIframe);
+      Boolean(options.quizDocument) || (options.publishQuiz && !links.length && !hasOwnedQuizIframe);
     const quizDoc = directQuizDocument
       ? (options.quizDocument ?? doc)
       : await this._openQuizDocument(doc, links[0] ?? null, options);
