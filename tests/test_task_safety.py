@@ -1153,6 +1153,32 @@ class UnitSelectionTests(QuietTests):
             self.assertEqual(m.AISolver._process_selected_tab(solver, tab, 1, 2, 'Chapter', 'directory'), 'skipped')
         solver._process_tab_with_accumulation.assert_not_called()
 
+    def test_task_page_not_opened_after_click_reloads_and_retries_once(self):
+        solver, container, tab = self.selected_solver()
+        solver._click_publish_task_by_name.return_value = True
+        solver._wait_task_page_opened.side_effect = [False, True]
+        solver._process_selected_tab.side_effect = (
+            lambda *args, **kwargs: m.AISolver._process_selected_tab(solver, *args, **kwargs))
+        with patch.object(m, 'WebDriverWait') as wait, patch.object(m, 'select_course_unit'):
+            wait.return_value.until.return_value = container
+            status = m.AISolver._process_selected_tab(solver, tab, 1, 2, 'Chapter', 'directory')
+        self.assertEqual(status, 'done')
+        self.assertEqual(solver._click_publish_task_by_name.call_count, 2)
+        timeouts = [call.kwargs.get('timeout')
+                    for call in solver._wait_task_page_opened.call_args_list]
+        self.assertEqual(timeouts, [12.0, 8.0])
+        self.assertEqual(solver.driver.get.call_count, 3)
+
+    def test_task_click_not_found_skips_without_reload(self):
+        solver, container, tab = self.selected_solver()
+        solver._click_publish_task_by_name.return_value = False
+        with patch.object(m, 'WebDriverWait') as wait, patch.object(m, 'select_course_unit'):
+            wait.return_value.until.return_value = container
+            status = m.AISolver._process_selected_tab(solver, tab, 1, 2, 'Chapter', 'directory')
+        self.assertEqual(status, 'skipped')
+        self.assertEqual(solver.driver.get.call_count, 1)
+        solver._wait_task_page_opened.assert_not_called()
+
     def test_scan_does_not_label_old_tasks_as_locked_unit(self):
         catalog = CourseCatalogMixin()
         catalog.driver = MagicMock()
@@ -1243,6 +1269,17 @@ class PublishTaskNavigationTests(QuietTests):
         self.assertTrue(normalized and clicked)
         self.assertLess(normalized[0], clicked[0])
 
+    def test_click_returns_true_when_page_has_not_opened_yet(self):
+        anchor = self._Anchor('_self')
+        name = self._NameElement('Practicing', anchor)
+        row = self._Row(name, anchor)
+        driver = self._Driver([row], 'https://example.test/directory')
+        solver = self._solver(driver)
+        solver._wait_task_page_opened = MagicMock(return_value=False)
+        self.assertTrue(m.AISolver._click_publish_task_by_name(
+            solver, 'Practicing', {0}, 'https://example.test/directory'))
+        self.assertEqual(solver._wait_task_page_opened.call_count, 2)
+
     def test_wait_task_page_opened_detects_same_tab_navigation(self):
         driver = self._Driver([], 'https://example.test/task')
         solver = self._solver(driver)
@@ -1254,7 +1291,7 @@ class PublishTaskNavigationTests(QuietTests):
         driver = self._Driver([], 'https://example.test/directory')
         solver = self._solver(driver)
         with patch.object(m.PublishPlayer, 'find_frame', return_value=None), \
-                patch.object(m.time, 'monotonic', side_effect=[0.0, 100.0]):
+                patch.object(m.time, 'monotonic', side_effect=[0.0, 0.0, 100.0]):
             self.assertFalse(m.AISolver._wait_task_page_opened(
                 solver, 'https://example.test/directory'))
 

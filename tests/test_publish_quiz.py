@@ -140,10 +140,10 @@ class BlankSlicingAndGroupPromptTests(QuietQuizTests):
         )
         self.assertEqual(
             solver._publish_answer_text(q1, '1.practice 2.patience 3.focus', 0, total_blanks=3),
-            '1. practice',
+            '1.practice',
         )
         prepared = solver._publish_prepare_answers([q1, q2], '1.practice 2.patience 3.focus')
-        self.assertEqual(prepared, [(q1, '1. Practice'), (q2, '1. patience 2. focus')])
+        self.assertEqual(prepared, [(q1, '1.Practice'), (q2, '1.patience 2.focus')])
 
     def test_publish_answer_group_passes_total_blanks_for_first_question(self):
         solver = self._solver()
@@ -182,8 +182,8 @@ class BlankSlicingAndGroupPromptTests(QuietQuizTests):
         self.assertEqual(
             solver.publish_executor.execute.call_args_list,
             [
-                ((q1, '1. courage'),),
-                ((q2, '1. wisdom 2. effort'),),
+                ((q1, '1.courage'),),
+                ((q2, '1.wisdom 2.effort'),),
             ],
         )
 
@@ -454,8 +454,8 @@ class PublishQuizFlowTests(QuietQuizTests):
             solver.publish_executor.execute.call_args_list,
             [
                 ((q_choice, 'A'),),
-                ((q_fill_1, '1. Trust'),),
-                ((q_fill_2, '1. honesty'),),
+                ((q_fill_1, '1.Trust'),),
+                ((q_fill_2, '1.honesty'),),
                 ((q_dd, '1.alpha'),),
                 ((q_tf, 'T'),),
                 ((q_trans, 'Artificial intelligence is changing the world.'),),

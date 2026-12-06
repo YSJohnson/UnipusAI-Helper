@@ -444,7 +444,7 @@ class AnswerApiAlignmentTests(unittest.TestCase):
             banked_blanks=[{"hint": ""}, {"hint": ""}],
         )
         matched = solver._answer_api_align(provider, [q_fill], group_index=0)
-        self.assertEqual(matched, (0, ["1. alpha\n2. beta"]))
+        self.assertEqual(matched, (0, ["1.alpha\n2.beta"]))
 
         q_dd = m.Question(
             number=1,
@@ -454,7 +454,7 @@ class AnswerApiAlignmentTests(unittest.TestCase):
             blank_count=2,
         )
         matched_dd = solver._answer_api_align(provider, [q_dd], group_index=1)
-        self.assertEqual(matched_dd, (1, ["1. B\n2. A"]))
+        self.assertEqual(matched_dd, (1, ["1.B\n2.A"]))
 
     def test_align_choice_sorting_and_link_match(self):
         solver = object.__new__(m.AISolver)

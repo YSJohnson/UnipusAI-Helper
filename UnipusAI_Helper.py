@@ -10539,7 +10539,7 @@ def _format_webdriver_error(exc: Exception, driver=None) -> str:
 
 
 def _wait_for_unit_container(driver, course_home_url: str, stop_requested=None,
-                             max_attempts: int = 4, per_attempt_timeout: int = 15):
+                             max_attempts: int = 3, per_attempt_timeout: int = 18):
     last_summary = ''
     for attempt in range(1, max_attempts + 1):
         if stop_requested is not None and stop_requested.is_set():
@@ -11613,16 +11613,18 @@ class AISolver:
             if dom_index not in matching_indices:
                 print("    任务所在章节与扫描结果不一致，跳过")
                 return False
+            clicked = False
             for element in (name_elem, row):
                 self._normalize_task_link_target(self.driver, element)
                 try:
                     self.driver.execute_script("arguments[0].click();", element)
                 except Exception:
                     continue
+                clicked = True
                 if self._wait_task_page_opened(home_url, timeout=timeout):
                     return True
-            if self.stop_requested.wait(0.8):
-                return False
+            # 点击已发出但页面还没打开：交给调用方继续等；调用方等不到会回目录重试一次。
+            return clicked
         return False
 
     def _process_selected_tab(self, tab: Dict, task_idx: int, total: int,
@@ -11681,7 +11683,7 @@ class AISolver:
                         return 'skipped'
                     if self._should_stop():
                         return 'stopped'
-                    select_course_unit(self.driver, unit_tabs[unit_index], self.stop_requested, settle_timeout=0.8)
+                    select_course_unit(self.driver, unit_tabs[unit_index], self.stop_requested)
                 except Exception as e:
                     if (AISolver._is_window_closed_error(e)
                             or AISolver._is_fatal_driver_error(e)
@@ -14395,6 +14397,8 @@ class AISolver:
         return "当前任务没有可处理的题目或视频，请检查课程目录中的实际进度"
 
     def _publish_process_next_group(self) -> str:
+        if getattr(self, '_publish_diag', None) is None:
+            self._publish_diag_reset()
         self.publish_executor.dismiss_rules_popup()
         with PublishFrameContext(self.driver) as context:
             if not context.entered:
