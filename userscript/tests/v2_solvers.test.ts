@@ -4207,4 +4207,49 @@ describe('Issue #82 · banked-cloze block splitting and video-to-next-page tasks
     expect(ticks).toBeGreaterThanOrEqual(2);
     expect(generateQuestionsSignature(parser.parseAll(doc), doc)).not.toBe(prevSig);
   });
+
+  it('keeps task incomplete (error) when next header tab click fails to change content on normal and self-submitting pages', async () => {
+    for (const selfSubmitting of [false, true]) {
+      const bodyHtml = selfSubmitting
+        ? `<div class="layoutBody-container"><div class="vocContainer"><div class="voc-card">1/1 word</div></div></div>`
+        : `<div class="layoutBody-container"><div class="question-common-abs-choice">
+             <div class="ques-title">1. Q1</div>
+             <div class="option" id="opt-a"><span class="caption">A</span><div class="content">Yes</div></div>
+             <div class="option"><span class="caption">B</span><div class="content">No</div></div>
+           </div></div>
+           <footer id="pc-foot"><div class="question-common-course-page"><a class="btn submit-btn" id="submit-btn">提 交</a></div></footer>`;
+      const { win, doc } = createWindow(`
+        <div class="headerbar">
+          <ul class="TabsBox">
+            <li class="active"><a class="topTab" href="javascript:void(0)">Tab 1</a></li>
+            <li class="default"><a class="topTab" href="javascript:void(0)" id="tab-2">Tab 2</a></li>
+          </ul>
+        </div>
+        <div id="main-top">${bodyHtml}</div>
+      `);
+      doc.getElementById('opt-a')?.addEventListener('click', (e) => {
+        (e.currentTarget as Element).classList.add('selected');
+      });
+      doc.getElementById('submit-btn')?.addEventListener('click', (e) => {
+        (e.currentTarget as Element).remove();
+      });
+      const clock = fakeClock();
+      const orchestrator = new TaskOrchestrator({
+        config: baseConfig({ api_key: 'k', base_url: 'https://api.test/v1', model: 'm' }),
+        win,
+        aiClient: { enabled: true, ask: vi.fn(async () => 'A') },
+        answerProvider: null,
+        now: clock.now,
+        sleepFn: (ms) => clock.sleepFn(ms),
+      });
+      const result = await orchestrator.solveV2Task({
+        doc,
+        win,
+        readyTimeoutMs: 0,
+        pageChangeTimeoutMs: 20,
+        pageChangePollMs: 5,
+      });
+      expect(result.outcome).toBe('error');
+    }
+  });
 });

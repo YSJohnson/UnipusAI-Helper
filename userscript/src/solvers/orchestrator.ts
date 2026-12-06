@@ -594,8 +594,13 @@ export class TaskOrchestrator {
         if (next) {
           this._log('当前子页已作答，自动跳过并翻到下一页');
           if (await switchSubpage(next)) return 'continued';
-          this._log('已作答子页翻页未生效，结束当前任务', 'warning');
-          return { outcome: 'already_done', pages, question_types: questionTypes };
+          this._log('已作答子页翻页未生效，停止并保留未完成', 'warning');
+          return {
+            outcome: 'error',
+            reason: '切换页签未生效',
+            pages,
+            question_types: questionTypes,
+          };
         }
         this._log('该页已提交（当前处于解析视图），自动跳过');
         return { outcome: 'already_done', pages, question_types: questionTypes };
@@ -665,6 +670,13 @@ export class TaskOrchestrator {
                 `该页无需作答，自动切换到下一页签：${(nextSub.textContent ?? '').trim() || '下一页'}`,
               );
               if (await switchSubpage(nextSub)) continue;
+              this._log('存在下一页签但内容未变化，停止并保留未完成', 'warning');
+              return {
+                outcome: 'error',
+                reason: '切换页签未生效',
+                pages,
+                question_types: questionTypes,
+              };
             }
             this._log('该页无需作答（未检测到作答控件），跳过并继续');
             return { outcome: 'skipped_no_answer', pages, question_types: questionTypes };
@@ -1136,6 +1148,14 @@ export class TaskOrchestrator {
             answered,
           };
         }
+        this._log('存在下一页签但内容未变化，停止并保留未完成', 'warning');
+        return {
+          outcome: 'error',
+          reason: '切换页签未生效',
+          pages,
+          question_types: questionTypes,
+          answered,
+        };
       }
 
       // 闪卡 / 自评等自提交页没有翻页语义；提交完（或手动模式）即结束本任务。
