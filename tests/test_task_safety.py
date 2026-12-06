@@ -35,6 +35,19 @@ def solver_stub():
     solver._ensure_active_window.return_value = True
     solver._last_tab_outcome = ''
     solver._tab_failure_status.side_effect = lambda: m.AISolver._tab_failure_status(solver)
+    solver._leaf_verdicts.side_effect = lambda pending, url: [
+        {'tab': tab, 'confirmed': True} for tab in pending]
+    solver._read_row_statuses_from_platform.return_value = None
+    solver._apply_leaf_completion.side_effect = lambda *args, **kwargs: (
+        m.AISolver._apply_leaf_completion(solver, *args, **kwargs))
+    solver._mark_leaf_unconfirmed.side_effect = lambda tab, cb, failed, reason: (
+        m.AISolver._mark_leaf_unconfirmed(solver, tab, cb, failed, reason))
+    solver._mark_leaves_unverified.side_effect = lambda tabs, cb, failed, reason: (
+        m.AISolver._mark_leaves_unverified(solver, tabs, cb, failed, reason))
+    solver._attach_unverified_leaf_summary.side_effect = lambda tab, reason: (
+        m.AISolver._attach_unverified_leaf_summary(solver, tab, reason))
+    solver._leaf_summary_payload.side_effect = lambda *args, **kwargs: (
+        m.AISolver._leaf_summary_payload(*args, **kwargs))
     solver._generate_content_hash_from_direction.return_value = 'direction'
     solver._skip_transcription.return_value = False
     solver._preprocess_video_if_needed.return_value = True
@@ -260,6 +273,189 @@ class TaskCompletionTests(QuietTests):
         self.assertIn('task-1', controller._selected)
         self.assertEqual(controller._completed, 1)
         self.assertEqual(task['status'], 'todo')
+
+    def test_batch_marks_only_platform_confirmed_tasks_done(self):
+        solver = solver_stub()
+        solver.driver.current_url = 'https://example.test/course'
+        solver._read_task_score.return_value = None
+        solver._score_is_abnormal.return_value = False
+        solver._last_question_types = set()
+        solver._process_selected_tab.side_effect = ['done', 'done', 'done']
+        tabs = [
+            {'id': 'task-0', 'l1_title': 'Confirmed', 'display': 'Confirmed',
+             '_leaf_nodes': [{'nodeId': 'a', 'tabType': 'task', 'finishProgress': 100}]},
+            {'id': 'task-1', 'l1_title': 'Partial', 'display': 'Partial',
+             '_leaf_nodes': [{'nodeId': 'b', 'tabType': 'text', 'finishProgress': None}]},
+            {'id': 'task-2', 'l1_title': 'NoLeaf', 'display': 'NoLeaf', '_leaf_nodes': []},
+        ]
+        solver._leaf_verdicts.side_effect = None
+        solver._leaf_verdicts.return_value = [
+            {'tab': tabs[0], 'confirmed': True},
+            {'tab': tabs[1], 'confirmed': False},
+            {'tab': tabs[2], 'confirmed': True},
+        ]
+        done_ids, unconfirmed_ids = [], []
+        m.AISolver.process_selected_tabs(
+            solver, tabs,
+            on_task_done=lambda tab: done_ids.append(tab['id']),
+            on_task_unconfirmed=lambda tab: unconfirmed_ids.append(tab['id']),
+        )
+        self.assertEqual(done_ids, ['task-0', 'task-1', 'task-2'])
+        self.assertEqual(unconfirmed_ids, ['task-1'])
+        self.assertEqual(tabs[1]['status'], 'unknown')
+        self.assertEqual(tabs[1]['status_text'], '待确认')
+        self.assertEqual(tabs[1]['skip_reason'], 'unverified')
+        self.assertEqual(tabs[0]['status'], 'done')
+        self.assertEqual(tabs[2]['status'], 'done')
+
+    def test_leaf_verdicts_use_fresh_platform_progress_and_keep_no_leaf_path(self):
+        solver = solver_stub()
+        confirmed_leaf = [{'nodeId': 'a', 'tabType': 'task', 'finishProgress': 100}]
+        stale_leaf = [{'nodeId': 'b', 'tabType': 'text', 'finishProgress': None}]
+        tabs = [
+            {'l1_title': 'Fresh', 'display': 'Fresh', 'section': 'Sec', '_unit_id': 'u1',
+             '_leaf_nodes': stale_leaf},
+            {'l1_title': 'StillEmpty', 'display': 'StillEmpty', 'section': 'Sec', '_unit_id': 'u1',
+             '_leaf_nodes': confirmed_leaf},
+            {'l1_title': 'NoLeaf', 'display': 'NoLeaf', 'section': 'Sec', '_unit_id': 'u1',
+             '_leaf_nodes': []},
+            {'l1_title': 'Unmapped', 'display': 'Unmapped', 'section': 'Sec', '_unit_id': 'u1',
+             '_leaf_nodes': None},
+        ]
+        solver._read_leaf_progress_from_platform.return_value = {
+            ('u1', ('sec',), 'fresh'): {'b': 100},
+            ('u1', ('sec',), 'stillempty'): {'a': None},
+        }
+        verdicts = m.AISolver._leaf_verdicts(solver, tabs, 'https://ucloud.unipus.cn/app/cmgt/resource-detail/1')
+        self.assertEqual([v['confirmed'] for v in verdicts], [True, False, True, True])
+
+    def test_leaf_verdicts_fall_back_to_scan_snapshot_when_platform_unreadable(self):
+        solver = solver_stub()
+        tabs = [
+            {'l1_title': 'AlreadyDone', 'display': 'AlreadyDone', 'section': 'Sec', '_unit_id': 'u1',
+             '_leaf_nodes': [{'nodeId': 'a', 'tabType': 'text', 'finishProgress': 100}]},
+            {'l1_title': 'NotRecorded', 'display': 'NotRecorded', 'section': 'Sec', '_unit_id': 'u1',
+             '_leaf_nodes': [{'nodeId': 'b', 'tabType': 'text', 'finishProgress': None}]},
+        ]
+        solver._read_leaf_progress_from_platform.return_value = None
+        verdicts = m.AISolver._leaf_verdicts(solver, tabs, 'https://ucloud.unipus.cn/app/cmgt/resource-detail/1')
+        self.assertEqual([v['confirmed'] for v in verdicts], [True, False])
+
+    def test_leaf_verdicts_prefer_platform_row_status(self):
+        solver = solver_stub()
+        tabs = [
+            {'l1_title': 'PlatformDone', 'display': 'PlatformDone', 'section': 'Sec',
+             '_unit_id': 'u1',
+             '_leaf_nodes': [{'nodeId': 'a', 'tabType': 'discussion', 'finishProgress': None}]},
+            {'l1_title': 'PlatformDoing', 'display': 'PlatformDoing', 'section': 'Sec',
+             '_unit_id': 'u1',
+             '_leaf_nodes': [{'nodeId': 'b', 'tabType': 'text', 'finishProgress': 100}]},
+        ]
+        solver._read_leaf_progress_from_platform.return_value = {
+            ('u1', ('sec',), 'platformdone'): {'a': None},
+            ('u1', ('sec',), 'platformdoing'): {'b': 100},
+        }
+        solver._read_row_statuses_from_platform.return_value = {
+            ('u1', ('sec',), 'platformdone'): 'done',
+            ('u1', ('sec',), 'platformdoing'): 'doing',
+        }
+        verdicts = m.AISolver._leaf_verdicts(
+            solver, tabs, 'https://ucloud.unipus.cn/app/cmgt/resource-detail/1')
+        self.assertEqual([v['confirmed'] for v in verdicts], [True, False])
+        self.assertEqual(tabs[0]['_leaf_summary']['rowStatusText'], '已完成')
+        self.assertEqual(tabs[1]['_leaf_summary']['rowStatusText'], '进行中')
+        self.assertEqual(tabs[1]['_leaf_summary']['excludedCount'], 0)
+
+    def test_relaxed_caliber_does_not_confirm_when_platform_still_in_progress(self):
+        solver = solver_stub()
+        tabs = [{
+            'l1_title': 'OnlyDiscussion', 'display': 'OnlyDiscussion', 'section': 'Sec',
+            '_unit_id': 'u1',
+            '_leaf_nodes': [
+                {'nodeId': 'a', 'tabType': 'text', 'finishProgress': 100},
+                {'nodeId': 'b', 'tabType': 'discussion', 'finishProgress': None},
+            ],
+        }]
+        solver._read_leaf_progress_from_platform.return_value = {
+            ('u1', ('sec',), 'onlydiscussion'): {'a': 100, 'b': None},
+        }
+        solver._read_row_statuses_from_platform.return_value = {
+            ('u1', ('sec',), 'onlydiscussion'): 'doing',
+        }
+        verdicts = m.AISolver._leaf_verdicts(
+            solver, tabs, 'https://ucloud.unipus.cn/app/cmgt/resource-detail/1')
+        self.assertFalse(verdicts[0]['confirmed'])
+        summary = tabs[0]['_leaf_summary']
+        self.assertTrue(summary['automatableComplete'])
+        self.assertEqual(summary['excludedCount'], 1)
+        self.assertEqual(summary['basisText'], '平台行状态：进行中')
+
+    def test_leaf_verdicts_platform_status_wins_when_leaves_empty(self):
+        solver = solver_stub()
+        tabs = [
+            {'l1_title': 'EmptyLeaves', 'display': 'EmptyLeaves', 'section': 'Sec',
+             '_unit_id': 'u1', '_leaf_nodes': []},
+            {'l1_title': 'NoMapping', 'display': 'NoMapping', 'section': 'Sec',
+             '_unit_id': 'u1', '_leaf_nodes': None},
+        ]
+        solver._read_row_statuses_from_platform.return_value = {
+            ('u1', ('sec',), 'emptyleaves'): 'doing',
+            ('u1', ('sec',), 'nomapping'): 'done',
+        }
+        verdicts = m.AISolver._leaf_verdicts(
+            solver, tabs, 'https://ucloud.unipus.cn/app/cmgt/resource-detail/1')
+        self.assertEqual([v['confirmed'] for v in verdicts], [False, True])
+        self.assertEqual(tabs[0]['_leaf_summary']['basis'], 'platform')
+        self.assertEqual(tabs[0]['_leaf_summary']['rowStatusText'], '进行中')
+        self.assertFalse(tabs[0]['_leaf_summary']['confirmed'])
+
+    def test_stop_before_platform_check_marks_all_unconfirmed(self):
+        solver = solver_stub()
+        solver._should_stop.return_value = True
+        tabs = [
+            {'id': 'task-0', 'l1_title': 'First', 'display': 'First', 'status': 'done',
+             '_leaf_nodes': [{'nodeId': 'a', 'tabType': 'text', 'finishProgress': 100}]},
+            {'id': 'task-1', 'l1_title': 'Second', 'display': 'Second', 'status': 'done',
+             '_leaf_nodes': None},
+        ]
+        failed, unconfirmed = [], []
+        confirmed = m.AISolver._apply_leaf_completion(
+            solver, tabs, 'https://ucloud.unipus.cn/app/cmgt/resource-detail/1',
+            unconfirmed.append, failed)
+        self.assertEqual(confirmed, 0)
+        self.assertEqual(len(unconfirmed), 2)
+        self.assertEqual(failed, ['First', 'Second'])
+        for tab in tabs:
+            self.assertEqual(tab['status'], 'unknown')
+            self.assertEqual(tab['status_text'], '待确认')
+            self.assertEqual(tab['skip_reason'], 'unverified')
+            self.assertEqual(tab['unverified_reason'], 'stopped')
+            self.assertFalse(tab['_leaf_summary']['confirmed'])
+        self.assertIn('因停止', tabs[0]['_leaf_summary']['basisText'])
+
+    def test_exception_in_platform_check_marks_all_unconfirmed(self):
+        solver = solver_stub()
+        solver._leaf_verdicts.side_effect = RuntimeError('probe failed')
+        tabs = [
+            {'id': 'task-0', 'l1_title': 'First', 'display': 'First', 'status': 'done',
+             '_leaf_nodes': [{'nodeId': 'a', 'tabType': 'text', 'finishProgress': 100}]},
+            {'id': 'task-1', 'l1_title': 'Second', 'display': 'Second', 'status': 'done',
+             '_leaf_nodes': None},
+        ]
+        failed, unconfirmed = [], []
+        confirmed = m.AISolver._apply_leaf_completion(
+            solver, tabs, 'https://ucloud.unipus.cn/app/cmgt/resource-detail/1',
+            unconfirmed.append, failed)
+        self.assertEqual(confirmed, 0)
+        self.assertEqual(len(unconfirmed), 2)
+        self.assertEqual(failed, ['First', 'Second'])
+        for tab in tabs:
+            self.assertEqual(tab['status'], 'unknown')
+            self.assertEqual(tab['status_text'], '待确认')
+            self.assertEqual(tab['skip_reason'], 'unverified')
+            self.assertEqual(tab['unverified_reason'], 'error')
+            self.assertFalse(tab['_leaf_summary']['confirmed'])
+        self.assertIn('因异常', tabs[0]['_leaf_summary']['basisText'])
 
     def test_high_scores_use_existing_retry_thresholds(self):
         solver = solver_stub()
