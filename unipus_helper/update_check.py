@@ -18,9 +18,14 @@ RELEASES_API_URL = "https://api.github.com/repos/" + GITHUB_REPO + "/releases/la
 MAIN_RAW_URL = "https://raw.githubusercontent.com/" + GITHUB_REPO + "/main/UnipusAI_Helper.py"
 
 DEFAULT_TIMEOUT = 5.0
+UNAVAILABLE_MESSAGE = "检查更新暂时不可用"
 
 _VERSION_RE = re.compile(r'^\s*APP_VERSION\s*=\s*["\']([^"\']+)["\']', re.MULTILINE)
 _NUMBER_RE = re.compile(r"\d+(?:\.\d+)*")
+
+
+class UpdateUnavailable(RuntimeError):
+    """远端返回空 body / 非 JSON 等可预期的临时故障，统一映射为“暂时不可用”。"""
 
 
 def version_key(value):
@@ -61,11 +66,19 @@ def extract_app_version(source):
 
 def _read(url, opener, timeout):
     with opener(url, timeout=timeout) as response:
-        return response.read()
+        body = response.read()
+    if not body:
+        # 正式环境偶发 status=0/空 body：属于可预期的临时故障，不能当意外异常
+        raise UpdateUnavailable("响应 body 为空")
+    return body
 
 
 def _fetch_release_version(opener, timeout):
-    payload = json.loads(_read(RELEASES_API_URL, opener, timeout).decode("utf-8", "replace"))
+    body = _read(RELEASES_API_URL, opener, timeout)
+    try:
+        payload = json.loads(body.decode("utf-8", "replace"))
+    except ValueError as exc:
+        raise UpdateUnavailable("Releases 返回内容不是有效 JSON") from exc
     tag = str((payload or {}).get("tag_name") or (payload or {}).get("name") or "").strip()
     version = normalize_version(tag)
     if not version:
@@ -85,11 +98,17 @@ def fetch_latest_version(opener=None, timeout=DEFAULT_TIMEOUT):
     """优先取 Releases，失败后回退到 main 分支源码；都失败时抛异常。"""
     opener = opener or urllib.request.urlopen
     reasons = []
+    unavailable = False
     for label, fetcher in (("releases", _fetch_release_version), ("main", _fetch_raw_version)):
         try:
             return {"version": fetcher(opener, timeout), "source": label}
+        except UpdateUnavailable as exc:
+            unavailable = True
+            reasons.append("%s: %s" % (label, exc))
         except Exception as exc:  # noqa: BLE001 - 任意网络/解析失败都继续回退
             reasons.append("%s: %s" % (label, type(exc).__name__))
+    if unavailable:
+        raise UpdateUnavailable("；".join(reasons))
     raise RuntimeError("；".join(reasons) or "无法获取最新版本")
 
 
@@ -101,7 +120,10 @@ def check_for_update(current_version, enabled=True, opener=None, timeout=DEFAULT
         latest = fetch_latest_version(opener=opener, timeout=timeout)
     except Exception as exc:  # noqa: BLE001 - 更新检查失败必须静默
         if logger is not None:
-            logger.debug("更新检查失败（已忽略）：%s", exc)
+            if isinstance(exc, UpdateUnavailable):
+                logger.debug("%s：%s", UNAVAILABLE_MESSAGE, exc)
+            else:
+                logger.debug("更新检查失败（已忽略）：%s", exc)
         return None
     if not is_newer_version(latest["version"], current_version):
         if logger is not None:

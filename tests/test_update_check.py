@@ -103,6 +103,22 @@ class UpdateCheckTests(unittest.TestCase):
         self.assertIsNone(result)
         self.assertTrue(any(level == "debug" for level, _ in logger.records))
 
+    def test_empty_body_reports_temporarily_unavailable(self):
+        opener = FakeOpener(["", ""])
+        logger = RecordingLogger()
+        result = update_check.check_for_update("3.9.20", opener=opener, logger=logger)
+        self.assertIsNone(result)
+        self.assertTrue(any(update_check.UNAVAILABLE_MESSAGE in message
+                            for _, message in logger.records))
+
+    def test_malformed_json_reports_temporarily_unavailable(self):
+        opener = FakeOpener([b"{not-json", ""])
+        logger = RecordingLogger()
+        result = update_check.check_for_update("3.9.20", opener=opener, logger=logger)
+        self.assertIsNone(result)
+        self.assertTrue(any(update_check.UNAVAILABLE_MESSAGE in message
+                            for _, message in logger.records))
+
     def test_timeout_is_silent(self):
         opener = FakeOpener([TimeoutError("timed out"), TimeoutError("timed out")])
         logger = RecordingLogger()
