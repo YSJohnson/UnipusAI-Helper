@@ -43,6 +43,7 @@ DEFAULT_CONFIG = {
     "browser": "edge",
     "screenshot": False,
     "answer_api_enabled": True,
+    "update_check": True,
 }
 
 
@@ -109,7 +110,7 @@ class ConfigEditor(QObject):
         data = dict(self.cfg)
         data.update(values)
         for key in DEFAULT_CONFIG:
-            if key in ("debug_mode", "screenshot", "answer_api_enabled"):
+            if key in ("debug_mode", "screenshot", "answer_api_enabled", "update_check"):
                 continue
             if key in data:
                 data[key] = str(data[key]).strip()
@@ -126,6 +127,7 @@ class ConfigEditor(QObject):
         data["debug_mode"] = bool(data.get("debug_mode", False))
         data["screenshot"] = bool(data.get("screenshot", False))
         data["answer_api_enabled"] = config_bool(data.get("answer_api_enabled", True), True)
+        data["update_check"] = config_bool(data.get("update_check", True), True)
         try:
             data["max_tokens"] = int(data["max_tokens"])
         except (ValueError, TypeError):
@@ -461,6 +463,7 @@ class NativeModernGUI(WorkbenchController):
         engine = QQmlApplicationEngine()
         bridge = NativeBridge(self)
         config_editor = ConfigEditor(PROJECT_ROOT / "config.json")
+        self.check_for_update()
         engine.rootContext().setContextProperty("configEditor", config_editor)
         engine.rootContext().setContextProperty("workbench", bridge)
         engine.rootContext().setContextProperty("taskModel", bridge.task_model)

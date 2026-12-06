@@ -219,6 +219,7 @@ class Config:
     answer_api_secret: str = ""
     answer_api_host: str = ""
     answer_api_timeout: float = 30.0
+    update_check: bool = True
 
     @property
     def ai_configured(self) -> bool:
@@ -275,6 +276,7 @@ class Config:
             answer_api_secret=(data.get("answer_api_secret") or "").strip(),
             answer_api_host=(data.get("answer_api_host") or "").strip(),
             answer_api_timeout=answer_api_timeout,
+            update_check=_as_bool(data.get("update_check"), True),
         )
 
 

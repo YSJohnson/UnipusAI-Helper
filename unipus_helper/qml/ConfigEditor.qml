@@ -19,10 +19,24 @@ ApplicationWindow {
     property string notice: ""
     property bool noticeOk: true
 
+    function configBool(value, defaultValue) {
+        if (value === undefined || value === null)
+            return defaultValue
+        if (typeof value === "boolean")
+            return value
+        if (typeof value === "number")
+            return value !== 0
+        let text = String(value).trim().toLowerCase()
+        if (text === "" || text === "none" || text === "null")
+            return defaultValue
+        return ["0", "false", "no", "off", "disabled", "disable"].indexOf(text) < 0
+    }
+
     function saveSettings() {
         let values = {"token_full": tokenInput.text, "debug_mode": debugCheck.checked,
                       "screenshot": screenshotCheck.checked,
                       "answer_api_enabled": answerApiCheck.checked,
+                      "update_check": updateCheck.checked,
                       "skip_record_mode": skipRecordCombo.currentValue || "off"}
         for (let i = 0; i < fields.count; ++i) {
             let row = fields.itemAt(i)
@@ -211,6 +225,15 @@ ApplicationWindow {
                             Layout.fillWidth: true; spacing: 16
                             UiText { Layout.preferredWidth: 150; text: "调试模式"; color: Theme.secondary; font.pixelSize: 13 }
                             UiCheck { id: debugCheck; objectName: "field_debug_mode"; text: "开启调试输出"; checked: !!configEditor.values.debug_mode; Layout.fillWidth: true }
+                        }
+                        RowLayout {
+                            Layout.fillWidth: true; spacing: 16
+                            UiText { Layout.preferredWidth: 150; text: "更新检查"; color: Theme.secondary; font.pixelSize: 13 }
+                            ColumnLayout {
+                                Layout.fillWidth: true; spacing: 4
+                                UiCheck { id: updateCheck; objectName: "field_update_check"; text: "启动时检查 GitHub 上的新版本（仅提示，不自动更新）"; checked: window.configBool(configEditor.values.update_check, true); Layout.fillWidth: true }
+                                UiText { text: "发现新版本时只在工作台顶部提示一次，不会自动下载或执行 git 命令；关闭后启动时不再联网检查。"; color: Theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                            }
                         }
                         RowLayout {
                             Layout.fillWidth: true; spacing: 16
