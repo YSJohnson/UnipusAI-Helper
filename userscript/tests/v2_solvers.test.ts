@@ -3964,4 +3964,112 @@ describe('Issue #82 · banked-cloze block splitting and video-to-next-page tasks
     expect(solveVideoQuestion).toHaveBeenCalledTimes(1);
     expect(textInputValue(doc.getElementById('s2-one'))).toBe('T');
   });
+
+  it('parses CSS-module pclayout + ucp-video-box + questions--question-* + scoopFill_textarea', () => {
+    const { win, doc } = createWindow(`
+      <div class="pclayout--direction-con-123">
+        <div class="pclayout--directionPanel-456">
+          <p>Watch the video and write down its general idea.</p>
+        </div>
+      </div>
+      <div class="pclayout--main-lr-ucaVP">
+        <div class="undefined left">
+          <div class="ucp-video-box">
+            <div class="video-js"><video class="vjs-tech" src="https://cdn.example.com/podcast.mp4"></video></div>
+          </div>
+        </div>
+        <div id="mainLrRight" class="undefined right">
+          <div class="questions--question-123">
+            <div class="questions--question-title">Write down your answer here.</div>
+            <div class="scoopFill_textarea"><textarea placeholder="请输入..."></textarea></div>
+          </div>
+        </div>
+      </div>
+    `);
+    const questions = new V2QuestionParser({ win }).parseAll(doc);
+    expect(questions).toHaveLength(1);
+    expect(questions[0].q_type).toBe(QuestionType.TEXT);
+    expect(questions[0].text).toContain('Write down your answer here.');
+    expect(questions[0].directions).toContain('write down its general idea');
+  });
+
+  it('parses CSS-Module fill-blank--bc-input-DelG1 blanks alongside video in pclayout--main-lr', () => {
+    const { win, doc } = createWindow(`
+      <div class="pclayout--direction-con-123">
+        <div class="pclayout--directionPanel-456">
+          <p>Read the paragraph. Then watch Part 1 of the podcast and fill in the blanks with the words that Hina uses.</p>
+        </div>
+      </div>
+      <div class="pclayout--main-lr-ucaVP">
+        <div class="undefined left">
+          <div class="ucp-video-box">
+            <div class="video-js"><video class="vjs-tech" src="https://cdn.example.com/part1.mp4"></video></div>
+          </div>
+        </div>
+        <div id="mainLrRight" class="undefined right">
+          <div class="questions">
+            <div class="questions--fillScoopWrap-2r_Gl">
+              <p>I have a 1)<span class="scoopComponent"><div class="fill-blank--question-item-2hB8C"><span class="fill-blank--question-item-float-3rVQV"><input type="text" class="fill-blank--bc-input-DelG1" value=""></span></div></span> social life. I go out with 2)<span class="scoopComponent"><div class="fill-blank--question-item-2hB8C"><span class="fill-blank--question-item-float-3rVQV"><input type="text" class="fill-blank--bc-input-DelG1" value=""></span></div></span>.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    `);
+    const questions = new V2QuestionParser({ win }).parseAll(doc);
+    expect(questions).toHaveLength(1);
+    expect(questions[0].q_type).toBe(QuestionType.LISTENING_FILL_IN);
+    expect(questions[0].inputs).toHaveLength(2);
+    expect(questions[0].blank_count).toBe(2);
+  });
+
+  it('transcribes hidden 0x0 <audio> in CSS-Module audio-material--audio-material-* listening pages', async () => {
+    const { win, doc } = createWindow(`
+      <div class="audio-material--audio-material-1dLae">
+        <div class="audio--audio-player-2_c6b"></div>
+      </div>
+      <audio src="https://ucontent.cdn.unipus.cn/interview.mp3#duration=117.0"></audio>
+      <div class="fill-blank--question-item-2hB8C"><input type="text" class="fill-blank--bc-input-DelG1"></div>
+    `);
+    const audio = doc.querySelector('audio')!;
+    Object.defineProperty(win, 'innerWidth', { value: 1280, configurable: true });
+    Object.defineProperty(win, 'innerHeight', { value: 800, configurable: true });
+    audio.getBoundingClientRect = () =>
+      ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+    const transcribe = vi.fn(async () => 'Baruti was born in 1962.');
+    const addAudioTranscriptIfNew = vi.fn(() => true);
+    const ok = await preprocessAudioTranscriptIfNeeded({
+      doc,
+      win,
+      aiClient: { addAudioTranscriptIfNew, materialMessages: [] as unknown[] },
+      transcriber: { enabled: true, transcribe },
+    });
+    expect(ok).toBe(true);
+    expect(transcribe).toHaveBeenCalledWith('https://ucontent.cdn.unipus.cn/interview.mp3', 'en');
+    expect(addAudioTranscriptIfNew).toHaveBeenCalled();
+  });
+
+  it('parses CSS-Module questions--questionDefault-* with ul.single-choice--options-* radio choices', () => {
+    const { win, doc } = createWindow(`
+      <div class="pclayout--main-top-xcg9I">
+        <div class="questions--combinationWrap-2HUEr">
+          <div class="questions--questionDefault-2XLzl">
+            <div class="questions--questionDefault-2XLzl undefined">
+              <div>1.</div>
+              <ul class="single-choice--options-29v2W">
+                <li><label class="clearfix"><input type="radio" name="q1"> A. In a bar.</label></li>
+                <li><label class="clearfix"><input type="radio" name="q1"> B. At home.</label></li>
+                <li><label class="clearfix"><input type="radio" name="q1"> C. In the office.</label></li>
+                <li><label class="clearfix"><input type="radio" name="q1"> D. At a cinema.</label></li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </div>
+    `);
+    const questions = new V2QuestionParser({ win }).parseAll(doc);
+    expect(questions).toHaveLength(1);
+    expect(questions[0].q_type).toBe(QuestionType.SINGLE_CHOICE);
+    expect(questions[0].options).toHaveLength(4);
+    expect(questions[0].options?.[0]?.text).toContain('In a bar.');
+  });
 });

@@ -720,6 +720,7 @@ const RECORD_BUTTON_SELECTOR = [
   '.record-btn',
   '.record-button',
   '[class*="record"][class*="btn"]',
+  '[class*="sentencesToRead--record-circle-player"]',
 ].join(', ');
 
 function hasRecords(doc: Document, win?: Window | null): boolean {
@@ -734,8 +735,25 @@ function hasAudioOnPage(doc: Document, win?: Window | null): boolean {
   ) {
     return true;
   }
-  if (doc.querySelector('.audio-material-wrapper, .question-audio')) return true;
-  const direction = textOf(doc.querySelector('.layout-direction-container, .abs-direction'));
+  // 自定义音频播放器（如 audio--audio-player / audio-material--audio-material）会把原生 <audio> 隐藏（0x0 宽高）
+  if (
+    audioElementsWithSrc(doc).some(
+      (element) =>
+        !element.closest('.paragraphPlayerContainer, .record-button-wrap, [class*="sentencesToRead--"]'),
+    )
+  ) {
+    return true;
+  }
+  if (
+    doc.querySelector(
+      '.audio-material-wrapper, .question-audio, [class*="audio-material--"], [class*="audio--audio-player"]',
+    )
+  ) {
+    return audioElementsWithSrc(doc).length > 0;
+  }
+  const direction = textOf(
+    doc.querySelector('.layout-direction-container, .abs-direction, [class*="pclayout--direction"]'),
+  );
   if (/\b(?:listen|audio|hear|talk|conversation)\b/i.test(direction)) {
     return audioElementsWithSrc(doc).length > 0;
   }
