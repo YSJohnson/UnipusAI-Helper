@@ -325,6 +325,18 @@ export function setReactInputValue(
   }
 
   fireInputEvent(el, resolved, next);
+  try {
+    const KeyboardEventCtor = resolved?.KeyboardEvent ?? KeyboardEvent;
+    el.dispatchEvent(
+      new KeyboardEventCtor('keydown', { bubbles: true, cancelable: true, key: 'a' }),
+    );
+    el.dispatchEvent(
+      new KeyboardEventCtor('keyup', { bubbles: true, cancelable: true, key: 'a' }),
+    );
+  } catch {
+    fireEvent(el, resolved, 'keydown');
+    fireEvent(el, resolved, 'keyup');
+  }
   fireEvent(el, resolved, 'compositionend');
   fireEvent(el, resolved, 'change');
   fireEvent(el, resolved, 'blur');

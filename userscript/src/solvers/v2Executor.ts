@@ -491,8 +491,11 @@ export class V2AnswerExecutor {
     if (index < 0 || index >= options.length) return false;
     const targetElement = options[index];
     if (optionSelected(targetElement)) return true;
-    if (safeClick(targetElement, this.win)) return true;
-    return jsMouseClick(targetElement, this.win);
+    const clickTarget = targetElement.matches('.option.hear-row')
+      ? (targetElement.querySelector('input[type="radio"], label') ?? targetElement)
+      : targetElement;
+    if (safeClick(clickTarget, this.win)) return true;
+    return jsMouseClick(clickTarget, this.win);
   }
 
   _fillMultipleChoice(question: Question, answer: string, signal?: AbortSignal): boolean {
