@@ -2253,17 +2253,31 @@ export class AppRunner {
           { timeoutMs: BRIDGE_SOLVE_TIMEOUT_MS, signal },
         );
         let detached = false;
-        const hasVerifiedReceipt = (): boolean => {
-          const avg = readSubmittedAverageScore(doc);
-          if (avg !== null) return true;
-          const pageScore = readPageScore(doc);
-          if (pageScore !== null && pageScore > 0) return true;
-          if (doc.querySelector('[class*="circleTabsBox"] a.selected.compelet')) return true;
-          const infoText =
+        const readReceiptState = () => ({
+          avg: readSubmittedAverageScore(doc),
+          pageScore: readPageScore(doc),
+          hasCompelet: Boolean(doc.querySelector('[class*="circleTabsBox"] a.selected.compelet')),
+          submitInfo:
             doc.querySelector(
               '[class*="submit-bar-pc--submit-info"], [class*="objective-report-info"]',
-            )?.textContent ?? '';
-          return /首次提交时间\s*[:：]/.test(infoText);
+            )?.textContent?.trim() ?? '',
+        });
+        const baseline = readReceiptState();
+        const hasVerifiedReceipt = (): boolean => {
+          const cur = readReceiptState();
+          // 必须看到相对于进入试卷前的**新状态变化**（防止重做时沿用旧成绩/旧页签误判完成）
+          if (cur.avg !== null && cur.avg !== baseline.avg) return true;
+          if (cur.pageScore !== null && cur.pageScore > 0 && cur.pageScore !== baseline.pageScore) {
+            return true;
+          }
+          if (cur.hasCompelet && !baseline.hasCompelet) return true;
+          if (
+            /首次提交时间\s*[:：]/.test(cur.submitInfo) &&
+            cur.submitInfo !== baseline.submitInfo
+          ) {
+            return true;
+          }
+          return false;
         };
         const detachWatcher = (async (): Promise<BridgeSolveResult | null> => {
           while (!this._disposed && !signal?.aborted) {

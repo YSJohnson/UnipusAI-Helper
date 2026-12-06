@@ -3957,4 +3957,41 @@ describe('AppRunner · v3 content iframe readiness', () => {
     ).toBe(true);
     runner.dispose();
   });
+
+  it('keeps unit-test task incomplete when parent page already had prior score/completion and popup closes unchanged', async () => {
+    const { win, doc } = createWindow(
+      `<!doctype html><html><body>
+        <div class="circleTabsBox"><a class="selected compelet">1</a></div>
+        <div class="submit-bar-pc--submit-info">首次提交时间：12-06 10:00:00</div>
+        <div class="question-common-course-page"><span class="score">85分</span></div>
+        <div id="backlayer"><iframe id="iframe" src="https://uexercise.unipus.cn/uexercise/api/v2/enter_unit_test?exerciseId=453"></iframe></div>
+      </body></html>`,
+      'https://ucontent.unipus.cn/_pc_default/pc.html?cid=1#/course-v1:Unipus+nhce_3+2021_08/courseware/u1/u1g68',
+    );
+    const runner = new AppRunner({
+      win,
+      doc,
+      config: makeConfig(),
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+      sleepFn: async () => undefined,
+    });
+    (runner as unknown as { _bridgeHost: unknown })._bridgeHost = {
+      call: vi.fn(async (_targetWin: Window, command: string) => {
+        if (command === 'ping') return { pong: true };
+        doc.getElementById('backlayer')!.remove();
+        return await new Promise(() => {});
+      }),
+      dispose: () => {},
+    };
+    const res = await (
+      runner as unknown as {
+        _solveCurrentPage(): Promise<{ outcome: string; reason?: string }>;
+      }
+    )._solveCurrentPage();
+    expect(res.outcome).toBe('error');
+    expect(res.reason).toContain('未确认提交完成');
+    runner.dispose();
+  });
 });
