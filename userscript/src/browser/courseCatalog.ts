@@ -226,8 +226,13 @@ function readLegacyMenuBoxTasks(
   const uls = [...root.querySelectorAll('ul')].filter((ul) =>
     Boolean(ul.querySelector('li.group.courseware')),
   );
-  const containers = uls.length ? uls : [root];
+  // 若存在嵌套 ul，只保留最外层 ul（保留其中的 li.unit / li.section 上下文），避免同一任务节点被重复扫描。
+  const topUls = uls.filter(
+    (ul) => !uls.some((other) => other !== ul && other.contains(ul)),
+  );
+  const containers = topUls.length ? topUls : [root];
   const out: ReadTaskItem[] = [];
+  const seenLi = new Set<Element>();
   let globalIndex = 0;
 
   containers.forEach((container, ulIndex) => {
@@ -248,6 +253,8 @@ function readLegacyMenuBoxTasks(
         continue;
       }
       if (!li.matches('li.group.courseware')) continue;
+      if (seenLi.has(li)) continue;
+      seenLi.add(li);
       const index = globalIndex;
       globalIndex += 1;
       if (!visible(li, win)) continue;

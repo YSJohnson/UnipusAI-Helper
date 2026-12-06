@@ -1840,4 +1840,26 @@ describe('courseCatalog round-5 regressions', () => {
     expect(opened).toBe(true);
     expect(res).toBe('opened');
   });
+
+  it('deduplicates nested ul courseware items in legacy #menuBox so each task keeps one unitIdx and section', () => {
+    const { win, doc } = createWindow(`
+      <div id="menuBox" class="student-menu-ucontent">
+        <ul class="outer-menu">
+          <li class="unit"><span class="name">Unit 2 Travel</span></li>
+          <li class="section"><span class="name">Listening</span></li>
+          <li>
+            <ul class="inner-menu">
+              <li class="group courseware"><span class="catalogIcon"><i class="icon-todo"></i></span><span class="name"><a title="Task A">Task A</a></span></li>
+              <li class="group courseware"><span class="catalogIcon"><i class="icon-yiwancheng-"></i></span><span class="name"><a title="Task B">Task B</a></span></li>
+            </ul>
+          </li>
+        </ul>
+      </div>
+    `);
+    const tasks = readVisibleTasks(doc, win);
+    expect(tasks).toHaveLength(2);
+    expect(tasks.map((t) => t.name)).toEqual(['Task A', 'Task B']);
+    expect(tasks.every((t) => t.section === 'Listening')).toBe(true);
+    expect(tasks.every((t) => t.unitIdx === 1)).toBe(true);
+  });
 });
