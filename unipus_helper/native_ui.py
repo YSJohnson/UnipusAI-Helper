@@ -709,6 +709,7 @@ class UiReloader(QObject):
     """
 
     statusChanged = Signal()
+    configOpenChanged = Signal()
 
     def __init__(self, engine, bridge, config_editor, main_qml, watch=True, parent=None):
         super().__init__(parent)
@@ -719,6 +720,7 @@ class UiReloader(QObject):
         self._status = ""
         self._failed = False
         self._reloading = False
+        self._config_open = False
         self._pending_kind = ""
         self._changed_kind = ""
         self._connected = False
@@ -747,6 +749,19 @@ class UiReloader(QObject):
     @Property(bool, notify=statusChanged)
     def failed(self):
         return self._failed
+
+    @Property(bool, notify=configOpenChanged)
+    def configOpen(self):
+        return self._config_open
+
+    @Slot(bool)
+    def setConfigOpen(self, value):
+        """配置窗口打开时禁止换窗，避免未保存编辑随旧窗口一起销毁。"""
+        value = bool(value)
+        if value == self._config_open:
+            return
+        self._config_open = value
+        self.configOpenChanged.emit()
 
     def current_engine(self):
         return self._engine
@@ -846,6 +861,14 @@ class UiReloader(QObject):
 
     def _reload(self, prefix, note=""):
         if self._reloading:
+            return False
+        if self._config_open:
+            self._set_status("配置窗口未关闭，请先保存并关闭配置窗口后再重载界面",
+                             failed=True, timeout=0)
+            return False
+        if self._bridge.state.get("busy"):
+            self._set_status("当前任务运行中，请等任务结束后再重载界面",
+                             failed=True, timeout=0)
             return False
         self._reloading = True
         try:

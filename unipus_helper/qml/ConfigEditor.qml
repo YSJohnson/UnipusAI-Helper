@@ -43,12 +43,9 @@ ApplicationWindow {
     Shortcut { sequences: [StandardKey.Save]; onActivated: window.saveSettings() }
     Shortcut { sequence: "Escape"; onActivated: window.close() }
     Shortcut { sequences: [StandardKey.Close]; onActivated: window.close() }
-    // 主界面提供 uiReloader；首次运行单独打开配置窗口时该入口自动禁用
-    Shortcut {
-        sequence: "F5"
-        enabled: typeof uiReloader !== "undefined"
-        onActivated: uiReloader.reload()
-    }
+    // 配置窗口打开期间禁止换窗：重载会销毁本窗口并丢失未保存编辑。
+    onVisibleChanged: if (typeof uiReloader !== "undefined") uiReloader.setConfigOpen(visible)
+    Component.onCompleted: if (typeof uiReloader !== "undefined") uiReloader.setConfigOpen(visible)
 
     ColumnLayout {
         anchors.fill: parent
