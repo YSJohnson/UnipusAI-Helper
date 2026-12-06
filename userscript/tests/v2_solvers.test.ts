@@ -4160,4 +4160,32 @@ describe('Issue #82 · banked-cloze block splitting and video-to-next-page tasks
     expect(ok).toBe(true);
     expect(card).toBe(8);
   });
+
+  it('parses and writes contenteditable TEXT answer end-to-end with readback verification', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layoutBody-container">
+        <div class="question-inputbox">
+          <div class="question-inputbox-header">1. Explain the main idea.</div>
+          <div class="rich-editor" contenteditable="true" id="ce-box"></div>
+        </div>
+      </div>
+    `);
+    const questions = new V2QuestionParser({ win }).parseAll(doc);
+    expect(questions).toHaveLength(1);
+    expect(questions[0].q_type).toBe(QuestionType.TEXT);
+
+    const events: string[] = [];
+    const box = doc.getElementById('ce-box')!;
+    box.addEventListener('input', () => events.push('input'));
+    box.addEventListener('blur', () => events.push('blur'));
+
+    const ok = await new V2AnswerExecutor({ doc, win }).execute(
+      questions[0],
+      'The passage highlights cultural heritage.',
+    );
+    expect(ok).toBe(true);
+    expect(box.textContent).toBe('The passage highlights cultural heritage.');
+    expect(events).toContain('input');
+    expect(events).toContain('blur');
+  });
 });

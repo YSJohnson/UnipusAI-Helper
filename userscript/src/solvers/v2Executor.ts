@@ -92,12 +92,28 @@ function asElement(value: unknown): Element | null {
 }
 
 function inputValue(element: Element): string {
-  const value = (element as AnyInput).value;
-  return typeof value === 'string' ? value : '';
+  if (element.tagName === 'INPUT' || element.tagName === 'TEXTAREA') {
+    const value = (element as AnyInput).value;
+    return typeof value === 'string' ? value : '';
+  }
+  return String(element.textContent ?? '');
+}
+
+function isContentEditableElement(element: Element): boolean {
+  const attrVal = element.getAttribute('contenteditable');
+  return (
+    attrVal === 'true' ||
+    attrVal === '' ||
+    Boolean((element as HTMLElement).isContentEditable)
+  );
 }
 
 function isTextInput(element: Element): element is AnyInput {
-  return element.tagName === 'INPUT' || element.tagName === 'TEXTAREA';
+  return (
+    element.tagName === 'INPUT' ||
+    element.tagName === 'TEXTAREA' ||
+    isContentEditableElement(element)
+  );
 }
 
 function classOf(element: Element | null | undefined): string {
@@ -302,9 +318,11 @@ function inputList(question: Question, win?: Window | null): AnyInput[] {
   if (listed.length) return listed;
   const root = asElement(question.element);
   if (!root) return [];
-  return queryAll(root, 'input:not([type="hidden"]), textarea', win).filter(
-    (element): element is AnyInput => isTextInput(element),
-  );
+  return queryAll(
+    root,
+    'input:not([type="hidden"]), textarea, [contenteditable="true"], [contenteditable=""]',
+    win,
+  ).filter((element): element is AnyInput => isTextInput(element));
 }
 
 function blankOf(question: Question, index: number): BlankItem {
