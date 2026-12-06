@@ -26,6 +26,16 @@ import { cleanSpeechScript } from '../core/answerParser';
 import { getPageWindow, gmRequestPromise } from '../core/gm';
 import { clamp, sleep } from '../core/py';
 import { shouldSkipRecordQuestion } from '../core/recordSkip';
+import {
+  completeBlankSpeakingLines,
+  extractFiberReferenceText,
+  fillRecordBlankTemplate,
+  hasBlankPlaceholder,
+  insertOfficialPhraseIntoTemplate,
+  isBlankFillSpeakingContext,
+  stripSpeakerAndScoreNoise,
+  type ResolvedRecordLineSource,
+} from './speaking/blankSpeaking';
 
 // --------------------------------------------------------------------------- //
 // 音频下载（LRU 64）
@@ -281,6 +291,8 @@ export interface SpeakingDeps {
   cardTimeoutMs?: number;
   /** 自由口语的朗读目标秒数（与 RECORD_MAX_SECONDS * 0.85 对齐）。 */
   targetSeconds?: number;
+  /** 可选官方参考句列表（与当前录音题各行一一对应，仅用于无原声跟读/挖空口语）。 */
+  officialScripts?: readonly string[];
 }
 
 const RECORD_BUTTON_SELECTOR = [
@@ -1209,16 +1221,6 @@ export async function solveRecordItems(
   const buttons = queryAll(root, RECORD_BUTTON_SELECTOR, win);
   if (!buttons.length) return 'failed';
   const items = recordItems(question);
-  const hasOwnText = (item: RecordItem): boolean =>
-    Boolean(cleanText(String(item.text ?? item.prompt ?? '')));
-  // B-3/B-4：只有「既无原声又无台词」才需要 AI 写稿；有台词的题直接 TTS 读原文
-  const needsScript =
-    question.needs_speech_script === true ||
-    (items.length > 0 && items.some((item) => !String(item.url ?? '').trim() && !hasOwnText(item)));
-  if (needsScript && (!deps.aiClient || deps.aiClient.enabled === false || typeof deps.aiClient.ask !== 'function')) {
-    log('   主观口语题需要 AI 写稿，但未配置 AI 接口，跳过该任务');
-    return 'skipped_no_ai';
-  }
 
   // B-16：解析阶段去重了同行的多个录音按钮，必须用 `row_index` 找回对应按钮，
   // 而不是用 item 下标去点 buttons 数组。
@@ -1245,7 +1247,166 @@ export async function solveRecordItems(
     return 'failed';
   }
 
+  const officialList = Array.isArray(deps.officialScripts) ? deps.officialScripts : [];
+  const blankMode = isBlankFillSpeakingContext(question, targets);
+
+  const resolvedSources: ResolvedRecordLineSource[] = targets.map((target, index) => {
+    const row = recordRowOf(target.button);
+    const mediaUrl = String(target.item.url ?? '') || audioSrc(row);
+    const template = String(target.item.text ?? target.item.prompt ?? '').trim();
+    const context = String(target.item.context ?? '');
+    const wordBank = String(target.item.word_bank ?? '');
+    if (mediaUrl) {
+      return {
+        mediaUrl,
+        spokenText: '',
+        sourceLabel: '原声',
+        needsBlankAi: false,
+        needsFreeScript: false,
+        template,
+        context,
+        wordBank,
+      };
+    }
+
+    const cleanTpl = stripSpeakerAndScoreNoise(template);
+    const tplWords = cleanTpl.match(/[A-Za-z]{2,}/g) ?? [];
+    const hasPlainFullTemplate = !blankMode && !hasBlankPlaceholder(template) && tplWords.length > 0;
+
+    // 1) 官方答案接口
+    const officialRaw = String(officialList[index] ?? '').trim();
+    if (officialRaw) {
+      const merged = fillRecordBlankTemplate(template, officialRaw);
+      const cleanOff = stripSpeakerAndScoreNoise(cleanSpeechScript(officialRaw));
+      const offWords = cleanOff.match(/[A-Za-z]{2,}/g) ?? [];
+      const officialTruncatesFullText =
+        hasPlainFullTemplate &&
+        tplWords.length >= 8 &&
+        offWords.length < Math.ceil(tplWords.length * 0.6);
+      const missingMidBlank =
+        blankMode &&
+        !hasBlankPlaceholder(cleanTpl) &&
+        tplWords.length >= 3 &&
+        offWords.length > 0 &&
+        !cleanTpl.toLowerCase().includes(cleanOff.toLowerCase()) &&
+        !tplWords.every((w) => cleanOff.toLowerCase().includes(w.toLowerCase()));
+      if (!officialTruncatesFullText && merged && !hasBlankPlaceholder(merged)) {
+        return {
+          mediaUrl: '',
+          spokenText: merged,
+          sourceLabel: '官方答案',
+          needsBlankAi: false,
+          needsOfficialMergeAi: missingMidBlank,
+          officialPhrase: missingMidBlank ? cleanOff : undefined,
+          needsFreeScript: false,
+          template,
+          context,
+          wordBank,
+        };
+      }
+    }
+
+    // 2) React Fiber 页面参考句
+    const fiberRef = extractFiberReferenceText(target.button, row, template);
+    if (fiberRef && !hasBlankPlaceholder(fiberRef)) {
+      return {
+        mediaUrl: '',
+        spokenText: fiberRef,
+        sourceLabel: '页面参考句',
+        needsBlankAi: false,
+        needsFreeScript: false,
+        template,
+        context,
+        wordBank,
+      };
+    }
+
+    // 3) 挖空口语题 → AI 结合词库与对话上下文补全
+    if (hasBlankPlaceholder(template) || (blankMode && template)) {
+      return {
+        mediaUrl: '',
+        spokenText: '',
+        sourceLabel: 'AI 补全',
+        needsBlankAi: true,
+        needsFreeScript: false,
+        template,
+        context,
+        wordBank,
+      };
+    }
+
+    // 4) 普通自带完整台词（含多行对话合并与说话人标签剥离）→ TTS 直读
+    if (cleanTpl) {
+      return {
+        mediaUrl: '',
+        spokenText: cleanTpl,
+        sourceLabel: '原文朗读',
+        needsBlankAi: false,
+        needsFreeScript: false,
+        template,
+        context,
+        wordBank,
+      };
+    }
+
+    // 5) 既无原声又无台词 → AI 写稿
+    return {
+      mediaUrl: '',
+      spokenText: '',
+      sourceLabel: 'AI 写稿',
+      needsBlankAi: false,
+      needsFreeScript: true,
+      template,
+      context,
+      wordBank,
+    };
+  });
+
+  const needsScript =
+    resolvedSources.some((entry) => entry.needsBlankAi || entry.needsFreeScript) ||
+    (question.needs_speech_script === true &&
+      resolvedSources.some((entry) => !entry.mediaUrl && !entry.spokenText));
+  if (
+    needsScript &&
+    (!deps.aiClient || deps.aiClient.enabled === false || typeof deps.aiClient.ask !== 'function')
+  ) {
+    log('   口语题需要 AI 补全或写稿，但未配置 AI 接口，跳过该任务');
+    return 'skipped_no_ai';
+  }
+
+  // 对所有待补全的挖空口语行做一次批量 AI 补全，避免词库重复选用
+  const blankEntries = resolvedSources
+    .map((entry, index) => ({ entry, index }))
+    .filter(({ entry }) => entry.needsBlankAi)
+    .map(({ entry, index }) => ({
+      index,
+      template: entry.template,
+      context: entry.context,
+      wordBank: entry.wordBank,
+    }));
+  if (blankEntries.length) {
+    const completed = await completeBlankSpeakingLines(question, blankEntries, deps);
+    for (const [idx, sentence] of completed.entries()) {
+      resolvedSources[idx].spokenText = sentence;
+      resolvedSources[idx].needsBlankAi = false;
+    }
+  }
+
+  // 对官方短语未检出显式句中下划线的行，尝试用 AI 将官方短语准确插回原句
+  for (const entry of resolvedSources) {
+    if (entry.needsOfficialMergeAi && entry.officialPhrase && entry.template) {
+      const merged = await insertOfficialPhraseIntoTemplate(
+        entry.template,
+        entry.officialPhrase,
+        deps,
+      );
+      if (merged) entry.spokenText = merged;
+      entry.needsOfficialMergeAi = false;
+    }
+  }
+
   const sleepFn = sleepDeps(deps);
+  const synthesizedCache = new Map<number, ArrayBuffer>();
 
   const recordRow = async (index: number): Promise<boolean> => {
     if (deps.signal?.aborted) return false;
@@ -1253,14 +1414,17 @@ export async function solveRecordItems(
     const button = target.button;
     const item = target.item;
     const row = recordRowOf(button);
-    const mediaUrl = String(item.url ?? '') || audioSrc(row);
-    const ownText = mediaUrl ? '' : cleanText(String(item.text ?? item.prompt ?? ''));
+    const source = resolvedSources[index];
+    const mediaUrl = source.mediaUrl;
+    const ownText = mediaUrl ? '' : source.spokenText;
     let bytes: ArrayBuffer | null = null;
 
     if (mediaUrl) {
       bytes = await (deps.fetchAudio ?? ((url) => fetchAudioBytes(url)))(mediaUrl);
+    } else if (synthesizedCache.has(index)) {
+      bytes = synthesizedCache.get(index) ?? null;
     } else if (ownText) {
-      // B-3：自带台词 → 直接 TTS 读原文，绝不调用 AI 编造 150 词独白
+      // B-3：自带/已补全台词 → 直接 TTS 读原文，绝不调用 AI 编造 150 词独白
       if (!deps.synthesizer?.synthesize) {
         log('   TTS 已关闭，跳过该题');
         return false;
@@ -1274,6 +1438,10 @@ export async function solveRecordItems(
         log('   TTS 合成失败，跳过该题');
         return false;
       }
+      synthesizedCache.set(index, bytes);
+    } else if (source.needsBlankAi) {
+      log(`   第 ${index + 1} 句口语填空补全失败，跳过该句`);
+      return false;
     } else {
       const script = await speakingScript(question, item, deps);
       if (needsScript && !script) {
@@ -1294,6 +1462,7 @@ export async function solveRecordItems(
           log('   TTS 合成失败，跳过该题');
           return false;
         }
+        synthesizedCache.set(index, bytes);
       }
     }
     if (!bytes) {
@@ -1302,7 +1471,8 @@ export async function solveRecordItems(
     }
 
     const baseline = rowState(row);
-    const pads = mediaUrl ? [RECORD_LEAD_PAD, RECORD_RETRY_PAD] : [RECORD_LEAD_PAD];
+    // 无原声 TTS 行低分重录时复用已合成音频并切换前导静音（0.8s → 1.3s），不重复调 TTS
+    const pads = [RECORD_LEAD_PAD, RECORD_RETRY_PAD];
     let ok = false;
     for (const pad of pads) {
       if (deps.signal?.aborted) return false;
@@ -1412,3 +1582,10 @@ export function virtualMicState(win?: Window | null): {
 }
 
 export { resolveDocument as resolveSpeakingDocument };
+export {
+  completeBlankSpeakingLines,
+  extractFiberReferenceText,
+  fillRecordBlankTemplate,
+  hasBlankPlaceholder,
+  stripSpeakerAndScoreNoise,
+} from './speaking/blankSpeaking';

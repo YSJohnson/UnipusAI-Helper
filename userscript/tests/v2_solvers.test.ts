@@ -22,6 +22,12 @@ import {
   solveRolePlay,
 } from '../src/solvers/speakingSolvers';
 import {
+  fillRecordBlankTemplate,
+  hasBlankPlaceholder,
+  stripSpeakerAndScoreNoise,
+  validateRecordOfficialScripts,
+} from '../src/solvers/speaking/blankSpeaking';
+import {
   detectPopupQuestion,
   preprocessAudioTranscriptIfNeeded,
   solveAudioQuestion,
@@ -3963,5 +3969,194 @@ describe('Issue #82 · banked-cloze block splitting and video-to-next-page tasks
     expect(result.pages).toBe(2);
     expect(solveVideoQuestion).toHaveBeenCalledTimes(1);
     expect(textInputValue(doc.getElementById('s2-one'))).toBe('T');
+  });
+});
+
+describe('v2 blank speaking module & multiline dialogue regressions', () => {
+  it('strips multiline speaker labels, fills blank templates, and validates official scripts against non-speaking keys', () => {
+    expect(hasBlankPlaceholder('A: _________ ! The food tastes great.')).toBe(true);
+    expect(
+      stripSpeakerAndScoreNoise(
+        'Andy: How was the trip?\nJanet: It was wonderful!\nNote: Keep calm.',
+      ),
+    ).toBe('How was the trip? It was wonderful! Note: Keep calm.');
+    expect(
+      fillRecordBlankTemplate(
+        'A: _________ ! The food actually tastes really good.',
+        'What a pleasant surprise',
+      ),
+    ).toBe('What a pleasant surprise! The food actually tastes really good.');
+
+    // 混排页文本题未消费官方答案 → 拒绝把游标消费给录音题
+    expect(
+      validateRecordOfficialScripts([['What a pleasant surprise']], 1, {
+        hasTextQuestions: true,
+        textUsedOfficial: false,
+      }),
+    ).toBeNull();
+    // 客观字母 / 布尔 / 纯数字 → 拒绝当成口语朗读句
+    expect(
+      validateRecordOfficialScripts([['A'], ['B']], 2, {
+        hasTextQuestions: false,
+        textUsedOfficial: false,
+      }),
+    ).toBeNull();
+    expect(
+      validateRecordOfficialScripts([['T'], ['F']], 2, {
+        hasTextQuestions: false,
+        textUsedOfficial: false,
+      }),
+    ).toBeNull();
+    // 合法口语短语/整句 → 放行
+    expect(
+      validateRecordOfficialScripts([['What a pleasant surprise'], ['Day in, day out']], 2, {
+        hasTextQuestions: false,
+        textUsedOfficial: false,
+      }),
+    ).toEqual(['What a pleasant surprise', 'Day in, day out']);
+  });
+
+  it('merges multiline oral practice dialogue without treating <u> stress marks as blanks', () => {
+    const { win, doc } = createWindow(`
+      <div class="layout-direction-container">
+        <div class="component-htmlview">Directions: Read the conversation aloud and pay attention to pronunciation and stress.</div>
+      </div>
+      <div class="oral-paragraph-container" id="oral-u5">
+        <div class="component-htmlview"><p>Andy: Did you turn <u>off</u> the light?</p></div>
+        <div class="component-htmlview"><p>Janet: Yes, it is a piece <u>of</u> cake.</p></div>
+        <div class="record-button-group"><button class="button-record">录音</button></div>
+      </div>
+    `);
+    const parser = new V2QuestionParser({ win });
+    const parsed = parser.parseAll(doc);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].q_type).toBe(QuestionType.RECORD);
+    expect(parsed[0].needs_speech_script).toBe(false);
+    const raw = String(parsed[0].record_items?.[0]?.text ?? '');
+    expect(raw).not.toContain('____');
+    expect(stripSpeakerAndScoreNoise(raw)).toBe(
+      'Did you turn off the light? Yes, it is a piece of cake.',
+    );
+  });
+
+  it('completes blank speaking via AI word bank and reuses synthesized TTS audio with 1.3s retry pad on low score', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layout-direction-container">
+        <div class="component-htmlview">Directions: Complete the short conversations with the expressions in the box.</div>
+      </div>
+      <div class="word-bank">What a pleasant surprise</div>
+      <div class="oral-study-sentence" id="blank-row">
+        <div class="component-htmlview">A: _________ ! The food actually tastes really good.</div>
+        <div class="record-button-group"><button class="button-record" id="rec-btn">录音</button></div>
+        <span class="score_layout" id="rec-score"></span>
+      </div>
+    `);
+    const parser = new V2QuestionParser({ win });
+    const parsed = parser.parseAll(doc);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].needs_speech_script).toBe(true);
+
+    const seenPads: number[] = [];
+    let clicks = 0;
+    const scoreEl = doc.getElementById('rec-score')!;
+    doc.getElementById('rec-btn')!.addEventListener('click', () => {
+      clicks += 1;
+      // 首次录音得低分 45，换 1.3s 重试后得 92
+      scoreEl.textContent = clicks === 1 ? '45' : '92';
+    });
+    const mic = {
+      armed: false,
+      calls: 0,
+      dur: 0,
+      srcDur: 0,
+      pad: 0,
+      maxDur: 0,
+      rolePlayQueue: [],
+      loadAudioBytes: async (_bytes: unknown, pad: number) => {
+        seenPads.push(pad);
+        return { ok: true, dur: 1.0 + pad, srcDur: 1.0 };
+      },
+      arm(flag: boolean) {
+        this.armed = flag;
+        return { armed: flag, hasBuffer: true, calls: clicks, dur: 1.0, queued: 0 };
+      },
+      getState: () => ({ armed: mic.armed, hasBuffer: true, calls: clicks, dur: 1.0, queued: 0 }),
+    };
+    (win as unknown as { __ucRec: typeof mic }).__ucRec = mic;
+
+    const spokenTexts: string[] = [];
+    const synthSpy = vi.fn(async (text: string) => {
+      spokenTexts.push(text);
+      return new ArrayBuffer(16);
+    });
+    const aiAsk = vi.fn(async () => '1. What a pleasant surprise! The food actually tastes really good.');
+    const clock = fakeClock();
+    const outcome = await solveRecordQuestion(parsed[0], {
+      win,
+      doc,
+      aiClient: { enabled: true, ask: aiAsk },
+      synthesizer: { synthesize: synthSpy },
+      sleepFn: (ms) => clock.sleepFn(ms),
+      now: clock.now,
+      recordFinishTimeoutMs: 200,
+    });
+    expect(outcome).toBe('done');
+    expect(spokenTexts).toEqual(['What a pleasant surprise! The food actually tastes really good.']);
+    // 低分重试必须复用已合成音频，不重复调用 TTS
+    expect(synthSpy).toHaveBeenCalledTimes(1);
+    expect(seenPads).toEqual([0.8, 1.3]);
+  });
+
+  it('does not consume single-choice official answers as speaking scripts on mixed pages', async () => {
+    const { win, doc } = createWindow(`
+      <div class="question-common-abs-choice" id="mixed-choice">
+        <div class="ques-title">Pick A</div>
+        <div class="option" data-option-value="A">A. Alpha</div>
+        <div class="option" data-option-value="B">B. Beta</div>
+      </div>
+      <div class="oral-study-sentence" id="mixed-record">
+        <div class="component-htmlview">Hello world from the campus.</div>
+        <div class="record-button-group"><button class="button-record" id="mixed-rec">录音</button></div>
+      </div>
+    `);
+    for (const opt of doc.querySelectorAll('.option')) {
+      opt.addEventListener('click', () => opt.classList.add('selected'));
+    }
+
+    const receivedScripts: Array<readonly string[] | undefined> = [];
+    const consumeSpy = vi.fn();
+    const orchestrator = new TaskOrchestrator({
+      config: { ...DEFAULT_CONFIG, auto_submit: false },
+      win,
+      doc,
+      aiClient: { enabled: true, ask: async () => 'A' },
+      answerProvider: {
+        enabled: true,
+        active: true,
+        prepare: async () => true,
+        // 故意让文本题不命中官方答案（返回 null），而 peekAligned 返回单选字母 'A'
+        answersFor: () => null,
+        peekAligned: (count) => (count === 1 ? [0, [['A']]] : null),
+        consume: consumeSpy,
+      },
+      media: {
+        solveRecordQuestion: async (_q, deps) => {
+          receivedScripts.push(deps?.officialScripts);
+          return 'done';
+        },
+      },
+      sleepFn: async () => undefined,
+      now: () => Date.now(),
+    });
+
+    const res = await orchestrator.solveV2Task({
+      doc,
+      win,
+      readyTimeoutMs: 0,
+      autoSubmit: false,
+    });
+    expect(res.outcome).toBe('done');
+    expect(receivedScripts).toEqual([undefined]);
+    expect(consumeSpy).not.toHaveBeenCalled();
   });
 });

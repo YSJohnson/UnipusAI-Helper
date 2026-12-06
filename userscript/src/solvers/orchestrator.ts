@@ -70,6 +70,13 @@ import {
   type SpeakingDeps,
   type SpeakingOutcome,
 } from './speakingSolvers';
+import {
+  completeBlankSpeakingLines,
+  hasBlankPlaceholder,
+  isPlainTextRecordQuestion,
+  recordItemCountOf,
+  validateRecordOfficialScripts,
+} from './speaking/blankSpeaking';
 
 export interface AnswerProviderLike {
   enabled?: boolean;
@@ -864,9 +871,100 @@ export class TaskOrchestrator {
       }
       answered += textQuestionsToAnswer.length;
 
+      // 为无原声文本跟读/挖空口语题做带题型校验的官方答案对齐（混排页绝不误消费非录音题答案）
+      const plainRecordQuestions = recordQuestions.filter(isPlainTextRecordQuestion);
+      let recordOfficialScripts: string[] = [];
+      if (plainRecordQuestions.length) {
+        const totalRecordItems = plainRecordQuestions.reduce(
+          (sum, question) => sum + recordItemCountOf(question),
+          0,
+        );
+        const recordProvider =
+          official ??
+          (await this._prepareProvider(doc, options.url, options.urlCandidates, options.openId));
+        if (recordProvider?.active && !recordProvider.abandoned && totalRecordItems > 0) {
+          try {
+            const aligned = recordProvider.peekAligned(totalRecordItems);
+            if (aligned) {
+              const [idx, rows] = aligned;
+              const validated = validateRecordOfficialScripts(rows, totalRecordItems, {
+                hasTextQuestions: textQuestionsToAnswer.length > 0,
+                textUsedOfficial: exactOfficialMode,
+              });
+              if (validated) {
+                recordOfficialScripts = validated;
+                recordProvider.consume?.(idx);
+                this._log(`口语题命中官方答案（${validated.length} 句），优先按官方参考句合成朗读`);
+              }
+            }
+          } catch {
+            // 静默降级到页面参考句 / AI 补全
+          }
+        }
+      }
+
+      // 多道独立挖空口语小题共用词库且未命中官方答案时，先整页批量补全一次，避免词库短语重复选用
+      if (
+        !recordOfficialScripts.length &&
+        plainRecordQuestions.length > 1 &&
+        this._aiEnabled()
+      ) {
+        const blankBatch: Array<{
+          index: number;
+          template: string;
+          context: string;
+          wordBank: string;
+        }> = [];
+        let cursor = 0;
+        for (const question of plainRecordQuestions) {
+          const items = question.record_items ?? [];
+          if (!items.length) {
+            cursor += 1;
+            continue;
+          }
+          for (const item of items) {
+            const template = String(item.text ?? item.prompt ?? '').trim();
+            if (!String(item.url ?? '').trim() && hasBlankPlaceholder(template)) {
+              blankBatch.push({
+                index: cursor,
+                template,
+                context: String(item.context ?? ''),
+                wordBank: String(item.word_bank ?? ''),
+              });
+            }
+            cursor += 1;
+          }
+        }
+        if (blankBatch.length > 1) {
+          const completed = await completeBlankSpeakingLines(plainRecordQuestions[0], blankBatch, {
+            aiClient: this.aiClient,
+          });
+          if (completed.size > 0) {
+            const totalSlots = plainRecordQuestions.reduce(
+              (sum, question) => sum + recordItemCountOf(question),
+              0,
+            );
+            recordOfficialScripts = Array.from(
+              { length: totalSlots },
+              (_, idx) => completed.get(idx) ?? '',
+            );
+            this._log(`口语选词填空题已批量补全 ${completed.size}/${blankBatch.length} 句`);
+          }
+        }
+      }
+
       // 录音/口语题：未被 skip_record_mode 跳过但执行失败 → 保留未完成
+      let officialOffset = 0;
       for (const question of recordQuestions) {
-        const outcome = await this._solveSpeaking(question, signal);
+        let scriptsForQuestion: string[] | undefined;
+        if (recordOfficialScripts.length && isPlainTextRecordQuestion(question)) {
+          const count = recordItemCountOf(question);
+          scriptsForQuestion = recordOfficialScripts.slice(officialOffset, officialOffset + count);
+          officialOffset += count;
+        }
+        const outcome = await this._solveSpeaking(question, signal, {
+          officialScripts: scriptsForQuestion,
+        });
         if (outcome === 'skipped_no_ai') {
           return { outcome: 'skipped_no_ai', pages, question_types: questionTypes };
         }
@@ -1065,6 +1163,7 @@ export class TaskOrchestrator {
   private async _solveSpeaking(
     question: Question,
     signal?: AbortSignal,
+    extra: { officialScripts?: readonly string[] } = {},
   ): Promise<SpeakingOutcome> {
     if (shouldSkipRecordQuestion(question, this.config.skip_record_mode)) {
       this._log('命中 skip_record_mode，跳过录音题', 'warning');
@@ -1072,6 +1171,7 @@ export class TaskOrchestrator {
     }
     const outcome = await this._solvesMedia.solveRecordQuestion(question, {
       ...this._mediaDeps(),
+      ...(extra.officialScripts?.length ? { officialScripts: extra.officialScripts } : {}),
       signal,
     });
     if (outcome !== 'done') {
