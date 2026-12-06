@@ -659,6 +659,16 @@ export class TaskOrchestrator {
         }
         if (!questions.length) {
           if (!incomplete && probe.nonAnswerContainers > 0 && !probe.needsAnswer) {
+            const nextSub =
+              page < maxPages - 1
+                ? findNextUncompletedCircle() ?? findNextPageButton(doc) ?? findNextHeaderTab(doc)
+                : null;
+            if (nextSub) {
+              this._log(
+                `该页无需作答，自动切换到下一页签：${(nextSub.textContent ?? '').trim() || '下一页'}`,
+              );
+              if (await switchSubpage(nextSub)) continue;
+            }
             this._log('该页无需作答（未检测到作答控件），跳过并继续');
             return { outcome: 'skipped_no_answer', pages, question_types: questionTypes };
           }

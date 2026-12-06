@@ -4108,4 +4108,53 @@ describe('Issue #82 · banked-cloze block splitting and video-to-next-page tasks
     expect(result.pages).toBe(3);
     expect(visited).toEqual(['c2', 'tab2']);
   });
+
+  it('skips pure-display Learning objectives tab and advances to Quiz headerbar tab', async () => {
+    const { win, doc } = createWindow(`
+      <div class="headerbar">
+        <ul class="TabsBox">
+          <li class="active"><span><a class="topTab" id="tab1">Learning objectives</a></span></li>
+          <li class="default"><span><a class="topTab" id="tab2">Quiz</a></span></li>
+        </ul>
+      </div>
+      <div id="content">
+        <div class="layoutBody-container">
+          <div class="component-htmlview">In this unit, you will learn how to talk about the past.</div>
+        </div>
+      </div>
+    `);
+    doc.querySelector('#tab2')!.addEventListener('click', () => {
+      const lis = doc.querySelectorAll('.headerbar ul.TabsBox > li');
+      lis[0].className = 'default';
+      lis[1].className = 'active';
+      doc.querySelector('#content')!.innerHTML = `
+        <div class="layoutBody-container">
+          <div class="question-inputbox">
+            <div class="question-inputbox-header">1. What kind of picture?</div>
+            <textarea></textarea>
+          </div>
+        </div>
+      `;
+    });
+    const orchestrator = new TaskOrchestrator({
+      config: baseConfig({ api_key: 'k', base_url: 'https://api.test/v1', model: 'm', auto_submit: false }),
+      win,
+      aiClient: {
+        enabled: true,
+        ask: vi.fn(async () => 'Cliff painting'),
+      } as unknown as NonNullable<ConstructorParameters<typeof TaskOrchestrator>[0]>['aiClient'],
+      answerProvider: null,
+      sleepFn: async () => undefined,
+    });
+    const result = await orchestrator.solveV2Task({
+      doc,
+      win,
+      readyTimeoutMs: 100,
+      pageChangeTimeoutMs: 500,
+      pageChangePollMs: 10,
+    });
+    expect(result.outcome).toBe('done');
+    expect(result.pages).toBe(1);
+    expect((doc.querySelector('textarea') as HTMLTextAreaElement).value).toBe('Cliff painting');
+  });
 });
