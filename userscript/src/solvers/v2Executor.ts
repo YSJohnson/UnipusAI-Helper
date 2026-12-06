@@ -1446,6 +1446,17 @@ export class V2AnswerExecutor {
   _fillSelfCheckOrChecklist(question: Question, signal?: AbortSignal): boolean {
     const root = asElement(question.element) ?? this._doc;
     if (!root) return false;
+    const exitBoxes = queryAll(root, '[class*="exit-ticket-pc--checked-div"]', this.win);
+    if (exitBoxes.length) {
+      for (const box of exitBoxes) {
+        if (signal?.aborted) return false;
+        const inner = (box.firstElementChild as HTMLElement | null) ?? (box as HTMLElement);
+        if (inner.style?.cursor === 'auto') continue;
+        const clicked = safeClick(inner, this.win) || jsMouseClick(inner, this.win);
+        if (!clicked) return false;
+      }
+      return true;
+    }
     const rows = queryAll(root, 'tbody tr.ant-table-row, tr.ant-table-row', this.win).filter(
       (row) => !classOf(row).includes('category-name'),
     );
@@ -1468,8 +1479,10 @@ export class V2AnswerExecutor {
     question: Question,
     signal?: AbortSignal,
   ): Promise<boolean> {
-    const root = asElement(question.element) ?? this._doc?.body ?? null;
-    if (!root) return false;
+    const initialRoot = asElement(question.element) ?? this._doc?.body ?? null;
+    if (!initialRoot) return false;
+    const activeScope = (): Element =>
+      initialRoot.isConnected ? initialRoot : (this._doc?.body ?? initialRoot);
     let clicked = 0;
     // P1-9：首张卡片先等 React 渲染（Python `wait(2)`），之后每张 450ms，且校验卡片文本变化。
     if (this._flashcardStartDelayMs > 0) {
@@ -1479,24 +1492,40 @@ export class V2AnswerExecutor {
         return false;
       }
     }
-    const readCardText = (): string =>
-      textOf(
-        root.querySelector(
+    const readCardText = (): string => {
+      const scope = activeScope();
+      return textOf(
+        scope.querySelector(
           '#question-vocabulary-base-id, [id*="question-vocabulary"], .voc-card, .vocabulary-card, .vocCard',
-        ) ?? root,
+        ) ?? scope,
       ).slice(0, 120);
-    let previousText = readCardText();
-    for (let attempt = 0; attempt < this._flashcardMaxClicks; attempt += 1) {
-      if (signal?.aborted) return false;
-      if (root.querySelector('.action.next.disabled')) return true;
-      const next = queryAll(
-        root,
+    };
+    const isDisabledBtn = (element: Element): boolean =>
+      Boolean((element as HTMLButtonElement).disabled) ||
+      element.getAttribute('disabled') !== null ||
+      classOf(element).includes('disabled');
+    const findFlashcardNext = (scope: Element): Element | undefined => {
+      const byClass = queryAll(
+        scope,
         '.vocActions .next, .action.next, .next-btn, .vocabulary-actions .next, ' +
           'button.next, .flashcard-next, [class*="next"]:not([class*="disabled"])',
         this.win,
-      ).find((element) => !classOf(element).includes('disabled'));
+      ).find((element) => !isDisabledBtn(element));
+      if (byClass) return byClass;
+      return queryAll(scope, 'button, a', this.win).find((element) => {
+        if (isDisabledBtn(element)) return false;
+        const label = textOf(element).trim().toLowerCase();
+        return label === 'next' || label === '下一词' || label === '下一个';
+      });
+    };
+    let previousText = readCardText();
+    for (let attempt = 0; attempt < this._flashcardMaxClicks; attempt += 1) {
+      if (signal?.aborted) return false;
+      const scope = activeScope();
+      if (scope.querySelector('.action.next.disabled')) return true;
+      const next = findFlashcardNext(scope);
       if (!next) {
-        if (clicked > 0 || root.querySelector('.action.next.disabled')) return true;
+        if (clicked > 0 || scope.querySelector('.action.next.disabled')) return true;
         // B-14：单张闪卡没有 next 按钮时，Python `FlashcardHandler.handle` 视为已完成
         this.log('  单词闪卡只有一张（未找到 next 按钮），视为已完成');
         return true;

@@ -970,13 +970,14 @@ export class V2QuestionParser {
     containers.push(queryAll(target, '.question-video-dub-pc', this.win));
     // 5. 录音题容器
     containers.push(this._findRecordContainers(target));
-    // 6. 自评清单（got it + table + border icon）—— 必须带边框图标，否则会把
+    // 6. 自评清单（got it + table + border icon，或新版 exit-ticket-pc）—— 必须带边框图标，否则会把
     //    普通表格 / 排序题提前吞进 tier 6，导致 tier 11 永远不可达。
-    containers.push(
-      queryAll(target, '.layoutBody-container', this.win).filter((element) =>
+    containers.push([
+      ...queryAll(target, '.layoutBody-container', this.win).filter((element) =>
         this._looksLikeSelfCheck(element),
       ),
-    );
+      ...queryAll(target, '[data-btntype="exitTicket"]', this.win),
+    ]);
     // 7. 量表评分 / 滑块自我评估（`.pc-question-evaluation`）
     containers.push(queryAll(target, '.pc-question-evaluation', this.win));
     // 8. 阅读问答
@@ -1091,6 +1092,15 @@ export class V2QuestionParser {
       cssModuleContainers.filter(
         (element) =>
           !cssModuleContainers.some((other) => other !== element && element.contains(other)),
+      ),
+    );
+
+    // 17. 独立挂载的单词闪卡容器（如 `#main-top` 内的 `.vocaluarContaner`）
+    containers.push(
+      queryAll(
+        target,
+        '.vocaluarContaner, .vocContainer, .vocabulary-flashcard, .flashcard-container',
+        this.win,
       ),
     );
 
@@ -1540,6 +1550,18 @@ export class V2QuestionParser {
   }
 
   private _parseSelfCheck(container: Element): ParseResult {
+    const exitTicket = matchesAny(container, '[data-btntype="exitTicket"]')
+      ? container
+      : container.querySelector('[data-btntype="exitTicket"]');
+    if (exitTicket && exitTicket.querySelector('[class*="exit-ticket-pc--checked-div"]')) {
+      return {
+        number: 0,
+        text: textOf(exitTicket).slice(0, 900),
+        q_type: QuestionType.SELF_CHECK,
+        element: container,
+        blank_count: 1,
+      };
+    }
     const table = container.querySelector('.ticket-view table, .ant-table-tbody');
     const pageText = `${textOf(container)} ${directionTextOf(container.ownerDocument)}`;
     if (!table || !/got it/i.test(pageText)) return null;
@@ -1622,13 +1644,18 @@ export class V2QuestionParser {
   }
 
   private _parseVocabularyFlashcard(container: Element): ParseResult {
-    const root = first(container, [
-      '.vocContainer',
-      '.vocabulary-flashcard',
-      '.flashcard-container',
-      '.vocActions',
-      '.vocabulary-actions',
-    ]);
+    const flashcardSelector =
+      '.vocaluarContaner, .vocContainer, .vocabulary-flashcard, .flashcard-container, .vocActions, .vocabulary-actions';
+    const root = container.matches?.(flashcardSelector)
+      ? container
+      : first(container, [
+          '.vocaluarContaner',
+          '.vocContainer',
+          '.vocabulary-flashcard',
+          '.flashcard-container',
+          '.vocActions',
+          '.vocabulary-actions',
+        ]);
     if (!root) return null;
     if (container.querySelector('.option-wrap, .question-common-abs-choice')) return null;
     return {

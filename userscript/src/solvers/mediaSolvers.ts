@@ -57,6 +57,8 @@ export interface VideoTranscriptDeps {
     enabled?: boolean;
   } | null;
   enableStt?: boolean;
+  /** 视频播完后等待仍在进行的转写任务的最长时间（ms，默认 30000）。 */
+  sttWaitTimeoutMs?: number;
   /** 官方答案接口：视频弹窗题优先用它作答。 */
   officialAnswer?: (popup: PopupQuestion) => string | null | Promise<string | null>;
 }
@@ -427,19 +429,27 @@ export async function solveVideoQuestion(
     String(video.getAttribute('src') ?? '') ||
     String(video.querySelector('source[src]')?.getAttribute('src') ?? '');
   let videoTranscript = '';
+  let transcribeSettled = true;
+  let transcribePromise: Promise<void> | null = null;
   const enableStt =
     deps.enableStt !== false && Boolean(deps.transcriber) && deps.transcriber?.enabled !== false;
   if (enableStt && deps.transcriber && videoSrc) {
-    try {
-      const transcript = await deps.transcriber.transcribe(videoSrc, 'en');
-      if (transcript.trim()) {
-        videoTranscript = transcript;
-        deps.aiClient?.addVideoTranscriptIfNew?.(transcript);
-        log(`   视频转写完成（${transcript.length} 字符）`);
-      }
-    } catch (error) {
-      log(`   视频转写失败：${error instanceof Error ? error.message : String(error)}`);
-    }
+    transcribeSettled = false;
+    transcribePromise = deps.transcriber
+      .transcribe(videoSrc, 'en')
+      .then((transcript) => {
+        if (transcript.trim()) {
+          videoTranscript = transcript;
+          deps.aiClient?.addVideoTranscriptIfNew?.(transcript);
+          log(`   视频转写完成（${transcript.length} 字符）`);
+        }
+      })
+      .catch((error) => {
+        log(`   视频转写失败：${error instanceof Error ? error.message : String(error)}`);
+      })
+      .finally(() => {
+        transcribeSettled = true;
+      });
   }
 
   const configuredMax =
@@ -462,6 +472,16 @@ export async function solveVideoQuestion(
   for (;;) {
     if (deps.signal?.aborted) return false;
     if (mediaEnded(video)) {
+      if (transcribePromise && !transcribeSettled) {
+        const sttWaitMs = Math.max(0, deps.sttWaitTimeoutMs ?? 30000);
+        if (sttWaitMs > 0) {
+          log('   视频播放完成，等待视频转写结果…');
+          await Promise.race([transcribePromise, sleepFn(sttWaitMs).catch(() => undefined)]);
+        }
+        if (!transcribeSettled) {
+          log('   等待视频转写超时，跳过转写继续后续步骤');
+        }
+      }
       log('   视频播放完成');
       return true;
     }

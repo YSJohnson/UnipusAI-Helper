@@ -4085,4 +4085,79 @@ describe('Issue #82 · banked-cloze block splitting and video-to-next-page tasks
     expect(probe.needsAnswer).toBe(false);
     expect(probe.nonAnswerContainers).toBeGreaterThan(0);
   });
+
+  it('does not hang indefinitely when video STT hangs past sttWaitTimeoutMs', async () => {
+    const { win, doc } = createWindow(`
+      <div class="ucp-video-box"><video src="https://cdn.test/video.mp4"></video></div>
+    `);
+    const video = doc.querySelector('video') as HTMLVideoElement;
+    let ended = false;
+    Object.defineProperty(video, 'ended', { get: () => ended });
+    Object.defineProperty(video, 'duration', { get: () => 5 });
+    Object.defineProperty(video, 'currentTime', { get: () => (ended ? 5 : 2), set: () => {} });
+    video.play = vi.fn(async () => { ended = true; });
+    const clock = fakeClock();
+    const res = await solveVideoQuestion(
+      { number: 1, text: 'Watch', q_type: QuestionType.VIDEO, element: doc.body },
+      {
+        doc,
+        win,
+        aiClient: { enabled: true, ask: vi.fn(async () => 'ok') },
+        transcriber: { enabled: true, transcribe: vi.fn(() => new Promise<string>(() => {})) },
+        sttWaitTimeoutMs: 50,
+        now: clock.now,
+        sleepFn: (ms) => clock.sleepFn(ms),
+      },
+    );
+    expect(res).toBe(true);
+  });
+
+  it('parses and checks unchecked exit-ticket-pc Check & check rows', async () => {
+    const { win, doc } = createWindow(`
+      <div data-btntype="exitTicket">
+        <div class="exit-ticket-pc--checked-div-1"><div style="cursor: pointer;">Row 1</div></div>
+        <div class="exit-ticket-pc--checked-div-2"><div style="cursor: auto;">Row 2</div></div>
+      </div>
+    `);
+    const clicked: string[] = [];
+    for (const el of doc.querySelectorAll('[class*="exit-ticket-pc--checked-div"] > div')) {
+      el.addEventListener('click', (e) => clicked.push((e.currentTarget as Element).textContent ?? ''));
+    }
+    const questions = new V2QuestionParser({ win }).parseAll(doc);
+    expect(questions).toHaveLength(1);
+    expect(questions[0].q_type).toBe(QuestionType.SELF_CHECK);
+    const ok = await new V2AnswerExecutor({ doc, win }).execute(questions[0], '');
+    expect(ok).toBe(true);
+    expect(clicked).toEqual(['Row 1']);
+  });
+
+  it('keeps clicking Next across all 8 flashcards even when question.element re-mounts', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layoutBody-container" id="mount">
+        <div class="vocaluarContaner"><div class="voc-card">1/8 urge</div><button class="btn">Next</button></div>
+      </div>
+    `);
+    let card = 1;
+    const attach = () => {
+      doc.querySelector('button')?.addEventListener('click', () => {
+        card += 1;
+        const mount = doc.getElementById('mount')!;
+        mount.innerHTML =
+          card < 8
+            ? `<div class="vocaluarContaner"><div class="voc-card">${card}/8 word${card}</div><button class="btn">Next</button></div>`
+            : `<div class="vocaluarContaner"><div class="voc-card">8/8 word8</div></div>`;
+        attach();
+      });
+    };
+    attach();
+    const q = new V2QuestionParser({ win }).parseAll(doc)[0];
+    const ok = await new V2AnswerExecutor({
+      doc,
+      win,
+      flashcardStartDelayMs: 0,
+      flashcardStepDelayMs: 0,
+    }).execute(q, '');
+    expect(ok).toBe(true);
+    expect(card).toBe(8);
+  });
 });
