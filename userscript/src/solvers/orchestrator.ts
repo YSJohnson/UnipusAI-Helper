@@ -309,7 +309,45 @@ interface V2PageTurnSnapshot {
   firstInput: Element | null;
   hasPrevBtn: boolean;
   hasSubmitBtn: boolean;
-  stemKey: string;
+  questionIds: string;
+  optionKey: string;
+  stems: string[];
+  hasTextInputType: boolean;
+}
+
+function stableQuestionIdOf(question: Question): string {
+  const el = question.element as Element | null | undefined;
+  if (!el) return '';
+  for (const attrName of ['data-question-id', 'data-qid', 'data-id', 'data-q', 'data-item-id', 'id']) {
+    const val = String(el.getAttribute(attrName) ?? '').trim();
+    if (val) return `${attrName}=${val}`;
+  }
+  const nested = el.querySelector('[data-question-id], [data-qid], [data-q]');
+  if (nested) {
+    for (const attrName of ['data-question-id', 'data-qid', 'data-q']) {
+      const val = String(nested.getAttribute(attrName) ?? '').trim();
+      if (val) return `${attrName}=${val}`;
+    }
+  }
+  return '';
+}
+
+function isMinorInlineInsertion(prev: string, next: string): boolean {
+  if (!prev || !next || next.length <= prev.length) return false;
+  const delta = next.length - prev.length;
+  if (delta > 24) return false;
+  let prefixLen = 0;
+  while (prefixLen < prev.length && prev.charCodeAt(prefixLen) === next.charCodeAt(prefixLen)) {
+    prefixLen += 1;
+  }
+  let suffixLen = 0;
+  while (
+    suffixLen < prev.length - prefixLen &&
+    prev.charCodeAt(prev.length - 1 - suffixLen) === next.charCodeAt(next.length - 1 - suffixLen)
+  ) {
+    suffixLen += 1;
+  }
+  return prefixLen + suffixLen >= prev.length;
 }
 
 function captureV2PageSnapshot(
@@ -319,7 +357,8 @@ function captureV2PageSnapshot(
   const progressEl = doc.querySelector('.comp-question-progress .percent') as HTMLElement | null;
   const progressWidth = String(progressEl?.style?.width ?? '').trim();
   const directions = extractDirectionsFromPage(doc);
-  const typeList = questions.map((question) => questionTypeName(question)).join(',');
+  const typeNames = questions.map((question) => questionTypeName(question));
+  const typeList = typeNames.join(',');
   const firstEl = (questions[0]?.element as Element | null) ?? null;
   const firstInput =
     firstEl?.querySelector?.('input, textarea') ??
@@ -331,15 +370,25 @@ function captureV2PageSnapshot(
     return label === '上一题' || label === '上一页';
   });
   const hasSubmitBtn = Boolean(findVisibleSubmitButton(doc));
-  const stemKey = questions
-    .slice(0, 3)
+  const questionIds = questions.map((question) => stableQuestionIdOf(question)).filter(Boolean).join('|');
+  const optionKey = questions
     .map((question) =>
-      String(question.text ?? '')
-        .replace(/\s+/g, ' ')
-        .trim()
-        .slice(0, 48),
+      (question.options ?? [])
+        .map(
+          (option) =>
+            `${String(option.letter ?? '').trim()}:${String(option.text ?? '').replace(/\s+/g, ' ').trim()}`,
+        )
+        .join('||'),
     )
-    .join('|');
+    .join('###');
+  const stems = questions.map((question) =>
+    String(question.text ?? '')
+      .replace(/\s+/g, ' ')
+      .trim(),
+  );
+  const hasTextInputType = typeNames.some((name) =>
+    ['FILL_IN', 'BANKED_CLOZE', 'LISTENING_FILL_IN', 'TEXT', 'MY_VOICE_TEXT'].includes(name),
+  );
   return {
     progressWidth,
     directions,
@@ -348,7 +397,10 @@ function captureV2PageSnapshot(
     firstInput,
     hasPrevBtn,
     hasSubmitBtn,
-    stemKey,
+    questionIds,
+    optionKey,
+    stems,
+    hasTextInputType,
   };
 }
 
@@ -364,19 +416,19 @@ function hasSubstantialPageTurn(
   if (prev.typeList !== now.typeList) return true;
   if (prev.directions && now.directions && prev.directions !== now.directions) return true;
   if (prev.hasSubmitBtn !== now.hasSubmitBtn || prev.hasPrevBtn !== now.hasPrevBtn) return true;
-  // 若旧 DOM / 进度条 / 题型 / Directions / 导航按钮全未变化，仅允许题数变化或核心题干前缀整体替换
-  // 才视为真翻页，过滤掉 blur 校验角标或输入值抖动引起的签名微调。
-  if (prev.stemKey && now.stemKey && prev.stemKey !== now.stemKey) {
-    const prevParts = prev.stemKey.split('|');
-    const nowParts = now.stemKey.split('|');
-    if (prevParts.length !== nowParts.length) return true;
-    const unchangedPrefix = prevParts.filter((part, idx) => {
-      const other = nowParts[idx] ?? '';
-      if (!part || !other) return false;
-      const headLen = Math.min(18, part.length, other.length);
-      return headLen >= 8 && part.slice(0, headLen) === other.slice(0, headLen);
-    }).length;
-    if (unchangedPrefix === 0) return true;
+  if (prev.questionIds && now.questionIds && prev.questionIds !== now.questionIds) return true;
+  if (prev.optionKey !== now.optionKey) return true;
+  if (prev.stems.length !== now.stems.length) return true;
+
+  for (let index = 0; index < prev.stems.length; index += 1) {
+    const prevStem = prev.stems[index] ?? '';
+    const nowStem = now.stems[index] ?? '';
+    if (prevStem === nowStem) continue;
+    // 输入类题型在失焦时可能原地插入短校验角标（如 `saved`），原题干一字未改时不算翻页
+    if (prev.hasTextInputType && isMinorInlineInsertion(prevStem, nowStem)) {
+      continue;
+    }
+    return true;
   }
   return false;
 }

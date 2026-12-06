@@ -4172,4 +4172,74 @@ describe('v2 multi-page pagination & choice stem extraction regressions', () => 
     expect(picked).toEqual(['A', 'B']);
     expect(logs.some((line) => line.includes('lookahead 跳过'))).toBe(true);
   });
+
+  it('recognizes a real page turn when adjacent questions share a long prefix and reuse DOM nodes', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layout-direction-container"><div class="component-htmlview">Choose the best answer.</div></div>
+      <div class="layoutBody-container">
+        <div class="question-common-abs-choice" id="reused-choice">
+          <div class="ques-title" id="reused-stem">Which of the following describes the author's tone in paragraph 1?</div>
+          <div class="option" data-option-value="A"><span class="caption">A</span><div class="component-htmlview content">Neutral</div></div>
+          <div class="option" data-option-value="B"><span class="caption">B</span><div class="component-htmlview content">Critical</div></div>
+        </div>
+      </div>
+      <button class="prev-btn">上一题</button>
+      <button class="next-btn" id="reused-next">下一题</button>
+    `);
+    const picked: string[] = [];
+    const stemEl = doc.getElementById('reused-stem')!;
+    const nextBtn = doc.getElementById('reused-next') as HTMLElement;
+    let page = 1;
+    for (const opt of doc.querySelectorAll('.option')) {
+      opt.addEventListener('click', () => {
+        for (const other of doc.querySelectorAll('.option')) other.classList.remove('selected');
+        opt.classList.add('selected');
+        picked.push(`p${page}:${opt.getAttribute('data-option-value') ?? ''}`);
+      });
+    }
+    nextBtn.addEventListener('click', () => {
+      if (page === 1) {
+        page = 2;
+        // 复用 DOM、保持导航按钮集合与选项文本不变，仅更改长公共前缀之后的题干后半句
+        stemEl.textContent = 'Which of the following describes the main conclusion of the study?';
+        for (const other of doc.querySelectorAll('.option')) other.classList.remove('selected');
+      } else if (page === 2) {
+        page = 3;
+        stemEl.textContent = 'Which of the following describes the final recommendation?';
+        for (const other of doc.querySelectorAll('.option')) other.classList.remove('selected');
+        nextBtn.remove();
+        const submit = doc.createElement('button');
+        submit.className = 'submit-btn';
+        submit.textContent = '提交';
+        submit.addEventListener('click', () => submit.remove());
+        doc.body.appendChild(submit);
+      }
+    });
+
+    const aiAnswers = ['A', 'B', 'A'];
+    let askIdx = 0;
+    const clock = fakeClock();
+    const orchestrator = new TaskOrchestrator({
+      config: DEFAULT_CONFIG,
+      win,
+      doc,
+      aiClient: {
+        enabled: true,
+        ask: async () => aiAnswers[askIdx++] ?? 'A',
+      },
+      answerProvider: null,
+      sleepFn: (ms) => clock.sleepFn(ms),
+      now: clock.now,
+    });
+    const res = await orchestrator.solveV2Task({
+      doc,
+      win,
+      readyTimeoutMs: 0,
+      pageChangeTimeoutMs: 2000,
+      pageChangePollMs: 50,
+    });
+    expect(res.outcome).toBe('done');
+    expect(res.pages).toBe(3);
+    expect(picked).toEqual(['p1:A', 'p2:B', 'p3:A']);
+  });
 });
