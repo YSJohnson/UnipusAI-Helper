@@ -571,6 +571,45 @@ class PublishQuizFlowTests(QuietQuizTests):
         safe_click.assert_not_called()
         solver.ai_client.ask.assert_not_called()
 
+    def test_no_groups_reports_final_hint(self):
+        solver = self._build_solver()
+        solver._publish_diag_reset()
+        solver.publish_parser.collect_groups.return_value = []
+        solver._publish_frame_body_rendered = MagicMock(return_value=True)
+
+        with patch('UnipusAI_Helper.PublishFrameContext') as ctx:
+            ctx.return_value.__enter__.return_value = SimpleNamespace(entered=True)
+            result = solver._publish_process_next_group()
+
+        self.assertEqual(result, 'done')
+        self.assertTrue(solver._publish_diag['no_groups'])
+        self.assertIn('没有任何题组', solver._publish_no_content_reason())
+
+    def test_parse_empty_reports_final_hint(self):
+        solver = self._build_solver()
+        solver._publish_diag_reset()
+        el = MagicMock()
+        groups = [{'type': 'single_choice_group', 'kind': 'choice', 'element': el}]
+        solver.publish_parser.collect_groups.return_value = groups
+        solver.publish_parser.collect_passages.return_value = []
+        solver.publish_parser.group_submitted.return_value = False
+        solver.publish_parser.group_key.return_value = 'g1'
+        solver.publish_parser.unsupported = []
+        solver.publish_parser.group_direction.return_value = ''
+        solver.publish_parser.parse_group.return_value = []
+        solver._publish_processed_groups = set()
+        solver._publish_group_in_scope = MagicMock(return_value=True)
+        solver._publish_wait_group_rendered = MagicMock(return_value=True)
+        solver.publish_executor.reveal_group.return_value = True
+
+        with patch('UnipusAI_Helper.PublishFrameContext') as ctx:
+            ctx.return_value.__enter__.return_value = SimpleNamespace(entered=True)
+            result = solver._publish_process_next_group()
+
+        self.assertEqual(result, 'skipped')
+        self.assertTrue(solver._publish_diag['parse_empty'])
+        self.assertIn('解析出 0 道题', solver._publish_no_content_reason())
+
 
 if __name__ == '__main__':
     unittest.main()
