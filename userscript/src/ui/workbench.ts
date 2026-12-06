@@ -1305,6 +1305,28 @@ export class WorkbenchUI {
     statusRow.appendChild(controls);
     group.appendChild(statusRow);
 
+    const presetSelect = this._el('select', 'uph-select');
+    presetSelect.dataset.role = 'ai-preset';
+    for (const [value, label] of [
+      ['', '选择常见模型预设（自动填地址与模型）...'],
+      ['deepseek', '云端 · DeepSeek (deepseek-chat)'],
+      ['openai', '云端 · OpenAI (gpt-4o-mini)'],
+      ['aliyun', '云端 · 阿里云百炼 DashScope (qwen-plus)'],
+      ['volcengine', '云端 · 火山引擎方舟 Ark'],
+      ['siliconflow', '云端 · 硅基流动 SiliconFlow'],
+      ['gemini', '云端 · Google Gemini (OpenAI 兼容)'],
+    ] as const) {
+      const opt = this._el('option', undefined, label);
+      opt.value = value;
+      presetSelect.appendChild(opt);
+    }
+    const presetRow = this._el('div', 'uph-field');
+    presetRow.appendChild(this._el('label', 'uph-field-label', '快捷预设'));
+    const presetCtrl = this._el('div', 'uph-field-control');
+    presetCtrl.appendChild(presetSelect);
+    presetRow.appendChild(presetCtrl);
+    group.appendChild(presetRow);
+
     const more = this._foldGroup(
       '更多模型参数',
       'api-more',
@@ -1449,7 +1471,59 @@ export class WorkbenchUI {
     const folded = this._foldGroup('语音识别与合成 (STT / TTS)', 'speech');
     this._speechBadge = folded.badge;
     const body = folded.body;
+
+    const sttPreset = this._el('select', 'uph-select');
+    sttPreset.dataset.role = 'stt-preset';
+    for (const [value, label] of [
+      ['', '选择 STT 方案（本地 / 云端）...'],
+      ['local_whisper', '本地自建 · Whisper (127.0.0.1:8866)'],
+      ['cloud_tencent', '云端 · 腾讯云 ASR（防盗链音频推荐）'],
+      ['cloud_openai', '云端 · OpenAI (gpt-4o-mini-transcribe)'],
+      ['cloud_siliconflow', '云端 · 硅基流动 (SenseVoiceSmall)'],
+      ['cloud_groq', '云端 · Groq (whisper-large-v3-turbo)'],
+    ] as const) {
+      const opt = this._el('option', undefined, label);
+      opt.value = value;
+      sttPreset.appendChild(opt);
+    }
+    const sttPresetRow = this._el('div', 'uph-field');
+    sttPresetRow.appendChild(this._el('label', 'uph-field-label', 'STT 预设'));
+    const sttPresetCtrl = this._el('div', 'uph-field-control');
+    sttPresetCtrl.appendChild(sttPreset);
+    sttPresetRow.appendChild(sttPresetCtrl);
+    body.appendChild(sttPresetRow);
+
+    const ttsPreset = this._el('select', 'uph-select');
+    ttsPreset.dataset.role = 'tts-preset';
+    for (const [value, label] of [
+      ['', '选择 TTS 方案（本地 / 云端）...'],
+      ['local_kokoro', '本地自建 · Kokoro (127.0.0.1:8866)'],
+      ['cloud_openai', '云端 · OpenAI (gpt-4o-mini-tts)'],
+      ['cloud_siliconflow', '云端 · 硅基流动 (CosyVoice2)'],
+      ['cloud_custom', '云端 / 自建 · 自定义 HTTP（阿里云 / 火山引擎网关）'],
+      ['off', '关闭 TTS'],
+    ] as const) {
+      const opt = this._el('option', undefined, label);
+      opt.value = value;
+      ttsPreset.appendChild(opt);
+    }
+    const ttsPresetRow = this._el('div', 'uph-field');
+    ttsPresetRow.appendChild(this._el('label', 'uph-field-label', 'TTS 预设'));
+    const ttsPresetCtrl = this._el('div', 'uph-field-control');
+    ttsPresetCtrl.appendChild(ttsPreset);
+    ttsPresetRow.appendChild(ttsPresetCtrl);
+    body.appendChild(ttsPresetRow);
+
     this._switchRow(body, '启用 STT', 'stt_enabled', '语音转写（STT）');
+    this._field(
+      body,
+      'STT 引擎',
+      'stt_engine',
+      this._selectInput('stt_engine', [
+        ['openai', 'OpenAI 兼容 (Whisper)'],
+        ['tencent', '腾讯云语音识别 (ASR)'],
+      ]),
+    );
     this._field(
       body,
       'STT 地址',
@@ -1462,6 +1536,25 @@ export class WorkbenchUI {
       'STT 模型',
       'stt_model',
       this._textWithPlaceholder('stt_model', 'whisper-1'),
+    );
+    this._field(
+      body,
+      '腾讯云 AppID',
+      'stt_tencent_app_id',
+      this._textWithPlaceholder('stt_tencent_app_id', '防盗链回退极速版时必填，如 1250000000'),
+    );
+    this._field(
+      body,
+      '腾讯云 SecretId',
+      'stt_tencent_secret_id',
+      this._textWithPlaceholder('stt_tencent_secret_id', 'AKID...'),
+    );
+    this._secretRow(body, '腾讯云 SecretKey', 'stt_tencent_secret_key');
+    this._field(
+      body,
+      '腾讯云引擎',
+      'stt_tencent_engine_type',
+      this._textWithPlaceholder('stt_tencent_engine_type', '16k_en（英语）或 16k_zh'),
     );
     this._field(
       body,
@@ -2131,6 +2224,91 @@ export class WorkbenchUI {
       }
     }
     this._renderGroupBadges(config);
+    this._syncSpeechFieldVisibility();
+    this._syncPresetSelections(config);
+  }
+
+  private _syncPresetSelections(config: UserConfig): void {
+    const root = this._shadow;
+    if (!root) return;
+    const aiSelect = root.querySelector<HTMLSelectElement>('[data-role="ai-preset"]');
+    if (aiSelect) {
+      const url = String(config.base_url ?? '').toLowerCase();
+      aiSelect.value = url.includes('api.deepseek.com')
+        ? 'deepseek'
+        : url.includes('api.openai.com')
+          ? 'openai'
+          : url.includes('dashscope.aliyuncs.com')
+            ? 'aliyun'
+            : url.includes('ark.cn-beijing.volces.com')
+              ? 'volcengine'
+              : url.includes('api.siliconflow.cn')
+                ? 'siliconflow'
+                : url.includes('generativelanguage.googleapis.com')
+                  ? 'gemini'
+                  : '';
+    }
+    const sttSelect = root.querySelector<HTMLSelectElement>('[data-role="stt-preset"]');
+    if (sttSelect) {
+      const sttUrl = String(config.stt_base_url ?? '').toLowerCase();
+      sttSelect.value = !config.stt_enabled
+        ? ''
+        : config.stt_engine === 'tencent'
+          ? 'cloud_tencent'
+          : sttUrl.includes('127.0.0.1:8866') || sttUrl.includes('localhost:8866')
+            ? 'local_whisper'
+            : sttUrl.includes('api.openai.com')
+              ? 'cloud_openai'
+              : sttUrl.includes('api.siliconflow.cn')
+                ? 'cloud_siliconflow'
+                : sttUrl.includes('api.groq.com')
+                  ? 'cloud_groq'
+                  : '';
+    }
+    const ttsSelect = root.querySelector<HTMLSelectElement>('[data-role="tts-preset"]');
+    if (ttsSelect) {
+      const ttsUrl = String(config.tts_base_url ?? '').toLowerCase();
+      ttsSelect.value =
+        config.tts_engine === 'off'
+          ? 'off'
+          : config.tts_engine === 'custom'
+            ? 'cloud_custom'
+            : ttsUrl.includes('127.0.0.1:8866') || ttsUrl.includes('localhost:8866')
+              ? 'local_kokoro'
+              : ttsUrl.includes('api.openai.com')
+                ? 'cloud_openai'
+                : ttsUrl.includes('api.siliconflow.cn')
+                  ? 'cloud_siliconflow'
+                  : '';
+    }
+  }
+
+  private _setFieldRowVisible(field: string, visible: boolean): void {
+    const row = this._fields.get(field)?.closest('.uph-field') as HTMLElement | null;
+    if (row) row.hidden = !visible;
+  }
+
+  private _syncSpeechFieldVisibility(): void {
+    const sttEngine = (this._fields.get('stt_engine') as HTMLSelectElement | undefined)?.value ?? 'openai';
+    const ttsEngine = (this._fields.get('tts_engine') as HTMLSelectElement | undefined)?.value ?? 'off';
+    const isTencent = sttEngine === 'tencent';
+    for (const f of ['stt_base_url', 'stt_api_key', 'stt_model']) {
+      this._setFieldRowVisible(f, !isTencent);
+    }
+    for (const f of [
+      'stt_tencent_app_id',
+      'stt_tencent_secret_id',
+      'stt_tencent_secret_key',
+      'stt_tencent_engine_type',
+    ]) {
+      this._setFieldRowVisible(f, isTencent);
+    }
+    const isTtsOpenai = ttsEngine === 'openai';
+    const isTtsCustom = ttsEngine === 'custom';
+    for (const f of ['tts_base_url', 'tts_api_key', 'tts_model', 'tts_voice']) {
+      this._setFieldRowVisible(f, isTtsOpenai);
+    }
+    this._setFieldRowVisible('tts_custom_url', isTtsCustom);
   }
 
   /** 披露行右侧的实时摘要文案（闭合状态也能一眼看出当前配置）。 */
@@ -2230,6 +2408,93 @@ export class WorkbenchUI {
     this._showFormError('');
     this._showFormNote('已恢复默认配置');
     this._toastMessage('已恢复默认配置', 'success');
+  }
+
+  private _applyConfigPatch(patch: Partial<UserConfig>, note: string): void {
+    const current = this._collectSettings();
+    const result = this._runner.updateConfig({ ...current, ...patch });
+    if (!result.ok) {
+      this._showFormError(result.error ?? '预设应用失败');
+      this._toastMessage(result.error ?? '预设应用失败', 'error');
+      return;
+    }
+    this._settingsDirty = false;
+    this._syncDirtyHint();
+    this._populateSettings(this._runner.snapshot().config);
+    this._showFormError('');
+    this._showFormNote(note);
+    this._toastMessage(note, 'success');
+  }
+
+  private _applyAiPreset(preset: string): void {
+    const map: Record<string, { base_url: string; model?: string; note: string }> = {
+      deepseek: { base_url: 'https://api.deepseek.com/v1', model: 'deepseek-chat', note: '已应用 DeepSeek 预设' },
+      openai: { base_url: 'https://api.openai.com/v1', model: 'gpt-4o-mini', note: '已应用 OpenAI 预设' },
+      aliyun: { base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus', note: '已应用阿里云百炼预设' },
+      volcengine: { base_url: 'https://ark.cn-beijing.volces.com/api/v3', note: '已应用火山引擎方舟预设（请填接入点 ID）' },
+      siliconflow: { base_url: 'https://api.siliconflow.cn/v1', model: 'deepseek-ai/DeepSeek-V3', note: '已应用硅基流动预设' },
+      gemini: { base_url: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-2.5-flash', note: '已应用 Gemini 预设' },
+    };
+    const item = map[preset];
+    if (!item) return;
+    this._applyConfigPatch(
+      item.model ? { base_url: item.base_url, model: item.model } : { base_url: item.base_url },
+      item.note,
+    );
+  }
+
+  private _applySttPreset(preset: string): void {
+    const map: Record<string, { patch: Partial<UserConfig>; note: string }> = {
+      local_whisper: {
+        patch: { stt_enabled: true, stt_engine: 'openai', stt_base_url: 'http://127.0.0.1:8866/v1', stt_api_key: 'local', stt_model: 'whisper-1' },
+        note: '已启用本地 Whisper STT (127.0.0.1:8866)',
+      },
+      cloud_tencent: {
+        patch: { stt_enabled: true, stt_engine: 'tencent', stt_tencent_engine_type: '16k_en' },
+        note: '已切换腾讯云 ASR（请填写 AppID / SecretId / SecretKey）',
+      },
+      cloud_openai: {
+        patch: { stt_enabled: true, stt_engine: 'openai', stt_base_url: 'https://api.openai.com/v1', stt_model: 'gpt-4o-mini-transcribe' },
+        note: '已应用 OpenAI STT (gpt-4o-mini-transcribe，请填写 STT Key)',
+      },
+      cloud_siliconflow: {
+        patch: { stt_enabled: true, stt_engine: 'openai', stt_base_url: 'https://api.siliconflow.cn/v1', stt_model: 'FunAudioLLM/SenseVoiceSmall' },
+        note: '已应用硅基流动 SenseVoice STT（请填写 STT Key）',
+      },
+      cloud_groq: {
+        patch: { stt_enabled: true, stt_engine: 'openai', stt_base_url: 'https://api.groq.com/openai/v1', stt_model: 'whisper-large-v3-turbo' },
+        note: '已应用 Groq Whisper STT（请填写 STT Key）',
+      },
+    };
+    const item = map[preset];
+    if (item) this._applyConfigPatch(item.patch, item.note);
+  }
+
+  private _applyTtsPreset(preset: string): void {
+    const map: Record<string, { patch: Partial<UserConfig>; note: string }> = {
+      local_kokoro: {
+        patch: { tts_engine: 'openai', tts_base_url: 'http://127.0.0.1:8866/v1', tts_api_key: 'local', tts_model: 'kokoro', tts_voice: 'af_heart' },
+        note: '已启用本地 Kokoro TTS (127.0.0.1:8866)',
+      },
+      cloud_openai: {
+        patch: { tts_engine: 'openai', tts_base_url: 'https://api.openai.com/v1', tts_model: 'gpt-4o-mini-tts', tts_voice: 'coral' },
+        note: '已应用 OpenAI TTS (gpt-4o-mini-tts，请填写 TTS Key)',
+      },
+      cloud_siliconflow: {
+        patch: { tts_engine: 'openai', tts_base_url: 'https://api.siliconflow.cn/v1', tts_model: 'FunAudioLLM/CosyVoice2-0.5B', tts_voice: 'FunAudioLLM/CosyVoice2-0.5B:alex' },
+        note: '已应用硅基流动 CosyVoice TTS（请填写 TTS Key）',
+      },
+      cloud_custom: {
+        patch: { tts_engine: 'custom' },
+        note: '已切换自定义 HTTP TTS（兼容阿里云 / 火山引擎网关）',
+      },
+      off: {
+        patch: { tts_engine: 'off' },
+        note: '已关闭 TTS',
+      },
+    };
+    const item = map[preset];
+    if (item) this._applyConfigPatch(item.patch, item.note);
   }
 
   private _showFormError(message: string): void {
@@ -2413,6 +2678,22 @@ export class WorkbenchUI {
     if (role === 'exclude-ungraded') {
       const checked = Boolean((target as HTMLInputElement).checked);
       this._runSync(() => this._runner.setExcludeUngraded(checked));
+      return;
+    }
+    if (role === 'ai-preset') {
+      if (target.value) this._applyAiPreset(target.value);
+      return;
+    }
+    if (role === 'stt-preset') {
+      if (target.value) this._applySttPreset(target.value);
+      return;
+    }
+    if (role === 'tts-preset') {
+      if (target.value) this._applyTtsPreset(target.value);
+      return;
+    }
+    if (target.dataset.field === 'stt_engine' || target.dataset.field === 'tts_engine') {
+      this._syncSpeechFieldVisibility();
       return;
     }
     if (role === 'log-filter') {
