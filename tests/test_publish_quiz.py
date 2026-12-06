@@ -571,6 +571,124 @@ class PublishQuizFlowTests(QuietQuizTests):
         safe_click.assert_not_called()
         solver.ai_client.ask.assert_not_called()
 
+    @staticmethod
+    def _build_link_match_question():
+        return Question(
+            number=1,
+            text='1. Item',
+            q_type=QuestionType.LINK_MATCH,
+            element=MagicMock(),
+            group=MagicMock(),
+            link_items=[
+                {'side': 'right', 'id': 'p1', 'text': 'Item 1'},
+                {'side': 'left', 'id': 'o1', 'text': 'Opt A'},
+            ],
+        )
+
+    def test_link_match_polls_edge_growth_without_unnecessary_retry(self):
+        self.assertIn("getAttribute('data-id') || '') === id", PublishAnswerExecutor.LINK_ONCE_JS)
+        self.assertNotIn('scrollIntoView', PublishAnswerExecutor.LINK_ONCE_JS)
+
+        driver = MagicMock()
+        drag_calls = []
+        # initial before=0; after drag 1: immediate=0, poll1=0, poll2=0, poll3=1; final after=1
+        edge_counts = iter([0, 0, 0, 0, 1, 1])
+
+        def fake_exec(script, *args):
+            if script == PublishAnswerExecutor.LINK_ONCE_JS:
+                drag_calls.append((args[1], args[2]))
+                return 'ok'
+            if script == PublishAnswerExecutor.LINK_EDGES_JS:
+                return next(edge_counts)
+            return True
+
+        driver.execute_script.side_effect = fake_exec
+        executor = PublishAnswerExecutor(driver, stop_requested=threading.Event())
+        q_link = self._build_link_match_question()
+        with patch.object(executor.stop_requested, 'wait', return_value=False) as mock_wait:
+            ok = executor._fill_link_match(q_link, '1.A')
+
+        self.assertTrue(ok)
+        self.assertEqual(drag_calls, [('p1', 'o1')])
+        self.assertEqual(mock_wait.call_count, 3)
+        for call in mock_wait.call_args_list:
+            self.assertGreater(call.args[0], 0)
+            self.assertLessEqual(call.args[0], PublishAnswerExecutor.LINK_EDGE_POLL_INTERVAL)
+
+    def test_link_match_same_direction_retry_and_logs_every_attempt_exception(self):
+        driver = MagicMock()
+        drag_calls = []
+        edge_counts = iter([0, 1, 1])
+
+        def fake_exec(script, *args):
+            if script == PublishAnswerExecutor.LINK_ONCE_JS:
+                drag_calls.append((args[1], args[2]))
+                if len(drag_calls) == 1:
+                    raise RuntimeError('transient drag failure')
+                return 'ok'
+            if script == PublishAnswerExecutor.LINK_EDGES_JS:
+                return next(edge_counts)
+            return True
+
+        driver.execute_script.side_effect = fake_exec
+        executor = PublishAnswerExecutor(driver, stop_requested=threading.Event())
+        q_link = self._build_link_match_question()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), \
+                patch.object(executor.stop_requested, 'wait', return_value=False):
+            ok = executor._fill_link_match(q_link, '1.A')
+
+        self.assertTrue(ok)
+        self.assertEqual(drag_calls, [('p1', 'o1'), ('p1', 'o1')])
+        self.assertIn('RuntimeError', out.getvalue())
+
+    def test_link_match_returns_false_when_all_attempts_produce_no_edge(self):
+        driver = MagicMock()
+        drag_calls = []
+
+        def fake_exec(script, *args):
+            if script == PublishAnswerExecutor.LINK_ONCE_JS:
+                drag_calls.append((args[1], args[2]))
+                return 'ok'
+            if script == PublishAnswerExecutor.LINK_EDGES_JS:
+                return 0
+            return True
+
+        driver.execute_script.side_effect = fake_exec
+        executor = PublishAnswerExecutor(driver, stop_requested=threading.Event())
+        q_link = self._build_link_match_question()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), \
+                patch.object(executor.stop_requested, 'wait', return_value=False):
+            ok = executor._fill_link_match(q_link, '1.A')
+
+        self.assertFalse(ok)
+        self.assertEqual(drag_calls, [('p1', 'o1')] * PublishAnswerExecutor.LINK_MAX_ATTEMPTS)
+        self.assertNotIn(('o1', 'p1'), drag_calls)
+        self.assertIn('未生成连线（ok）', out.getvalue())
+
+    def test_link_match_aborts_polling_when_stop_requested(self):
+        driver = MagicMock()
+        drag_calls = []
+
+        def fake_exec(script, *args):
+            if script == PublishAnswerExecutor.LINK_ONCE_JS:
+                drag_calls.append((args[1], args[2]))
+                return 'ok'
+            if script == PublishAnswerExecutor.LINK_EDGES_JS:
+                return 0
+            return True
+
+        driver.execute_script.side_effect = fake_exec
+        executor = PublishAnswerExecutor(driver, stop_requested=threading.Event())
+        q_link = self._build_link_match_question()
+        with patch.object(executor.stop_requested, 'wait', return_value=True) as mock_wait:
+            ok = executor._fill_link_match(q_link, '1.A')
+
+        self.assertFalse(ok)
+        self.assertEqual(drag_calls, [('p1', 'o1')])
+        mock_wait.assert_called_once()
+
 
 if __name__ == '__main__':
     unittest.main()
