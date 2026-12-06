@@ -235,6 +235,18 @@ function readLegacyMenuBoxTasks(
   const seenLi = new Set<Element>();
   let globalIndex = 0;
 
+  const ownMenuLabel = (li: Element): string => {
+    const ownName = [...li.querySelectorAll('.name')].find(
+      (node) => node.closest('li') === li,
+    );
+    if (ownName) return cleanText(elementText(ownName));
+    const clone = li.cloneNode(true) as Element;
+    for (const nested of clone.querySelectorAll('ul, ol, li')) {
+      nested.remove();
+    }
+    return cleanText(elementText(clone));
+  };
+
   containers.forEach((container, ulIndex) => {
     let unitLabel = '';
     let unitIdx = ulIndex;
@@ -242,14 +254,14 @@ function readLegacyMenuBoxTasks(
     const items = [...container.querySelectorAll('li.unit, li.section, li.group.courseware')];
     for (const li of items) {
       if (li.matches('li.unit')) {
-        unitLabel = cleanText(elementText(li.querySelector('.name') ?? li));
+        unitLabel = ownMenuLabel(li);
         const unitMatch = UNIT_NUMBER_RE.exec(unitLabel);
         unitIdx = unitMatch ? Math.max(0, Number(unitMatch[1]) - 1) : ulIndex;
         section = '';
         continue;
       }
       if (li.matches('li.section')) {
-        section = cleanText(elementText(li.querySelector('.name') ?? li));
+        section = ownMenuLabel(li);
         continue;
       }
       if (!li.matches('li.group.courseware')) continue;

@@ -1845,12 +1845,14 @@ describe('courseCatalog round-5 regressions', () => {
     const { win, doc } = createWindow(`
       <div id="menuBox" class="student-menu-ucontent">
         <ul class="outer-menu">
-          <li class="unit"><span class="name">Unit 2 Travel</span></li>
-          <li class="section"><span class="name">Listening</span></li>
-          <li>
-            <ul class="inner-menu">
-              <li class="group courseware"><span class="catalogIcon"><i class="icon-todo"></i></span><span class="name"><a title="Task A">Task A</a></span></li>
-              <li class="group courseware"><span class="catalogIcon"><i class="icon-yiwancheng-"></i></span><span class="name"><a title="Task B">Task B</a></span></li>
+          <li class="unit">Unit 2 Travel
+            <ul>
+              <li class="section">Listening
+                <ul class="inner-menu">
+                  <li class="group courseware"><span class="catalogIcon"><i class="icon-todo"></i></span><span class="name"><a title="Task A">Task A</a></span></li>
+                  <li class="group courseware"><span class="catalogIcon"><i class="icon-yiwancheng-"></i></span><span class="name"><a title="Task B">Task B</a></span></li>
+                </ul>
+              </li>
             </ul>
           </li>
         </ul>
