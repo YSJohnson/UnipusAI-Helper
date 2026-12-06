@@ -2054,6 +2054,12 @@ class RetakeAnswerExtractionTests(QuietQuizTests):
             ['risk-taking', 'entrepreneurship-friendly', 'problem-solving'],
         )
 
+    def test_missing_blank_retry_discards_number_mismatch_and_fills_unnumbered(self):
+        parse = AISolver._publish_parse_missing_blanks_response
+        self.assertEqual(parse('1. apple', [2]), {})
+        self.assertEqual(parse('3. apple', [2]), {2: 'apple'})
+        self.assertEqual(parse('apple', [2]), {2: 'apple'})
+
     def test_choice_plan_reads_each_question_answer_in_dom_order(self):
         q1_element, q2_element = object(), object()
         q1 = Question(1, 'Q1', QuestionType.MULTIPLE_CHOICE, q1_element,

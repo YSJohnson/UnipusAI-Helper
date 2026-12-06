@@ -17016,7 +17016,8 @@ el.dispatchEvent(new Event('change', {bubbles: true}));
                 value = match.group(2).strip()
                 if index in wanted and value:
                     result[index] = value
-                    continue
+                # 带编号但与待补空号不符：整行丢弃，不能退化成无编号答案按序回填。
+                continue
             cleaned = re.sub(r'^\s*(?:空|Blank)\s*\d+\s*[.、:：\)）]\s*',
                              '', line, flags=re.I)
             cleaned = re.sub(r'^\s*[（(]\d{1,2}[）)]\s*', '', cleaned).strip()
