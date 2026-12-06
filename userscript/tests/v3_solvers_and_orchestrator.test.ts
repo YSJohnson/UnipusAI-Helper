@@ -2523,4 +2523,152 @@ describe('v3 batch-2 parity regressions', () => {
     ).toBe(true);
     expect((doc.querySelector('#dropdown-input') as HTMLInputElement).value).toBe('beta');
   });
+
+  it('waits for async acknowledge modal, re-reads replaced same-origin iframe contentDocument, and skips outer scope', async () => {
+    const { win, doc } = createWindow(`
+      <div class="editor-content">
+        <h2 data-lexical-node-type="heading" data-lexical-node-anchor="sec-ut" id="sec-ut">Unit test</h2>
+        <div data-lexical-node-type="quiz-paper-link" id="ut-link">
+          <div class="decorator_coverContainer__x">Start test</div>
+        </div>
+      </div>
+    `);
+    const blankFrame = createWindow('<div></div>', 'about:blank');
+    const loadedQuiz = createWindow(
+      `
+      <div data-ipublish-question-group-type="single_choice_group" id="qz-g1">
+        <div data-question-id="qz-q1" data-ipublish-question-type="single_choice">
+          <div class="editor-content">Pick A</div>
+          <div class="strongListView"><span class="strongItem">A</span><div class="editor-content">Alpha</div></div>
+          <div class="strongListView"><span class="strongItem">B</span><div class="editor-content">Beta</div></div>
+        </div>
+        <span style="display: none" id="hidden-submit">提交</span>
+      </div>
+      <div class="card">答题卡共计 1 题 1/1</div>
+      <button id="real-submit"><span>提交</span></button>
+      `,
+      'https://ipub.unipus.cn/learner/testing/paper/1',
+    );
+    for (const item of loadedQuiz.doc.querySelectorAll('.strongItem')) {
+      item.addEventListener('click', () => item.classList.add('selected'));
+    }
+    let hiddenClicked = false;
+    let submitted = false;
+    loadedQuiz.doc.getElementById('hidden-submit')!.addEventListener('click', () => {
+      hiddenClicked = true;
+    });
+    loadedQuiz.doc.getElementById('real-submit')!.addEventListener('click', () => {
+      submitted = true;
+      const done = loadedQuiz.doc.createElement('div');
+      done.textContent = '最终得分：100';
+      loadedQuiz.doc.body.appendChild(done);
+    });
+
+    let currentFrameDoc = blankFrame.doc;
+    let currentFrameWin = blankFrame.win;
+    let coverClicked = false;
+    let ackMounted = false;
+    let frameMounted = false;
+    doc.querySelector('.decorator_coverContainer__x')!.addEventListener('click', () => {
+      coverClicked = true;
+    });
+
+    let ticks = 0;
+    const clock = fakeClock();
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      aiClient: { enabled: true, ask: async () => 'A' },
+      sleepFn: async (ms) => {
+        await clock.sleepFn(ms);
+        ticks += 1;
+        if (coverClicked && !ackMounted && ticks >= 1) {
+          ackMounted = true;
+          const btn = doc.createElement('button');
+          btn.className = 'acknowledge_btn__x';
+          btn.textContent = '开始测试';
+          btn.addEventListener('click', () => {
+            btn.remove();
+            if (!frameMounted) {
+              frameMounted = true;
+              const iframe = doc.createElement('iframe');
+              iframe.setAttribute('src', 'https://ipub.unipus.cn/learner/testing/paper/1');
+              Object.defineProperty(iframe, 'contentDocument', {
+                get: () => currentFrameDoc,
+                configurable: true,
+              });
+              Object.defineProperty(iframe, 'contentWindow', {
+                get: () => currentFrameWin,
+                configurable: true,
+              });
+              doc.body.appendChild(iframe);
+            }
+          });
+          doc.body.appendChild(btn);
+        } else if (frameMounted && currentFrameDoc === blankFrame.doc) {
+          // 模拟同源 iframe 导航完成后替换为全新 Document 实例
+          currentFrameDoc = loadedQuiz.doc;
+          currentFrameWin = loadedQuiz.win;
+        }
+      },
+      now: clock.now,
+    });
+
+    const ok = await orchestrator.solvePublishQuizInDocument({
+      doc,
+      win,
+      scope: PublishTaskScope.capture(doc, 'sec-ut'),
+      quizPollMs: 50,
+    });
+    expect(ok).toBe(true);
+    expect(hiddenClicked).toBe(false);
+    expect(submitted).toBe(true);
+  });
+
+  it('scrolls and re-parses lazy-rendered quiz group during pre-scan while keeping strict 答题卡 check', async () => {
+    const { win, doc } = createWindow(
+      '<div data-lexical-node-type="quiz-paper-link" id="quiz-link"><div class="coverContainer">Unit test</div></div>',
+    );
+    const quiz = createWindow(`
+      <div data-ipublish-question-group-type="fill_blanks_choice_group" id="lazy-bank">
+        <div class="bank"><span data-option-value="foster">foster</span></div>
+        <div data-question-id="qb-lazy" data-ipublish-question-type="fill_blanks_choice">
+          <div class="editor-content" id="lazy-content">Loading...</div>
+        </div>
+      </div>
+      <div class="card">答题卡共计 1 题 1/1</div>
+      <span id="ut-submit">提交</span>
+    `);
+    const lazyGroup = quiz.doc.getElementById('lazy-bank') as HTMLElement;
+    const lazyContent = quiz.doc.getElementById('lazy-content') as HTMLElement;
+    lazyGroup.scrollIntoView = () => {
+      if (!lazyContent.querySelector('span[data-dig-empty-id]')) {
+        lazyContent.innerHTML =
+          'Policies to <span data-dig-empty-id="lazy-b1"><input id="lazy-in1" /></span> innovation.';
+      }
+    };
+    let submitted = false;
+    quiz.doc.getElementById('ut-submit')!.addEventListener('click', () => {
+      submitted = true;
+      const done = quiz.doc.createElement('div');
+      done.textContent = '最终得分：100';
+      quiz.doc.body.appendChild(done);
+    });
+
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      aiClient: { enabled: true, ask: async () => 'foster' },
+      sleepFn: async () => undefined,
+      now: () => Date.now(),
+    });
+    const ok = await orchestrator.solvePublishQuizInDocument({
+      doc,
+      win,
+      quizDocument: quiz.doc,
+    });
+    expect(ok).toBe(true);
+    expect(submitted).toBe(true);
+    expect((quiz.doc.getElementById('lazy-in1') as HTMLInputElement).value).toBe('foster');
+  });
 });

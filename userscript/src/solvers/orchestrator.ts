@@ -332,6 +332,8 @@ export class TaskOrchestrator {
   private _playedMediaElements = new Set<Element>();
   private _transcribedMediaUrls = new Set<string>();
   private _quizFrameHandled = false;
+  private readonly _customV3Parser: boolean;
+  private readonly _customV3Executor: boolean;
   lastQuizOutcome: 'done' | 'skipped_no_ai' | 'failed' | null = null;
 
   constructor(options: TaskOrchestratorOptions = {}) {
@@ -385,6 +387,8 @@ export class TaskOrchestrator {
         now: this.now,
         signal: this._signal,
       });
+    this._customV3Parser = Boolean(options.v3Parser);
+    this._customV3Executor = Boolean(options.v3Executor);
     this.v3Parser =
       options.v3Parser ??
       new PublishQuestionParser({
@@ -1579,12 +1583,15 @@ export class TaskOrchestrator {
     }
   }
 
-  private async _revealGroup(element: Element): Promise<void> {
-    const reveal = (this.v3Executor as unknown as { revealGroup?: (el: Element) => Promise<number> })
+  private async _revealGroup(
+    element: Element,
+    executor: PublishAnswerExecutor = this.v3Executor,
+  ): Promise<void> {
+    const reveal = (executor as unknown as { revealGroup?: (el: Element) => Promise<number> })
       .revealGroup;
     if (typeof reveal !== 'function') return;
     try {
-      await reveal.call(this.v3Executor, element);
+      await reveal.call(executor, element);
     } catch {
       // 展开失败不阻断后续解析/作答
     }
@@ -1796,14 +1803,15 @@ export class TaskOrchestrator {
   private async _peekDropdownInto(
     questions: readonly PublishQuestion[],
     groupEl: Element,
+    executor: PublishAnswerExecutor = this.v3Executor,
   ): Promise<void> {
     const peek = (
-      this.v3Executor as unknown as {
+      executor as unknown as {
         peekDropdownOptions?: (el: Element) => Promise<string[][]>;
       }
     ).peekDropdownOptions;
     if (!peek) return;
-    const peeked = await peek.call(this.v3Executor, groupEl);
+    const peeked = await peek.call(executor, groupEl);
     let offset = 0;
     for (const question of questions) {
       const blanks = question.banked_blanks ?? [];
@@ -1812,7 +1820,7 @@ export class TaskOrchestrator {
       let scoped: string[][] = [];
       if (element && element !== groupEl) {
         try {
-          scoped = await peek.call(this.v3Executor, element);
+          scoped = await peek.call(executor, element);
         } catch {
           scoped = [];
         }
@@ -1842,11 +1850,20 @@ export class TaskOrchestrator {
     const quizLinks = [
       ...doc.querySelectorAll('[data-lexical-node-type="quiz-paper-link"]'),
     ];
+    const openQuizIframe = this._quizIframe(doc);
+    const hasOpenQuizIframe = Boolean(
+      openQuizIframe && isReallyVisible(openQuizIframe, doc.defaultView ?? this._win),
+    );
     const scope = this._scopeFor(doc, options);
     const scopedQuizLinks = scope
       ? scope.select(doc, quizLinks.map((element) => ({ element }))) ?? []
       : [];
-    if (options.publishQuiz || (!scope && quizLinks.length) || scopedQuizLinks.length) {
+    if (
+      options.publishQuiz ||
+      hasOpenQuizIframe ||
+      (!scope && quizLinks.length) ||
+      scopedQuizLinks.length
+    ) {
       const quiz = await this.solvePublishQuizInDocument({
         doc,
         win: options.win,
@@ -2293,7 +2310,7 @@ export class TaskOrchestrator {
   /** 三阶段打开单元测试 iframe：acknowledge → iframe → 题组渲染（15s / 15s / 20s）。 */
   private async _openQuizDocument(
     doc: Document,
-    link: Element,
+    link: Element | null,
     options: SolveQuizOptions,
   ): Promise<Document | null> {
     if (options.quizDocument) return options.quizDocument;
@@ -2302,60 +2319,110 @@ export class TaskOrchestrator {
     const ackTimeout = Math.max(0, options.ackTimeoutMs ?? 15000);
     const iframeTimeout = Math.max(0, options.iframeTimeoutMs ?? 15000);
     const groupsTimeout = Math.max(0, options.groupsTimeoutMs ?? 20000);
-    const cover = link.querySelector('[class*="coverContainer"]');
-    if (cover) safeClick(cover, this._win);
+    const docWin = doc.defaultView ?? this._win;
+    const existingIframe = this._quizIframe(doc);
+    const alreadyOpen = Boolean(existingIframe && isReallyVisible(existingIframe, docWin));
+    let iframe: HTMLIFrameElement | null = alreadyOpen ? existingIframe : null;
 
-    // 阶段 1：每轮尝试点击 acknowledge，直到消失或出现 iframe。
-    const ackStart = this.now();
-    const ackAttempts = Math.max(1, Math.ceil(ackTimeout / pollMs) + 1);
-    for (let attempt = 0; ; attempt += 1) {
-      if (this._stop(signal)) return null;
-      const acknowledge = doc.querySelector('[class*="acknowledge_btn__"]');
-      const iframe = this._quizIframe(doc);
-      if (!acknowledge || iframe) break;
-      safeClick(acknowledge, this._win);
-      if (attempt >= ackAttempts || this.now() - ackStart >= ackTimeout) break;
-      try {
-        await this.sleepFn(pollMs);
-      } catch {
-        return null;
-      }
-    }
-
-    // 阶段 2：等待 iframe 出现。
-    const iframeStart = this.now();
-    const iframeAttempts = Math.max(1, Math.ceil(iframeTimeout / pollMs) + 1);
-    let iframe: HTMLIFrameElement | null = null;
-    for (let attempt = 0; ; attempt += 1) {
-      if (this._stop(signal)) return null;
-      iframe = this._quizIframe(doc);
-      if (iframe) break;
-      if (attempt >= iframeAttempts || this.now() - iframeStart >= iframeTimeout) break;
-      try {
-        await this.sleepFn(pollMs);
-      } catch {
-        return null;
-      }
-    }
     if (!iframe) {
-      this._log('单元测试 iframe 未在预期时间内出现，保留未完成', 'error');
-      return null;
+      if (!link) return null;
+      const clickCover = (): void => {
+        const target = link.querySelector('[class*="coverContainer"]') ?? link;
+        try {
+          target.scrollIntoView?.({ block: 'center' });
+        } catch {
+          // ignore
+        }
+        safeClick(target, docWin);
+      };
+      clickCover();
+      let coverClicks = 1;
+      let lastCoverClickAt = this.now();
+
+      // 阶段 1：等待异步测试须知弹窗（acknowledge_btn__）或测试 iframe 两者之一出现，
+      // 绝不在第 0ms 弹窗尚未渲染时提前跳出；见到 acknowledge 后点击它。
+      const ackStart = this.now();
+      const ackAttempts = Math.max(1, Math.ceil(ackTimeout / pollMs) + 1);
+      let lastAckClickAt = -Infinity;
+      let ackClicked = false;
+      for (let attempt = 0; ; attempt += 1) {
+        if (this._stop(signal)) return null;
+        const foundIframe = this._quizIframe(doc);
+        if (foundIframe) break;
+        const acknowledge = doc.querySelector('[class*="acknowledge_btn__"]');
+        if (acknowledge) {
+          const now = this.now();
+          if (!ackClicked || now - lastAckClickAt >= 500) {
+            safeClick(acknowledge, docWin);
+            ackClicked = true;
+            lastAckClickAt = now;
+          }
+          break;
+        }
+        if (!ackClicked && coverClicks < 5 && this.now() - lastCoverClickAt >= 2500) {
+          clickCover();
+          coverClicks += 1;
+          lastCoverClickAt = this.now();
+        }
+        if (attempt >= ackAttempts || this.now() - ackStart >= ackTimeout) break;
+        try {
+          await this.sleepFn(pollMs);
+        } catch {
+          return null;
+        }
+      }
+
+      // 阶段 2：等待 iframe 出现；若弹窗晚到则继续兜底点击 acknowledge / 封面。
+      const iframeStart = this.now();
+      const iframeAttempts = Math.max(1, Math.ceil(iframeTimeout / pollMs) + 1);
+      for (let attempt = 0; ; attempt += 1) {
+        if (this._stop(signal)) return null;
+        iframe = this._quizIframe(doc);
+        if (iframe) break;
+        const acknowledge = doc.querySelector('[class*="acknowledge_btn__"]');
+        if (acknowledge && this.now() - lastAckClickAt >= 500) {
+          safeClick(acknowledge, docWin);
+          ackClicked = true;
+          lastAckClickAt = this.now();
+        } else if (!ackClicked && coverClicks < 6 && this.now() - lastCoverClickAt >= 2500) {
+          clickCover();
+          coverClicks += 1;
+          lastCoverClickAt = this.now();
+        }
+        if (attempt >= iframeAttempts || this.now() - iframeStart >= iframeTimeout) break;
+        try {
+          await this.sleepFn(pollMs);
+        } catch {
+          return null;
+        }
+      }
+      if (!iframe) {
+        this._log(
+          `单元测试 iframe 未在预期时间内出现（ackClicked=${ackClicked}），保留未完成`,
+          'error',
+        );
+        return null;
+      }
     }
 
-    let frameDoc: Document | null = null;
-    try {
-      frameDoc = iframe.contentDocument;
-    } catch {
-      frameDoc = null;
-    }
-    if (!frameDoc) {
-      // 阶段 2b：跨域 iframe → 通过 FrameBridgeHost 调子 iframe 的 solvePublishQuiz。
-      let frameWin: Window | null = null;
+    const readLiveFrameDoc = (): { doc: Document | null; win: Window | null } => {
+      const liveIframe = this._quizIframe(doc) ?? iframe!;
+      let liveDoc: Document | null = null;
+      let liveWin: Window | null = null;
       try {
-        frameWin = iframe.contentWindow;
+        liveDoc = liveIframe.contentDocument;
       } catch {
-        frameWin = null;
+        liveDoc = null;
       }
+      try {
+        liveWin = liveIframe.contentWindow;
+      } catch {
+        liveWin = null;
+      }
+      return { doc: liveDoc, win: liveWin };
+    };
+
+    const handleCrossOrigin = async (frameWin: Window | null): Promise<null> => {
       if (frameWin && options.onCrossOriginQuizFrame) {
         this._log('单元测试 iframe 跨域，切换到 FrameBridge 通道');
         try {
@@ -2374,20 +2441,63 @@ export class TaskOrchestrator {
       }
       this._log('单元测试 iframe 跨域且未提供桥接通路，保留未完成', 'error');
       return null;
+    };
+
+    const initial = readLiveFrameDoc();
+    if (!initial.doc) {
+      return handleCrossOrigin(initial.win);
     }
 
-    // 阶段 3：等待题组渲染或已有成绩。
+    // 阶段 3：每次轮询重新读取 iframe.contentDocument（导航完成时会替换初始 about:blank 文档）。
+    let frameDoc: Document = initial.doc;
     const groupsStart = this.now();
     const groupAttempts = Math.max(1, Math.ceil(groupsTimeout / pollMs) + 1);
+    let firstGroupSeenAt = -1;
+    let lastGroupCount = 0;
+    let stableCount = 0;
     for (let attempt = 0; ; attempt += 1) {
       if (this._stop(signal)) return frameDoc;
-      if (
-        frameDoc.querySelector('[data-ipublish-question-group-type]') ||
-        /最终得分|再次作答/.test(this._quizBodyText(frameDoc))
-      ) {
+      const live = readLiveFrameDoc();
+      if (!live.doc) {
+        return handleCrossOrigin(live.win);
+      }
+      frameDoc = live.doc;
+      const bodyText = this._quizBodyText(frameDoc);
+      if (/最终得分|再次作答/.test(bodyText)) {
         return frameDoc;
       }
+      const groupCount = frameDoc.querySelectorAll('[data-ipublish-question-group-type]').length;
+      if (groupCount > 0) {
+        const hasCard = /答题卡共计\s*\d+\s*题/.test(bodyText);
+        if (!isLayoutAvailable(frameDoc.defaultView)) {
+          return frameDoc;
+        }
+        const spinning = Boolean(frameDoc.querySelector('.ant-spin-spinning'));
+        const firstGroup = frameDoc.querySelector(
+          '[data-ipublish-question-group-type]:not([data-ipublish-question-group-type="rich_text_read_group"])',
+        );
+        const firstGroupReady =
+          !spinning &&
+          Boolean(
+            firstGroup?.querySelector(
+              '[data-option-value], [class*="strongItem"], [class*="answer_option"], ' +
+                'input:not([type="hidden"]), textarea, [data-dig-empty-id], [role="radio"], [role="combobox"]',
+            ),
+          );
+        if (firstGroupSeenAt < 0) firstGroupSeenAt = this.now();
+        if (groupCount === lastGroupCount) {
+          stableCount += 1;
+        } else {
+          lastGroupCount = groupCount;
+          stableCount = 1;
+        }
+        const settleElapsed = this.now() - firstGroupSeenAt;
+        if ((hasCard && firstGroupReady && stableCount >= 2) || settleElapsed >= 4500) {
+          return frameDoc;
+        }
+      }
       if (attempt >= groupAttempts || this.now() - groupsStart >= groupsTimeout) {
+        if (groupCount > 0) return frameDoc;
         this._log('单元测试题组未在预期时间内渲染，继续按当前内容处理', 'warning');
         return frameDoc;
       }
@@ -2399,14 +2509,88 @@ export class TaskOrchestrator {
     }
   }
 
+  private _isQuizButtonDisabled(element: Element): boolean {
+    if ((element as HTMLButtonElement).disabled) return true;
+    if (element.getAttribute('aria-disabled') === 'true') return true;
+    const cls = String(element.getAttribute('class') ?? '');
+    return /(?:^|[\s_-])disabled(?:$|[\s_-])|ant-btn-disabled/i.test(cls);
+  }
+
+  private _findVisibleQuizButtons(
+    root: Document | Element | null,
+    matcher: RegExp,
+    options: { excludeQuestionGroups?: boolean } = {},
+  ): Element[] {
+    if (!root) return [];
+    const ownerDoc = root.nodeType === 9 ? (root as Document) : root.ownerDocument;
+    const win = ownerDoc?.defaultView ?? this._win;
+    try {
+      const raw = [
+        ...root.querySelectorAll('button, [role="button"], a, span, div'),
+      ].filter((element) => {
+        if (!matcher.test(cleanSubmitText(element))) return false;
+        if (
+          options.excludeQuestionGroups &&
+          element.closest('[data-ipublish-question-group-type]')
+        ) {
+          return false;
+        }
+        if (!isReallyVisible(element, win)) return false;
+        if (this._isQuizButtonDisabled(element)) return false;
+        const ancestorBtn = element.closest('button, [role="button"], a');
+        if (ancestorBtn && ancestorBtn !== element && this._isQuizButtonDisabled(ancestorBtn)) {
+          return false;
+        }
+        return true;
+      });
+      const result: Element[] = [];
+      const seen = new Set<Element>();
+      for (const element of raw) {
+        const ancestorBtn = element.closest('button, [role="button"], a');
+        if (
+          ancestorBtn &&
+          ancestorBtn !== element &&
+          matcher.test(cleanSubmitText(ancestorBtn)) &&
+          isReallyVisible(ancestorBtn, win) &&
+          !this._isQuizButtonDisabled(ancestorBtn)
+        ) {
+          if (!seen.has(ancestorBtn)) {
+            seen.add(ancestorBtn);
+            result.push(ancestorBtn);
+          }
+          continue;
+        }
+        const tag = element.tagName.toLowerCase();
+        if (tag !== 'button' && tag !== 'a' && element.getAttribute('role') !== 'button') {
+          if (raw.some((other) => other !== element && element.contains(other))) continue;
+        }
+        if (!seen.has(element)) {
+          seen.add(element);
+          result.push(element);
+        }
+      }
+      return result;
+    } catch {
+      return [];
+    }
+  }
+
   private _quizConfirmButton(doc: Document | null): Element | null {
     if (!doc) return null;
+    const win = doc.defaultView ?? this._win;
     try {
-      return (
-        [...doc.querySelectorAll('button, span, [role="button"]')].find((element) =>
-          /^(?:确\s*定|确定)$/.test(cleanSubmitText(element)),
-        ) ?? null
+      const dialogScopes = doc.querySelectorAll(
+        '.ant-modal-footer, .ant-modal-confirm-btns, .ant-modal, [role="dialog"]',
       );
+      for (const scope of dialogScopes) {
+        if (!isReallyVisible(scope, win)) continue;
+        const buttons = this._findVisibleQuizButtons(scope, /^(?:确定|确认提交)$/);
+        if (buttons.length) return buttons[0];
+      }
+      const fallback = this._findVisibleQuizButtons(doc, /^确定$/, {
+        excludeQuestionGroups: true,
+      });
+      return fallback[0] ?? null;
     } catch {
       return null;
     }
@@ -2433,7 +2617,7 @@ export class TaskOrchestrator {
       for (const candidate of [quizDoc, parentDoc, this._doc]) {
         const button = this._quizConfirmButton(candidate);
         if (!button) continue;
-        safeClick(button, this._win);
+        safeClick(button, candidate?.defaultView ?? this._win);
         try {
           await this.sleepFn(pollMs);
         } catch {
@@ -2463,7 +2647,7 @@ export class TaskOrchestrator {
     return scope.select<PublishGroupRef>(doc, groups) ?? [];
   }
 
-  /** 单元测试：预扫描 → 逐组作答 → `答题卡共计 N 题 N/N` 校验 → 提交。 */
+  /** 单元测试：预扫描 → 逐组作答 → `答题卡共计 N 题 N/N` 严格校验 → 提交。 */
   async solvePublishQuizInDocument(options: SolveQuizOptions = {}): Promise<boolean> {
     this.lastQuizOutcome = null;
     this._quizFrameHandled = false;
@@ -2483,11 +2667,15 @@ export class TaskOrchestrator {
       if (scoped === null) return [];
       return scoped.map((item) => item.element);
     })();
-    if (!links.length && !options.publishQuiz) {
+    const openQuizIframe = this._quizIframe(doc);
+    const hasOpenQuizIframe = Boolean(
+      openQuizIframe && isReallyVisible(openQuizIframe, doc.defaultView ?? this._win),
+    );
+    if (!links.length && !options.publishQuiz && !hasOpenQuizIframe) {
       this._log('当前任务没有单元测试链接');
       return false;
     }
-    if (links.length > 1) {
+    if (links.length > 1 && !hasOpenQuizIframe) {
       this._log('当前任务包含多个测试，请手动处理', 'warning');
       return false;
     }
@@ -2498,10 +2686,11 @@ export class TaskOrchestrator {
       return false;
     }
 
-    const directQuizDocument = Boolean(options.quizDocument) || (options.publishQuiz && !links.length);
+    const directQuizDocument =
+      Boolean(options.quizDocument) || (options.publishQuiz && !links.length && !hasOpenQuizIframe);
     const quizDoc = directQuizDocument
       ? (options.quizDocument ?? doc)
-      : await this._openQuizDocument(doc, links[0], options);
+      : await this._openQuizDocument(doc, links[0] ?? null, options);
     if (!quizDoc) {
       if (this._quizFrameHandled) {
         this._log('跨域单元测试已由子 iframe 完成', 'success');
@@ -2512,6 +2701,32 @@ export class TaskOrchestrator {
       this.lastQuizOutcome = 'failed';
       return false;
     }
+    const sameDocument = quizDoc === doc;
+    const quizWin = quizDoc.defaultView ?? this._win;
+    const quizParser =
+      !sameDocument && !this._customV3Parser && quizDoc.defaultView
+        ? new PublishQuestionParser({
+            win: quizDoc.defaultView,
+            doc: quizDoc,
+            log: this._log,
+            sleepFn: this.sleepFn,
+            now: this.now,
+          })
+        : this.v3Parser;
+    const quizExecutor =
+      !sameDocument && !this._customV3Executor && quizDoc.defaultView
+        ? new PublishAnswerExecutor({
+            win: quizDoc.defaultView,
+            doc: quizDoc,
+            log: this._log,
+            sleepFn: this.sleepFn,
+            now: this.now,
+            signal: this._signal,
+            config: this.config,
+            synthesizer: this.synthesizer,
+          })
+        : this.v3Executor;
+
     this._populateVocabulary(quizDoc);
     const bodyText = this._quizBodyText(quizDoc);
     if (/最终得分|再次作答/.test(bodyText)) {
@@ -2519,21 +2734,71 @@ export class TaskOrchestrator {
       return true;
     }
 
-    const groups = directQuizDocument
-      ? this.v3Parser.collectGroups(quizDoc)
-      : this._quizGroups(quizDoc, options.scope);
+    // 独立单元测试 iframe 文档与外层课本 URL/锚点无关，绝不用外层章节 scope 过滤试卷题组
+    const groups =
+      directQuizDocument || !sameDocument
+        ? quizParser.collectGroups(quizDoc)
+        : this._quizGroups(quizDoc, options.scope);
+    if (!groups.length) {
+      this._log('单元测试未找到可解析的题组，保留未完成', 'error');
+      this.lastQuizOutcome = 'failed';
+      return false;
+    }
     // ---- 预扫描：任何不支持/空位数不符 → 零 AI、零执行 ----
+    const preScanPollMs = Math.max(80, Math.min(250, Math.trunc(options.quizPollMs ?? 200)));
     for (const group of groups) {
       if (group.kind === 'skip') continue;
       if (!ALLOWED_QUIZ_KINDS.has(group.kind)) {
         this._log(`单元测试暂不支持题型：${group.type}`, 'warning');
         return false;
       }
-      const questions = this.v3Parser.parseGroup(group);
+      let questions = quizParser.parseGroup(group);
       if (group.kind !== 'link_match') {
-        const nodes = group.element.querySelectorAll('[data-question-id]').length;
+        const countNodes = (): number =>
+          [...group.element.querySelectorAll('[data-question-id]')].filter(
+            (node) =>
+              !node.hasAttribute('data-option-value') &&
+              !node.closest('[data-question-id]:not([data-option-value]) [data-question-id]'),
+          ).length;
+        let nodes = countNodes();
         if (nodes && questions.length !== nodes) {
-          this._log(`小题数不符：${group.type}（${questions.length}/${nodes}）`, 'warning');
+          try {
+            group.element.scrollIntoView?.({ block: 'center' });
+          } catch {
+            // ignore
+          }
+          await this._revealGroup(group.element, quizExecutor);
+          questions = quizParser.parseGroup(group);
+          nodes = countNodes();
+          if (nodes && questions.length !== nodes && isLayoutAvailable(quizWin)) {
+            const waitStart = this.now();
+            while (!this._stop(signal) && this.now() - waitStart < 3000) {
+              try {
+                await this.sleepFn(preScanPollMs);
+              } catch {
+                break;
+              }
+              try {
+                group.element.scrollIntoView?.({ block: 'center' });
+              } catch {
+                // ignore
+              }
+              questions = quizParser.parseGroup(group);
+              nodes = countNodes();
+              if (!nodes || questions.length === nodes) break;
+            }
+          }
+        }
+        if (nodes && questions.length !== nodes) {
+          const digEmpty = group.element.querySelectorAll('[data-dig-empty-id]').length;
+          const rawInputs = group.element.querySelectorAll(
+            'input:not([type="hidden"]), textarea',
+          ).length;
+          const opts = group.element.querySelectorAll('[data-option-value]').length;
+          this._log(
+            `小题数不符：${group.type}（${questions.length}/${nodes}，digEmpty=${digEmpty}, inputs=${rawInputs}, options=${opts}）`,
+            'warning',
+          );
           return false;
         }
       }
@@ -2547,7 +2812,7 @@ export class TaskOrchestrator {
           }
         }
       }
-      if (this.v3Parser.hasExistingAnswer(group.element, group.kind)) {
+      if (quizParser.hasExistingAnswer(group.element, group.kind)) {
         this._log(`单元测试题组已有作答，停止：${group.type}`, 'warning');
         return false;
       }
@@ -2562,16 +2827,21 @@ export class TaskOrchestrator {
         if (group.type === 'translation_group') {
           activePassages = [];
         } else {
-          const collected = this.v3Parser.collectPassages([group]);
+          const collected = quizParser.collectPassages([group]);
           if (collected.length) activePassages = collected;
         }
         continue;
       }
       if (!ALLOWED_QUIZ_KINDS.has(group.kind)) return false;
       if (group.type === 'translation_group') activePassages = [];
-      await this._revealGroup(group.element);
+      try {
+        group.element.scrollIntoView?.({ block: 'center' });
+      } catch {
+        // ignore
+      }
+      await this._revealGroup(group.element, quizExecutor);
       if (group.kind === 'link_match') {
-        const ready = await this.v3Parser.waitLinkNodes(
+        const ready = await quizParser.waitLinkNodes(
           group.element,
           options.linkNodeTimeoutMs ?? 12000,
           options.linkNodePollMs ?? 300,
@@ -2579,14 +2849,14 @@ export class TaskOrchestrator {
         );
         if (!ready) this._log('连线题节点文本未在超时内全部渲染，保留空节点占位继续', 'warning');
       }
-      const questions = this.v3Parser.parseGroup(group);
+      const questions = quizParser.parseGroup(group);
       if (!questions.length) continue;
       if (processed >= maxGroups) break;
       this.aiClient?.forceReset?.('单元测试题组');
       for (const passage of activePassages) this.aiClient?.addPassageIfNew?.(passage);
-      const direction = this.v3Parser.groupDirection(group.element);
+      const direction = quizParser.groupDirection(group.element);
       if (group.kind === 'dropdown') {
-        await this._peekDropdownInto(questions, group.element);
+        await this._peekDropdownInto(questions, group.element, quizExecutor);
       }
       const mediaError = await this._prepareGroupMedia(group.element, {
         skipTranscription: false,
@@ -2615,35 +2885,60 @@ export class TaskOrchestrator {
         );
         answers = applied[0];
       }
-      const ok = await this.v3Executor.executeGroup(group, questions, answers, { signal });
+      const ok = await quizExecutor.executeGroup(group, questions, answers, { signal });
       if (!ok) return false;
       processed += 1;
     }
 
-    const cardText = String(quizDoc.body?.innerText ?? quizDoc.body?.textContent ?? '');
-    const card = /答题卡共计\s*(\d+)\s*题\s*(\d+)\s*\/\s*(\d+)/.exec(cardText);
-    if (!card) {
+    // 主动触发 blur 促发 React 刷新末题答题卡计数，但保持严格的 `答题卡共计 N 题 N/N` 校验
+    try {
+      (quizDoc.activeElement as HTMLElement | null)?.blur?.();
+    } catch {
+      // ignore
+    }
+    const readStrictCard = (): { total: number; done: number; expected: number } | null => {
+      const text = String(quizDoc.body?.innerText ?? quizDoc.body?.textContent ?? '');
+      const card = /答题卡共计\s*(\d+)\s*题\s*(\d+)\s*\/\s*(\d+)/.exec(text);
+      if (!card) return null;
+      return { total: Number(card[1]), done: Number(card[2]), expected: Number(card[3]) };
+    };
+    const isCardComplete = (
+      state: { total: number; done: number; expected: number } | null,
+    ): boolean =>
+      Boolean(state && state.total > 0 && state.total === state.done && state.done === state.expected);
+
+    let cardState = readStrictCard();
+    if (cardState && !isCardComplete(cardState) && isLayoutAvailable(quizWin)) {
+      const waitPoll = Math.max(100, Math.min(300, Math.trunc(options.quizPollMs ?? 250)));
+      const syncStart = this.now();
+      while (!this._stop(signal) && this.now() - syncStart < 3000) {
+        await this.sleepFn(waitPoll);
+        cardState = readStrictCard();
+        if (isCardComplete(cardState)) break;
+      }
+    }
+    if (!cardState) {
       this._log('无法确认答题卡完成情况，不提交', 'error');
       this.lastQuizOutcome = 'failed';
       return false;
     }
-    const total = Number(card[1]);
-    const done = Number(card[2]);
-    const expected = Number(card[3]);
-    if (!(total > 0 && total === done && done === expected)) {
-      this._log(`答题卡未完成（${done}/${total}），不提交`, 'error');
+    if (!isCardComplete(cardState)) {
+      this._log(`答题卡未完成（${cardState.done}/${cardState.total}），不提交`, 'error');
       return false;
     }
 
-    const submitCandidates = [...quizDoc.querySelectorAll('span, button, [role="button"]')].filter(
-      (element) => cleanSubmitText(element) === '提交',
-    );
+    const outerSubmitCandidates = this._findVisibleQuizButtons(quizDoc, /^提交$/, {
+      excludeQuestionGroups: true,
+    });
+    const submitCandidates = outerSubmitCandidates.length
+      ? outerSubmitCandidates
+      : this._findVisibleQuizButtons(quizDoc, /^提交$/);
     const submit = submitCandidates.at(-1);
     if (!submit) {
       this._log('未找到单元测试提交按钮', 'error');
       return false;
     }
-    safeClick(submit, this._win);
+    safeClick(submit, quizWin);
     const confirmed = await this._confirmQuizSubmit(quizDoc, options);
     if (!confirmed && !/最终得分/.test(this._quizBodyText(quizDoc))) {
       this._log('单元测试提交后未找到确认按钮，保留未完成', 'error');
