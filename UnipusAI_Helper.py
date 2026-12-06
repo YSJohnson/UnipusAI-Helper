@@ -11176,19 +11176,52 @@ class AISolver:
             tab.get('_unit_id') for tab in pending_done if tab.get('_unit_id')))
         need_fresh = any(tab.get('_leaf_nodes') for tab in pending_done)
         fresh = None
-        row_statuses = None
+        # 平台行状态才能唯一对上“这一行”，先读；叶子进度只用于补充明细。
+        row_statuses = self._read_row_statuses_from_platform(course_home_url, unit_ids)
+        if row_statuses is None:
+            print("  平台目录行状态未取到，改用叶子进度判定")
         if need_fresh:
             fresh = self._read_leaf_progress_from_platform(course_home_url, unit_ids)
             if fresh is None:
                 print("  平台叶子进度未取到，按扫描时的快照判定")
-            row_statuses = self._read_row_statuses_from_platform(course_home_url, unit_ids)
-            if row_statuses is None:
-                print("  平台目录行状态未取到，改用叶子进度判定")
         verdicts = []
         for tab in pending_done:
             tab.pop('unverified_reason', None)
             label = tab.get('display') or tab.get('l1_title', '')
             leaves = tab.get('_leaf_nodes')
+            key = task_key(tab.get('_unit_id'), tab.get('section'), tab.get('l1_title'))
+            progress = fresh.get(key) if fresh is not None else None
+            row_status = row_statuses.get(key) if row_statuses is not None else None
+            if row_status in ('done', 'doing', 'todo'):
+                # 方案 A：平台行级状态优先，即使无叶子映射/叶子为空也以它为准。
+                confirmed = row_status == 'done'
+                rows = leaf_detail_rows(leaves or [], progress)
+                automatable = summarize_automatable_completion(leaves or [], progress)
+                if leaves:
+                    summary = summarize_leaf_completion(leaves, progress)
+                    detail = (f"叶子 {summary['total']}，已完成 {summary['completed']}"
+                              f"，未完成 {len(summary['pending'])}")
+                    pending_text = leaf_pending_text(summary['pending'])
+                    if pending_text:
+                        detail += f"（{pending_text}）"
+                    if automatable['excludedCount']:
+                        detail += (f"，因不可自动化未计入 {automatable['excludedCount']} 个"
+                                   f"（{leaf_excluded_text(automatable['excluded'])}）")
+                    print(f"  叶子进度核对：{label}：{detail}")
+                    if (not confirmed and automatable['complete']
+                            and not summary['complete']):
+                        print(f"  说明：本行仅剩 {automatable['excludedCount']} 个不可自动化叶子"
+                              f"未完成；放宽口径会判完成，但平台仍为"
+                              f"{row_status_text(row_status)}，保持待确认")
+                else:
+                    print(f"  叶子进度核对：{label}：无叶子明细，以平台行状态为准")
+                print(f"  判定：{'完成' if confirmed else '未确认'}"
+                      f"（平台行状态={row_status_text(row_status)}）")
+                tab['_leaf_summary'] = self._leaf_summary_payload(
+                    rows, automatable['excluded'], confirmed, 'platform',
+                    f'平台行状态：{row_status_text(row_status)}', row_status)
+                verdicts.append({'tab': tab, 'confirmed': confirmed})
+                continue
             if leaves is None:
                 print(f"  叶子进度核对：{label}：无叶子映射，沿用本地完成判定")
                 tab['_leaf_summary'] = self._leaf_summary_payload(
@@ -11201,9 +11234,6 @@ class AISolver:
                     [], [], True, 'no_leaf', '该行无叶子')
                 verdicts.append({'tab': tab, 'confirmed': True})
                 continue
-            key = task_key(tab.get('_unit_id'), tab.get('section'), tab.get('l1_title'))
-            progress = fresh.get(key) if fresh is not None else None
-            row_status = row_statuses.get(key) if row_statuses is not None else None
             note = ''
             if fresh is not None and progress is None:
                 note = '（平台未返回该行，按扫描快照判定）'
@@ -11221,27 +11251,13 @@ class AISolver:
                 detail += (f"，因不可自动化未计入 {automatable['excludedCount']} 个"
                            f"（{leaf_excluded_text(automatable['excluded'])}）")
             print(f"  叶子进度核对：{label}：{detail}{note}")
-            if row_status in ('done', 'doing', 'todo'):
-                # 方案 A：以平台自己的行级完成度为最终依据。
-                confirmed = row_status == 'done'
-                basis = 'platform'
-                basis_text = f'平台行状态：{row_status_text(row_status)}'
-                print(f"  判定：{'完成' if confirmed else '未确认'}"
-                      f"（平台行状态={row_status_text(row_status)}）")
-            else:
-                # 读不到行状态时退回原有“全部叶子 100”口径，避免放宽造成误判。
-                confirmed = summary['complete']
-                basis = 'leaves'
-                basis_text = '叶子进度（平台行状态未取到）'
-                print(f"  判定：{'完成' if confirmed else '未确认'}"
-                      f"（按叶子进度，平台行状态未取到）")
-            if (not confirmed and automatable['complete']
-                    and not summary['complete']):
-                print(f"  说明：本行仅剩 {automatable['excludedCount']} 个不可自动化叶子"
-                      f"未完成；放宽口径会判完成，但平台仍为"
-                      f"{row_status_text(row_status) if row_status else '未知'}，保持待确认")
+            # 读不到行状态时退回原有“全部叶子 100”口径，避免放宽造成误判。
+            confirmed = summary['complete']
+            print(f"  判定：{'完成' if confirmed else '未确认'}"
+                  f"（按叶子进度，平台行状态未取到）")
             tab['_leaf_summary'] = self._leaf_summary_payload(
-                rows, automatable['excluded'], confirmed, basis, basis_text, row_status)
+                rows, automatable['excluded'], confirmed, 'leaves',
+                '叶子进度（平台行状态未取到）')
             verdicts.append({'tab': tab, 'confirmed': confirmed})
         return verdicts
 
@@ -11307,7 +11323,7 @@ class AISolver:
                 EC.presence_of_all_elements_located(
                     (By.CSS_SELECTOR, '[class*="unitTabScrollContainer"] > *')))
             from unipus_helper.course_catalog import CourseCatalogMixin
-            statuses = {}
+            collected = {}
             for tab in tabs:
                 if self._should_stop():
                     return None
@@ -11329,11 +11345,15 @@ class AISolver:
                     if not name:
                         continue
                     key = task_key(unit_id, str(row.get('section') or '').strip(), name)
-                    statuses[key] = CourseCatalogMixin._status_key(row.get('status'))
+                    collected.setdefault(key, []).append(
+                        CourseCatalogMixin._status_key(row.get('status')))
         except Exception as exc:
             print(f"  平台目录行状态读取失败：{str(exc)[:80]}")
             logger.warning("平台目录行状态读取失败: %s", exc, exc_info=True)
             return None
+        # 只有唯一匹配到一行时采用平台状态；同名同分节的多行回退到叶子判定。
+        statuses = {key: values[0] for key, values in collected.items()
+                    if len(values) == 1}
         return statuses or None
 
     def _score_is_abnormal(self, score: float) -> bool:

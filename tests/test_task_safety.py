@@ -390,6 +390,25 @@ class TaskCompletionTests(QuietTests):
         self.assertEqual(summary['excludedCount'], 1)
         self.assertEqual(summary['basisText'], '平台行状态：进行中')
 
+    def test_leaf_verdicts_platform_status_wins_when_leaves_empty(self):
+        solver = solver_stub()
+        tabs = [
+            {'l1_title': 'EmptyLeaves', 'display': 'EmptyLeaves', 'section': 'Sec',
+             '_unit_id': 'u1', '_leaf_nodes': []},
+            {'l1_title': 'NoMapping', 'display': 'NoMapping', 'section': 'Sec',
+             '_unit_id': 'u1', '_leaf_nodes': None},
+        ]
+        solver._read_row_statuses_from_platform.return_value = {
+            ('u1', ('sec',), 'emptyleaves'): 'doing',
+            ('u1', ('sec',), 'nomapping'): 'done',
+        }
+        verdicts = m.AISolver._leaf_verdicts(
+            solver, tabs, 'https://ucloud.unipus.cn/app/cmgt/resource-detail/1')
+        self.assertEqual([v['confirmed'] for v in verdicts], [False, True])
+        self.assertEqual(tabs[0]['_leaf_summary']['basis'], 'platform')
+        self.assertEqual(tabs[0]['_leaf_summary']['rowStatusText'], '进行中')
+        self.assertFalse(tabs[0]['_leaf_summary']['confirmed'])
+
     def test_stop_before_platform_check_marks_all_unconfirmed(self):
         solver = solver_stub()
         solver._should_stop.return_value = True
