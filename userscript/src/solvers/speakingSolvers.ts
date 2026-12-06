@@ -36,6 +36,7 @@ import {
   stripSpeakerAndScoreNoise,
   type ResolvedRecordLineSource,
 } from './speaking/blankSpeaking';
+import { runRolePlay } from './speaking/rolePlay';
 
 // --------------------------------------------------------------------------- //
 // 音频下载（LRU 64）
@@ -961,182 +962,37 @@ export async function solveOralAloud(
 }
 
 // --------------------------------------------------------------------------- //
-// 角色扮演
+// 角色扮演（委托独立模块 speaking/rolePlay.ts）
 // --------------------------------------------------------------------------- //
 
-interface RolePlayChild {
-  role?: unknown;
-  name?: unknown;
-  roleName?: unknown;
-  contents?: unknown;
-  content?: unknown;
-  [key: string]: unknown;
-}
-
-function rolePlayAudioUrls(root: Element, roleName: string, recordTimeMs: number): string[] {
-  const urls: string[] = [];
-  for (const fiber of fiberWalk(root)) {
-    const props = fiber.memoizedProps as { question?: { children?: unknown } } | undefined;
-    const question = props?.question;
-    const children = question?.children;
-    if (!Array.isArray(children)) continue;
-    const nodes = children as RolePlayChild[];
-    const matching = nodes.filter((node) => {
-      const label = String(node.role ?? node.name ?? node.roleName ?? '').toLowerCase();
-      return roleName && label && label.includes(roleName.toLowerCase());
-    });
-    const selected = matching.length ? matching : nodes;
-    for (const node of selected) {
-      const contents = (node.contents ?? node.content ?? []) as unknown;
-      if (!Array.isArray(contents)) continue;
-      for (const content of contents) {
-        if (!content || typeof content !== 'object') continue;
-        const record = content as Record<string, unknown>;
-        if (record.type !== 1) continue;
-        const url = String(record.path ?? record.url ?? record.src ?? '').trim();
-        if (/^https?:\/\//i.test(url)) urls.push(url);
-      }
-    }
-    if (urls.length) break;
-  }
-  // 兜底：页面上可见的原声 URL（仅当 fiber 不可用时）。
-  if (!urls.length) {
-    for (const audio of root.querySelectorAll('audio[src]')) {
-      const src = String(audio.getAttribute('src') ?? '');
-      if (/^https?:\/\//i.test(src)) urls.push(src);
-    }
-  }
-  const limit = recordTimeMs > 0 ? Math.ceil(recordTimeMs / 3000) : urls.length;
-  return urls.slice(0, Math.max(1, limit));
-}
-
-function* fiberWalk(element: Element): Generator<Record<string, unknown>> {
-  const record = element as unknown as Record<string, unknown>;
-  let fiber: unknown = null;
-  for (const key of Object.keys(record)) {
-    if (key.startsWith('__reactFiber$') || key.startsWith('__reactInternalInstance$')) {
-      fiber = record[key];
-      break;
-    }
-  }
-  let depth = 0;
-  while (fiber && typeof fiber === 'object' && depth < 12) {
-    yield fiber as Record<string, unknown>;
-    fiber = (fiber as { return?: unknown }).return;
-    depth += 1;
-  }
-}
-
-function rolePlayRecordTimeMs(root: Element): number {
-  for (const fiber of fiberWalk(root)) {
-    const props = fiber.memoizedProps as { question?: { children?: unknown } } | undefined;
-    const children = props?.question?.children;
-    if (!Array.isArray(children)) continue;
-    let total = 0;
-    for (const child of children) {
-      if (!child || typeof child !== 'object') continue;
-      const config = (child as { config?: { recordTime?: unknown } }).config;
-      const value = Number(config?.recordTime ?? 0);
-      if (Number.isFinite(value) && value > 0) total += value;
-    }
-    if (total > 0) return total;
-  }
-  return 0;
-}
-
-/** 角色扮演：选角色 → 读原声 → 队列注入 → 点座位 → 等全部得分。 */
+/** 角色扮演：选角色 → 读原声（fail-closed） → 队列注入 → 点座位 → 等全部得分。 */
 export async function solveRolePlay(
   question: Question,
   deps: SpeakingDeps = {},
 ): Promise<boolean> {
   const log = loggerOf(deps.log, deps.logger);
   const win = resolveWin(deps);
-  const root =
-    question.element?.querySelector('.role-play-wrapper') ?? question.element ?? null;
-  if (!root) return false;
-  const seat = first(root, ['.role-reply .record-seat'], win);
-  if (!seat) return false;
-  const roleLabel = first(root, ['.role-list label.label', '.role-list label'], win);
-  if (roleLabel) {
-    safeClick(roleLabel, win) || jsMouseClick(roleLabel, win);
-  }
-  const roleName = roleLabel
-    ? textOf(roleLabel).replace(/^[A-Za-z][.、:：]\s*/, '')
-    : '';
-  if (!(await waitFor(deps, () => isReallyVisible(seat, win), deps.cardTimeoutMs ?? 6000, 100))) {
-    return false;
-  }
-
-  const recordTimeMs =
-    rolePlayRecordTimeMs(root) ||
-    Number((deps.config as { recordTime?: unknown })?.recordTime ?? 0) ||
-    0;
-  const urls = rolePlayAudioUrls(root, roleName, recordTimeMs);
-  if (!urls.length) {
-    log('   角色扮演未找到原声台词');
-    return false;
-  }
-  const audioBuffers: ArrayBuffer[] = [];
-  for (const url of urls) {
-    const bytes = await (deps.fetchAudio ?? ((value) => fetchAudioBytes(value)))(url);
-    if (!bytes) {
-      log('   角色扮演原声下载失败');
-      return false;
-    }
-    audioBuffers.push(bytes);
-  }
-  const mic = virtualMicOf(win);
-  if (!mic) return false;
-  const decoded = await decodeBuffers(win, audioBuffers);
-  if (!decoded.length) {
-    log('   角色扮演音频解码失败');
-    return false;
-  }
-  const now = nowDeps(deps);
-  const start = now();
-  try {
-    if (mic.pushRolePlayBuffers) mic.pushRolePlayBuffers(decoded);
-    mic.arm(true);
-    safeClick(seat, win);
-    const timeout = deps.rolePlayTimeoutMs ?? clamp(recordTimeMs * 2 + 60000, 90000, 600000);
-    for (;;) {
-      if (deps.signal?.aborted) return false;
-      const scores = queryAll(root, '.role-reply .score:not(.hide)', win);
-      const numeric = scores
-        .map((score) => scoreOf(score))
-        .filter((value): value is number => value !== null);
-      const rows = queryAll(root, '.role-reply .list-item-review', win);
-      const last = rows[rows.length - 1];
-      const lastAudio = last?.querySelector('audio');
-      const finished =
-        !last ||
-        (lastAudio ? (lastAudio as HTMLAudioElement).paused || (lastAudio as HTMLAudioElement).ended : true);
-      if (
-        decoded.length > 0 &&
-        numeric.length >= decoded.length &&
-        numeric.every((value) => value >= 0) &&
-        finished
-      ) {
-        return true;
-      }
-      if (now() - start >= timeout) {
-        log('   角色扮演等待得分超时');
-        return false;
-      }
-      try {
-        await sleepDeps(deps)(500);
-      } catch {
-        return false;
-      }
-    }
-  } finally {
-    try {
-      mic.clearRolePlayQueue?.();
-    } catch {
-      // ignore
-    }
-    disarmVirtualMic(win);
-  }
+  return runRolePlay(
+    question,
+    {
+      win,
+      config: deps.config as Record<string, unknown> | undefined,
+      log,
+      now: nowDeps(deps),
+      sleepFn: sleepDeps(deps),
+      signal: deps.signal,
+      fetchAudio: deps.fetchAudio,
+      rolePlayTimeoutMs: deps.rolePlayTimeoutMs,
+      cardTimeoutMs: deps.cardTimeoutMs,
+    },
+    {
+      fetchAudioBytes: (url) => fetchAudioBytes(url),
+      virtualMicOf: (w) => virtualMicOf(w),
+      decodeBuffers: (w, buffers) => decodeBuffers(w, [...buffers]),
+      disarmVirtualMic: (w) => disarmVirtualMic(w),
+      leadPad: RECORD_LEAD_PAD,
+    },
+  );
 }
 
 // --------------------------------------------------------------------------- //

@@ -28,6 +28,10 @@ import {
   validateRecordOfficialScripts,
 } from '../src/solvers/speaking/blankSpeaking';
 import {
+  roleChildLabel,
+  rolePlayAudioUrls,
+} from '../src/solvers/speaking/rolePlay';
+import {
   detectPopupQuestion,
   preprocessAudioTranscriptIfNeeded,
   solveAudioQuestion,
@@ -4562,5 +4566,344 @@ describe('v2 blank speaking module & multiline dialogue regressions', () => {
       expect(askSpy).not.toHaveBeenCalled();
       expect(recordSpy).not.toHaveBeenCalled();
     }
+  });
+});
+
+describe('v2 role-play module regressions', () => {
+  it('parses an unselected Step-1 role-play container with a role_play placeholder item', () => {
+    const { win, doc } = createWindow(`
+      <div class="layoutBody-container">
+        <div class="role-play-wrapper">
+          <div class="role-list">
+            <label class="label">A. Anna</label>
+            <label class="label">B. Ben</label>
+          </div>
+        </div>
+      </div>
+    `);
+    const parsed = new V2QuestionParser({ win }).parseAll(doc);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].q_type).toBe(QuestionType.RECORD);
+    expect(parsed[0].needs_speech_script).toBe(false);
+    expect(parsed[0].record_items).toHaveLength(1);
+    expect(parsed[0].record_items?.[0].role_play).toBe(true);
+  });
+
+  it('supports object role.name and fails closed (returns []) when target role does not match', () => {
+    const { doc } = createWindow(`<div class="role-play-wrapper" id="rp-root"></div>`);
+    const root = doc.getElementById('rp-root')!;
+    Object.defineProperty(root, '__reactFiber$rp', {
+      enumerable: true,
+      configurable: true,
+      value: {
+        memoizedProps: {
+          question: {
+            children: [
+              {
+                role: { name: 'Anna' },
+                contents: [{ type: 1, path: 'https://cdn.example/anna-1.mp3' }],
+              },
+              {
+                role: { name: 'Ben' },
+                contents: [{ type: 1, path: 'https://cdn.example/ben-1.mp3' }],
+              },
+            ],
+          },
+        },
+        return: null,
+      },
+    });
+    expect(roleChildLabel({ role: { name: 'Anna' } })).toBe('Anna');
+    expect(rolePlayAudioUrls(root, 'Anna')).toEqual(['https://cdn.example/anna-1.mp3']);
+
+    // 角色名不匹配必须 fail-closed 返回空数组并打告警，绝不兜底播放所有角色
+    const logs: string[] = [];
+    expect(rolePlayAudioUrls(root, 'Charlie', { log: (m) => logs.push(m) })).toEqual([]);
+    expect(logs.some((m) => m.includes('拒绝兜底播放全部角色'))).toBe(true);
+  });
+
+  it('finishes role-play once all lines are scored even if virtual mic queue still has an unconsumed entry', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layoutBody-container">
+        <div class="role-play-wrapper" id="rp-wrap">
+          <div class="role-list"><label class="label">A. Anna</label></div>
+          <div class="role-reply">
+            <div class="record-seat" id="rp-seat">开始</div>
+            <div class="list-item-review">
+              <span class="role">Anna</span>
+              <span class="score hide" id="rp-score-1"></span>
+            </div>
+          </div>
+        </div>
+      </div>
+    `);
+    const wrap = doc.getElementById('rp-wrap')!;
+    Object.defineProperty(wrap, '__reactFiber$rp2', {
+      enumerable: true,
+      configurable: true,
+      value: {
+        memoizedProps: {
+          question: {
+            children: [
+              {
+                role: { name: 'Anna' },
+                config: { recordTime: 5000 },
+                contents: [{ type: 1, path: 'https://cdn.example/anna-only.mp3' }],
+              },
+            ],
+          },
+        },
+        return: null,
+      },
+    });
+    const scoreEl = doc.getElementById('rp-score-1')!;
+    doc.getElementById('rp-seat')!.addEventListener('click', () => {
+      scoreEl.classList.remove('hide');
+      scoreEl.textContent = '95';
+    });
+    const mic = {
+      armed: false,
+      calls: 0,
+      dur: 1,
+      srcDur: 1,
+      pad: 0.8,
+      maxDur: 0,
+      rolePlayQueue: [] as AudioBuffer[],
+      pushRolePlayBuffers(bufs: AudioBuffer[]) {
+        this.rolePlayQueue = [...bufs];
+      },
+      clearRolePlayQueue() {
+        this.rolePlayQueue = [];
+      },
+      arm(flag: boolean) {
+        this.armed = flag;
+        return this.getState();
+      },
+      // 故意让 queued 保持为 1（模拟平台少触发一次 getUserMedia），验证不会死卡 90s
+      getState: () => ({ armed: mic.armed, calls: 0, dur: 1, queued: 1 }),
+      ctxOf: () => ({
+        decodeAudioData: async () => ({
+          duration: 1.0,
+          sampleRate: 16000,
+          numberOfChannels: 1,
+          getChannelData: () => new Float32Array(16000),
+        }),
+      }),
+    };
+    (win as unknown as { __ucRec: typeof mic }).__ucRec = mic;
+
+    const clock = fakeClock();
+    const ok = await solveRolePlay(
+      {
+        number: 1,
+        text: '角色扮演',
+        q_type: QuestionType.RECORD,
+        element: doc.querySelector('.layoutBody-container'),
+        record_items: [{ role_play: true }],
+      },
+      {
+        win,
+        config: DEFAULT_CONFIG,
+        fetchAudio: async () => new Uint8Array([1, 2, 3]).buffer,
+        now: clock.now,
+        sleepFn: (ms) => clock.sleepFn(ms),
+      },
+    );
+    expect(ok).toBe(true);
+    expect(mic.armed).toBe(false);
+    expect(mic.rolePlayQueue).toEqual([]);
+  });
+
+  it('refuses to queue unattributed multi-role audio when Fiber is absent, and never queues another role audio', async () => {
+    // 场景 A：无 Fiber 且根容器内两个角色均有非回放 <audio[src]>，无行级 .role 归属
+    // 即使调用方明确传入目标角色 Anna，也必须 fail-closed 保持未完成、绝不把 Ben 的音频入队
+    const { win, doc } = createWindow(`
+      <div class="layoutBody-container">
+        <div class="role-play-wrapper" id="rp-no-fiber">
+          <div class="role-list">
+            <label class="label">A. Anna</label>
+            <label class="label">B. Ben</label>
+          </div>
+          <div class="role-reply">
+            <button class="record-seat">开始</button>
+            <audio src="https://cdn.example/anna-1.mp3"></audio>
+            <audio src="https://cdn.example/ben-1.mp3"></audio>
+          </div>
+        </div>
+      </div>
+    `);
+    const root = doc.getElementById('rp-no-fiber')!;
+    const logs: string[] = [];
+    expect(rolePlayAudioUrls(root, 'Anna', { log: (m) => logs.push(m) })).toEqual([]);
+    expect(logs.some((m) => m.includes('拒绝盲扫排队'))).toBe(true);
+
+    const fetched: string[] = [];
+    const pushed: AudioBuffer[][] = [];
+    const mic = {
+      armed: false,
+      calls: 0,
+      dur: 0,
+      srcDur: 0,
+      pad: 0.8,
+      maxDur: 0,
+      rolePlayQueue: [] as AudioBuffer[],
+      pushRolePlayBuffers(bufs: AudioBuffer[]) {
+        pushed.push(bufs);
+        this.rolePlayQueue.push(...bufs);
+      },
+      clearRolePlayQueue() {
+        this.rolePlayQueue = [];
+      },
+      arm(flag: boolean) {
+        this.armed = flag;
+        return this.getState();
+      },
+      getState: () => ({ armed: mic.armed, calls: 0, dur: 0, queued: mic.rolePlayQueue.length }),
+      ctxOf: () => ({
+        decodeAudioData: async () => ({ duration: 1 } as AudioBuffer),
+      }),
+    };
+    (win as unknown as { __ucRec: typeof mic }).__ucRec = mic;
+
+    const ok = await solveRolePlay(
+      {
+        number: 1,
+        text: '角色扮演',
+        q_type: QuestionType.RECORD,
+        element: doc.querySelector('.layoutBody-container'),
+        record_items: [{ role_play: true }],
+      },
+      {
+        win,
+        config: DEFAULT_CONFIG,
+        fetchAudio: async (url) => {
+          fetched.push(url);
+          return new Uint8Array([1, 2, 3]).buffer;
+        },
+        sleepFn: async () => undefined,
+      },
+    );
+    expect(ok).toBe(false);
+    expect(fetched).toEqual([]);
+    expect(pushed).toEqual([]);
+
+    // 场景 B：无 Fiber 但每条音频都在带明确 .role 的 .list-item-review 行内时，仅返回目标角色音频，绝不含另一角色
+    const { doc: attributedDoc } = createWindow(`
+      <div class="role-play-wrapper" id="rp-attributed">
+        <div class="role-reply">
+          <div class="list-item-review">
+            <span class="role">Anna</span>
+            <audio src="https://cdn.example/anna-row.mp3"></audio>
+          </div>
+          <div class="list-item-review">
+            <span class="role">Ben</span>
+            <audio src="https://cdn.example/ben-row.mp3"></audio>
+          </div>
+        </div>
+      </div>
+    `);
+    const attributedUrls = rolePlayAudioUrls(
+      attributedDoc.getElementById('rp-attributed')!,
+      'Anna',
+    );
+    expect(attributedUrls).toEqual(['https://cdn.example/anna-row.mp3']);
+    expect(attributedUrls).not.toContain('https://cdn.example/ben-row.mp3');
+  });
+
+  it('fails closed without queuing when target role prefix matches multiple distinct role names', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layoutBody-container">
+        <div class="role-play-wrapper" id="rp-ambiguous">
+          <div class="role-list">
+            <label class="label">A. Ann</label>
+            <label class="label">B. Ben</label>
+          </div>
+          <div class="role-reply">
+            <button class="record-seat">开始</button>
+            <div class="list-item-review">
+              <span class="role">Ann</span>
+              <span class="score hide"></span>
+            </div>
+          </div>
+        </div>
+      </div>
+    `);
+    const wrap = doc.getElementById('rp-ambiguous')!;
+    Object.defineProperty(wrap, '__reactFiber$rpAmbig', {
+      enumerable: true,
+      configurable: true,
+      value: {
+        memoizedProps: {
+          question: {
+            children: [
+              {
+                role: { name: 'Anna' },
+                contents: [{ type: 1, path: 'https://cdn.example/anna-line.mp3' }],
+              },
+              {
+                role: { name: 'Anne' },
+                contents: [{ type: 1, path: 'https://cdn.example/anne-line.mp3' }],
+              },
+            ],
+          },
+        },
+        return: null,
+      },
+    });
+
+    const logs: string[] = [];
+    expect(rolePlayAudioUrls(wrap, 'Ann', { log: (m) => logs.push(m) })).toEqual([]);
+    expect(logs.some((m) => m.includes('同时命中多个不同角色'))).toBe(true);
+
+    const fetched: string[] = [];
+    const pushed: AudioBuffer[][] = [];
+    const mic = {
+      armed: false,
+      calls: 0,
+      dur: 0,
+      srcDur: 0,
+      pad: 0.8,
+      maxDur: 0,
+      rolePlayQueue: [] as AudioBuffer[],
+      pushRolePlayBuffers(bufs: AudioBuffer[]) {
+        pushed.push(bufs);
+        this.rolePlayQueue.push(...bufs);
+      },
+      clearRolePlayQueue() {
+        this.rolePlayQueue = [];
+      },
+      arm(flag: boolean) {
+        this.armed = flag;
+        return this.getState();
+      },
+      getState: () => ({ armed: mic.armed, calls: 0, dur: 0, queued: mic.rolePlayQueue.length }),
+      ctxOf: () => ({
+        decodeAudioData: async () => ({ duration: 1 } as AudioBuffer),
+      }),
+    };
+    (win as unknown as { __ucRec: typeof mic }).__ucRec = mic;
+
+    const ok = await solveRolePlay(
+      {
+        number: 1,
+        text: '角色扮演',
+        q_type: QuestionType.RECORD,
+        element: doc.querySelector('.layoutBody-container'),
+        record_items: [{ role_play: true }],
+      },
+      {
+        win,
+        config: DEFAULT_CONFIG,
+        fetchAudio: async (url) => {
+          fetched.push(url);
+          return new Uint8Array([1, 2, 3]).buffer;
+        },
+        sleepFn: async () => undefined,
+      },
+    );
+    expect(ok).toBe(false);
+    expect(fetched).toEqual([]);
+    expect(pushed).toEqual([]);
+    expect(mic.rolePlayQueue).toEqual([]);
   });
 });
