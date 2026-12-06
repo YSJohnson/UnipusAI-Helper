@@ -30,7 +30,12 @@ import {
   safeClick,
   waitForCondition,
 } from './domUtils';
-import { isPublishPage, playerDirectoryTarget } from './playerDetect';
+import {
+  hasLegacyMenuCatalog,
+  isPublishPage,
+  LEGACY_MENU_CATALOG_SELECTOR,
+  playerDirectoryTarget,
+} from './playerDetect';
 
 // --------------------------------------------------------------------------- //
 // 选择器常量（spec_modules.md §5.1）
@@ -197,9 +202,97 @@ export interface ReadTaskItem {
   status: string;
   compulsory: boolean;
   section: string;
+  unitLabel?: string;
+  unitIdx?: number;
   element: Element;
   nameElement: Element | null;
   statusElement: Element | null;
+}
+
+function legacyMenuItemStatus(li: Element): string {
+  if (li.querySelector('.icon-yiwancheng-')) return '已完成';
+  if (li.querySelector('.icon-jinhangzhong')) return '进行中';
+  if (li.querySelector('.icon-todo')) return '未开始';
+  return '';
+}
+
+function readLegacyMenuBoxTasks(
+  doc: Document,
+  win: Window | null,
+): ReadTaskItem[] {
+  const root =
+    doc.querySelector('#menuBox.student-menu-ucontent, [class*="menupage--menupageBox"]') ??
+    doc;
+  const uls = [...root.querySelectorAll('ul')].filter((ul) =>
+    Boolean(ul.querySelector('li.group.courseware')),
+  );
+  // 若存在嵌套 ul，只保留最外层 ul（保留其中的 li.unit / li.section 上下文），避免同一任务节点被重复扫描。
+  const topUls = uls.filter(
+    (ul) => !uls.some((other) => other !== ul && other.contains(ul)),
+  );
+  const containers = topUls.length ? topUls : [root];
+  const out: ReadTaskItem[] = [];
+  const seenLi = new Set<Element>();
+  let globalIndex = 0;
+
+  const ownMenuLabel = (li: Element): string => {
+    const ownName = [...li.querySelectorAll('.name')].find(
+      (node) => node.closest('li') === li,
+    );
+    if (ownName) return cleanText(elementText(ownName));
+    const clone = li.cloneNode(true) as Element;
+    for (const nested of clone.querySelectorAll('ul, ol, li')) {
+      nested.remove();
+    }
+    return cleanText(elementText(clone));
+  };
+
+  containers.forEach((container, ulIndex) => {
+    let unitLabel = '';
+    let unitIdx = ulIndex;
+    let section = '';
+    const items = [...container.querySelectorAll('li.unit, li.section, li.group.courseware')];
+    for (const li of items) {
+      if (li.matches('li.unit')) {
+        unitLabel = ownMenuLabel(li);
+        const unitMatch = UNIT_NUMBER_RE.exec(unitLabel);
+        unitIdx = unitMatch ? Math.max(0, Number(unitMatch[1]) - 1) : ulIndex;
+        section = '';
+        continue;
+      }
+      if (li.matches('li.section')) {
+        section = ownMenuLabel(li);
+        continue;
+      }
+      if (!li.matches('li.group.courseware')) continue;
+      if (seenLi.has(li)) continue;
+      seenLi.add(li);
+      const index = globalIndex;
+      globalIndex += 1;
+      if (!visible(li, win)) continue;
+      const anchorEl = li.querySelector('.name a') as Element | null;
+      const nameEl = anchorEl ?? (li.querySelector('.name') as Element | null);
+      const rawTitle = cleanText(anchorEl?.getAttribute('title') ?? '');
+      const name = rawTitle || cleanText(elementText(nameEl));
+      if (!name) continue;
+      const status = legacyMenuItemStatus(li);
+      const statusEl = li.querySelector('.passIcon') as Element | null;
+      const compulsory = Boolean(li.querySelector('.icon-bixiu'));
+      out.push({
+        index,
+        name,
+        status,
+        compulsory,
+        section,
+        unitLabel,
+        unitIdx,
+        element: li,
+        nameElement: nameEl,
+        statusElement: statusEl,
+      });
+    }
+  });
+  return out;
 }
 
 /** `READ_TASKS_JS` 的 1:1 移植。 */
@@ -211,6 +304,9 @@ export function readVisibleTasks(
   if (!target) return [];
   const resolvedWin = resolveWindow(win ?? windowOf(target));
   const all = [...target.querySelectorAll(TASK_ITEM_SELECTOR)];
+  if (!all.length && hasLegacyMenuCatalog(target)) {
+    return readLegacyMenuBoxTasks(target, resolvedWin);
+  }
   const out: ReadTaskItem[] = [];
   all.forEach((el, index) => {
     if (!visible(el, resolvedWin)) return;
@@ -785,7 +881,10 @@ export async function scanCourseDirectory(
     let container: Element | null = null;
     try {
       container = await waitForCondition(
-        () => doc?.querySelector(UNIT_TAB_CONTAINER) ?? null,
+        () =>
+          doc?.querySelector(UNIT_TAB_CONTAINER) ??
+          doc?.querySelector(LEGACY_MENU_CATALOG_SELECTOR) ??
+          null,
         waitMs,
         100,
         signal,
@@ -795,7 +894,74 @@ export async function scanCourseDirectory(
     }
     if (!container) throw new Error('课程目录加载超时');
 
-    const unitTabs = [...container.children];
+    const unitTabRoot = doc.querySelector(UNIT_TAB_CONTAINER);
+    if (!unitTabRoot && hasLegacyMenuCatalog(doc)) {
+      const legacyItems = readLegacyMenuBoxTasks(doc, win);
+      const directoryUrl = route;
+      const unitNames = new Set(
+        legacyItems.map((item) => item.unitLabel || '').filter(Boolean),
+      );
+      emitCatalogLog(
+        logger,
+        `旧版课程目录页，找到 ${unitNames.size || 1} 个 Unit，${legacyItems.length} 项任务`,
+      );
+      const perUnitNameCounts = new Map<string, number>();
+      for (const item of legacyItems) {
+        const [unitDisplay, unitPreview] = parseUnitLabel(item.unitLabel || '');
+        if (options.currentUnitOnly && playerUnit) {
+          const expectedUnit = UNIT_NUMBER_RE.exec(unitDisplay)?.[1];
+          const playerUnitNum = /(\d+)/.exec(playerUnit)?.[1];
+          if (expectedUnit && playerUnitNum && expectedUnit !== playerUnitNum) {
+            continue;
+          }
+        }
+        const name = item.name.trim();
+        if (!name) continue;
+        const unitKey = `${item.unitIdx ?? 0}::${name}`;
+        const occurrence = perUnitNameCounts.get(unitKey) ?? 0;
+        perUnitNameCounts.set(unitKey, occurrence + 1);
+        const sectionTitle = item.section.trim();
+        tabs.push({
+          l1_idx: tabs.length,
+          l2_idx: -1,
+          l1_title: name,
+          l2_title: sectionTitle,
+          display: formatTaskDisplay(
+            item.compulsory,
+            unitDisplay,
+            sectionTitle,
+            name,
+            item.status,
+          ),
+          is_l2: false,
+          is_compulsory: item.compulsory,
+          unit_label: unitDisplay,
+          unit_is_preview: unitPreview,
+          section: sectionTitle,
+          status: statusKey(item.status),
+          status_text: item.status.trim(),
+          _element: item.nameElement ?? item.element,
+          _unit_idx: item.unitIdx ?? 0,
+          _unit_id: '',
+          _section_title: sectionTitle,
+          _name_occurrence: occurrence,
+          _directory_url: directoryUrl,
+        });
+      }
+      if (tabs.length && !signal?.aborted && options.enrich !== false) {
+        await enrichTaskGrading(tabs, {
+          doc,
+          win,
+          logger,
+          fetchGradingFn: options.fetchGradingFn,
+          route,
+          signal,
+        });
+      }
+      return tabs;
+    }
+
+    const unitTabs = [...(unitTabRoot ?? container).children];
     emitCatalogLog(logger, `课程目录页，找到 ${unitTabs.length} 个 Unit`);
 
     const unitInfos: UnitTabInfo[] = unitTabs.map((unitTab, index) => {
