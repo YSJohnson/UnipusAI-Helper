@@ -10661,6 +10661,13 @@ def _describe_submit_timeout_state(driver, net_state: Optional[Dict[str, Any]] =
 
 class AISolver:
 
+    # 只有“正文锚点还没渲染出来”才适合换标签页重开；其余锚点错误属于数据问题，重开无用
+    ANCHOR_MISSING_REASONS = (
+        '新版任务没有明确的正文锚点',
+        '没有当前任务锚点',
+        '找不到当前任务正文锚点',
+    )
+
     def __init__(self, driver, config: Config):
         self.driver = driver
         self.config = config
@@ -13198,11 +13205,15 @@ class AISolver:
                 print(f'    单元测试处理失败: {str(exc)[:100]}')
                 return False
 
-    def _publish_prepare_scope(self, task_name: str = '', timeout: float = 30.0) -> bool:
+    def _publish_prepare_scope(self, task_name: str = '', timeout: float = 45.0) -> bool:
         self._publish_scope = None
         deadline = time.monotonic() + timeout
+        reopened = False
+        anchor_missing_since = None
+        retryable = bool(task_name) and not task_name.startswith('quick_current_page_')
         reason = '未能进入任务内容'
         while not self._should_stop() and time.monotonic() < deadline:
+            anchor_missing = False
             try:
                 route = self._publish_current_url()
                 frame = PublishPlayer.find_frame(self.driver)
@@ -13232,7 +13243,25 @@ class AISolver:
                     return True
             except Exception as exc:
                 reason = str(exc)
-            if self.stop_requested.wait(0.2):
+                anchor_missing = any(marker in reason for marker in self.ANCHOR_MISSING_REASONS)
+            if anchor_missing:
+                # 连续缺失计时：中途出现其他错误（如等待 iframe）时清零，避免瞬时缺失立刻触发
+                if anchor_missing_since is None:
+                    anchor_missing_since = time.monotonic()
+            else:
+                anchor_missing_since = None
+            if (retryable and not reopened and anchor_missing_since is not None
+                    and time.monotonic() - anchor_missing_since >= 15.0):
+                reopened = True
+                anchor_missing_since = None
+                print("    阅读器未渲染出任务锚点，改用新标签页重新打开...")
+                if self._publish_open_task_in_new_tab():
+                    # 新标签页要重新加载整章：5 秒固定等待之外再留满 25 秒加载余量
+                    deadline = max(deadline, time.monotonic() + 5.0 + 25.0)
+                    if self.stop_requested.wait(5.0):
+                        return False
+                    continue
+            if self.stop_requested.wait(0.3):
                 return False
         print(f"    无法确认当前任务范围：{reason}，停止当前任务")
         return False
@@ -13850,6 +13879,72 @@ class AISolver:
             return self.driver.current_url or ''
         except Exception:
             return ''
+
+    def _publish_open_task_in_new_tab(self) -> bool:
+        """阅读器会话偶发只挂载首屏正文；在新标签页重开可恢复完整渲染。"""
+        url = self._publish_current_url()
+        if not url or urlsplit(url).scheme not in ('http', 'https'):
+            return False
+        PublishPlayer.reset(self.driver)
+        try:
+            previous = self.driver.current_window_handle
+        except Exception:
+            return False
+        new_handle = None
+        try:
+            self.driver.switch_to.new_window('tab')
+            new_handle = self.driver.current_window_handle
+            # 新标签页是新的 Page target，启动阶段注入的脚本和保活设置不会自动继承
+            self._publish_rearm_new_tab(self.driver)
+            self.driver.get(url)
+        except Exception as exc:
+            print(f"    新标签页打开任务失败：{str(exc)[:80]}")
+            self._publish_restore_after_failed_tab(new_handle, previous)
+            return False
+        # 关掉旧标签页，否则整轮任务会累积多个仍停在「单元学习规则」弹窗上的阅读器窗口
+        if previous and previous != new_handle:
+            try:
+                self.driver.switch_to.window(previous)
+                self.driver.execute_script('window.onbeforeunload = null;')
+                self.driver.close()
+            except Exception:
+                pass
+            try:
+                self.driver.switch_to.window(new_handle)
+            except Exception as exc:
+                print(f"    关闭旧标签页后切换失败：{str(exc)[:80]}")
+                return False
+        self.publish_executor.dismiss_rules_popup()
+        return True
+
+    @staticmethod
+    def _publish_rearm_new_tab(driver) -> None:
+        """补装启动阶段只作用于原 Page target 的注入脚本与后台保活设置。"""
+        scripts = [
+            "Object.defineProperty(navigator, 'webdriver', {get: () => false});",
+            RECORD_MIC_BOOTSTRAP_JS,
+        ]
+        for source in scripts:
+            try:
+                driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": source})
+            except Exception as exc:
+                print(f"    新标签页脚本注入失败：{str(exc)[:80]}")
+        # 焦点/生命周期保活与后台可见性守卫和启动阶段共用同一实现
+        UCampusBot._apply_background_keepalive(driver)
+
+    def _publish_restore_after_failed_tab(self, new_handle, previous) -> None:
+        """新标签页加载失败时关掉空白页并切回原标签，避免后续在空白页空转。"""
+        try:
+            if new_handle and new_handle != previous:
+                self.driver.switch_to.window(new_handle)
+                self.driver.close()
+        except Exception:
+            pass
+        try:
+            if previous:
+                self.driver.switch_to.window(previous)
+        except Exception:
+            pass
 
     def _publish_content_length(self) -> int:
         with PublishFrameContext(self.driver) as context:
