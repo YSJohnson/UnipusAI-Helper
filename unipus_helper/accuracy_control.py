@@ -286,7 +286,10 @@ def _parse_banked_values(answer: str, expected_count: int) -> List[str]:
 
 
 def _format_numbered(values: Sequence[str]) -> str:
-    return " ".join(f"{idx + 1}.{val}" for idx, val in enumerate(values) if val)
+    return " ".join(
+        f"{idx + 1}{'. ' if val[0].isdigit() else '.'}{val}"
+        for idx, val in enumerate(values) if val
+    )
 
 
 def _perturb_free_text(value: str, hint: str, rng: random.Random) -> str:

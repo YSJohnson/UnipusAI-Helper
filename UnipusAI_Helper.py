@@ -13814,14 +13814,23 @@ class AISolver:
         cleaned = re.sub(r'(?<=\d\.)\s*\(\s*\d+\s*\)', ' ', cleaned)
         return re.sub(r'[ \t]+', ' ', cleaned).strip()
 
+    @staticmethod
+    def _format_numbered_blank_answers(values: List[str]) -> str:
+        parts = []
+        for index, value in enumerate(values):
+            if not value:
+                continue
+            sep = '. ' if value[0].isdigit() else '.'
+            parts.append(f'{index + 1}{sep}{value}')
+        return ' '.join(parts)
+
     def _normalize_fill_answer_capitalization(self, question: Question, answer: str) -> str:
         count = question.answer_count or 1
         values = AnswerExecutor._parse_banked_answer(answer, count)
         if not values or not any(values):
             return answer
         values = self._capitalize_sentence_initial_answers(question.text, values)
-        return ' '.join(f'{index + 1}.{value}'
-                        for index, value in enumerate(values) if value)
+        return self._format_numbered_blank_answers(values)
 
     @staticmethod
     def _capitalize_sentence_initial_answers(text: str, values: List[str]) -> List[str]:
@@ -13853,8 +13862,7 @@ class AISolver:
         parse_count = max(offset + count, total_blanks)
         parsed = AnswerExecutor._parse_banked_answer(answer, parse_count)
         values = parsed[offset:offset + count]
-        return ' '.join(f'{index + 1}.{value}'
-                        for index, value in enumerate(values) if value)
+        return AISolver._format_numbered_blank_answers(values)
 
     def _publish_advance_page(self) -> bool:
         before_url = self._publish_current_url()
