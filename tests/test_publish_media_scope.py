@@ -61,6 +61,7 @@ class FakeDriver:
         self.wrappers = wrappers
         self.play_calls = []
         self.marked = []
+        self.progress = None
 
     def find_elements(self, by, selector):
         if by == By.CSS_SELECTOR and 'insert-video' in selector:
@@ -85,6 +86,8 @@ class FakeDriver:
             media = args[0]
             return getattr(media, 'duration', 0)
         if 'v.ended' in script:
+            if self.progress is not None:
+                return dict(self.progress)
             media = args[0]
             duration = float(getattr(media, 'duration', 0) or 0)
             return {'ended': True, 'error': False, 'code': 0, 't': duration,
@@ -93,6 +96,17 @@ class FakeDriver:
             self.marked.append(args[0])
             return None
         return None
+
+
+class _Clock:
+    """每次读秒推进 0.5 秒，让无进度的播放循环走到停滞/超时分支。"""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        self.now += 0.5
+        return self.now
 
 
 def make_solver(wrappers):
@@ -114,12 +128,12 @@ def make_solver(wrappers):
 
 
 class PublishMediaTraversalTests(unittest.TestCase):
-    def test_all_video_nodes_are_played_and_short_audio_skipped(self):
+    def test_all_video_nodes_are_played_and_only_vocab_audio_skipped(self):
         wrappers = [
             FakeWrapper('v1', 'insert-video', FakeMedia(20)),
             FakeWrapper('v2', 'insert-video', FakeMedia(30)),
             FakeWrapper('v3', 'insert-video', FakeMedia(40)),
-            FakeWrapper('a1', 'insert-audio', FakeMedia(1)),    # 词汇发音图标
+            FakeWrapper('a1', 'insert-audio', FakeMedia(4)),     # 普通短听力，必须播放
             FakeWrapper('a2', 'insert-audio', FakeMedia(25, vocab=True)),
             FakeWrapper('a3', 'insert-audio', FakeMedia(25)),
         ]
@@ -128,12 +142,27 @@ class PublishMediaTraversalTests(unittest.TestCase):
         with patch.object(helper, 'PublishFrameContext', _FrameContext), \
                 contextlib.redirect_stdout(out):
             played = AISolver._publish_play_task_media(solver, reset_failed=True)
-        self.assertEqual(played, 4)  # 3 个视频 + 1 个正常音频
-        self.assertEqual(len(solver.driver.play_calls), 4)
+        self.assertEqual(played, 5)  # 3 个视频 + 2 个普通音频（含 4 秒短听力）
+        self.assertEqual(len(solver.driver.play_calls), 5)
         log = out.getvalue()
-        self.assertEqual(log.count('播放完成'), 4)
-        self.assertEqual(log.count('跳过（疑似词汇发音图标短音频）'), 2)
+        self.assertEqual(log.count('播放完成'), 5)
+        self.assertEqual(log.count('跳过（词汇容器内的发音控件）'), 1)
         self.assertFalse(solver._publish_media_failed)
+
+    def test_video_near_end_without_ended_is_not_reported_complete(self):
+        media = FakeMedia(10)
+        wrapper = FakeWrapper('v1', 'insert-video', media)
+        solver = make_solver([wrapper])
+        solver.driver.progress = {'ended': False, 'error': False, 'code': 0,
+                                  't': 9.5, 'paused': True, 'ready': 4}
+        out = io.StringIO()
+        with patch.object(helper, 'PublishFrameContext', _FrameContext), \
+                patch.object(helper.time, 'monotonic', side_effect=_Clock()), \
+                contextlib.redirect_stdout(out):
+            played = AISolver._publish_play_task_media(solver, reset_failed=True)
+        self.assertEqual(played, 0)
+        self.assertTrue(solver._publish_media_failed)
+        self.assertNotIn('：播放完成', out.getvalue())
 
     def test_rejected_play_is_retried_and_still_played(self):
         media = FakeMedia(15)

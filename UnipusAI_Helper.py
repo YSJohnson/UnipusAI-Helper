@@ -13057,8 +13057,7 @@ class AISolver:
                 count += 1
             return count
 
-    # 短音频（词汇发音图标等）不作为任务音视频播放；只跳过音频，视频一律处理
-    PUBLISH_SHORT_AUDIO_SECONDS = 5.0
+    # 只按词汇容器/发音控件识别短音频，不能仅凭时长判断，否则普通短听力会被误跳过
     PUBLISH_VOCAB_CONTEXT_HINTS = (
         'vocabulary', 'vocab', 'pronounc', 'phonetic', 'word-audio', 'word_audio',
         'audio-icon', 'speaker',
@@ -13190,13 +13189,6 @@ class AISolver:
             declared_ms = float((wrapper.get_attribute('data-media-duration') or '0') or 0)
         except Exception:
             declared_ms = 0.0
-        if tag == 'audio' and 0 < declared_ms <= self.PUBLISH_SHORT_AUDIO_SECONDS * 1000:
-            # 词汇发音图标等短音频：节点自身已声明时长，直接跳过，不当作任务音频播放
-            self._publish_mark_media_seen(key, wrapper)
-            print(f'    [音频] 第 {index}/{total} 个'
-                  f'（时长 {int(round(declared_ms / 1000))} 秒）：'
-                  f'跳过（疑似词汇发音图标短音频）')
-            return 0
         try:
             self.driver.execute_script(
                 'arguments[0].scrollIntoView({block:"center"});', wrapper)
@@ -13227,10 +13219,10 @@ class AISolver:
             if duration <= 0 and declared_ms > 0:
                 duration = declared_ms / 1000.0
             vocab_audio = tag == 'audio' and self._publish_media_is_vocab_audio(wrapper)
-            if vocab_audio or (tag == 'audio' and 0 < duration <= self.PUBLISH_SHORT_AUDIO_SECONDS):
+            if vocab_audio:
                 self._publish_mark_media_seen(key, wrapper)
                 print(f'    [音频] 第 {index}/{total} 个（时长 {int(round(duration))} 秒）：'
-                      f'跳过（疑似词汇发音图标短音频）')
+                      f'跳过（词汇容器内的发音控件）')
                 return 0
             play_state = self._publish_try_play(media)
             if play_state.startswith('rejected'):
@@ -13254,7 +13246,8 @@ class AISolver:
                     'const v=arguments[0]; return {ended:!!v.ended, error:!!v.error, '
                     'code:(v.error&&v.error.code)||0, t:v.currentTime||0, '
                     'paused:!!v.paused, ready:v.readyState};', media)
-                if progress['ended'] or (duration > 0 and progress['t'] >= duration - 1.0):
+                if progress['ended']:
+                    # 接近终点不算结束：必须由 ended 或后续平台完成状态确认
                     result = '播放完成'
                     break
                 if progress['error']:
