@@ -243,10 +243,17 @@ function isSelectedElement(element: Element): boolean {
   return false;
 }
 
-function questionNodes(groupEl: Element): Element[] {
-  const nodes = [...groupEl.querySelectorAll(QUESTION_NODE_SELECTOR)].filter(
-    (node) => !node.closest(`${QUESTION_NODE_SELECTOR} ${QUESTION_NODE_SELECTOR}`),
+/** 抽取题组内顶层小题节点：排除词库芯片 `[data-option-value]` 以及嵌套子 `[data-question-id]`。 */
+export function topLevelQuestionNodes(groupEl: Element): Element[] {
+  return [...groupEl.querySelectorAll(QUESTION_NODE_SELECTOR)].filter(
+    (node) =>
+      !node.hasAttribute('data-option-value') &&
+      !node.closest(`${QUESTION_NODE_SELECTOR}:not([data-option-value]) ${QUESTION_NODE_SELECTOR}`),
   );
+}
+
+function questionNodes(groupEl: Element): Element[] {
+  const nodes = topLevelQuestionNodes(groupEl);
   return nodes.length ? nodes : [groupEl];
 }
 
@@ -362,12 +369,21 @@ export class PublishQuestionParser {
   groupSubmitted(element: Element): boolean {
     const buttons = [
       ...element.querySelectorAll(
-        '[data-ipublish-event-type="question-submit"], button, [role="button"]',
+        '[data-ipublish-event-type="question-submit"], button, [role="button"], [class*="submit"], [class*="btn"]',
       ),
     ];
-    return buttons.some((button) =>
-      SUBMITTED_KEYWORDS.some((keyword) => textOf(button).includes(keyword)),
-    );
+    if (
+      buttons.some((button) =>
+        SUBMITTED_KEYWORDS.some((keyword) => textOf(button).replace(/\s+/g, '').includes(keyword)),
+      )
+    ) {
+      return true;
+    }
+    return [...element.querySelectorAll('span, div')].some((el) => {
+      if (el.children.length > 2) return false;
+      const compact = textOf(el).replace(/\s+/g, '');
+      return compact === '重新作答' || compact === '已提交';
+    });
   }
 
   /**
@@ -434,12 +450,25 @@ export class PublishQuestionParser {
     return cleanPublishText(merged).slice(0, 12000);
   }
 
+  /** 提取填空位 / 下拉触发器自身的作答文本，排除序号角标（如 `(1)`）与内置图标。 */
+  private _blankOwnText(element: Element): string {
+    const clone = element.cloneNode(true) as Element;
+    for (const noise of clone.querySelectorAll(
+      '[class*="digEmptyIndexIcon"], svg, input, textarea',
+    )) {
+      noise.remove();
+    }
+    const text = cleanText(clone.textContent ?? '');
+    if (!text || /^\(\s*\d+\s*\)$/.test(text) || /^_+$/.test(text)) return '';
+    return text;
+  }
+
   /** 已有作答检测（严格按 `test_publish_quiz.py` 契约）。 */
   hasExistingAnswer(groupEl: Element, kind: PublishGroupKind): boolean {
     if (kind === 'choice' || kind === 'true_false') {
       const options = [
         ...groupEl.querySelectorAll(
-          '[data-option-value], [class*="answer_option"], [role="radio"][aria-posinset], [role="checkbox"]',
+          '[data-option-value], [class*="answer_option"], [class*="strongItem"], [class*="strongListView"], [role="radio"][aria-posinset], [role="checkbox"]',
         ),
       ];
       return options.some((option) => isSelectedElement(option));
@@ -449,7 +478,9 @@ export class PublishQuestionParser {
         if (String((input as HTMLInputElement).value ?? '').trim()) return true;
       }
       for (const blank of groupEl.querySelectorAll('[data-dig-empty-id]')) {
-        const text = textOf(blank);
+        // 含原生输入框的填空位已由上方 input.value 检查覆盖；避免将自带 `(1)` 序号角标误判为已作答
+        if (blank.querySelector('input:not([type="hidden"]), textarea')) continue;
+        const text = this._blankOwnText(blank);
         if (text && !isDropdownPlaceholder(text)) return true;
       }
       return false;
@@ -462,7 +493,7 @@ export class PublishQuestionParser {
           if (!isDropdownPlaceholder(selected)) return true;
           if (String(select.value ?? '').trim()) return true;
         } else {
-          const value = textOf(trigger);
+          const value = this._blankOwnText(trigger);
           if (value && !isDropdownPlaceholder(value)) return true;
         }
       }
@@ -509,12 +540,13 @@ export class PublishQuestionParser {
       }
     }
     if (triggers.length) return triggers;
-    for (const element of queryAll(
+    const matched = queryAll(
       groupEl,
       '[class*="selectTrigger"], [class*="digEmptySelectView"], [role="combobox"], select',
       this.win,
-    )) {
-      if (element.closest('[class*="select"]') !== element && element.closest('.ant-select')) continue;
+    );
+    for (const element of matched) {
+      if (matched.some((other) => other !== element && other.contains(element))) continue;
       if (seen.has(element)) continue;
       seen.add(element);
       triggers.push(element);
@@ -792,6 +824,49 @@ export class PublishQuestionParser {
     return out;
   }
 
+  /** 提取填空位 `span[data-dig-empty-id]` 自带的显式序号（如 `(1)`、`1`）。 */
+  private _blankExplicitIndex(blank: Element): number | null {
+    const icon = blank.querySelector('[class*="digEmptyIndexIcon"]');
+    if (icon) {
+      const hit = /^\(?(\d+)\)?$/.exec(cleanText(icon.textContent ?? ''));
+      if (hit) {
+        const value = Number(hit[1]);
+        if (Number.isInteger(value) && value > 0) return value;
+      }
+    }
+    const prevText = cleanText(blank.previousSibling?.textContent ?? '');
+    if (prevText) {
+      const hit = /\((\d+)\)$/.exec(prevText);
+      if (hit) {
+        const value = Number(hit[1]);
+        if (Number.isInteger(value) && value > 0) return value;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * 表格填空题常按「列」编号（左列 (1)-(4)、右列 (5)-(9)），但 DOM 按「行」遍历会得到
+   * `[(1),(5),(2),(6)...]`。当所有空位都能解析出互不重复的正整数编号且与 DOM 顺序不同时，
+   * 按显式编号升序重排，确保与官方答案数组和 AI 编号回答一一对齐。
+   */
+  private _orderBlanksByIndex<T extends { blank?: Element }>(entries: T[]): T[] {
+    if (entries.length <= 1) return entries;
+    const keyed = entries.map((entry, domIndex) => ({
+      entry,
+      domIndex,
+      explicit: entry.blank ? this._blankExplicitIndex(entry.blank) : null,
+    }));
+    const seen = new Set<number>();
+    for (const item of keyed) {
+      if (item.explicit === null || seen.has(item.explicit)) return entries;
+      seen.add(item.explicit);
+    }
+    const sorted = [...keyed].sort((a, b) => a.explicit! - b.explicit!);
+    if (sorted.every((item, idx) => item.domIndex === idx)) return entries;
+    return sorted.map((item) => item.entry);
+  }
+
   private _parseFillGroup(group: PublishGroupRef, dropdown: boolean): PublishQuestion[] {
     const nodes = questionNodes(group.element);
     const perNode = nodes.length > 1;
@@ -800,10 +875,13 @@ export class PublishQuestionParser {
     for (const node of nodes) {
       const localBanked = this._bankedOptions(node);
       const bankedOptions = localBanked.length ? localBanked : groupBankedOptions;
-      const blanks = queryAll(node, 'span[data-dig-empty-id]', this.win);
-      const fields = queryAll(node, 'input:not([type="hidden"]), textarea', this.win).filter(
-        (field) => attr(field, 'placeholder') !== '请输入',
+      const blanks = queryAll(node, '[data-dig-empty-id]', this.win).filter(
+        (el) => !el.closest('[data-dig-empty-id] [data-dig-empty-id]'),
       );
+      const rawFields = queryAll(node, 'input:not([type="hidden"]), textarea', this.win);
+      const filteredFields = rawFields.filter((field) => attr(field, 'placeholder') !== '请输入');
+      const fields =
+        filteredFields.length || !bankedOptions.length ? filteredFields : rawFields;
       const triggers = dropdown
         ? this.dropdownTriggers(perNode ? node : group.element)
         : [];
@@ -811,23 +889,25 @@ export class PublishQuestionParser {
         ? triggers.length || blanks.length
         : blanks.length || fields.length;
       if (!blankCount) continue;
-      const inputs: Element[] = [];
+      const rawEntries: Array<{ blank?: Element; input: Element }> = [];
       for (let index = 0; index < blankCount; index += 1) {
+        const blank = blanks[index];
         if (dropdown) {
-          inputs.push(triggers[index] ?? blanks[index] ?? group.element);
+          rawEntries.push({ blank, input: triggers[index] ?? blank ?? group.element });
           continue;
         }
-        const blank = blanks[index];
         const local =
           (blank
             ? first(blank, ['input:not([type="hidden"])', 'textarea'], this.win)
             : null) ?? fields[index];
-        if (local) inputs.push(local);
-        else if (blank) inputs.push(blank);
+        if (local) rawEntries.push({ blank, input: local });
+        else if (blank) rawEntries.push({ blank, input: blank });
       }
-      const bankedBlanks: BlankItem[] = inputs.map((input, index) => ({
+      const ordered = this._orderBlanksByIndex(rawEntries);
+      const inputs = ordered.map((entry) => entry.input);
+      const bankedBlanks: BlankItem[] = ordered.map((entry, index) => ({
         index,
-        id: attr(input, 'data-dig-empty-id') || attr(blanks[index], 'data-dig-empty-id'),
+        id: attr(entry.input, 'data-dig-empty-id') || attr(entry.blank, 'data-dig-empty-id'),
         hint: '',
       }));
       out.push({
@@ -848,34 +928,47 @@ export class PublishQuestionParser {
     }
     if (!out.length) {
       // 整组只有一个空位且没有 data-question-id 节点
-      const blanks = queryAll(group.element, 'span[data-dig-empty-id]', this.win);
-      const fields = queryAll(
+      const blanks = queryAll(group.element, '[data-dig-empty-id]', this.win).filter(
+        (el) => !el.closest('[data-dig-empty-id] [data-dig-empty-id]'),
+      );
+      const rawFields = queryAll(
         group.element,
         'input:not([type="hidden"]), textarea',
         this.win,
-      ).filter((field) => attr(field, 'placeholder') !== '请输入');
+      );
+      const filteredFields = rawFields.filter((field) => attr(field, 'placeholder') !== '请输入');
+      const fields =
+        filteredFields.length || !groupBankedOptions.length ? filteredFields : rawFields;
       const triggers = dropdown ? this.dropdownTriggers(group.element) : [];
       const count = dropdown ? triggers.length || blanks.length : blanks.length || fields.length;
       if (count) {
-        const inputs = dropdown
-          ? triggers
-          : Array.from({ length: count }, (_, index) => blanks[index] ?? fields[index]).filter(
-              (element): element is Element => Boolean(element),
-            );
+        const rawEntries: Array<{ blank?: Element; input: Element }> = [];
+        for (let index = 0; index < count; index += 1) {
+          const blank = blanks[index];
+          const input = dropdown
+            ? (triggers[index] ?? blank)
+            : ((blank
+                ? first(blank, ['input:not([type="hidden"])', 'textarea'], this.win)
+                : null) ?? blank ?? fields[index]);
+          if (input) rawEntries.push({ blank, input });
+        }
+        const ordered = this._orderBlanksByIndex(rawEntries);
+        const inputs = ordered.map((entry) => entry.input);
+        const bankedBlanks: BlankItem[] = ordered.map((entry, index) => ({
+          index,
+          id: attr(entry.input, 'data-dig-empty-id') || attr(entry.blank, 'data-dig-empty-id'),
+        }));
         out.push({
           number: 0,
           text: this.domText(group.element, true) || this.stemText(group.element),
           q_type: dropdown ? QuestionType.DROPDOWN_SELECT : QuestionType.FILL_IN,
           element: group.element,
           inputs,
-          banked_blanks: inputs.map((input, index) => ({
-            index,
-            id: attr(input, 'data-dig-empty-id') || attr(blanks[index], 'data-dig-empty-id'),
-          })),
+          banked_blanks: bankedBlanks,
           ...(groupBankedOptions.length ? { banked_options: groupBankedOptions } : {}),
           blank_count: count,
           actual_inputs: fields.length,
-          blank_ids: blanks.map((blank) => attr(blank, 'data-dig-empty-id')),
+          blank_ids: bankedBlanks.map((blank) => String(blank.id ?? '')),
           group_kind: group.kind,
           group_type: group.type,
         });

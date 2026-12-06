@@ -13,6 +13,7 @@ import {
   GROUP_KINDS,
   TITLE_NOISE_WORDS,
   cleanPublishText,
+  topLevelQuestionNodes,
   PublishQuestionParser,
   type PublishGroupRef,
   type PublishQuestion,
@@ -2522,5 +2523,118 @@ describe('v3 batch-2 parity regressions', () => {
       await exec.executeGroup(groupOf(doc, 'g-dropdown-input'), [question], ['1.beta']),
     ).toBe(true);
     expect((doc.querySelector('#dropdown-input') as HTMLInputElement).value).toBe('beta');
+  });
+
+  it('topLevelQuestionNodes excludes [data-option-value] bank chips and nested question-id nodes', () => {
+    const { win, doc } = createWindow(`
+      <div data-ipublish-question-group-type="fill_blanks_choice_group" id="g-chips">
+        <div class="word-bank">
+          <span data-question-id="q-main" data-option-value="foster">foster</span>
+          <span data-question-id="q-main" data-option-value="anchor">anchor</span>
+        </div>
+        <div data-question-id="q-main" data-ipublish-question-type="fill_blanks_choice">
+          <div class="editor-content">
+            Policies to <span data-dig-empty-id="b1"><input id="c-in1" /></span> innovation.
+            <span data-question-id="q-nested">nested</span>
+          </div>
+        </div>
+      </div>
+    `);
+    const groupEl = doc.getElementById('g-chips')!;
+    expect(topLevelQuestionNodes(groupEl)).toHaveLength(1);
+    const parsed = parser(win).parseGroup(groupOf(doc, 'g-chips'));
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].banked_options).toEqual(['foster', 'anchor']);
+  });
+
+  it('_blankOwnText ignores (1) index badges inside empty fill/dropdown blanks when checking hasExistingAnswer', () => {
+    const { win, doc } = createWindow(`
+      <div data-ipublish-question-group-type="fill_blanks_group" id="g-badge-fill">
+        <div data-question-id="qf1" data-ipublish-question-type="fill_blanks">
+          <span data-dig-empty-id="bf1">
+            <span class="digEmptyView_digEmptyIndexIcon__x">(1)</span>
+            <input id="bf-in1" value="" />
+          </span>
+        </div>
+      </div>
+      <div data-ipublish-question-group-type="fill_blanks_choice_group" id="g-badge-choice">
+        <div data-question-id="qc1" data-ipublish-question-type="fill_blanks_choice">
+          <span data-dig-empty-id="bc1">
+            <span class="digEmptyView_digEmptyIndexIcon__x">(1)</span>
+            <span class="digEmptyView_digEmptyIndex__x"></span>
+          </span>
+        </div>
+      </div>
+    `);
+    const p = parser(win);
+    expect(p.hasExistingAnswer(doc.getElementById('g-badge-fill')!, 'fill')).toBe(false);
+    expect(p.hasExistingAnswer(doc.getElementById('g-badge-choice')!, 'fill')).toBe(false);
+    (doc.getElementById('bf-in1') as HTMLInputElement).value = 'foster';
+    expect(p.hasExistingAnswer(doc.getElementById('g-badge-fill')!, 'fill')).toBe(true);
+  });
+
+  it('reorders table blanks by explicit (1)..(4) index when DOM row order differs from column numbering', () => {
+    const { win, doc } = createWindow(`
+      <div data-ipublish-question-group-type="fill_blanks_group" id="g-table">
+        <div data-question-id="qt1" data-ipublish-question-type="fill_blanks">
+          <table>
+            <tr>
+              <td><span data-dig-empty-id="id-1"><span class="digEmptyIndexIcon">(1)</span><input id="in-1" /></span></td>
+              <td><span data-dig-empty-id="id-3"><span class="digEmptyIndexIcon">(3)</span><input id="in-3" /></span></td>
+            </tr>
+            <tr>
+              <td><span data-dig-empty-id="id-2"><span class="digEmptyIndexIcon">(2)</span><input id="in-2" /></span></td>
+              <td><span data-dig-empty-id="id-4"><span class="digEmptyIndexIcon">(4)</span><input id="in-4" /></span></td>
+            </tr>
+          </table>
+        </div>
+      </div>
+    `);
+    const parsed = parser(win).parseGroup(groupOf(doc, 'g-table'));
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].blank_ids).toEqual(['id-1', 'id-2', 'id-3', 'id-4']);
+  });
+
+  it('executes v3 dropdown with image-only options and confirms selection via img src', async () => {
+    const { win, doc } = createWindow(`
+      <div data-ipublish-question-group-type="fill_blanks_dropdown_group" id="g-img-dd">
+        <div data-question-id="qd-img" data-ipublish-question-type="fill_blanks_dropdown">
+          <span data-dig-empty-id="dd-img-1">
+            <div class="selectTrigger">
+              <div class="ant-dropdown-trigger" role="combobox">
+                <span class="user-answer-text">请选择</span>
+              </div>
+            </div>
+          </span>
+        </div>
+      </div>
+    `);
+    const triggerBtn = doc.querySelector('.ant-dropdown-trigger')!;
+    const display = doc.querySelector('.user-answer-text')!;
+    triggerBtn.addEventListener('click', () => {
+      const popup = doc.createElement('div');
+      popup.className = 'digEmptySelectView_dropdownContent';
+      popup.innerHTML =
+        '<div class="optionItem" id="opt-a"><img src="https://cdn.example/a.png" /></div>' +
+        '<div class="optionItem" id="opt-b"><img src="https://cdn.example/b.png" /></div>';
+      popup.querySelector('#opt-b')!.addEventListener('click', () => {
+        display.innerHTML = '<img src="https://cdn.example/b.png" />';
+        popup.remove();
+      });
+      doc.body.appendChild(popup);
+    });
+
+    const parsed = parser(win).parseGroup(groupOf(doc, 'g-img-dd'));
+    expect(parsed).toHaveLength(1);
+    const clock = fakeClock();
+    const exec = new PublishAnswerExecutor({
+      win,
+      now: clock.now,
+      sleepFn: (ms) => clock.sleepFn(ms),
+      dropdownTimeoutMs: 500,
+    });
+    const ok = await exec.executeGroup(groupOf(doc, 'g-img-dd'), parsed, ['1.B']);
+    expect(ok).toBe(true);
+    expect(display.querySelector('img')?.getAttribute('src')).toBe('https://cdn.example/b.png');
   });
 });

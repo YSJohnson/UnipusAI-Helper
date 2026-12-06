@@ -860,10 +860,16 @@ export class PublishAnswerExecutor {
       }
 
       const before = this._answeredTriggerText(trigger);
+      const beforeImgs = [...trigger.querySelectorAll('img')]
+        .map((img) => String(img.getAttribute('src') || (img as HTMLImageElement).src || '').trim())
+        .filter(Boolean);
       if (!isDropdownPlaceholder(before) && normalizeDropdownText(before) === normalizeDropdownText(choice)) {
         continue;
       }
-      safeClick(trigger, this.win);
+      const clickTarget =
+        trigger.querySelector('.ant-dropdown-trigger, .ant-select-selector, [role="combobox"]') ??
+        trigger;
+      safeClick(clickTarget, this.win);
       const popupReady = await this._waitUntil(
         () => this._findPopup(trigger) !== null,
         this._dropdownTimeout,
@@ -873,28 +879,65 @@ export class PublishAnswerExecutor {
       const popup = popupReady ? this._findPopup(trigger) : null;
       if (popup) {
         const options = queryAll(popup, DROPDOWN_OPTION_SELECTORS.join(', '), this.win);
+        const normalizedChoice = normalizeDropdownText(choice);
         const target =
           options.find(
-            (option) => normalizeDropdownText(textOf(option)) === normalizeDropdownText(choice),
+            (option) =>
+              normalizedChoice && normalizeDropdownText(textOf(option)) === normalizedChoice,
           ) ??
-          (/^[A-Z]$/.test(choice)
-            ? options[choice.charCodeAt(0) - 65] ?? null
+          (/^[A-Za-z]$/.test(choice)
+            ? options.filter((option) => {
+                const label = textOf(option);
+                return !label || !isDropdownPlaceholder(label);
+              })[choice.toUpperCase().charCodeAt(0) - 65] ?? null
             : null) ??
           options.find((option) => {
             const text = normalizeDropdownText(textOf(option));
-            const targetText = normalizeDropdownText(choice);
-            return text.includes(targetText) || targetText.includes(text);
+            return Boolean(
+              text &&
+                normalizedChoice &&
+                (text.includes(normalizedChoice) || normalizedChoice.includes(text)),
+            );
           });
         if (target) {
+          const optionImgs = [...target.querySelectorAll('img')]
+            .map((img) => String(img.getAttribute('src') || (img as HTMLImageElement).src || '').trim())
+            .filter(Boolean);
+          const isMediaOption =
+            optionImgs.length > 0 || (!textOf(target) && Boolean(target.querySelector('img, svg, canvas')));
           safeClick(target, this.win);
           const selected = await this._waitUntil(
-            () =>
-              normalizeDropdownText(this._answeredTriggerText(trigger)) ===
-                normalizeDropdownText(choice) ||
-              (!isDropdownPlaceholder(this._answeredTriggerText(trigger)) &&
-                normalizeDropdownText(this._answeredTriggerText(trigger)).includes(
-                  normalizeDropdownText(choice),
-                )),
+            () => {
+              const curText = this._answeredTriggerText(trigger);
+              if (
+                normalizedChoice &&
+                (normalizeDropdownText(curText) === normalizedChoice ||
+                  (!isDropdownPlaceholder(curText) &&
+                    normalizeDropdownText(curText).includes(normalizedChoice)))
+              ) {
+                return true;
+              }
+              if (isMediaOption) {
+                const afterImgs = [...trigger.querySelectorAll('img')]
+                  .map((img) => String(img.getAttribute('src') || (img as HTMLImageElement).src || '').trim())
+                  .filter(Boolean);
+                if (
+                  optionImgs.some((src) => afterImgs.includes(src)) ||
+                  afterImgs.length !== beforeImgs.length ||
+                  afterImgs.some((src, idx) => src !== beforeImgs[idx])
+                ) {
+                  return true;
+                }
+                if (
+                  isDropdownPlaceholder(before) &&
+                  curText !== before &&
+                  Boolean(trigger.querySelector('img, svg, canvas'))
+                ) {
+                  return true;
+                }
+              }
+              return false;
+            },
             1200,
             50,
             signal,
