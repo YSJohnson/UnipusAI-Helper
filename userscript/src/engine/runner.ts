@@ -2253,12 +2253,39 @@ export class AppRunner {
           { timeoutMs: BRIDGE_SOLVE_TIMEOUT_MS, signal },
         );
         let detached = false;
+        const hasVerifiedReceipt = (): boolean => {
+          const avg = readSubmittedAverageScore(doc);
+          if (avg !== null) return true;
+          const pageScore = readPageScore(doc);
+          if (pageScore !== null && pageScore > 0) return true;
+          if (doc.querySelector('[class*="circleTabsBox"] a.selected.compelet')) return true;
+          const infoText =
+            doc.querySelector(
+              '[class*="submit-bar-pc--submit-info"], [class*="objective-report-info"]',
+            )?.textContent ?? '';
+          return /首次提交时间\s*[:：]/.test(infoText);
+        };
         const detachWatcher = (async (): Promise<BridgeSolveResult | null> => {
           while (!this._disposed && !signal?.aborted) {
             await this._sleepFn(400);
             if (!frame.isConnected) {
+              // 给 postMessage 回执或 DOM 成绩刷新留一个短暂窗口，仍无回执则按未完成处理。
+              await this._sleepFn(300);
               detached = true;
-              return { ok: true, outcome: 'done', question_types: ['UNIT_TEST'] };
+              if (hasVerifiedReceipt()) {
+                return {
+                  ok: true,
+                  outcome: 'done',
+                  score: readSubmittedAverageScore(doc) ?? readPageScore(doc),
+                  question_types: ['UNIT_TEST'],
+                };
+              }
+              return {
+                ok: false,
+                outcome: 'error',
+                reason: '单元测试弹窗已关闭，未确认提交完成',
+                question_types: ['UNIT_TEST'],
+              };
             }
           }
           return null;
@@ -2268,7 +2295,12 @@ export class AppRunner {
           detachWatcher.then((r) => r ?? callPromise),
         ]);
         if (detached) {
-          this._logger.info('单元测试弹窗已关闭（提交回调完成）');
+          this._logger.log(
+            res?.outcome === 'done'
+              ? '单元测试弹窗已关闭（已确认提交成绩/完成状态）'
+              : '单元测试弹窗已关闭，但未检测到提交回执或成绩，保留未完成',
+            res?.outcome === 'done' ? 'info' : 'warning',
+          );
         }
         return {
           outcome: (res?.outcome as SolveTaskResult['outcome']) ?? (res?.ok ? 'done' : 'error'),
