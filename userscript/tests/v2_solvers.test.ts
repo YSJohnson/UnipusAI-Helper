@@ -1696,6 +1696,101 @@ describe('v2 orchestration regressions', () => {
     expect(result.reason).toContain('未确认有可处理内容');
   });
 
+  it.each(['existing draft', 'AI reply'])(
+    'publishes a v2 discussion through the normal task pipeline using %s',
+    async (source) => {
+      const { win, doc } = createWindow(`
+        <div class="layout-container discussion-view">
+          <div class="discussion-title">Discuss an example from your city.</div>
+          <button id="unrelated">取消发布</button>
+          <div class="discussion-course-page-sdk" id="uai-bbs-test">
+            <div class="discussion-cloud-recordList-title">全部评论（13条）</div>
+            <div class="ds-discussion-bottom">
+              <textarea placeholder="我来评论"></textarea><button>发 布</button>
+            </div>
+          </div>
+        </div>
+      `);
+      const editor = doc.querySelector('textarea')!;
+      const draft = '  Keep the original draft.\nKeep the second line too.  ';
+      const reply = 'I would like to discuss my local library.';
+      const ask = vi.fn(async () => reply);
+      const prepare = vi.fn(async () => false);
+      const submit = vi.fn(() => {
+        expect(editor.value).toBe(source === 'existing draft' ? draft : reply);
+        editor.value = '';
+        doc.querySelector('.discussion-cloud-recordList-title')!.textContent = '全部评论（14条）';
+      });
+      const unrelated = vi.fn();
+      doc.querySelector('#unrelated')!.addEventListener('click', unrelated);
+      doc.querySelector('.ds-discussion-bottom button')!.addEventListener('click', submit);
+      if (source === 'existing draft') editor.value = draft;
+
+      const result = await orchestrator(win, {
+        aiClient: source === 'AI reply' ? { enabled: true, ask } : null,
+        answerProvider: { enabled: true, prepare },
+      }).solveV2Task({ doc, win, readyTimeoutMs: 0 });
+
+      expect(result.outcome).toBe('done');
+      expect(result.question_types).toContain(QuestionType.DISCUSSION_BOARD);
+      expect(submit).toHaveBeenCalledTimes(1);
+      expect(ask).toHaveBeenCalledTimes(source === 'AI reply' ? 1 : 0);
+      expect(prepare).not.toHaveBeenCalled();
+      expect(unrelated).not.toHaveBeenCalled();
+    },
+  );
+
+  it('does not resend or mark an unconfirmed discussion as complete on retry', async () => {
+    const { win, doc } = createWindow(`
+      <div class="discussion-view">
+        <div class="discussion-title">Discuss the topic</div>
+        <div class="discussion-course-page-sdk">
+          <div class="discussion-cloud-recordList-title">全部评论（13条）</div>
+          <div class="ds-discussion-bottom"><textarea placeholder="我来评论"></textarea><button>发 布</button></div>
+        </div>
+      </div>
+    `);
+    const textarea = doc.querySelector('textarea')!;
+    const count = doc.querySelector('.discussion-cloud-recordList-title')!;
+    const [question] = new V2QuestionParser({ win }).parseAll(doc);
+    const click = vi.fn(() => { textarea.value = ''; });
+    doc.querySelector('button')!.addEventListener('click', click);
+    const execute = () => new V2AnswerExecutor({ win, ...fakeClock(), discussionTimeoutMs: 100 })
+      .execute(question, 'My discussion answer.');
+
+    expect(await execute()).toBe(false);
+    expect(await execute()).toBe(false);
+    expect(click).toHaveBeenCalledTimes(1);
+
+    count.textContent = '全部评论（14条）';
+    expect(await execute()).toBe(true);
+    expect(click).toHaveBeenCalledTimes(1);
+  });
+
+  it('lets a second discussion publish when navigation reuses the same document', async () => {
+    const { win, doc } = createWindow('');
+    const executor = new V2AnswerExecutor({ win });
+    for (const topic of ['topic-one', 'topic-two']) {
+      win.location.hash = topic;
+      doc.body.innerHTML = `
+        <div class="discussion-view">
+          <div class="discussion-title">Discuss the topic</div>
+          <div class="discussion-course-page-sdk">
+            <div class="discussion-cloud-recordList-title">全部评论（13条）</div>
+            <div class="ds-discussion-bottom"><textarea placeholder="我来评论"></textarea></div>
+            <div class="ds-discussion-bottom-btns"><button>发 布</button></div>
+          </div>
+        </div>
+      `;
+      const count = doc.querySelector('.discussion-cloud-recordList-title')!;
+      const click = vi.fn(() => { count.textContent = '全部评论（14条）'; });
+      doc.querySelector('button')!.addEventListener('click', click);
+      const [question] = new V2QuestionParser({ win }).parseAll(doc);
+      expect(await executor.execute(question, 'My discussion answer.')).toBe(true);
+      expect(click).toHaveBeenCalledTimes(1);
+    }
+  });
+
   it('skips a pure display page only when non-answer containers exist', async () => {
     const { win, doc } = createWindow(
       '<div class="layoutBody-container"><p>Read the passage.</p></div>',
