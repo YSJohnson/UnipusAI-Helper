@@ -86,6 +86,11 @@ class UpdateCheckTests(unittest.TestCase):
         result = update_check.check_for_update("3.9.20", opener=opener)
         self.assertIsNone(result)
 
+    def test_userscript_release_uses_desktop_main_version(self):
+        opener = FakeOpener([{"tag_name": "userscript-v0.1.3"}, 'APP_VERSION = "3.9.20"'])
+        result = update_check.check_for_update("3.9.19", opener=opener)
+        self.assertEqual((result["source"], result["version"]), ("main", "3.9.20"))
+
     def test_falls_back_to_main_raw_when_releases_fail(self):
         source = 'APP_VERSION = "3.9.21"\n'
         opener = FakeOpener([RuntimeError("no releases"), source])

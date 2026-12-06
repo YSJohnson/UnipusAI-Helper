@@ -80,6 +80,8 @@ def _fetch_release_version(opener, timeout):
     except ValueError as exc:
         raise UpdateUnavailable("Releases 返回内容不是有效 JSON") from exc
     tag = str((payload or {}).get("tag_name") or (payload or {}).get("name") or "").strip()
+    if tag.casefold().startswith("userscript-"):
+        raise ValueError("油猴版 Release，继续检查桌面版 main")
     version = normalize_version(tag)
     if not version:
         raise ValueError("Releases 中没有可用的版本号")
