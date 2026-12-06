@@ -228,11 +228,72 @@ export function extractRolePlayChildren(
   return [];
 }
 
+function normalizeRoleName(value: string): string {
+  return cleanText(value).toLowerCase();
+}
+
 /**
- * 提取当前所选角色的原声 URL 列表：
- * - 若指定了 `roleName` 但在台词节点中既无精确匹配也无模糊匹配，必须 fail-closed 返回空数组并打日志，
- *   绝不兜底播放全部角色台词；
- * - 仅当 Fiber 中无台词节点时，才回退扫描页面非 `.audio-replay` 的 `<audio[src]>`。
+ * 仅在能唯一确认目标角色归属时返回对应条目，否则 fail-closed 返回空数组：
+ * - 有目标角色名：优先精确匹配；无精确匹配时仅当双向子串唯一命中 1 个角色名才放行，
+ *   命中 0 个或多个不同角色名一律拒绝排队；
+ * - 无目标角色名：仅当全部条目归属同一非空角色时才放行，多角色或无角色标注一律拒绝排队。
+ */
+function selectUniqueRoleItems<T>(
+  items: readonly T[],
+  getLabel: (item: T) => string,
+  roleName: string,
+  log: (message: string) => void,
+): T[] {
+  if (!items.length) return [];
+  const normalizedTarget = normalizeRoleName(roleName);
+  const availableLabels = [...new Set(items.map((item) => cleanText(getLabel(item))).filter(Boolean))];
+
+  if (!normalizedTarget) {
+    const distinctNormalized = new Set(availableLabels.map(normalizeRoleName));
+    if (distinctNormalized.size !== 1) {
+      log(
+        `   角色扮演未确认目标角色且存在多角色或无角色标注（可选：${availableLabels.join(' / ') || '无'}），拒绝排队`,
+      );
+      return [];
+    }
+    return [...items];
+  }
+
+  const exactMatching = items.filter(
+    (item) => normalizeRoleName(getLabel(item)) === normalizedTarget,
+  );
+  if (exactMatching.length) return exactMatching;
+
+  const fuzzyMatching = items.filter((item) => {
+    const label = normalizeRoleName(getLabel(item));
+    return Boolean(label) && (label.includes(normalizedTarget) || normalizedTarget.includes(label));
+  });
+  const matchedRoles = new Set(
+    fuzzyMatching.map((item) => normalizeRoleName(getLabel(item))).filter(Boolean),
+  );
+  if (matchedRoles.size === 1) return fuzzyMatching;
+
+  if (matchedRoles.size > 1) {
+    const matchedDisplay = [
+      ...new Set(fuzzyMatching.map((item) => cleanText(getLabel(item))).filter(Boolean)),
+    ];
+    log(
+      `   角色扮演目标角色「${roleName}」同时命中多个不同角色（${matchedDisplay.join(' / ')}），无法唯一确认归属，拒绝排队`,
+    );
+    return [];
+  }
+
+  log(
+    `   角色扮演未在台词节点中匹配到目标角色「${roleName}」（可选：${availableLabels.join(' / ') || '无'}），拒绝兜底播放全部角色`,
+  );
+  return [];
+}
+
+/**
+ * 提取当前所选角色的原声 URL 列表（仅在能唯一确认角色归属时排队，否则 fail-closed 返回空数组）：
+ * - Fiber 有台词节点时：按 `selectUniqueRoleItems` 唯一锁定目标角色；
+ * - Fiber 无台词节点时：仅当根容器内所有非回放 `<audio[src]>` 均位于带明确 `.role` 标注的
+ *   `.list-item-review` 行内，且能唯一匹配目标角色时才入队，绝不盲扫全部角色原声。
  */
 export function rolePlayAudioUrls(
   root: Element,
@@ -247,32 +308,8 @@ export function rolePlayAudioUrls(
   const urls: string[] = [];
   const nodes = extractRolePlayChildren(root, options.fallbackHost);
   if (nodes.length) {
-    const normalizedTarget = roleName.trim().toLowerCase();
-    let selected: RolePlayChild[];
-    if (normalizedTarget) {
-      const exactMatching = nodes.filter(
-        (node) => roleChildLabel(node).toLowerCase() === normalizedTarget,
-      );
-      const fuzzyMatching = exactMatching.length
-        ? []
-        : nodes.filter((node) => {
-            const label = roleChildLabel(node).toLowerCase();
-            return (
-              Boolean(label) &&
-              (label.includes(normalizedTarget) || normalizedTarget.includes(label))
-            );
-          });
-      selected = exactMatching.length ? exactMatching : fuzzyMatching;
-      if (!selected.length) {
-        const available = [...new Set(nodes.map((node) => roleChildLabel(node)).filter(Boolean))];
-        log(
-          `   角色扮演未在台词节点中匹配到目标角色「${roleName}」（可选：${available.join(' / ') || '无'}），拒绝兜底播放全部角色`,
-        );
-        return [];
-      }
-    } else {
-      selected = nodes;
-    }
+    const selected = selectUniqueRoleItems(nodes, roleChildLabel, roleName, log);
+    if (!selected.length) return [];
 
     for (const node of selected) {
       const contents = (node.contents ?? node.content ?? []) as unknown;
@@ -303,18 +340,32 @@ export function rolePlayAudioUrls(
     return urls;
   }
 
-  // 兜底：仅当 Fiber 完全不可用时扫描页面非回放区原声 URL
+  // 无 Fiber 台词节点时：仅允许所有非回放音频都带明确行级 `.role` 归属且唯一匹配目标角色
+  const domEntries: Array<{ role: string; url: string }> = [];
+  let hasUnattributedAudio = false;
   for (const audio of root.querySelectorAll('audio[src]')) {
     if (audio.closest('.audio-replay')) continue;
     const src = String(audio.getAttribute('src') ?? '').trim().split('#')[0];
-    if (/^https?:\/\//i.test(src)) urls.push(src);
+    if (!/^https?:\/\//i.test(src)) continue;
+    const reviewRow = audio.closest('.list-item-review');
+    const rowRole = textOf(reviewRow?.querySelector('.role'));
+    if (!rowRole) {
+      hasUnattributedAudio = true;
+      continue;
+    }
+    domEntries.push({ role: rowRole, url: src });
   }
-  const recordTimeMs = options.recordTimeMs ?? 0;
-  if (recordTimeMs > 0 && urls.length) {
-    const limit = Math.ceil(recordTimeMs / 3000);
-    return urls.slice(0, Math.max(1, limit));
+  if (hasUnattributedAudio || !domEntries.length) {
+    if (hasUnattributedAudio) {
+      log(
+        `   角色扮演无 Fiber 台词节点且页面音频缺少明确角色归属（目标：${roleName || '未知'}），拒绝盲扫排队`,
+      );
+    }
+    return [];
   }
-  return urls;
+  return selectUniqueRoleItems(domEntries, (entry) => entry.role, roleName, log).map(
+    (entry) => entry.url,
+  );
 }
 
 export function rolePlayRecordTimeMs(root: Element, fallbackHost?: Element | null): number {
