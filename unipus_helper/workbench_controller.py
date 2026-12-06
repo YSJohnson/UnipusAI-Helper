@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from .browser import quit_driver as close_browser_driver
 from .course_catalog import CourseCatalogMixin
 from .task_grading import selectable_task
+from .update_check import start_update_check
 
 
 def log_level(message):
@@ -58,6 +59,7 @@ class WorkbenchController(CourseCatalogMixin):
         self._api_status, self._api_ok, self._api_fail = (
             ("未检测", False, False) if self._has_ai_config() else ("未配置 API", False, False)
         )
+        self._update = {}
         self._log_worker = threading.Thread(target=self._collect_logs, daemon=True, name="workbench-logs")
         self._log_worker.start()
 
@@ -67,6 +69,20 @@ class WorkbenchController(CourseCatalogMixin):
         key = str(getattr(config, "api_key", "") or "").strip()
         model = str(getattr(config, "model", "") or "").strip()
         return bool(base and key and model)
+
+    def check_for_update(self):
+        """启动时后台检查新版本，只提示不自动更新；失败或关闭时静默。"""
+        config = getattr(self.bot, "config", None)
+        enabled = bool(getattr(config, "update_check", True))
+        current = str(self._globals.get("APP_VERSION", "") or "")
+        return start_update_check(current, enabled=enabled, logger=self.logger,
+                                  on_result=self._set_update_result)
+
+    def _set_update_result(self, result):
+        with self._lock:
+            self._update = {"available": True,
+                            "latestVersion": str(result.get("version", "")),
+                            "updateUrl": str(result.get("url", ""))}
 
     def test_api(self):
         with self._lock:
@@ -183,7 +199,10 @@ class WorkbenchController(CourseCatalogMixin):
             username = str(getattr(config, "username", ""))
             account = f"{username[:3]}••••{username[-4:]}" if len(username) > 7 else "已连接账号" if username else "未连接账号"
             return copy.deepcopy({
-                "version": self._globals.get("APP_VERSION", "3.9.20"),
+                "version": str(self._globals.get("APP_VERSION", "") or ""),
+                "updateAvailable": bool(self._update.get("available")),
+                "latestVersion": self._update.get("latestVersion", ""),
+                "updateUrl": self._update.get("updateUrl", ""),
                 "ready": self._ready, "busy": self._operation is not None, "operation": self._operation,
                 "status": self._status, "error": self._error,
                 "excludeUngraded": self._exclude_ungraded, "debug": bool(self._globals.get("DEBUG_MODE")),
