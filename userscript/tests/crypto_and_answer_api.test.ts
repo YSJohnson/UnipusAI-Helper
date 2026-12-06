@@ -19,16 +19,19 @@ import {
   AnswerApiError,
   ANSWER_API_ITEM_KINDS,
   ANSWER_API_SUPPORTED_TYPES,
+  buildCourseNodeIndex,
   buildToken,
   childAnswers,
   CODE_MESSAGES,
   decryptAnswers,
   DEFAULT_HOST,
   DEFAULT_SECRET,
+  extractLexicalPlainText,
   fetchAnswers,
   flattenItems,
   gmAnswerTransport,
   isObjectiveAnswers,
+  isPairedTrueFalseAnswers,
   ISSUER,
   OfficialAnswerProvider,
   parsePlayerUrl,
@@ -1534,5 +1537,195 @@ describe('answerApiQuestionSlots / answerApiQuestionAnswer / answerApiConvert', 
         '7. 9.6 million',
       ].join('\n'),
     );
+  });
+});
+
+describe('course-v3 answerApi enhancements (Lexical / paired T-F / course tree)', () => {
+  // 脱敏真实 course-v3 课程树响应夹具（保留真实层级与字段名）
+  const SANITIZED_V3_COURSE_TREE = {
+    code: 0,
+    course: {
+      units: [
+        {
+          id: 'u4',
+          url: 'u4',
+          role: 'unit',
+          name: 'Unit 4',
+          children: [
+            {
+              id: 'u4g644',
+              url: 'u4g644',
+              role: 'node',
+              name: 'Global understanding',
+              externalNodeId: 'sec-global-01',
+              children: [
+                {
+                  id: 'u4g645',
+                  url: 'u4g645',
+                  role: 'group',
+                  tab_type: 'text',
+                  name: 'Passage',
+                  externalNodeId: 'grp-read-01',
+                },
+                {
+                  id: 'u4g646',
+                  url: 'u4g646',
+                  role: 'group',
+                  tab_type: 'task',
+                  name: 'Choice task',
+                  externalNodeId: 'grp-choice-01',
+                },
+              ],
+            },
+            {
+              id: 'u4g700',
+              url: 'u4g700',
+              role: 'node',
+              name: 'Reading in detail',
+              externalNodeId: 'sec-detail-01',
+              children: [
+                {
+                  id: 'u4g701',
+                  url: 'u4g701',
+                  role: 'group',
+                  tab_type: 'task',
+                  externalNodeId: 'grp-tf-01',
+                },
+                {
+                  id: 'u4g702',
+                  url: 'u4g702',
+                  role: 'group',
+                  tab_type: 'task',
+                  externalNodeId: 'grp-fill-01',
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+  };
+
+  it('extracts plain text from course-v3 Lexical JSON state in childAnswers', () => {
+    const lexicalJson = JSON.stringify({
+      root: {
+        type: 'root',
+        children: [
+          {
+            type: 'base-paragraph',
+            children: [
+              { type: 'text', text: 'First sentence.' },
+              { type: 'linebreak' },
+              { type: 'text', text: 'Second line.' },
+            ],
+          },
+          {
+            type: 'tablerow',
+            children: [
+              { type: 'tablecell', children: [{ type: 'text', text: 'Col A' }] },
+              { type: 'tablecell', children: [{ type: 'text', text: 'Col B' }] },
+            ],
+          },
+        ],
+      },
+    });
+    expect(extractLexicalPlainText(lexicalJson)).toBe('First sentence.\nSecond line.\nCol A | Col B');
+    expect(extractLexicalPlainText('plain answer')).toBeNull();
+    expect(
+      childAnswers({
+        answer: JSON.stringify({
+          children: [{ answers: [lexicalJson] }],
+        }),
+      }),
+    ).toEqual([['First sentence.\nSecond line.\nCol A | Col B']]);
+  });
+
+  it('recognizes and converts paired true/false + correction slots in course-v3', () => {
+    const pairedValues = [['T'], [], ['F'], ['They arrived on Monday.']];
+    expect(isPairedTrueFalseAnswers(pairedValues)).toBe(true);
+    expect(isPairedTrueFalseAnswers([['A'], ['B']])).toBe(false);
+
+    const tfQuestions = [
+      question({ number: 1, q_type: QuestionType.TRUE_FALSE }),
+      question({ number: 2, q_type: QuestionType.TRUE_FALSE }),
+    ];
+    expect(answerApiConvert(tfQuestions, pairedValues)).toEqual(['T', 'F']);
+
+    const provider = {
+      answersFor: (idx: number, count: number) =>
+        idx === 0 && count === 4 ? ([0, pairedValues] as [number, string[][]]) : null,
+      peekAligned: (count: number) =>
+        count === 4 ? ([0, pairedValues] as [number, string[][]]) : null,
+    } as unknown as Pick<OfficialAnswerProvider, 'answersFor' | 'peekAligned'>;
+    expect(answerApiAlign(provider, tfQuestions, 0)).toEqual([0, ['T', 'F']]);
+  });
+
+  it('builds minimal v3 CourseNodeIndex, drills into unique leaf on No record in db, and fetches by externalNodeId', async () => {
+    const index = buildCourseNodeIndex(SANITIZED_V3_COURSE_TREE.course);
+    expect(index.byExternalNodeId.get('grp-choice-01')).toBe('u4g646');
+    expect(index.byExternalNodeId.get('grp-tf-01')).toBe('u4g701');
+    expect(index.taskChildrenByParent.get('u4g644')).toEqual(['u4g646']);
+    expect(index.parentByNode.get('u4g645')).toBe('u4g644');
+
+    const v3Instance = 'course-v3:Unipus+demo_2026+202601';
+    const choiceItems = [{ answer: JSON.stringify({ children: [{ answers: ['B'] }] }) }];
+    const tfItems = [{ answer: JSON.stringify({ children: [{ answers: ['T'] }, { answers: [] }] }) }];
+    const requests: string[] = [];
+    const transport: AnswerTransport = async (req: AnswerTransportRequest) => {
+      requests.push(req.url);
+      if (req.url.includes(`/course/api/course/${encodeURIComponent(v3Instance).replace(/%3A/gi, ':').replace(/%2B/gi, '+')}/default`)) {
+        return { status: 200, text: JSON.stringify(SANITIZED_V3_COURSE_TREE), json: () => SANITIZED_V3_COURSE_TREE };
+      }
+      if (req.url.includes('/u4g644/default')) {
+        return { status: 200, text: JSON.stringify({ code: 2, msg: 'No record in db' }), json: () => ({ code: 2, msg: 'No record in db' }) };
+      }
+      if (req.url.includes('/u4g646/default')) {
+        const body = { code: 0, k: K, data: encryptItems(choiceItems, K) };
+        return { status: 200, text: JSON.stringify(body), json: () => body };
+      }
+      if (req.url.includes('/u4g701/default')) {
+        const body = { code: 0, k: K, data: encryptItems(tfItems, K) };
+        return { status: 200, text: JSON.stringify(body), json: () => body };
+      }
+      return { status: 404, text: '{}' };
+    };
+
+    const provider = freshProvider({ answer_api_enabled: true }, { transport });
+    const ok = await provider.prepare(
+      `https://ucontent.unipus.cn/pc.html#/${v3Instance}/courseware/u4g644`,
+    );
+    expect(ok).toBe(true);
+    expect(provider.node).toBe('u4g646');
+    expect(provider.answersAt(0)).toEqual([['B']]);
+
+    const fetched = await provider.fetchGroupAnswers('grp-tf-01');
+    expect(fetched?.node).toBe('u4g701');
+    expect(childAnswers(fetched?.items[0])).toEqual([['T'], []]);
+    // 课程树应复用内存缓存，仅请求一次
+    expect(requests.filter((u) => u.includes('/course/api/course/'))).toHaveLength(1);
+  });
+
+  it('respects answer_api_enabled=false and caches failed course tree lookups', async () => {
+    const v3Instance = 'course-v3:Unipus+disabled_2026+202601';
+    let treeCalls = 0;
+    const transport: AnswerTransport = async (req: AnswerTransportRequest) => {
+      if (req.url.includes('/course/api/course/')) treeCalls += 1;
+      return { status: 500, text: 'server error' };
+    };
+
+    // 关闭开关时绝不发课程树请求
+    const disabled = freshProvider({ answer_api_enabled: false }, { transport });
+    disabled.instance = v3Instance;
+    expect(await disabled.resolveCourseNodeIndex()).toBeNull();
+    expect(await disabled.fetchGroupAnswers('grp-choice-01')).toBeNull();
+    expect(treeCalls).toBe(0);
+
+    // 开启开关但课程树失败时缓存 null，不重复请求
+    const failing = freshProvider({ answer_api_enabled: true }, { transport });
+    failing.instance = v3Instance;
+    expect(await failing.resolveCourseNodeIndex()).toBeNull();
+    expect(await failing.resolveCourseNodeIndex()).toBeNull();
+    expect(await failing.fetchGroupAnswers('grp-choice-01')).toBeNull();
+    expect(treeCalls).toBe(1);
   });
 });
