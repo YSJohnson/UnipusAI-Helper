@@ -194,11 +194,45 @@ async function decodeBuffers(
   buffers: ArrayBuffer[],
 ): Promise<AudioBuffer[]> {
   const mic = virtualMicOf(win);
+  const page = (win ?? getPageWindow()) as (Window & typeof globalThis) | null;
+  const PageUint8Array =
+    (page as unknown as { Uint8Array?: typeof Uint8Array } | null)?.Uint8Array ?? Uint8Array;
+  const exportFn = (
+    globalThis as unknown as {
+      exportFunction?: <F extends (...args: never[]) => unknown>(
+        fn: F,
+        targetScope: object,
+        options?: { defineAs?: string },
+      ) => F;
+    }
+  ).exportFunction;
+  const exportCallback = <F extends (...args: never[]) => unknown>(fn: F): F => {
+    if (typeof exportFn !== 'function' || !page) return fn;
+    try {
+      return exportFn(fn, page);
+    } catch {
+      return fn;
+    }
+  };
   const out: AudioBuffer[] = [];
   for (const buffer of buffers) {
     try {
+      if (typeof mic?.decodeAudioBytes === 'function') {
+        const decoded = await mic.decodeAudioBytes(buffer);
+        if (decoded) {
+          out.push(decoded);
+          continue;
+        }
+      }
       const ctx = mic?.ctxOf();
       if (!ctx || typeof ctx.decodeAudioData !== 'function') continue;
+      const bytes = new Uint8Array(buffer);
+      const pageBytes = new PageUint8Array(bytes.byteLength);
+      pageBytes.set(bytes);
+      const arrayBuffer = pageBytes.buffer.slice(
+        pageBytes.byteOffset,
+        pageBytes.byteOffset + pageBytes.byteLength,
+      ) as ArrayBuffer;
       const decoded = await new Promise<AudioBuffer | null>((resolve) => {
         let settled = false;
         const done = (value: AudioBuffer | null): void => {
@@ -207,11 +241,21 @@ async function decodeBuffers(
           resolve(value);
         };
         try {
-          const maybe = ctx.decodeAudioData(
-            buffer.slice(0),
-            (value) => done(value),
-            () => done(null),
-          );
+          const maybePromise = ctx.decodeAudioData(arrayBuffer);
+          if (maybePromise && typeof (maybePromise as Promise<AudioBuffer>).then === 'function') {
+            (maybePromise as Promise<AudioBuffer>).then(
+              (value) => done(value),
+              () => done(null),
+            );
+            return;
+          }
+        } catch {
+          // 旧实现或单测 mock 需要回调参数，继续走下方回退路径
+        }
+        try {
+          const safeDone = exportCallback((value: AudioBuffer) => done(value));
+          const safeFail = exportCallback(() => done(null));
+          const maybe = ctx.decodeAudioData(arrayBuffer, safeDone, safeFail);
           if (maybe && typeof (maybe as Promise<AudioBuffer>).then === 'function') {
             (maybe as Promise<AudioBuffer>).then(
               (value) => done(value),
