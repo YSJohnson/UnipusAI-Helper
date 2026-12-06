@@ -231,6 +231,19 @@ class TaskGradingTests(unittest.TestCase):
         self.assertIn("讨论区需人工参与", by_id["g3"]["stateText"])
         self.assertIn("需手动上传附件", by_id["g4"]["stateText"])
 
+    def test_listening_objective_task_is_not_manual_upload(self):
+        leaves = [
+            {"nodeId": "a", "tabType": "task", "name": "听音频后选择", "finishProgress": None},
+            {"nodeId": "b", "tabType": "task", "name": "听力音频", "finishProgress": None},
+            {"nodeId": "c", "tabType": "task", "name": "附件上传", "finishProgress": None},
+        ]
+        self.assertTrue(tg.leaf_is_automatable(leaves[0]))
+        self.assertTrue(tg.leaf_is_automatable(leaves[1]))
+        self.assertFalse(tg.leaf_is_automatable(leaves[2]))
+        self.assertEqual(tg.leaf_exclusion_reason(leaves[2]), '需手动上传附件')
+        summary = tg.summarize_automatable_completion(leaves)
+        self.assertEqual({item['nodeId'] for item in summary['excluded']}, {'c'})
+
     def test_attach_task_leaves_and_pending_text(self):
         index = {("u1", ("sec",), "row"): [
             {"nodeId": "g1", "tabType": "task", "name": "T1", "finishProgress": 100},
