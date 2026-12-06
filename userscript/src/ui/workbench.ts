@@ -2426,6 +2426,21 @@ export class WorkbenchUI {
     this._toastMessage(note, 'success');
   }
 
+  private _originChanged(prevUrl: string | undefined, nextUrl: string | undefined): boolean {
+    const normalize = (raw: string | undefined): string => {
+      const value = String(raw ?? '').trim();
+      if (!value) return '';
+      try {
+        return new URL(value).origin.toLowerCase();
+      } catch {
+        return value.toLowerCase();
+      }
+    };
+    const prevOrigin = normalize(prevUrl);
+    const nextOrigin = normalize(nextUrl);
+    return Boolean(prevOrigin && nextOrigin && prevOrigin !== nextOrigin);
+  }
+
   private _applyAiPreset(preset: string): void {
     const map: Record<string, { base_url: string; model?: string; note: string }> = {
       deepseek: { base_url: 'https://api.deepseek.com/v1', model: 'deepseek-chat', note: '已应用 DeepSeek 预设' },
@@ -2437,10 +2452,14 @@ export class WorkbenchUI {
     };
     const item = map[preset];
     if (!item) return;
-    this._applyConfigPatch(
-      item.model ? { base_url: item.base_url, model: item.model } : { base_url: item.base_url },
-      item.note,
-    );
+    const current = this._collectSettings();
+    const patch: Partial<UserConfig> = item.model
+      ? { base_url: item.base_url, model: item.model }
+      : { base_url: item.base_url };
+    if (this._originChanged(current.base_url, item.base_url)) {
+      patch.api_key = '';
+    }
+    this._applyConfigPatch(patch, item.note);
   }
 
   private _applySttPreset(preset: string): void {
@@ -2467,7 +2486,18 @@ export class WorkbenchUI {
       },
     };
     const item = map[preset];
-    if (item) this._applyConfigPatch(item.patch, item.note);
+    if (!item) return;
+    const current = this._collectSettings();
+    const patch: Partial<UserConfig> = { ...item.patch };
+    if (
+      patch.stt_api_key === undefined &&
+      ((patch.stt_base_url !== undefined &&
+        this._originChanged(current.stt_base_url, patch.stt_base_url)) ||
+        (patch.stt_engine && patch.stt_engine !== current.stt_engine))
+    ) {
+      patch.stt_api_key = '';
+    }
+    this._applyConfigPatch(patch, item.note);
   }
 
   private _applyTtsPreset(preset: string): void {
@@ -2494,7 +2524,18 @@ export class WorkbenchUI {
       },
     };
     const item = map[preset];
-    if (item) this._applyConfigPatch(item.patch, item.note);
+    if (!item) return;
+    const current = this._collectSettings();
+    const patch: Partial<UserConfig> = { ...item.patch };
+    if (
+      patch.tts_api_key === undefined &&
+      ((patch.tts_base_url !== undefined &&
+        this._originChanged(current.tts_base_url, patch.tts_base_url)) ||
+        (patch.tts_engine && patch.tts_engine !== current.tts_engine))
+    ) {
+      patch.tts_api_key = '';
+    }
+    this._applyConfigPatch(patch, item.note);
   }
 
   private _showFormError(message: string): void {
