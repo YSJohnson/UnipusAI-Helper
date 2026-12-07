@@ -305,6 +305,142 @@ function maskUrlForLog(url: string): string {
   }
 }
 
+function compactText(element: Element | null | undefined): string {
+  return String(element?.textContent ?? '').replace(/\s+/g, ' ').trim();
+}
+
+interface V2PageTurnSnapshot {
+  progressWidth: string;
+  directions: string;
+  typeList: string;
+  firstEl: Element | null;
+  firstInput: Element | null;
+  hasPrevBtn: boolean;
+  hasSubmitBtn: boolean;
+  questionIds: string;
+  optionKey: string;
+  stems: string[];
+  hasTextInputType: boolean;
+}
+
+function stableQuestionIdOf(question: Question): string {
+  const el = question.element as Element | null | undefined;
+  if (!el) return '';
+  for (const attrName of ['data-question-id', 'data-qid', 'data-id', 'data-q', 'data-item-id', 'id']) {
+    const val = String(el.getAttribute(attrName) ?? '').trim();
+    if (val) return `${attrName}=${val}`;
+  }
+  const nested = el.querySelector('[data-question-id], [data-qid], [data-q], [data-id], [data-item-id]');
+  if (nested) {
+    for (const attrName of ['data-question-id', 'data-qid', 'data-q', 'data-id', 'data-item-id']) {
+      const val = String(nested.getAttribute(attrName) ?? '').trim();
+      if (val) return `${attrName}=${val}`;
+    }
+  }
+  return '';
+}
+
+function isMinorInlineInsertion(prev: string, next: string): boolean {
+  if (!prev || !next || next.length <= prev.length) return false;
+  const delta = next.length - prev.length;
+  if (delta > 24) return false;
+  let prefixLen = 0;
+  while (prefixLen < prev.length && prev.charCodeAt(prefixLen) === next.charCodeAt(prefixLen)) {
+    prefixLen += 1;
+  }
+  let suffixLen = 0;
+  while (
+    suffixLen < prev.length - prefixLen &&
+    prev.charCodeAt(prev.length - 1 - suffixLen) === next.charCodeAt(next.length - 1 - suffixLen)
+  ) {
+    suffixLen += 1;
+  }
+  return prefixLen + suffixLen >= prev.length;
+}
+
+function captureV2PageSnapshot(
+  doc: Document,
+  questions: readonly Question[],
+): V2PageTurnSnapshot {
+  const progressEl = doc.querySelector('.comp-question-progress .percent') as HTMLElement | null;
+  const progressWidth = String(progressEl?.style?.width ?? '').trim();
+  const directions = extractDirectionsFromPage(doc);
+  const typeNames = questions.map((question) => questionTypeName(question));
+  const typeList = typeNames.join(',');
+  const firstEl = (questions[0]?.element as Element | null) ?? null;
+  const firstInput =
+    firstEl?.querySelector?.('input, textarea') ??
+    doc.querySelector('.layoutBody-container input, .layoutBody-container textarea') ??
+    null;
+  const hasPrevBtn = Array.from(doc.querySelectorAll('button, a')).some((node) => {
+    if (!isReallyVisible(node, doc.defaultView)) return false;
+    const label = compactText(node);
+    return label === '上一题' || label === '上一页';
+  });
+  const hasSubmitBtn = Boolean(findVisibleSubmitButton(doc));
+  const questionIds = questions.map((question) => stableQuestionIdOf(question)).filter(Boolean).join('|');
+  const optionKey = questions
+    .map((question) =>
+      (question.options ?? [])
+        .map(
+          (option) =>
+            `${String(option.letter ?? '').trim()}:${String(option.text ?? '').replace(/\s+/g, ' ').trim()}`,
+        )
+        .join('||'),
+    )
+    .join('###');
+  const stems = questions.map((question) =>
+    String(question.text ?? '')
+      .replace(/\s+/g, ' ')
+      .trim(),
+  );
+  const hasTextInputType = typeNames.some((name) =>
+    ['FILL_IN', 'BANKED_CLOZE', 'LISTENING_FILL_IN', 'TEXT', 'MY_VOICE_TEXT'].includes(name),
+  );
+  return {
+    progressWidth,
+    directions,
+    typeList,
+    firstEl,
+    firstInput,
+    hasPrevBtn,
+    hasSubmitBtn,
+    questionIds,
+    optionKey,
+    stems,
+    hasTextInputType,
+  };
+}
+
+function hasSubstantialPageTurn(
+  prev: V2PageTurnSnapshot,
+  now: V2PageTurnSnapshot,
+): boolean {
+  if (prev.progressWidth && now.progressWidth && prev.progressWidth !== now.progressWidth) {
+    return true;
+  }
+  if (prev.firstEl && !prev.firstEl.isConnected) return true;
+  if (prev.firstInput && !prev.firstInput.isConnected) return true;
+  if (prev.typeList !== now.typeList) return true;
+  if (prev.directions && now.directions && prev.directions !== now.directions) return true;
+  if (prev.hasSubmitBtn !== now.hasSubmitBtn || prev.hasPrevBtn !== now.hasPrevBtn) return true;
+  if (prev.questionIds && now.questionIds && prev.questionIds !== now.questionIds) return true;
+  if (prev.optionKey !== now.optionKey) return true;
+  if (prev.stems.length !== now.stems.length) return true;
+
+  for (let index = 0; index < prev.stems.length; index += 1) {
+    const prevStem = prev.stems[index] ?? '';
+    const nowStem = now.stems[index] ?? '';
+    if (prevStem === nowStem) continue;
+    // 输入类题型在失焦时可能原地插入短校验角标（如 `saved`），原题干一字未改时不算翻页
+    if (prev.hasTextInputType && isMinorInlineInsertion(prevStem, nowStem)) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
 export class TaskOrchestrator {
   readonly config: UserConfig;
   readonly logger: Logger;
@@ -466,16 +602,36 @@ export class TaskOrchestrator {
     timeoutMs = 30000,
     pollMs = 500,
     signal?: AbortSignal,
+    ignoreSignatures?: ReadonlySet<string>,
+    initialDelayMs = 0,
+    prevSnapshot?: V2PageTurnSnapshot | null,
   ): Promise<boolean> {
     const timeout = Math.max(0, timeoutMs);
     const interval = Math.max(1, Math.trunc(pollMs));
     const maxAttempts = Math.max(1, Math.ceil(timeout / interval) + 1);
     const start = this.now();
+    const ignored = new Set<string>(ignoreSignatures ?? []);
+    if (prevSignature) ignored.add(prevSignature);
+    if (initialDelayMs > 0) {
+      if (this._stop(signal)) return false;
+      try {
+        await this.sleepFn(initialDelayMs);
+      } catch {
+        return false;
+      }
+    }
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       if (this._stop(signal)) return false;
       const parsed = this.v2Parser.parseAll(doc);
       const signature = generateQuestionsSignature(parsed, doc);
-      if (signature !== prevSignature && signature !== 'empty') return true;
+      if (signature !== 'empty') {
+        if (prevSnapshot) {
+          const nowSnapshot = captureV2PageSnapshot(doc, parsed);
+          if (hasSubstantialPageTurn(prevSnapshot, nowSnapshot)) return true;
+        } else if (!ignored.has(signature)) {
+          return true;
+        }
+      }
       if (this.now() - start >= timeout) return false;
       try {
         await this.sleepFn(interval);
@@ -534,6 +690,7 @@ export class TaskOrchestrator {
     let pages = 0;
     let answered = 0;
     let lastSignature = String(options.pageSignature ?? '');
+    let lastSnapshot: V2PageTurnSnapshot | null = null;
     let finalScore: number | null = null;
     let sawSkippedRecord = false;
     const readyTimeoutMs = Math.max(
@@ -728,11 +885,17 @@ export class TaskOrchestrator {
       }
 
       const signature = generateQuestionsSignature(questions, doc);
-      if (lastSignature && signature === lastSignature) {
+      const currentSnapshot = captureV2PageSnapshot(doc, questions);
+      if (
+        lastSignature &&
+        signature === lastSignature &&
+        (!lastSnapshot || !hasSubstantialPageTurn(lastSnapshot, currentSnapshot))
+      ) {
         this._log('翻页后题目未变化，停止并保留未完成', 'warning');
         return { outcome: 'error', reason: '翻页未生效' };
       }
       lastSignature = signature;
+      lastSnapshot = currentSnapshot;
       pages += 1;
       questionTypes.push(...questions.map((question) => questionTypeName(question)));
       this._populateVocabulary(doc);
@@ -892,7 +1055,9 @@ export class TaskOrchestrator {
         : null;
       const coverage = official ? this._officialCoverage(textQuestionsToAnswer) : null;
       if (official && coverage) {
-        const aligned = answerApiAlign(official, textQuestionsToAnswer, null);
+        const aligned = answerApiAlign(official, textQuestionsToAnswer, null, {
+          log: (message) => this._log(message, 'info'),
+        });
         if (aligned) {
           const [index, converted] = aligned;
           answers = converted;
@@ -1169,7 +1334,24 @@ export class TaskOrchestrator {
       if (this._stop(signal)) return { outcome: 'error', reason: '已停止' };
       const next = selfSubmittingPage ? null : findNextPageButton(doc);
       if (next) {
-        const preClickSignature = generateQuestionsSignature(this.v2Parser.parseAll(doc), doc);
+        // 先让当前聚焦的输入框主动 blur，使失焦校验/DOM 微调在点击「下一页」前完成，
+        // 再采样点击前签名与页面结构快照，杜绝点击瞬间 DOM 抖动触发假翻页覆写旧页。
+        try {
+          (doc.activeElement as HTMLElement | null)?.blur?.();
+        } catch {
+          // ignore
+        }
+        if (isLayoutAvailable(win)) {
+          try {
+            await this.sleepFn(50);
+          } catch {
+            return { outcome: 'error', reason: '已停止' };
+          }
+        }
+        const preClickQuestions = this.v2Parser.parseAll(doc);
+        const preClickSignature = generateQuestionsSignature(preClickQuestions, doc);
+        const preClickSnapshot = captureV2PageSnapshot(doc, preClickQuestions);
+        const ignoredSignatures = new Set<string>([signature, preClickSignature]);
         safeClick(next, win);
         const changed = await this.waitForContentChange(
           doc,
@@ -1177,6 +1359,9 @@ export class TaskOrchestrator {
           pageChangeTimeoutMs,
           pageChangePollMs,
           signal,
+          ignoredSignatures,
+          isLayoutAvailable(win) ? Math.min(200, pageChangePollMs) : 0,
+          preClickSnapshot,
         );
         if (!changed) {
           if (this._stop(signal)) {
