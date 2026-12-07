@@ -874,6 +874,124 @@ class WebDriverHelper:
         return False
 
 
+# ---------------------------------------------------------------------------
+# AI 接口错误判定与参数自适应降级（新版 OpenAI 模型常见 400）
+# ---------------------------------------------------------------------------
+
+MAX_AI_ERROR_SUMMARY = 160
+
+_PARAM_FIELD_HINTS = (
+    'max_completion_tokens', 'unsupported parameter', 'not supported',
+    'unrecognized', 'unknown parameter', 'extra_forbidden',
+)
+_TEMPERATURE_HINTS = (
+    'unsupported', 'not supported', 'only the default', 'does not support',
+    'not allowed', 'cannot be', 'must be 1', 'invalid_value',
+)
+_BUDGET_LIMIT_HINTS = (
+    'max_tokens', 'max_completion_tokens', 'max output', 'too large',
+    'maximum context', 'must be <=', 'at most',
+)
+_REGION_BLOCKED_HINTS = (
+    'unsupported_country_region_territory',
+    'country, region, or territory not supported',
+)
+
+
+def _ai_error_message(payload) -> str:
+    """从错误 JSON 取 `error.message` / `message` / `detail` 文本。"""
+    if not isinstance(payload, dict):
+        return ''
+    for key in ('message', 'detail'):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return _ai_error_message(payload.get('error'))
+
+
+def _ai_error_body(exc) -> str:
+    """尽力取出异常携带的响应体文本（OpenAI SDK / urllib HTTPError 通用）。"""
+    body = getattr(exc, 'body', None)
+    if isinstance(body, dict):
+        try:
+            return json.dumps(body, ensure_ascii=False)
+        except (TypeError, ValueError):
+            return str(body)
+    if isinstance(body, bytes):
+        return body.decode('utf-8', 'replace')
+    if isinstance(body, str) and body.strip():
+        return body
+    response = getattr(exc, 'response', None)
+    text = getattr(response, 'text', None)
+    if isinstance(text, str) and text.strip():
+        return text
+    reader = getattr(exc, 'read', None)
+    if callable(reader):
+        try:
+            raw = reader()
+        except Exception:  # noqa: BLE001
+            return ''
+        return raw.decode('utf-8', 'replace') if isinstance(raw, bytes) else str(raw or '')
+    return ''
+
+
+def _ai_error_text(exc) -> str:
+    """异常全文（原始消息 + 响应体），用于字段 / 预算 / 地区特征判定。"""
+    return '\n'.join(part for part in (str(exc or ''), _ai_error_body(exc)) if part)
+
+
+def _ai_error_summary(exc, limit: int = MAX_AI_ERROR_SUMMARY) -> str:
+    """压缩空白后的单行错误摘要（优先 `error.message`，退回纯文本）。"""
+    body = _ai_error_body(exc)
+    summary = ''
+    if body:
+        try:
+            summary = _ai_error_message(json.loads(body))
+        except (TypeError, ValueError):
+            summary = body
+    if not summary:
+        summary = str(exc or '')
+    return ' '.join(summary.split())[:limit]
+
+
+def _rejects_max_tokens_field(text: str) -> bool:
+    """模型不支持 `max_tokens` 字段名（需改用 `max_completion_tokens`）。"""
+    lowered = (text or '').lower()
+    return 'max_tokens' in lowered and any(hint in lowered for hint in _PARAM_FIELD_HINTS)
+
+
+def _rejects_temperature_field(text: str) -> bool:
+    """模型不支持自定义 `temperature`（只接受默认值）。"""
+    lowered = (text or '').lower()
+    return 'temperature' in lowered and any(hint in lowered for hint in _TEMPERATURE_HINTS)
+
+
+def _rejects_budget_value(text: str) -> bool:
+    """预算数值超限（字段名本身被支持），可减半后重试。"""
+    lowered = (text or '').lower()
+    if _rejects_max_tokens_field(lowered):
+        return False
+    return any(hint in lowered for hint in _BUDGET_LIMIT_HINTS)
+
+
+def _is_region_blocked_text(text: str) -> bool:
+    lowered = (text or '').lower()
+    return any(hint in lowered for hint in _REGION_BLOCKED_HINTS)
+
+
+def _chat_request_kwargs(model, messages, temperature, max_tokens,
+                         use_max_completion_tokens: bool, omit_temperature: bool) -> Dict[str, Any]:
+    """按已记忆的降级策略构造 `chat.completions.create` 参数。"""
+    kwargs: Dict[str, Any] = {'model': model, 'messages': messages}
+    if use_max_completion_tokens:
+        kwargs['max_completion_tokens'] = max_tokens
+    else:
+        kwargs['max_tokens'] = max_tokens
+    if not omit_temperature:
+        kwargs['temperature'] = temperature
+    return kwargs
+
+
 class OpenAICompatibleClient:
 
     SYSTEM_PROMPT = """你是一个专业的英语教学助手，擅长分析英语题目。
@@ -897,6 +1015,10 @@ class OpenAICompatibleClient:
         self.material_messages: List[Dict] = []
         self.current_chapter_id: Optional[str] = None
         self.accumulated_passages: set = set()
+        # 新版 OpenAI 模型的参数兼容记忆（同一客户端复用；地址/模型变化时重新探测）
+        self._use_max_completion_tokens = False
+        self._omit_temperature = False
+        self._param_signature: Optional[tuple] = None
 
     def start_new_chapter(self, chapter_id: str):
         self.current_chapter_id = chapter_id
@@ -957,6 +1079,36 @@ class OpenAICompatibleClient:
             status = getattr(getattr(exc, 'response', None), 'status_code', None)
         return status is None or status in (400, 404, 413, 415, 422)
 
+    def _sync_param_policy(self) -> None:
+        """接口地址或模型变更后清空参数降级记忆，重新探测字段支持情况。"""
+        signature = (str(getattr(self.config, 'base_url', '') or ''),
+                     str(getattr(self.config, 'model', '') or ''))
+        if getattr(self, '_param_signature', signature) != signature:
+            self._use_max_completion_tokens = False
+            self._omit_temperature = False
+        self._param_signature = signature
+
+    def _chat_kwargs(self, messages: List[Dict], max_tokens: int) -> Dict[str, Any]:
+        """按已记忆的降级策略构造本次请求参数。"""
+        return _chat_request_kwargs(
+            self.config.model, messages, getattr(self.config, 'temperature', None), max_tokens,
+            getattr(self, '_use_max_completion_tokens', False),
+            getattr(self, '_omit_temperature', False))
+
+    def _apply_param_downgrade(self, text: str, downgraded: Dict[str, bool]) -> bool:
+        """字段级参数不支持时记忆策略并返回 True（同一请求中每类最多降级一次）。"""
+        if not downgraded.get('max_tokens') and _rejects_max_tokens_field(text):
+            downgraded['max_tokens'] = True
+            self._use_max_completion_tokens = True
+            print("    接口不支持 max_tokens，改用 max_completion_tokens 重试")
+            return True
+        if not downgraded.get('temperature') and _rejects_temperature_field(text):
+            downgraded['temperature'] = True
+            self._omit_temperature = True
+            print("    接口不支持自定义 temperature，省略该参数重试")
+            return True
+        return False
+
     def ask(self, prompt: str, retry_count: int = 3, stop_requested: Optional[threading.Event] = None,
             screenshot: Optional[bytes] = None, remember: bool = True,
             require_image: bool = False) -> Optional[str]:
@@ -967,7 +1119,9 @@ class OpenAICompatibleClient:
             print("   需要题目图片上下文但截图不可用，停止作答")
             return None
         print(f"当前ai对话历史共{len(self.conversation_history)}条")
+        self._sync_param_policy()
         max_tokens = max(self.config.max_tokens, 32768)
+        downgraded = {'max_tokens': False, 'temperature': False}
         for attempt in range(retry_count):
             if stop_requested is not None and stop_requested.is_set():
                 return None
@@ -1016,11 +1170,7 @@ class OpenAICompatibleClient:
                         return None
                     try:
                         response = self.client.chat.completions.create(
-                            model=self.config.model,
-                            messages=messages,
-                            temperature=self.config.temperature,
-                            max_tokens=request_tokens
-                        )
+                            **self._chat_kwargs(messages, request_tokens))
                         break
                     except Exception as exc:
                         if screenshot and self._is_image_unsupported_error(exc):
@@ -1031,12 +1181,13 @@ class OpenAICompatibleClient:
                             messages = [*messages[:-1], {"role": "user", "content": ask_prompt}]
                             print("   接口拒绝图片，改用纯文本重试")
                             continue
-                        message = str(exc).lower()
-                        rejects_budget = ('max_tokens' in message or 'max output' in message
-                                          or 'too large' in message or 'maximum context' in message)
-                        if rejects_budget and request_tokens > 4096:
-                            print(f"    模型不接受 max_tokens={request_tokens}，减半到 {request_tokens // 2} 重试")
-                            request_tokens //= 2
+                        error_text = _ai_error_text(exc)
+                        if self._apply_param_downgrade(error_text, downgraded):
+                            continue
+                        if _rejects_budget_value(error_text) and request_tokens > 4096:
+                            next_tokens = request_tokens // 2
+                            print(f"    模型不接受 max_tokens={request_tokens}，减半到 {next_tokens} 重试")
+                            request_tokens = next_tokens
                             continue
                         raise
                 max_tokens = request_tokens
@@ -1110,9 +1261,10 @@ class OpenAICompatibleClient:
                             return None
                     else:
                         time.sleep(delay)
-                error_msg = str(e)
-                print(f"AI调用失败: {error_msg[:50]}")
-                logger.error(f"详细错误: {error_msg}", exc_info=True)
+                if _is_region_blocked_text(_ai_error_text(e)):
+                    print("   当前网络/代理地区不受支持（HTTP 403），请更换网络或代理节点后重试")
+                print(f"AI调用失败: {_ai_error_summary(e, limit=200)}")
+                logger.error(f"详细错误: {str(e)}", exc_info=True)
 
         return None
 
@@ -9734,6 +9886,9 @@ class VideoHandler(ContentHandler):
             api_key=config.api_key,
             base_url=config.base_url
         ) if ai_ready else None
+        # 视频弹窗题分析专用参数降级记忆（新版模型常拒绝 max_tokens / temperature）
+        self._popup_use_max_completion_tokens = False
+        self._popup_omit_temperature = False
 
         self.video_transcript = ""
         self.current_video_url = ""
@@ -10153,19 +10308,37 @@ class VideoHandler(ContentHandler):
             configured_max = 2048
         popup_max_tokens = min(max(configured_max, 512), 2048) if configured_max > 0 else 1024
 
+        messages = [
+            {
+                "role": "system",
+                "content": "你是视频理解助手。根据视频内容选择最正确的答案，只返回选项字母，不要解释。"
+            },
+            {"role": "user", "content": prompt}
+        ]
+        downgraded = {'max_tokens': False, 'temperature': False}
+
         try:
-            response = self.analyzer_client.chat.completions.create(
-                model=configured_model,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": "你是视频理解助手。根据视频内容选择最正确的答案，只返回选项字母，不要解释。"
-                    },
-                    {"role": "user", "content": prompt}
-                ],
-                temperature=configured_temp,
-                max_tokens=popup_max_tokens
-            )
+            while True:
+                try:
+                    response = self.analyzer_client.chat.completions.create(
+                        **_chat_request_kwargs(
+                            configured_model, messages, configured_temp, popup_max_tokens,
+                            getattr(self, '_popup_use_max_completion_tokens', False),
+                            getattr(self, '_popup_omit_temperature', False)))
+                    break
+                except Exception as exc:
+                    text = _ai_error_text(exc)
+                    if not downgraded['max_tokens'] and _rejects_max_tokens_field(text):
+                        downgraded['max_tokens'] = True
+                        self._popup_use_max_completion_tokens = True
+                        print("      [监视器]  接口不支持 max_tokens，改用 max_completion_tokens 重试")
+                        continue
+                    if not downgraded['temperature'] and _rejects_temperature_field(text):
+                        downgraded['temperature'] = True
+                        self._popup_omit_temperature = True
+                        print("      [监视器]  接口不支持自定义 temperature，省略该参数重试")
+                        continue
+                    raise
 
             answer_text = (response.choices[0].message.content or "").strip().upper()
 
@@ -10178,7 +10351,7 @@ class VideoHandler(ContentHandler):
             return self._keyword_match(question, options)
 
         except Exception as e:
-            print(f"      [监视器]  AI分析失败: {str(e)[:50]}，使用关键词匹配")
+            print(f"      [监视器]  AI分析失败: {str(e)[:200]}，使用关键词匹配")
             return self._keyword_match(question, options)
 
     def _build_analysis_prompt(self, question: str, options: List[Dict]) -> str:

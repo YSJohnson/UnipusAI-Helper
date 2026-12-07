@@ -3,7 +3,7 @@
 import { JSDOM } from 'jsdom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { ApiTestResult } from '../src/api/aiClient';
+import type { ApiTestResult, FetchModelsResult } from '../src/api/aiClient';
 import { DEFAULT_CONFIG, validateConfig } from '../src/core/config';
 import {
   getGmAdapter,
@@ -11,7 +11,12 @@ import {
   setGmAdapterForTest,
   type GmAdapter,
 } from '../src/core/gm';
-import { LOG_STORAGE_KEY, Logger } from '../src/core/logger';
+import {
+  LOG_PERSIST_MAX_AGE_MS,
+  LOG_PERSIST_MAX_SCOPES,
+  LOG_STORAGE_KEY,
+  Logger,
+} from '../src/core/logger';
 import {
   capturePageStructureSnapshot,
   type PageStructureSnapshot,
@@ -262,10 +267,17 @@ class FakeRunner implements WorkbenchRunner {
     updateConfig: [] as Array<Partial<UserConfig>>,
     apiTests: 0,
     clearCache: 0,
+    fetchModels: [] as Array<{ base_url?: string; api_key?: string }>,
     clearLogs: 0,
   };
   private _apiResolve: ((result: ApiTestResult) => void) | null = null;
   failNextUpdate = '';
+  /** 「拉取模型清单」的假返回（默认成功返回两个模型）。 */
+  fetchModelsResult: FetchModelsResult = {
+    ok: true,
+    models: ['model-a', 'model-b'],
+    status: '已拉取 2 个模型',
+  };
 
   constructor(state: AppSnapshot) {
     this.state = state;
@@ -397,6 +409,14 @@ class FakeRunner implements WorkbenchRunner {
         resolve(result);
       };
     });
+  }
+
+  async fetchApiModels(overrides?: {
+    base_url?: string;
+    api_key?: string;
+  }): Promise<FetchModelsResult> {
+    this.calls.fetchModels.push({ ...(overrides ?? {}) });
+    return this.fetchModelsResult;
   }
 
   finishApiTest(result: ApiTestResult): void {
@@ -1887,6 +1907,120 @@ describe('Logger persistence', () => {
     expect(custom.entries.some((entry) => entry.message === '跨页持久化标记')).toBe(false);
     injected.dispose();
     dom.window.close();
+  });
+
+  it('isolates AppRunner logs per tab across subdomain navigation vs reopened tabs', () => {
+    const dir = createWindow(
+      '<!doctype html><html><body></body></html>',
+      'https://ucloud.unipus.cn/app/cmgt/resource-detail/1',
+    );
+    const sameTabPlayer = createWindow(
+      '<!doctype html><html><body></body></html>',
+      'https://ucontent.unipus.cn/course/1',
+    );
+    const reopened = createWindow(
+      '<!doctype html><html><body></body></html>',
+      'https://ucloud.unipus.cn/app/cmgt/resource-detail/1',
+    );
+
+    const dirRunner = new AppRunner({
+      win: dir.win,
+      doc: dir.doc,
+      config: makeConfig(),
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+    });
+    dirRunner.logger.info('目录页日志');
+    // 同标签页跨子域跳转后保留 window.name（同一 tabId）
+    sameTabPlayer.win.name = dir.win.name;
+    dirRunner.dispose();
+
+    const playerRunner = new AppRunner({
+      win: sameTabPlayer.win,
+      doc: sameTabPlayer.doc,
+      config: makeConfig(),
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+    });
+    expect(playerRunner.snapshot().logs.some((entry) => entry.message === '目录页日志')).toBe(true);
+    playerRunner.dispose();
+
+    // 关闭标签页再新开标签页：全新 window.name / tabId，不再带出旧日志
+    const reopenedRunner = new AppRunner({
+      win: reopened.win,
+      doc: reopened.doc,
+      config: makeConfig(),
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+    });
+    expect(reopenedRunner.tabId).not.toBe(dirRunner.tabId);
+    expect(reopenedRunner.snapshot().logs.some((entry) => entry.message === '目录页日志')).toBe(false);
+    reopenedRunner.dispose();
+
+    dir.dom.window.close();
+    sameTabPlayer.dom.window.close();
+    reopened.dom.window.close();
+  });
+
+  it('expires old persisted logs, drops legacy global arrays, isolates clear(), and caps scopes', () => {
+    // 1) 升级前遗留的旧版无作用域数组不会在新标签页复活，且会被自动清理
+    getGmAdapter().setValue(LOG_STORAGE_KEY, [
+      { id: 1, time: '10:00:00', message: '陈年旧日志', level: 'info' },
+    ]);
+    const page = createWindow(
+      '<!doctype html><html><body></body></html>',
+      'https://ucloud.unipus.cn/app/cmgt/resource-detail/1',
+    );
+    const runner = new AppRunner({
+      win: page.win,
+      doc: page.doc,
+      config: makeConfig(),
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+    });
+    expect(runner.snapshot().logs.some((entry) => entry.message === '陈年旧日志')).toBe(false);
+    expect(getGmAdapter().getValue(LOG_STORAGE_KEY, null)).toBeNull();
+    runner.dispose();
+    page.dom.window.close();
+
+    // 2) 超过 persistMaxAgeMs 自动过期清理
+    let clock = 1_700_000_000_000;
+    const writer = new Logger({ persist: true, persistScope: 'tab-ttl', now: () => clock });
+    writer.info('快过期的日志');
+    clock += LOG_PERSIST_MAX_AGE_MS + 1;
+    const expiredReader = new Logger({ persist: true, persistScope: 'tab-ttl', now: () => clock });
+    expect(expiredReader.size).toBe(0);
+    expect(getGmAdapter().getValue(LOG_STORAGE_KEY, null)).toBeNull();
+
+    // 3) 多标签页并存互不串扰，clear() 只清空当前标签页，超出上限淘汰最旧槽位
+    const totalScopes = LOG_PERSIST_MAX_SCOPES + 2;
+    for (let i = 0; i < totalScopes; i += 1) {
+      clock += 1000;
+      const scoped = new Logger({ persist: true, persistScope: `tab-${i}`, now: () => clock });
+      scoped.info(`log-${i}`);
+    }
+    const stored = getGmAdapter().getValue<{
+      version: number;
+      scopes: Record<string, unknown>;
+    }>(LOG_STORAGE_KEY, { version: 2, scopes: {} });
+    const keptKeys = Object.keys(stored.scopes);
+    expect(keptKeys).toHaveLength(LOG_PERSIST_MAX_SCOPES);
+    expect(keptKeys).not.toContain('tab-0');
+    expect(keptKeys).not.toContain('tab-1');
+    expect(keptKeys).toContain(`tab-${totalScopes - 1}`);
+
+    const tabA = new Logger({ persist: true, persistScope: `tab-${totalScopes - 2}`, now: () => clock });
+    const tabB = new Logger({ persist: true, persistScope: `tab-${totalScopes - 1}`, now: () => clock });
+    tabA.clear();
+    expect(new Logger({ persist: true, persistScope: `tab-${totalScopes - 2}`, now: () => clock }).size).toBe(0);
+    expect(new Logger({ persist: true, persistScope: `tab-${totalScopes - 1}`, now: () => clock }).entries[0]?.message).toBe(
+      `log-${totalScopes - 1}`,
+    );
+    expect(tabB.size).toBe(1);
   });
 });
 
@@ -3916,20 +4050,47 @@ describe('AppRunner · v3 content iframe readiness', () => {
     runner.dispose();
   });
 
-  it('supports universal AI/STT/TTS cloud & local presets and toggles engine-specific fields', () => {
+  it('applies the trimmed AI/STT/TTS presets and toggles engine-specific fields', () => {
     const { win, doc } = createWindow('<!doctype html><html><body></body></html>');
-    const runner = new FakeRunner(makeSnapshot({}));
+    const runner = new FakeRunner(
+      makeSnapshot({ config: makeConfig({ base_url: 'https://api.deepseek.com/v1', model: 'old-model' }) }),
+    );
     const ui = new WorkbenchUI({ win, doc, runner: runner as unknown as AppRunner });
     const shadow = doc.getElementById(PANEL_HOST_ID)!.shadowRoot!;
 
+    const apiGroup = shadow.querySelector<HTMLElement>('[data-group="api"]')!;
+    const firstApiField = apiGroup.querySelector<HTMLElement>('.uph-field')!;
     const aiPreset = shadow.querySelector<HTMLSelectElement>('[data-role="ai-preset"]')!;
+    expect(firstApiField.querySelector('[data-role="ai-preset"]')).toBe(aiPreset);
+    expect(firstApiField.querySelector('.uph-field-label')?.textContent).toBe('选择提供商');
+    expect([...aiPreset.options].map((option) => option.value)).toEqual([
+      'custom',
+      'deepseek',
+      'openai',
+      'openrouter',
+      'aliyun',
+      'siliconflow',
+    ]);
+    expect(aiPreset.options[0].textContent).toBe('自定义 OpenAI 兼容接口');
     aiPreset.value = 'aliyun';
     aiPreset.dispatchEvent(new win.Event('change', { bubbles: true }));
     expect(runner.snapshot().config.base_url).toBe('https://dashscope.aliyuncs.com/compatible-mode/v1');
-    expect(runner.snapshot().config.model).toBe('qwen-plus');
+    // 预设只填接口地址：不写死模型，且换服务商时清掉旧模型 ID
+    expect(runner.snapshot().config.model).toBe('');
     expect(aiPreset.value).toBe('aliyun');
+    expect(shadow.querySelector<HTMLInputElement>('[data-field="model"]')!.placeholder).toBe(
+      '填写模型 ID，或点击「拉取模型清单」选择',
+    );
 
     const sttPreset = shadow.querySelector<HTMLSelectElement>('[data-role="stt-preset"]')!;
+    expect([...sttPreset.options].map((option) => option.value)).toEqual([
+      '',
+      'cloud_tencent',
+      'cloud_siliconflow',
+      'cloud_openai',
+      'cloud_groq',
+      'off',
+    ]);
     sttPreset.value = 'cloud_tencent';
     sttPreset.dispatchEvent(new win.Event('change', { bubbles: true }));
     expect(runner.snapshot().config.stt_engine).toBe('tencent');
@@ -3937,19 +4098,130 @@ describe('AppRunner · v3 content iframe readiness', () => {
     expect(shadow.querySelector('[data-field="stt_tencent_app_id"]')!.closest<HTMLElement>('.uph-field')!.hidden).toBe(false);
     expect(shadow.querySelector('[data-field="stt_base_url"]')!.closest<HTMLElement>('.uph-field')!.hidden).toBe(true);
 
-    sttPreset.value = 'local_whisper';
+    sttPreset.value = 'cloud_siliconflow';
     sttPreset.dispatchEvent(new win.Event('change', { bubbles: true }));
+    expect(runner.snapshot().config.stt_enabled).toBe(true);
     expect(runner.snapshot().config.stt_engine).toBe('openai');
-    expect(runner.snapshot().config.stt_base_url).toBe('http://127.0.0.1:8866/v1');
-    expect(sttPreset.value).toBe('local_whisper');
+    expect(runner.snapshot().config.stt_base_url).toBe('https://api.siliconflow.cn/v1');
+    expect(sttPreset.value).toBe('cloud_siliconflow');
     expect(shadow.querySelector('[data-field="stt_tencent_app_id"]')!.closest<HTMLElement>('.uph-field')!.hidden).toBe(true);
 
+    sttPreset.value = 'off';
+    sttPreset.dispatchEvent(new win.Event('change', { bubbles: true }));
+    expect(runner.snapshot().config.stt_enabled).toBe(false);
+    expect(sttPreset.value).toBe('off');
+
     const ttsPreset = shadow.querySelector<HTMLSelectElement>('[data-role="tts-preset"]')!;
-    ttsPreset.value = 'local_kokoro';
+    expect([...ttsPreset.options].map((option) => option.value)).toEqual([
+      '',
+      'cloud_siliconflow',
+      'cloud_openai',
+      'cloud_custom',
+      'off',
+    ]);
+    ttsPreset.value = 'cloud_openai';
     ttsPreset.dispatchEvent(new win.Event('change', { bubbles: true }));
     expect(runner.snapshot().config.tts_engine).toBe('openai');
-    expect(runner.snapshot().config.tts_model).toBe('kokoro');
-    expect(ttsPreset.value).toBe('local_kokoro');
+    expect(runner.snapshot().config.tts_model).toBe('gpt-4o-mini-tts');
+    expect(runner.snapshot().config.tts_voice).toBe('coral');
+    expect(ttsPreset.value).toBe('cloud_openai');
+    ui.destroy();
+  });
+
+  it('syncs the OpenRouter preset and custom provider to the AI provider dropdown', async () => {
+    const { win, doc } = createWindow('<!doctype html><html><body></body></html>');
+    const runner = new FakeRunner(
+      makeSnapshot({ config: makeConfig({ base_url: 'https://openrouter.ai/api/v1', model: 'x' }) }),
+    );
+    const ui = new WorkbenchUI({ win, doc, runner: runner as unknown as AppRunner });
+    const shadow = doc.getElementById(PANEL_HOST_ID)!.shadowRoot!;
+    shadow.querySelector<HTMLButtonElement>('[data-tab="settings"]')!.click();
+    const aiPreset = shadow.querySelector<HTMLSelectElement>('[data-role="ai-preset"]')!;
+    expect(aiPreset.value).toBe('openrouter');
+
+    // 拉取过模型后切回「自定义 OpenAI 兼容接口」：清空地址/密钥/模型并收起模型下拉框
+    shadow.querySelector<HTMLButtonElement>('[data-action="fetch-models"]')!.click();
+    await Promise.resolve();
+    await Promise.resolve();
+    const modelList = shadow.querySelector<HTMLSelectElement>('[data-role="model-list"]')!;
+    expect(modelList.hidden).toBe(false);
+
+    aiPreset.value = 'custom';
+    aiPreset.dispatchEvent(new win.Event('change', { bubbles: true }));
+    expect(aiPreset.value).toBe('custom');
+    expect(runner.snapshot().config.base_url).toBe('');
+    expect(runner.snapshot().config.api_key).toBe('');
+    expect(runner.snapshot().config.model).toBe('');
+    expect(modelList.hidden).toBe(true);
+
+    // 已经处于自定义中转地址时，再次选「自定义」或刷新回显不会清掉已填内容
+    runner.updateConfig({ base_url: 'https://relay.example.com/v1', api_key: 'sk-relay', model: 'my-model' });
+    aiPreset.value = 'custom';
+    aiPreset.dispatchEvent(new win.Event('change', { bubbles: true }));
+    expect(aiPreset.value).toBe('custom');
+    expect(runner.snapshot().config.base_url).toBe('https://relay.example.com/v1');
+    expect(runner.snapshot().config.api_key).toBe('sk-relay');
+    expect(runner.snapshot().config.model).toBe('my-model');
+    ui.destroy();
+  });
+
+  it('fills the model dropdown from 拉取模型清单 and applies the picked model', async () => {
+    const { win, doc } = createWindow('<!doctype html><html><body></body></html>');
+    const runner = new FakeRunner(makeSnapshot({ config: makeConfig({ model: '' }) }));
+    const ui = new WorkbenchUI({ win, doc, runner: runner as unknown as AppRunner });
+    const shadow = doc.getElementById(PANEL_HOST_ID)!.shadowRoot!;
+    shadow.querySelector<HTMLButtonElement>('[data-tab="settings"]')!.click();
+
+    const modelList = shadow.querySelector<HTMLSelectElement>('[data-role="model-list"]')!;
+    expect(modelList.hidden).toBe(true);
+    shadow.querySelector<HTMLButtonElement>('[data-action="fetch-models"]')!.click();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(runner.calls.fetchModels).toEqual([{ base_url: 'https://api.test/v1', api_key: 'sk-test' }]);
+    expect(modelList.hidden).toBe(false);
+    expect(modelList.closest<HTMLElement>('.uph-field')!.hidden).toBe(false);
+    expect([...modelList.options].map((option) => option.value)).toEqual(['', 'model-a', 'model-b']);
+    expect(modelList.options[0].textContent).toBe('选择已拉取的模型（共 2 个）...');
+    expect(modelList.value).toBe('');
+    expect(shadow.querySelector('.uph-toast')!.textContent).toContain('已拉取 2 个模型');
+
+    modelList.value = 'model-b';
+    modelList.dispatchEvent(new win.Event('change', { bubbles: true }));
+    expect(shadow.querySelector<HTMLInputElement>('[data-field="model"]')!.value).toBe('model-b');
+    expect(runner.snapshot().config.model).toBe('model-b');
+    expect(shadow.querySelector('.uph-toast')!.textContent).toContain('已选择模型 model-b');
+    ui.destroy();
+  });
+
+  it('hides the model dropdown when 拉取模型清单 fails or the address is empty', async () => {
+    const { win, doc } = createWindow('<!doctype html><html><body></body></html>');
+    const runner = new FakeRunner(makeSnapshot({ config: makeConfig({ base_url: '' }) }));
+    const ui = new WorkbenchUI({ win, doc, runner: runner as unknown as AppRunner });
+    const shadow = doc.getElementById(PANEL_HOST_ID)!.shadowRoot!;
+    shadow.querySelector<HTMLButtonElement>('[data-tab="settings"]')!.click();
+
+    shadow.querySelector<HTMLButtonElement>('[data-action="fetch-models"]')!.click();
+    await Promise.resolve();
+    expect(runner.calls.fetchModels).toEqual([]);
+    expect(shadow.querySelector('.uph-toast')!.textContent).toContain('请先填写接口地址');
+
+    const address = shadow.querySelector<HTMLInputElement>('[data-field="base_url"]')!;
+    address.value = 'https://api.openai.com/v1';
+    address.dispatchEvent(new win.Event('input', { bubbles: true }));
+    runner.fetchModelsResult = {
+      ok: false,
+      models: [],
+      status: '拉取失败：接口不支持 /models（HTTP 404），请手动填写模型名',
+    };
+    shadow.querySelector<HTMLButtonElement>('[data-action="fetch-models"]')!.click();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(runner.calls.fetchModels).toHaveLength(1);
+    const modelList = shadow.querySelector<HTMLSelectElement>('[data-role="model-list"]')!;
+    expect(modelList.hidden).toBe(true);
+    expect(modelList.options).toHaveLength(0);
+    expect(shadow.querySelector('.uph-toast')!.textContent).toContain('拉取失败：接口不支持 /models');
     ui.destroy();
   });
 

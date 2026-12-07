@@ -946,7 +946,7 @@ export interface ChatMessage {
 
 export interface AiTransportRequest {
   url: string;
-  method: 'POST';
+  method: 'GET' | 'POST';
   headers: Record<string, string>;
   body: string;
   timeout: number;
@@ -999,10 +999,19 @@ export interface ApiTestResult {
   error?: string;
 }
 
+/** `GET /models` 拉取结果：`ok` 为真时 `models` 已去重排序。 */
+export interface FetchModelsResult {
+  ok: boolean;
+  models: string[];
+  status: string;
+  statusCode?: number;
+  error?: string;
+}
+
 function defaultAiTransport(): AiTransport {
   return async (request) => {
     const response = await gmRequestPromise({
-      method: 'POST',
+      method: request.method,
       url: request.url,
       headers: request.headers,
       data: request.body,
@@ -1036,6 +1045,10 @@ export class OpenAICompatibleClient {
   materialMessages: ChatMessage[] = [];
   currentChapterId: string | null = null;
   accumulatedPassages = new Set<string>();
+
+  /** 新版 OpenAI 模型的参数兼容记忆：同一客户端复用，配置变更会重建客户端。 */
+  private _useMaxCompletionTokens = false;
+  private _omitTemperature = false;
 
   private readonly _transport: AiTransport;
   private readonly _log: (message: string) => void;
@@ -1122,14 +1135,122 @@ export class OpenAICompatibleClient {
     };
   }
 
+  /** 模型不支持 `max_tokens` 字段名（需改用 `max_completion_tokens`）。 */
+  private _rejectsMaxTokensField(message: string): boolean {
+    const text = message.toLowerCase();
+    if (!text.includes('max_tokens')) return false;
+    return [
+      'max_completion_tokens',
+      'unsupported parameter',
+      'not supported',
+      'unrecognized',
+      'unknown parameter',
+      'extra_forbidden',
+    ].some((hint) => text.includes(hint));
+  }
+
+  /** 模型不支持自定义 `temperature`（只接受默认值）。 */
+  private _rejectsTemperature(message: string): boolean {
+    const text = message.toLowerCase();
+    if (!text.includes('temperature')) return false;
+    return [
+      'unsupported',
+      'not supported',
+      'only the default',
+      'does not support',
+      'not allowed',
+      'cannot be',
+      'must be 1',
+      'invalid_value',
+    ].some((hint) => text.includes(hint));
+  }
+
+  /** 预算数值超限（字段名本身被支持），可减半后重试。 */
   private _isBudgetRejection(message: string): boolean {
     const text = message.toLowerCase();
+    if (this._rejectsMaxTokensField(text)) return false;
+    return [
+      'max_tokens',
+      'max_completion_tokens',
+      'max output',
+      'too large',
+      'maximum context',
+      'must be <=',
+      'at most',
+    ].some((hint) => text.includes(hint));
+  }
+
+  /** HTTP 403 + OpenAI 地区受限特征：网络/代理所在地区不受支持。 */
+  private _isRegionBlocked(status: number, body: string): boolean {
+    if (status !== 403) return false;
+    const text = body.toLowerCase();
     return (
-      text.includes('max_tokens') ||
-      text.includes('max output') ||
-      text.includes('too large') ||
-      text.includes('maximum context')
+      text.includes('unsupported_country_region_territory') ||
+      text.includes('country, region, or territory not supported')
     );
+  }
+
+  /** 从响应体提取单行精简错误摘要（`error.message` / `message` / `detail`）。 */
+  private _errorSummary(body: string, limit = 160): string {
+    let text = '';
+    try {
+      const payload = JSON.parse(body) as unknown;
+      const pick = (value: unknown): string => {
+        if (typeof value === 'string') return value;
+        if (!value || typeof value !== 'object') return '';
+        const record = value as Record<string, unknown>;
+        for (const key of ['message', 'detail']) {
+          if (typeof record[key] === 'string' && String(record[key]).trim()) {
+            return String(record[key]).trim();
+          }
+        }
+        return pick(record.error);
+      };
+      text = pick(payload);
+    } catch {
+      text = body;
+    }
+    return text.replace(/\s+/g, ' ').trim().slice(0, limit);
+  }
+
+  /** 兼容 `[{id}]` / `[{name}]` / `['id']` 与 `data` / `models` 包裹结构。 */
+  private _parseModelList(text: string): string[] | null {
+    let payload: unknown;
+    try {
+      payload = JSON.parse(text);
+    } catch {
+      return null;
+    }
+    const items: unknown[] = [];
+    if (Array.isArray(payload)) items.push(...payload);
+    else if (payload && typeof payload === 'object') {
+      const record = payload as Record<string, unknown>;
+      for (const key of ['data', 'models']) {
+        if (Array.isArray(record[key])) items.push(...(record[key] as unknown[]));
+      }
+    }
+    const models = new Set<string>();
+    for (const item of items) {
+      const value =
+        typeof item === 'string'
+          ? item
+          : item && typeof item === 'object'
+            ? ((item as Record<string, unknown>).id ?? (item as Record<string, unknown>).name)
+            : null;
+      if (typeof value !== 'string') continue;
+      const id = value.trim();
+      if (id) models.add(id);
+    }
+    return [...models].sort();
+  }
+
+  /** 按实例记忆的字段策略构造 chat 请求参数。 */
+  private _chatBody(messages: ChatMessage[], maxTokens: number): Record<string, unknown> {
+    const body: Record<string, unknown> = { model: this.config.model, messages };
+    if (this._useMaxCompletionTokens) body.max_completion_tokens = maxTokens;
+    else body.max_tokens = maxTokens;
+    if (!this._omitTemperature) body.temperature = this.config.temperature;
+    return body;
   }
 
   private _isImageUnsupportedError(error: unknown): boolean {
@@ -1187,6 +1308,8 @@ export class OpenAICompatibleClient {
     const stopRequested = options.stopRequested ?? this._stopRequested;
     let maxTokens = Math.max(Number(this.config.max_tokens ?? 0) || 0, 32768);
     let requestTokens = maxTokens;
+    // 字段级参数降级在单次 ask 内每类最多触发一次，避免死循环
+    const downgraded = { maxTokensField: false, temperature: false };
 
     for (let attempt = 0; attempt < retryCount; attempt += 1) {
       if (stopRequested()) return null;
@@ -1243,23 +1366,25 @@ export class OpenAICompatibleClient {
         let response: Record<string, unknown>;
         for (;;) {
           try {
-            response = await this._post(
-              {
-                model: this.config.model,
-                messages,
-                temperature: this.config.temperature,
-                max_tokens: requestTokens,
-              },
-              timeout,
-            );
+            response = await this._post(this._chatBody(messages, requestTokens), timeout);
             break;
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
+            if (!downgraded.maxTokensField && this._rejectsMaxTokensField(message)) {
+              downgraded.maxTokensField = true;
+              this._useMaxCompletionTokens = true;
+              this._log('    接口不支持 max_tokens，改用 max_completion_tokens 重试');
+              continue;
+            }
+            if (!downgraded.temperature && this._rejectsTemperature(message)) {
+              downgraded.temperature = true;
+              this._omitTemperature = true;
+              this._log('    接口不支持自定义 temperature，省略该参数重试');
+              continue;
+            }
             if (this._isBudgetRejection(message) && requestTokens > 4096) {
               requestTokens = Math.floor(requestTokens / 2);
-              this._log(
-                `    模型不接受 max_tokens，减半到 ${requestTokens} 重试`,
-              );
+              this._log(`    模型不接受 max_tokens，减半到 ${requestTokens} 重试`);
               continue;
             }
             throw error;
@@ -1315,10 +1440,21 @@ export class OpenAICompatibleClient {
           await this._sleep(delay);
         }
         const message = error instanceof Error ? error.message : String(error);
-        this._log(`AI调用失败: ${message.slice(0, 50)}`);
+        this._log(`AI调用失败: ${message.slice(0, 200)}`);
       }
     }
     return null;
+  }
+
+  /** 探活参数：遵循已记忆的字段策略（`max_tokens=1` / `max_completion_tokens=16`）。 */
+  private _probeBody(): Record<string, unknown> {
+    const body: Record<string, unknown> = {
+      model: this.config.model,
+      messages: [{ role: 'user', content: 'ping' }],
+    };
+    if (this._useMaxCompletionTokens) body.max_completion_tokens = 16;
+    else body.max_tokens = 1;
+    return body;
   }
 
   /** §6.8 API 探活：POST `ping`，max_tokens=1，15s 超时。 */
@@ -1328,25 +1464,38 @@ export class OpenAICompatibleClient {
     }
     const started = Date.now();
     try {
-      const response = await this._transport({
-        url: this._chatUrl(),
-        method: 'POST',
-        headers: this._headers(),
-        body: JSON.stringify({
-          model: this.config.model,
-          messages: [{ role: 'user', content: 'ping' }],
-          max_tokens: 1,
-        }),
-        timeout,
-      });
+      const send = () =>
+        this._transport({
+          url: this._chatUrl(),
+          method: 'POST',
+          headers: this._headers(),
+          body: JSON.stringify(this._probeBody()),
+          timeout,
+        });
+      let response = await send();
+      let status = Number(response.status) || 0;
+      if (status === 400 && !this._useMaxCompletionTokens && this._rejectsMaxTokensField(response.text)) {
+        this._useMaxCompletionTokens = true;
+        response = await send();
+        status = Number(response.status) || 0;
+      }
       const elapsedMs = Date.now() - started;
-      const status = Number(response.status) || 0;
       if (status >= 200 && status < 300) {
         return {
           ok: true,
           apiOk: true,
           apiFail: false,
           apiStatus: `接口正常 · ${(elapsedMs / 1000).toFixed(1)} s`,
+          elapsedMs,
+          statusCode: status,
+        };
+      }
+      if (this._isRegionBlocked(status, response.text)) {
+        return {
+          ok: false,
+          apiOk: false,
+          apiFail: true,
+          apiStatus: `当前网络/代理地区不受支持 · ${status}`,
           elapsedMs,
           statusCode: status,
         };
@@ -1361,11 +1510,12 @@ export class OpenAICompatibleClient {
           statusCode: status,
         };
       }
+      const summary = this._errorSummary(response.text);
       return {
         ok: false,
         apiOk: false,
         apiFail: true,
-        apiStatus: `接口异常 · ${status}`,
+        apiStatus: summary ? `接口异常 · ${status}：${summary}` : `接口异常 · ${status}`,
         elapsedMs,
         statusCode: status,
       };
@@ -1380,5 +1530,87 @@ export class OpenAICompatibleClient {
       };
     }
   }
-}
 
+  /** `GET /models` 拉取模型清单（支持尚未保存的 `base_url` / `api_key` 覆盖）。 */
+  async fetchModels(
+    overrides: { base_url?: string; api_key?: string; timeout?: number } = {},
+  ): Promise<FetchModelsResult> {
+    const base = String(overrides.base_url ?? this.config.base_url ?? '')
+      .trim()
+      .replace(/\/+$/, '');
+    const key = String(overrides.api_key ?? this.config.api_key ?? '').trim();
+    if (!base) return { ok: false, models: [], status: '请先填写接口地址' };
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    if (key) headers.Authorization = `Bearer ${key}`;
+    try {
+      const response = await this._transport({
+        url: `${base}/models`,
+        method: 'GET',
+        headers,
+        body: '',
+        timeout: overrides.timeout ?? 15,
+      });
+      const status = Number(response.status) || 0;
+      const text = String(response.text ?? '');
+      if (this._isRegionBlocked(status, text)) {
+        return {
+          ok: false,
+          models: [],
+          status: '拉取失败：当前网络/代理地区不受支持（HTTP 403）',
+          statusCode: status,
+        };
+      }
+      if (status === 401 || status === 403) {
+        return {
+          ok: false,
+          models: [],
+          status: `拉取失败：API Key 无效或未授权（HTTP ${status}）`,
+          statusCode: status,
+        };
+      }
+      if (status === 404) {
+        return {
+          ok: false,
+          models: [],
+          status: '拉取失败：接口不支持 /models（HTTP 404），请手动填写模型名',
+          statusCode: status,
+        };
+      }
+      if (status < 200 || status >= 300) {
+        const summary = this._errorSummary(text);
+        return {
+          ok: false,
+          models: [],
+          status: `拉取失败：接口异常（HTTP ${status}）${summary ? `：${summary}` : ''}`,
+          statusCode: status,
+        };
+      }
+      const models = this._parseModelList(text);
+      if (!models) {
+        return {
+          ok: false,
+          models: [],
+          status: '拉取失败：返回格式无法识别，请手动填写模型名',
+          statusCode: status,
+        };
+      }
+      if (!models.length) {
+        return {
+          ok: false,
+          models: [],
+          status: '接口未返回可用模型，请手动填写模型名',
+          statusCode: status,
+        };
+      }
+      return { ok: true, models, status: `已拉取 ${models.length} 个模型`, statusCode: status };
+    } catch (error) {
+      const name = error instanceof Error ? error.name : 'Error';
+      return {
+        ok: false,
+        models: [],
+        status: `拉取失败：接口连不上（${name}）`,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+}

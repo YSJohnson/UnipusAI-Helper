@@ -43,18 +43,38 @@ export interface LoggerOptions {
   secrets?: string[];
   /**
    * 跨页持久化（`GM_getValue` / `GM_setValue`）：默认关闭，避免离线单测互相串扰；
-   * `AppRunner` 显式开启，保证目录页 → 播放器页跳转后历史日志仍在。
+   * `AppRunner` 显式开启，保证同标签页内目录 ↔ 播放器跳转后历史日志仍在。
    */
   persist?: boolean;
   /** 覆盖持久化键（测试用）。 */
   persistKey?: string;
+  /** 日志持久化作用域（通常为 `tabId`，用于隔离不同标签页并避免关闭重开后复活陈年日志）。 */
+  persistScope?: string;
   /** 覆盖持久化条数上限（默认 300）。 */
   persistLimit?: number;
+  /** 持久化日志过期时间（ms，默认 6 小时；`0` 表示不过期）。 */
+  persistMaxAgeMs?: number;
+  /** 时间源（测试可注入）。 */
+  now?: () => number;
 }
 
-/** GM 存储键：保留最近 300 条脱敏日志。 */
+/** GM 存储键：按标签页作用域保留最近 300 条脱敏日志（默认 6 小时过期）。 */
 export const LOG_STORAGE_KEY = 'unipus.logs.v1';
 export const LOG_PERSIST_LIMIT = 300;
+export const LOG_PERSIST_MAX_AGE_MS = 6 * 60 * 60 * 1000;
+export const LOG_PERSIST_MAX_SCOPES = 5;
+
+const DEFAULT_PERSIST_SCOPE = '_default';
+
+interface PersistedLogBucket {
+  updatedAt: number;
+  entries: LogEntry[];
+}
+
+interface PersistedLogStore {
+  version: 2;
+  scopes: Record<string, PersistedLogBucket>;
+}
 
 export type LogSubscriber = (entry: LogEntry) => void;
 
@@ -93,7 +113,11 @@ export class Logger {
   debugMode: boolean;
   readonly persist: boolean;
   readonly persistKey: string;
+  readonly persistScope: string;
   readonly persistLimit: number;
+  readonly persistMaxAgeMs: number;
+  private readonly _hasExplicitScope: boolean;
+  private readonly _now: () => number;
   private _entries: LogEntry[] = [];
   private _id = 0;
   private _secrets: string[] = [];
@@ -104,7 +128,16 @@ export class Logger {
     this.debugMode = Boolean(options.debugMode);
     this.persist = options.persist === true;
     this.persistKey = options.persistKey ?? LOG_STORAGE_KEY;
+    const rawScope = String(options.persistScope ?? '').trim();
+    this._hasExplicitScope = Boolean(rawScope);
+    this.persistScope = rawScope || DEFAULT_PERSIST_SCOPE;
     this.persistLimit = Math.max(1, Math.trunc(options.persistLimit ?? LOG_PERSIST_LIMIT));
+    const rawMaxAge = options.persistMaxAgeMs;
+    this.persistMaxAgeMs =
+      typeof rawMaxAge === 'number' && Number.isFinite(rawMaxAge) && rawMaxAge >= 0
+        ? Math.trunc(rawMaxAge)
+        : LOG_PERSIST_MAX_AGE_MS;
+    this._now = options.now ?? (() => Date.now());
     if (options.secrets) this.setSecrets(options.secrets);
     if (options.config) this.setConfig(options.config);
     if (this.persist) this._loadPersisted();
@@ -125,51 +158,131 @@ export class Logger {
     };
   }
 
-  /** 只有用户显式「清空」时才同时清内存与 GM 存储。 */
+  /** 只有用户显式「清空」时才同时清内存与当前作用域的 GM 存储。 */
   clear(): void {
     this._entries = [];
     if (!this.persist) return;
+    const { store } = this._readPersistedStore();
+    delete store.scopes[this.persistScope];
+    this._writePersistedStore(store);
+  }
+
+  /** 读取并清理过期槽位；带显式标签页作用域时丢弃升级前遗留的无作用域旧数组。 */
+  private _readPersistedStore(): { store: PersistedLogStore; dirty: boolean } {
+    const empty: PersistedLogStore = { version: 2, scopes: {} };
+    let raw: unknown;
     try {
-      gmDeleteValue(this.persistKey);
+      raw = gmGetValue<unknown>(this.persistKey, null);
+    } catch {
+      return { store: empty, dirty: false };
+    }
+    if (raw === null || raw === undefined) return { store: empty, dirty: false };
+    if (typeof raw === 'string') {
+      try {
+        raw = JSON.parse(raw);
+      } catch {
+        return { store: empty, dirty: true };
+      }
+    }
+    if (Array.isArray(raw)) {
+      if (this._hasExplicitScope) return { store: empty, dirty: true };
+      const entries = raw
+        .map((item) => normalizePersistedEntry(item))
+        .filter((item): item is LogEntry => item !== null)
+        .slice(-this.persistLimit);
+      if (entries.length) {
+        empty.scopes[this.persistScope] = { updatedAt: this._now(), entries };
+      }
+      return { store: empty, dirty: false };
+    }
+    if (!raw || typeof raw !== 'object') return { store: empty, dirty: true };
+    const record = raw as Record<string, unknown>;
+    const rawScopes = record.scopes;
+    if (record.version !== 2 || !rawScopes || typeof rawScopes !== 'object' || Array.isArray(rawScopes)) {
+      return { store: empty, dirty: true };
+    }
+    const now = this._now();
+    let dirty = false;
+    for (const [scopeKey, rawBucket] of Object.entries(rawScopes as Record<string, unknown>)) {
+      if (!scopeKey || !rawBucket || typeof rawBucket !== 'object' || Array.isArray(rawBucket)) {
+        dirty = true;
+        continue;
+      }
+      const bucket = rawBucket as Record<string, unknown>;
+      const updatedAt = Number(bucket.updatedAt);
+      if (!Number.isFinite(updatedAt) || updatedAt < 0) {
+        dirty = true;
+        continue;
+      }
+      if (this.persistMaxAgeMs > 0 && now - updatedAt > this.persistMaxAgeMs) {
+        dirty = true;
+        continue;
+      }
+      if (!Array.isArray(bucket.entries)) {
+        dirty = true;
+        continue;
+      }
+      const entries: LogEntry[] = [];
+      for (const item of bucket.entries) {
+        const entry = normalizePersistedEntry(item);
+        if (entry) entries.push(entry);
+        else dirty = true;
+      }
+      if (!entries.length) {
+        dirty = true;
+        continue;
+      }
+      empty.scopes[scopeKey] = {
+        updatedAt,
+        entries: entries.slice(-this.persistLimit),
+      };
+    }
+    return { store: empty, dirty };
+  }
+
+  private _writePersistedStore(store: PersistedLogStore): void {
+    try {
+      if (!Object.keys(store.scopes).length) {
+        gmDeleteValue(this.persistKey);
+      } else {
+        gmSetValue(this.persistKey, store);
+      }
     } catch {
       // 存储不可用不能阻塞 UI
     }
   }
 
-  /** 从 GM 存储恢复历史日志（跨页跳转后仍保留）。 */
+  /** 从 GM 存储恢复当前作用域的历史日志（同标签页跨页跳转保留，关闭重开不再串用）。 */
   private _loadPersisted(): void {
-    let raw: unknown;
-    try {
-      raw = gmGetValue<unknown>(this.persistKey, []);
-    } catch {
-      return;
-    }
-    if (typeof raw === 'string') {
-      try {
-        raw = JSON.parse(raw);
-      } catch {
-        return;
-      }
-    }
-    if (!Array.isArray(raw)) return;
-    const entries: LogEntry[] = [];
-    for (const item of raw) {
-      const entry = normalizePersistedEntry(item);
-      if (entry) entries.push(entry);
-    }
-    if (!entries.length) return;
-    this._entries = entries.slice(-this.maxEntries);
+    const { store, dirty } = this._readPersistedStore();
+    if (dirty) this._writePersistedStore(store);
+    const bucket = store.scopes[this.persistScope];
+    if (!bucket || !bucket.entries.length) return;
+    this._entries = bucket.entries.slice(-this.maxEntries);
     this._id = this._entries.reduce((max, entry) => Math.max(max, entry.id), 0);
   }
 
-  /** 合并落盘（容错：存储异常绝不能影响主流程）。 */
+  /** 合并落盘并按时间淘汰最旧的多余标签页槽位（容错：存储异常绝不能影响主流程）。 */
   private _persistEntries(): void {
     if (!this.persist) return;
-    try {
-      gmSetValue(this.persistKey, this._entries.slice(-this.persistLimit));
-    } catch {
-      // ignore
+    const { store } = this._readPersistedStore();
+    const entries = this._entries.slice(-this.persistLimit);
+    if (entries.length) {
+      store.scopes[this.persistScope] = { updatedAt: this._now(), entries };
+    } else {
+      delete store.scopes[this.persistScope];
     }
+    const keys = Object.keys(store.scopes);
+    if (keys.length > LOG_PERSIST_MAX_SCOPES) {
+      const others = keys
+        .filter((key) => key !== this.persistScope)
+        .sort((a, b) => store.scopes[a].updatedAt - store.scopes[b].updatedAt);
+      for (const key of others) {
+        if (Object.keys(store.scopes).length <= LOG_PERSIST_MAX_SCOPES) break;
+        delete store.scopes[key];
+      }
+    }
+    this._writePersistedStore(store);
   }
 
   /** 用配置刷新脱敏 secrets 与 debug 开关。 */
@@ -200,7 +313,7 @@ export class Logger {
     const resolved: LogLevel = level ?? logLevel(text);
     if (resolved === 'debug' && !this.debugMode) return null;
 
-    const now = new Date();
+    const now = new Date(this._now());
     const entry: LogEntry = {
       id: (this._id += 1),
       time: formatLogTime(now),

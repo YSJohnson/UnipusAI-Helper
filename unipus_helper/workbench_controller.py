@@ -31,6 +31,81 @@ def log_level(message):
         return "success"
     return "info"
 
+MAX_API_ERROR_SUMMARY = 160
+
+_PARAM_FIELD_HINTS = (
+    "max_completion_tokens", "unsupported parameter", "not supported",
+    "unrecognized", "unknown parameter", "extra_forbidden",
+)
+_REGION_BLOCKED_HINTS = (
+    "unsupported_country_region_territory",
+    "country, region, or territory not supported",
+)
+_MODEL_MISSING_HINTS = (
+    "model_not_found", "does not exist", "not found", "unknown model",
+    "invalid model", "模型不存在",
+)
+
+
+def api_error_body(exc, limit=1024):
+    """读取并缓存异常响应体（首次读取后挂到 `exc.body`，供错误摘要复用）。"""
+    cached = getattr(exc, "body", "")
+    if isinstance(cached, str) and cached:
+        return cached
+    try:
+        raw = exc.read(limit)
+    except Exception:  # noqa: BLE001
+        return ""
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", "replace")
+    body = str(raw or "")
+    try:
+        exc.body = body
+    except Exception:  # noqa: BLE001
+        pass
+    return body
+
+
+def api_error_message(payload):
+    """从错误 JSON 取 `error.message` / `message` / `detail` 文本。"""
+    if not isinstance(payload, dict):
+        return ""
+    for key in ("message", "detail"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return api_error_message(payload.get("error"))
+
+
+def api_error_summary(body, limit=MAX_API_ERROR_SUMMARY):
+    """压缩空白后的单行错误摘要（优先 JSON 里的 message，退回纯文本；HTML 错误页丢弃）。"""
+    text = ""
+    if body:
+        try:
+            text = api_error_message(json.loads(body))
+        except (TypeError, ValueError):
+            text = "" if str(body).lstrip().startswith("<") else str(body)
+    return " ".join(text.split())[:limit]
+
+
+def rejects_max_tokens_field(text):
+    """模型不支持 `max_tokens` 字段名（需改用 `max_completion_tokens`）。"""
+    lowered = str(text or "").casefold()
+    return "max_tokens" in lowered and any(hint in lowered for hint in _PARAM_FIELD_HINTS)
+
+
+def is_region_blocked_error(status, body):
+    """HTTP 403 + OpenAI 地区受限特征：网络/代理所在地区不受支持。"""
+    if int(status or 0) != 403:
+        return False
+    lowered = str(body or "").casefold()
+    return any(hint in lowered for hint in _REGION_BLOCKED_HINTS)
+
+
+def is_model_missing_error(body):
+    lowered = str(body or "").casefold()
+    return any(hint in lowered for hint in _MODEL_MISSING_HINTS)
+
 
 class WorkbenchController(CourseCatalogMixin):
     def __init__(self, driver=None, solver=None, bot=None, app_globals=None):
@@ -100,20 +175,29 @@ class WorkbenchController(CourseCatalogMixin):
         return {"ok": True}
 
     def _api_request(self, config):
+        """chat 探活：首次发 `max_tokens=1`，新版模型不支持该字段名时改用
+        `max_completion_tokens=16` 重试一次。"""
         base = str(getattr(config, "base_url", "") or "").rstrip("/")
-        payload = json.dumps({
-            "model": getattr(config, "model", "") or "",
-            "messages": [{"role": "user", "content": "ping"}],
-            "max_tokens": 1,
-        }).encode("utf-8")
-        request = urllib.request.Request(
-            base + "/chat/completions", data=payload, method="POST",
-            headers={"Content-Type": "application/json",
-                     "Authorization": "Bearer " + str(getattr(config, "api_key", "") or "")})
         started = time.monotonic()
-        with urllib.request.urlopen(request, timeout=15) as response:
-            response.read(64)
-        return (time.monotonic() - started) * 1000
+        for field, tokens in (("max_tokens", 1), ("max_completion_tokens", 16)):
+            payload = json.dumps({
+                "model": getattr(config, "model", "") or "",
+                "messages": [{"role": "user", "content": "ping"}],
+                field: tokens,
+            }).encode("utf-8")
+            request = urllib.request.Request(
+                base + "/chat/completions", data=payload, method="POST",
+                headers={"Content-Type": "application/json",
+                         "Authorization": "Bearer " + str(getattr(config, "api_key", "") or "")})
+            try:
+                with urllib.request.urlopen(request, timeout=15) as response:
+                    response.read(64)
+                return (time.monotonic() - started) * 1000
+            except urllib.error.HTTPError as exc:
+                if (field == "max_tokens" and int(getattr(exc, "code", 0) or 0) == 400
+                        and rejects_max_tokens_field(api_error_body(exc))):
+                    continue
+                raise
 
     def _probe_api(self):
         try:
@@ -126,9 +210,18 @@ class WorkbenchController(CourseCatalogMixin):
                     elapsed = probe(config) if probe else 0
                     status, ok, fail = "接口正常 · %.1f s" % (elapsed / 1000), True, False
                 except urllib.error.HTTPError as exc:
-                    hidden = exc.code in (401, 403)
-                    status, ok, fail = ("API Key 无效 · %d" % exc.code if hidden
-                                        else "接口异常 · %d" % exc.code), False, True
+                    code = int(getattr(exc, "code", 0) or 0)
+                    body = api_error_body(exc)
+                    summary = api_error_summary(body)
+                    if is_region_blocked_error(code, body):
+                        status = "当前网络/代理地区不受支持 · %d" % code
+                    elif code in (401, 403):
+                        status = "API Key 无效 · %d" % code
+                    elif summary:
+                        status = "接口异常 · %d：%s" % (code, summary)
+                    else:
+                        status = "接口异常 · %d" % code
+                    ok, fail = False, True
                 except Exception as exc:  # noqa: BLE001
                     status, ok, fail = "接口连不上 · %s" % type(exc).__name__, False, True
             with self._lock:

@@ -21,6 +21,7 @@ import {
   OpenAICompatibleClient,
   VocabularyStore,
   type ApiTestResult,
+  type FetchModelsResult,
 } from '../api/aiClient';
 import { isAiConfigured, loadConfig, saveConfig, validateConfig } from '../core/config';
 import { gmRequestArrayBuffer } from '../core/gm';
@@ -183,6 +184,8 @@ export type OrchestratorFactory = (
 /** 顶层工作台需要的客户端能力（测试可注入假实现）。 */
 export interface RunnerAiClient extends AiClientLike {
   testConnection(timeout?: number): Promise<ApiTestResult>;
+  /** `GET /models` 拉取模型清单（旧版 / 测试假实现可能未提供）。 */
+  fetchModels?(overrides?: { base_url?: string; api_key?: string; timeout?: number }): Promise<FetchModelsResult>;
 }
 
 export interface AppRunnerOptions {
@@ -814,6 +817,7 @@ export class AppRunner {
     this._config = validateConfig(options.config ?? loadConfig());
 
     const sessionNow = options.now;
+    this.tabId = resolveTabId(this._win, options.tabId);
     this._session =
       options.session ??
       new SessionStore({ now: sessionNow, autoLoad: true });
@@ -827,6 +831,8 @@ export class AppRunner {
         config: this._config,
         debugMode: this._config.debug_mode,
         persist: options.persistLogs !== false,
+        persistScope: this.tabId,
+        now: sessionNow,
         secrets: [
           this._config.api_key,
           this._config.token_full,
@@ -857,7 +863,6 @@ export class AppRunner {
     this._apiStatus =
       this._aiClient && isAiConfigured(this._config) ? '未检测' : '未配置 API';
 
-    this.tabId = resolveTabId(this._win, options.tabId);
     this._pageKind = classifyPage(currentHref(this._win), this._doc);
     // v3 外壳及 v2 单元测试弹窗页尽早建立 message 监听，避免 iframe 启动日志或桥接丢失
     if (this._pageKind === 'player_v3_shell' || this._pageKind === 'player_v2') {
@@ -2072,6 +2077,34 @@ export class AppRunner {
       this._apiTesting = false;
       this.notify();
     }
+  }
+
+  /** 拉取 `/models` 模型清单（表单里尚未保存的地址 / 密钥用 `overrides` 传入）。 */
+  async fetchApiModels(overrides?: {
+    base_url?: string;
+    api_key?: string;
+  }): Promise<FetchModelsResult> {
+    const client =
+      this._aiClient ??
+      new OpenAICompatibleClient({
+        config: { ...this._config, ...overrides },
+        log: (message) => this._logger.log(message),
+      });
+    let result: FetchModelsResult;
+    try {
+      result = client.fetchModels
+        ? await client.fetchModels(overrides)
+        : { ok: false, models: [], status: '当前版本不支持拉取模型清单' };
+    } catch (error) {
+      result = {
+        ok: false,
+        models: [],
+        status: `拉取失败：接口连不上（${error instanceof Error ? error.name : 'Error'}）`,
+        error: errorMessage(error),
+      };
+    }
+    this._logger.log(`模型清单：${result.status}`, result.ok ? 'success' : 'warning');
+    return result;
   }
 
   clearAnswerCache(): boolean {

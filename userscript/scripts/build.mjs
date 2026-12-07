@@ -43,6 +43,7 @@ export const USERSCRIPT_BANNER = `// ==UserScript==
 // @connect      ucontent.cdn.unipus.cn
 // @connect      api.deepseek.com
 // @connect      api.openai.com
+// @connect      openrouter.ai
 // @connect      generativelanguage.googleapis.com
 // @connect      dashscope.aliyuncs.com
 // @connect      ark.cn-beijing.volces.com

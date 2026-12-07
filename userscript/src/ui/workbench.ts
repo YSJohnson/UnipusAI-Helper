@@ -15,7 +15,7 @@ import { DEFAULT_CONFIG, validateConfig } from '../core/config';
 import { gmGetValue, gmRegisterMenuCommand, gmSetValue } from '../core/gm';
 import { parseTargetAccuracy } from '../core/accuracyControl';
 import { validateAnswerApiHost } from '../api/answerApi';
-import type { ApiTestResult } from '../api/aiClient';
+import type { ApiTestResult, FetchModelsResult } from '../api/aiClient';
 import type {
   AppSnapshot,
   RunnerActionResult,
@@ -54,6 +54,8 @@ export interface WorkbenchRunner {
   setExcludeUngraded(enabled: boolean): RunnerActionResult;
   updateConfig(partial: Partial<UserConfig>): RunnerActionResult;
   testApiConnection(): Promise<ApiTestResult>;
+  /** `GET /models` 拉取模型清单（可选：旧版 runner / 假实现可能未提供）。 */
+  fetchApiModels?(overrides?: { base_url?: string; api_key?: string }): Promise<FetchModelsResult>;
   clearAnswerCache(): boolean;
   clearLogs(): void;
   /** 导出当前页面结构快照（可选：旧版 runner / 测试假实现可能未提供）。 */
@@ -117,6 +119,25 @@ const PLAYER_PAGE_KINDS: ReadonlySet<string> = new Set([
   'player_v3_frame',
   'player_v3_quiz_frame',
 ]);
+
+/** 大模型 API 服务商预设（首位「自定义 OpenAI 兼容接口」由 UI 单独置于最前）。 */
+const AI_PROVIDER_PRESETS: ReadonlyArray<{
+  id: string;
+  label: string;
+  base_url: string;
+  match: string;
+}> = [
+  { id: 'deepseek', label: 'DeepSeek', base_url: 'https://api.deepseek.com/v1', match: 'api.deepseek.com' },
+  { id: 'openai', label: 'OpenAI', base_url: 'https://api.openai.com/v1', match: 'api.openai.com' },
+  { id: 'openrouter', label: 'OpenRouter', base_url: 'https://openrouter.ai/api/v1', match: 'openrouter.ai' },
+  {
+    id: 'aliyun',
+    label: '阿里云百炼 DashScope',
+    base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    match: 'dashscope.aliyuncs.com',
+  },
+  { id: 'siliconflow', label: '硅基流动 SiliconFlow', base_url: 'https://api.siliconflow.cn/v1', match: 'api.siliconflow.cn' },
+];
 
 function resolveWin(win?: Window | null): (Window & typeof globalThis) | null {
   if (win) return win as Window & typeof globalThis;
@@ -361,6 +382,9 @@ export class WorkbenchUI {
   private _countLabel: HTMLElement | null = null;
   private _logView: HTMLElement | null = null;
   private _apiStatus: HTMLElement | null = null;
+  /** 「拉取模型清单」成功后出现的动态模型下拉框及其整行容器。 */
+  private _modelList: HTMLSelectElement | null = null;
+  private _modelListRow: HTMLElement | null = null;
   private _formError: HTMLElement | null = null;
   private _formNote: HTMLElement | null = null;
   private _importBox: HTMLElement | null = null;
@@ -1279,6 +1303,24 @@ export class WorkbenchUI {
 
   private _buildApiGroup(): HTMLElement {
     const group = this._group('api');
+
+    const presetSelect = this._el('select', 'uph-select');
+    presetSelect.dataset.role = 'ai-preset';
+    for (const [value, label] of [
+      ['custom', '自定义 OpenAI 兼容接口'] as const,
+      ...AI_PROVIDER_PRESETS.map((item) => [item.id, item.label] as const),
+    ]) {
+      const opt = this._el('option', undefined, label);
+      opt.value = value;
+      presetSelect.appendChild(opt);
+    }
+    const presetRow = this._el('div', 'uph-field');
+    presetRow.appendChild(this._el('label', 'uph-field-label', '选择提供商'));
+    const presetCtrl = this._el('div', 'uph-field-control');
+    presetCtrl.appendChild(presetSelect);
+    presetRow.appendChild(presetCtrl);
+    group.appendChild(presetRow);
+
     this._field(
       group,
       '接口地址',
@@ -1290,8 +1332,22 @@ export class WorkbenchUI {
       group,
       '模型名称',
       'model',
-      this._textWithPlaceholder('model', 'gpt-4o-mini / deepseek-chat'),
+      this._textWithPlaceholder('model', '填写模型 ID，或点击「拉取模型清单」选择'),
     );
+
+    // 「拉取模型清单」成功后出现的动态下拉框（默认隐藏，避免误选旧服务商的模型）
+    const modelList = this._el('select', 'uph-select');
+    modelList.dataset.role = 'model-list';
+    modelList.hidden = true;
+    const modelListRow = this._el('div', 'uph-field');
+    modelListRow.appendChild(this._el('label', 'uph-field-label', '可选模型'));
+    const modelListCtrl = this._el('div', 'uph-field-control');
+    modelListCtrl.appendChild(modelList);
+    modelListRow.appendChild(modelListCtrl);
+    modelListRow.hidden = true;
+    this._modelList = modelList;
+    this._modelListRow = modelListRow;
+    group.appendChild(modelListRow);
 
     const statusRow = this._el('div', 'uph-field');
     statusRow.appendChild(this._el('label', 'uph-field-label', '接口状态'));
@@ -1301,31 +1357,10 @@ export class WorkbenchUI {
     controls.append(
       this._apiStatus,
       this._button('测试接口', 'test-api', 'uph-btn is-small'),
+      this._button('拉取模型清单', 'fetch-models', 'uph-btn is-small'),
     );
     statusRow.appendChild(controls);
     group.appendChild(statusRow);
-
-    const presetSelect = this._el('select', 'uph-select');
-    presetSelect.dataset.role = 'ai-preset';
-    for (const [value, label] of [
-      ['', '选择常见模型预设（自动填地址与模型）...'],
-      ['deepseek', '云端 · DeepSeek (deepseek-chat)'],
-      ['openai', '云端 · OpenAI (gpt-4o-mini)'],
-      ['aliyun', '云端 · 阿里云百炼 DashScope (qwen-plus)'],
-      ['volcengine', '云端 · 火山引擎方舟 Ark'],
-      ['siliconflow', '云端 · 硅基流动 SiliconFlow'],
-      ['gemini', '云端 · Google Gemini (OpenAI 兼容)'],
-    ] as const) {
-      const opt = this._el('option', undefined, label);
-      opt.value = value;
-      presetSelect.appendChild(opt);
-    }
-    const presetRow = this._el('div', 'uph-field');
-    presetRow.appendChild(this._el('label', 'uph-field-label', '快捷预设'));
-    const presetCtrl = this._el('div', 'uph-field-control');
-    presetCtrl.appendChild(presetSelect);
-    presetRow.appendChild(presetCtrl);
-    group.appendChild(presetRow);
 
     const more = this._foldGroup(
       '更多模型参数',
@@ -1475,12 +1510,12 @@ export class WorkbenchUI {
     const sttPreset = this._el('select', 'uph-select');
     sttPreset.dataset.role = 'stt-preset';
     for (const [value, label] of [
-      ['', '选择 STT 方案（本地 / 云端）...'],
-      ['local_whisper', '本地自建 · Whisper (127.0.0.1:8866)'],
-      ['cloud_tencent', '云端 · 腾讯云 ASR（防盗链音频推荐）'],
-      ['cloud_openai', '云端 · OpenAI (gpt-4o-mini-transcribe)'],
-      ['cloud_siliconflow', '云端 · 硅基流动 (SenseVoiceSmall)'],
-      ['cloud_groq', '云端 · Groq (whisper-large-v3-turbo)'],
+      ['', '选择 STT 方案...'],
+      ['cloud_tencent', '腾讯云 ASR（推荐，支持防盗链音频）'],
+      ['cloud_siliconflow', '硅基流动 SiliconFlow'],
+      ['cloud_openai', 'OpenAI'],
+      ['cloud_groq', 'Groq'],
+      ['off', '关闭 STT'],
     ] as const) {
       const opt = this._el('option', undefined, label);
       opt.value = value;
@@ -1496,11 +1531,10 @@ export class WorkbenchUI {
     const ttsPreset = this._el('select', 'uph-select');
     ttsPreset.dataset.role = 'tts-preset';
     for (const [value, label] of [
-      ['', '选择 TTS 方案（本地 / 云端）...'],
-      ['local_kokoro', '本地自建 · Kokoro (127.0.0.1:8866)'],
-      ['cloud_openai', '云端 · OpenAI (gpt-4o-mini-tts)'],
-      ['cloud_siliconflow', '云端 · 硅基流动 (CosyVoice2)'],
-      ['cloud_custom', '云端 / 自建 · 自定义 HTTP（阿里云 / 火山引擎网关）'],
+      ['', '选择 TTS 方案...'],
+      ['cloud_siliconflow', '硅基流动 SiliconFlow'],
+      ['cloud_openai', 'OpenAI'],
+      ['cloud_custom', '自定义 HTTP 网关'],
       ['off', '关闭 TTS'],
     ] as const) {
       const opt = this._el('option', undefined, label);
@@ -2228,42 +2262,32 @@ export class WorkbenchUI {
     this._syncPresetSelections(config);
   }
 
+  private _matchAiProvider(baseUrl: string | undefined): string {
+    const url = String(baseUrl ?? '').toLowerCase();
+    return AI_PROVIDER_PRESETS.find((item) => url.includes(item.match))?.id ?? 'custom';
+  }
+
   private _syncPresetSelections(config: UserConfig): void {
     const root = this._shadow;
     if (!root) return;
     const aiSelect = root.querySelector<HTMLSelectElement>('[data-role="ai-preset"]');
     if (aiSelect) {
-      const url = String(config.base_url ?? '').toLowerCase();
-      aiSelect.value = url.includes('api.deepseek.com')
-        ? 'deepseek'
-        : url.includes('api.openai.com')
-          ? 'openai'
-          : url.includes('dashscope.aliyuncs.com')
-            ? 'aliyun'
-            : url.includes('ark.cn-beijing.volces.com')
-              ? 'volcengine'
-              : url.includes('api.siliconflow.cn')
-                ? 'siliconflow'
-                : url.includes('generativelanguage.googleapis.com')
-                  ? 'gemini'
-                  : '';
+      aiSelect.value = this._matchAiProvider(config.base_url);
     }
     const sttSelect = root.querySelector<HTMLSelectElement>('[data-role="stt-preset"]');
     if (sttSelect) {
       const sttUrl = String(config.stt_base_url ?? '').toLowerCase();
       sttSelect.value = !config.stt_enabled
-        ? ''
+        ? 'off'
         : config.stt_engine === 'tencent'
           ? 'cloud_tencent'
-          : sttUrl.includes('127.0.0.1:8866') || sttUrl.includes('localhost:8866')
-            ? 'local_whisper'
-            : sttUrl.includes('api.openai.com')
-              ? 'cloud_openai'
-              : sttUrl.includes('api.siliconflow.cn')
-                ? 'cloud_siliconflow'
-                : sttUrl.includes('api.groq.com')
-                  ? 'cloud_groq'
-                  : '';
+          : sttUrl.includes('api.openai.com')
+            ? 'cloud_openai'
+            : sttUrl.includes('api.siliconflow.cn')
+              ? 'cloud_siliconflow'
+              : sttUrl.includes('api.groq.com')
+                ? 'cloud_groq'
+                : '';
     }
     const ttsSelect = root.querySelector<HTMLSelectElement>('[data-role="tts-preset"]');
     if (ttsSelect) {
@@ -2273,13 +2297,11 @@ export class WorkbenchUI {
           ? 'off'
           : config.tts_engine === 'custom'
             ? 'cloud_custom'
-            : ttsUrl.includes('127.0.0.1:8866') || ttsUrl.includes('localhost:8866')
-              ? 'local_kokoro'
-              : ttsUrl.includes('api.openai.com')
-                ? 'cloud_openai'
-                : ttsUrl.includes('api.siliconflow.cn')
-                  ? 'cloud_siliconflow'
-                  : '';
+            : ttsUrl.includes('api.openai.com')
+              ? 'cloud_openai'
+              : ttsUrl.includes('api.siliconflow.cn')
+                ? 'cloud_siliconflow'
+                : '';
     }
   }
 
@@ -2442,47 +2464,55 @@ export class WorkbenchUI {
   }
 
   private _applyAiPreset(preset: string): void {
-    const map: Record<string, { base_url: string; model?: string; note: string }> = {
-      deepseek: { base_url: 'https://api.deepseek.com/v1', model: 'deepseek-chat', note: '已应用 DeepSeek 预设' },
-      openai: { base_url: 'https://api.openai.com/v1', model: 'gpt-4o-mini', note: '已应用 OpenAI 预设' },
-      aliyun: { base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus', note: '已应用阿里云百炼预设' },
-      volcengine: { base_url: 'https://ark.cn-beijing.volces.com/api/v3', note: '已应用火山引擎方舟预设（请填接入点 ID）' },
-      siliconflow: { base_url: 'https://api.siliconflow.cn/v1', model: 'deepseek-ai/DeepSeek-V3', note: '已应用硅基流动预设' },
-      gemini: { base_url: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-2.5-flash', note: '已应用 Gemini 预设' },
-    };
-    const item = map[preset];
+    if (preset === 'custom') {
+      const current = this._collectSettings();
+      if (this._matchAiProvider(current.base_url) !== 'custom') {
+        this._resetModelList();
+        this._applyConfigPatch(
+          { base_url: '', api_key: '', model: '' },
+          '已切换为自定义 OpenAI 兼容接口，请填写接口地址、API Key 和模型名',
+        );
+        this._fields.get('base_url')?.focus();
+      }
+      return;
+    }
+    const item = AI_PROVIDER_PRESETS.find((entry) => entry.id === preset);
     if (!item) return;
     const current = this._collectSettings();
-    const patch: Partial<UserConfig> = item.model
-      ? { base_url: item.base_url, model: item.model }
-      : { base_url: item.base_url };
+    const patch: Partial<UserConfig> = { base_url: item.base_url };
     if (this._originChanged(current.base_url, item.base_url)) {
+      // 换服务商时旧密钥与旧模型 ID 都不能沿用，避免请求打到新域名时串号
       patch.api_key = '';
+      patch.model = '';
+      this._resetModelList();
     }
-    this._applyConfigPatch(patch, item.note);
+    this._applyConfigPatch(
+      patch,
+      `已填入 ${item.label} 接口地址，请填写 API Key 后点击「拉取模型清单」或手动输入模型名`,
+    );
   }
 
   private _applySttPreset(preset: string): void {
     const map: Record<string, { patch: Partial<UserConfig>; note: string }> = {
-      local_whisper: {
-        patch: { stt_enabled: true, stt_engine: 'openai', stt_base_url: 'http://127.0.0.1:8866/v1', stt_api_key: 'local', stt_model: 'whisper-1' },
-        note: '已启用本地 Whisper STT (127.0.0.1:8866)',
-      },
       cloud_tencent: {
         patch: { stt_enabled: true, stt_engine: 'tencent', stt_tencent_engine_type: '16k_en' },
         note: '已切换腾讯云 ASR（请填写 AppID / SecretId / SecretKey）',
-      },
-      cloud_openai: {
-        patch: { stt_enabled: true, stt_engine: 'openai', stt_base_url: 'https://api.openai.com/v1', stt_model: 'gpt-4o-mini-transcribe' },
-        note: '已应用 OpenAI STT (gpt-4o-mini-transcribe，请填写 STT Key)',
       },
       cloud_siliconflow: {
         patch: { stt_enabled: true, stt_engine: 'openai', stt_base_url: 'https://api.siliconflow.cn/v1', stt_model: 'FunAudioLLM/SenseVoiceSmall' },
         note: '已应用硅基流动 SenseVoice STT（请填写 STT Key）',
       },
+      cloud_openai: {
+        patch: { stt_enabled: true, stt_engine: 'openai', stt_base_url: 'https://api.openai.com/v1', stt_model: 'gpt-4o-mini-transcribe' },
+        note: '已应用 OpenAI STT (gpt-4o-mini-transcribe，请填写 STT Key)',
+      },
       cloud_groq: {
         patch: { stt_enabled: true, stt_engine: 'openai', stt_base_url: 'https://api.groq.com/openai/v1', stt_model: 'whisper-large-v3-turbo' },
         note: '已应用 Groq Whisper STT（请填写 STT Key）',
+      },
+      off: {
+        patch: { stt_enabled: false },
+        note: '已关闭 STT',
       },
     };
     const item = map[preset];
@@ -2502,10 +2532,6 @@ export class WorkbenchUI {
 
   private _applyTtsPreset(preset: string): void {
     const map: Record<string, { patch: Partial<UserConfig>; note: string }> = {
-      local_kokoro: {
-        patch: { tts_engine: 'openai', tts_base_url: 'http://127.0.0.1:8866/v1', tts_api_key: 'local', tts_model: 'kokoro', tts_voice: 'af_heart' },
-        note: '已启用本地 Kokoro TTS (127.0.0.1:8866)',
-      },
       cloud_openai: {
         patch: { tts_engine: 'openai', tts_base_url: 'https://api.openai.com/v1', tts_model: 'gpt-4o-mini-tts', tts_voice: 'coral' },
         note: '已应用 OpenAI TTS (gpt-4o-mini-tts，请填写 TTS Key)',
@@ -2659,6 +2685,9 @@ export class WorkbenchUI {
       case 'test-api':
         void this._testApi();
         break;
+      case 'fetch-models':
+        void this._fetchModels();
+        break;
       case 'clear-cache': {
         const cleared = this._runner.clearAnswerCache();
         this._toastMessage(
@@ -2721,8 +2750,12 @@ export class WorkbenchUI {
       this._runSync(() => this._runner.setExcludeUngraded(checked));
       return;
     }
+    if (role === 'model-list') {
+      this._applyModelSelection(target.value);
+      return;
+    }
     if (role === 'ai-preset') {
-      if (target.value) this._applyAiPreset(target.value);
+      this._applyAiPreset(target.value);
       return;
     }
     if (role === 'stt-preset') {
@@ -2806,6 +2839,93 @@ export class WorkbenchUI {
       if (button) button.disabled = false;
       this._renderApiStatus(this._runner.snapshot());
     }
+  }
+
+  /** 用表单里当前填写的地址 / 密钥拉取 `/models`，成功后解锁模型下拉框。 */
+  private async _fetchModels(): Promise<void> {
+    const button = this._panel?.querySelector<HTMLButtonElement>('[data-action="fetch-models"]');
+    const baseUrl = this._fieldValue('base_url').trim();
+    if (!baseUrl) {
+      this._toastMessage('请先填写接口地址', 'error');
+      return;
+    }
+    const label = button?.textContent ?? '拉取模型清单';
+    if (button) {
+      button.disabled = true;
+      button.textContent = '拉取中…';
+    }
+    try {
+      const result = await this._runner.fetchApiModels?.({
+        base_url: baseUrl,
+        api_key: this._fieldValue('api_key'),
+      });
+      if (!result) {
+        this._resetModelList();
+        this._toastMessage('当前版本不支持拉取模型清单', 'error');
+        return;
+      }
+      if (result.ok && result.models.length) {
+        this._fillModelList(result.models);
+        this._toastMessage(`已拉取 ${result.models.length} 个模型，请从下拉列表选择`, 'success');
+        return;
+      }
+      this._resetModelList();
+      this._toastMessage(result.status || '拉取模型清单失败', 'error');
+    } catch (error) {
+      this._resetModelList();
+      this._toastMessage(errorText(error), 'error');
+    } finally {
+      if (button) {
+        button.disabled = false;
+        button.textContent = label;
+      }
+    }
+  }
+
+  /** 填充模型下拉框：首项为提示行，当前 `model` 命中列表时直接选中。 */
+  private _fillModelList(models: readonly string[]): void {
+    const select = this._modelList;
+    if (!select) return;
+    select.textContent = '';
+    const head = this._el('option', undefined, `选择已拉取的模型（共 ${models.length} 个）...`);
+    head.value = '';
+    select.appendChild(head);
+    for (const id of models) {
+      const option = this._el('option', undefined, id);
+      option.value = id;
+      select.appendChild(option);
+    }
+    const current = this._fieldValue('model');
+    select.value = models.includes(current) ? current : '';
+    select.hidden = false;
+    if (this._modelListRow) this._modelListRow.hidden = false;
+  }
+
+  /** 失败或切换服务商时收起模型下拉框，避免误选上一个服务商的模型。 */
+  private _resetModelList(): void {
+    const select = this._modelList;
+    if (select) {
+      select.textContent = '';
+      select.hidden = true;
+    }
+    if (this._modelListRow) this._modelListRow.hidden = true;
+  }
+
+  /** 选中已拉取的模型：回填输入框并立即保存生效。 */
+  private _applyModelSelection(model: string): void {
+    if (!model) return;
+    const input = this._fields.get('model');
+    if (input) input.value = model;
+    const result = this._runner.updateConfig(this._collectSettings());
+    if (!result.ok) {
+      this._toastMessage(result.error ?? '模型选择保存失败', 'error');
+      return;
+    }
+    this._settingsDirty = false;
+    this._syncDirtyHint();
+    this._showFormError('');
+    this._showFormNote(`已选择模型 ${model}`);
+    this._toastMessage(`已选择模型 ${model}`, 'success');
   }
 
   private async _copyLogs(): Promise<void> {

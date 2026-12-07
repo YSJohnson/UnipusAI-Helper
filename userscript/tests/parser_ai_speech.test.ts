@@ -736,6 +736,232 @@ describe('OpenAICompatibleClient.ask', () => {
 });
 
 // --------------------------------------------------------------------------- //
+// issue #152 · 新版 OpenAI 模型（gpt-6.2-sol / gpt-5* / o1-o4）400 兼容
+// --------------------------------------------------------------------------- //
+
+const MAX_TOKENS_FIELD_REJECTION =
+  "HTTP 400: {\"error\":{\"message\":\"Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.\",\"type\":\"invalid_request_error\",\"param\":\"max_tokens\",\"code\":\"unsupported_parameter\"}}";
+const TEMPERATURE_REJECTION =
+  "HTTP 400: {\"error\":{\"message\":\"Unsupported value: 'temperature' does not support 0.3 with this model. Only the default (1) value is supported.\",\"code\":\"invalid_value\"}}";
+
+function sentBody(call: Parameters<AiTransport>[0]): Record<string, unknown> {
+  return JSON.parse(call.body) as Record<string, unknown>;
+}
+
+describe('issue #152 · 新版 OpenAI 模型参数自适应', () => {
+  it('switches max_tokens to max_completion_tokens, remembers it and never halves the budget', async () => {
+    const { transport, calls } = makeAiTransport((_body, index) =>
+      index === 0 ? { status: 400, text: MAX_TOKENS_FIELD_REJECTION } : successAnswer('A'),
+    );
+    const client = new OpenAICompatibleClient({ config: aiConfig, transport });
+    await expect(client.ask('q')).resolves.toBe('A');
+    expect(sentBody(calls[0])).toMatchObject({ max_tokens: 32768 });
+    expect(sentBody(calls[0]).max_completion_tokens).toBeUndefined();
+    expect(sentBody(calls[1])).toMatchObject({ max_completion_tokens: 32768 });
+    expect(sentBody(calls[1]).max_tokens).toBeUndefined();
+
+    // 策略记忆：后续请求直接使用 max_completion_tokens，且不再触发降级
+    await expect(client.ask('q2')).resolves.toBe('A');
+    expect(calls).toHaveLength(3);
+    expect(sentBody(calls[2])).toMatchObject({ max_completion_tokens: 32768 });
+    expect(sentBody(calls[2]).max_tokens).toBeUndefined();
+  });
+
+  it('omits temperature when the model only accepts the default value', async () => {
+    const { transport, calls } = makeAiTransport((_body, index) =>
+      index === 0 ? { status: 400, text: TEMPERATURE_REJECTION } : successAnswer('B'),
+    );
+    const client = new OpenAICompatibleClient({ config: aiConfig, transport });
+    await expect(client.ask('q')).resolves.toBe('B');
+    expect(sentBody(calls[0]).temperature).toBe(0.3);
+    expect('temperature' in sentBody(calls[1])).toBe(false);
+    expect(sentBody(calls[1])).toMatchObject({ max_tokens: 32768 });
+
+    await expect(client.ask('q2')).resolves.toBe('B');
+    expect('temperature' in sentBody(calls[2])).toBe(false);
+    expect(calls).toHaveLength(3);
+  });
+
+  it('still halves the budget for real value limits, on either field name', async () => {
+    const { transport, calls } = makeAiTransport((_body, index) => {
+      if (index === 0) return { status: 400, text: MAX_TOKENS_FIELD_REJECTION };
+      if (index === 1) return { status: 400, text: 'max_completion_tokens too large: must be <= 16384' };
+      return successAnswer('C');
+    });
+    const client = new OpenAICompatibleClient({ config: aiConfig, transport });
+    await expect(client.ask('q')).resolves.toBe('C');
+    expect(calls.map((call) => sentBody(call).max_completion_tokens)).toEqual([
+      undefined,
+      32768,
+      16384,
+    ]);
+    expect(calls).toHaveLength(3);
+  });
+
+  it('applies each field downgrade at most once per request', async () => {
+    const { transport, calls } = makeAiTransport(() => ({
+      status: 400,
+      text: MAX_TOKENS_FIELD_REJECTION,
+    }));
+    const client = new OpenAICompatibleClient({
+      config: aiConfig,
+      transport,
+      sleep: async () => undefined,
+      random: () => 0,
+    });
+    await expect(client.ask('q', { retryCount: 1 })).resolves.toBeNull();
+    expect(calls).toHaveLength(2);
+    expect(JSON.parse(calls[1].body).max_completion_tokens).toBe(32768);
+  });
+
+  it('retries the probe with max_completion_tokens when max_tokens is rejected', async () => {
+    const { transport, calls } = makeAiTransport((_body, index) =>
+      index === 0 ? { status: 400, text: MAX_TOKENS_FIELD_REJECTION } : { status: 200, text: '{}' },
+    );
+    const client = new OpenAICompatibleClient({ config: aiConfig, transport });
+    const result = await client.testConnection();
+    expect(result.apiOk).toBe(true);
+    expect(sentBody(calls[0])).toMatchObject({ max_tokens: 1 });
+    expect(sentBody(calls[1])).toMatchObject({ max_completion_tokens: 16 });
+    expect(calls[1].method).toBe('POST');
+  });
+
+  it('reports region-blocked 403 and appends the server message for other 400s', async () => {
+    const blocked = new OpenAICompatibleClient({
+      config: aiConfig,
+      transport: makeAiTransport(() => ({
+        status: 403,
+        text: '{"error":{"code":"unsupported_country_region_territory","message":"Country, region, or territory not supported"}}',
+      })).transport,
+    });
+    await expect(blocked.testConnection()).resolves.toMatchObject({
+      apiFail: true,
+      apiStatus: '当前网络/代理地区不受支持 · 403',
+    });
+
+    const badRequest = new OpenAICompatibleClient({
+      config: aiConfig,
+      transport: makeAiTransport(() => ({
+        status: 400,
+        text: '{"error":{"message":"Unsupported parameter: temperature is not allowed for this model"}}',
+      })).transport,
+    });
+    const result = await badRequest.testConnection();
+    expect(result.apiStatus).toBe(
+      '接口异常 · 400：Unsupported parameter: temperature is not allowed for this model',
+    );
+    expect(result.apiStatus.startsWith('接口异常 · 400')).toBe(true);
+  });
+
+  it('keeps API Key 无效 for plain 401/403 auth failures', async () => {
+    const unauthorized = new OpenAICompatibleClient({
+      config: aiConfig,
+      transport: makeAiTransport(() => ({ status: 403, text: '{"error":{"message":"Invalid token"}}' })).transport,
+    });
+    await expect(unauthorized.testConnection()).resolves.toMatchObject({
+      apiStatus: 'API Key 无效 · 403',
+    });
+  });
+
+  it('writes the AI failure log with a 200-char slice', async () => {
+    const logs: string[] = [];
+    const detail = 'x'.repeat(120);
+    const client = new OpenAICompatibleClient({
+      config: aiConfig,
+      transport: async () => {
+        throw new Error(`HTTP 500: ${detail}`);
+      },
+      log: (message) => logs.push(message),
+      sleep: async () => undefined,
+      random: () => 0,
+    });
+    await client.ask('q', { retryCount: 1 });
+    const failure = logs.find((line) => line.startsWith('AI调用失败')) ?? '';
+    expect(failure.length).toBeGreaterThan(50);
+    expect(failure.length).toBeLessThanOrEqual('AI调用失败: '.length + 200);
+  });
+});
+
+describe('OpenAICompatibleClient.fetchModels', () => {
+  function makeGetTransport(status: number, text: string): {
+    transport: AiTransport;
+    calls: Array<Parameters<AiTransport>[0]>;
+  } {
+    const calls: Array<Parameters<AiTransport>[0]> = [];
+    const transport: AiTransport = async (request) => {
+      calls.push(request);
+      return { status, text };
+    };
+    return { transport, calls };
+  }
+
+  it('deduplicates, filters and sorts ids from data/models payloads', async () => {
+    const { transport, calls } = makeGetTransport(
+      200,
+      JSON.stringify({
+        data: [{ id: 'gpt-6.2-sol' }, { id: 'deepseek-chat' }, 'aaa-model', { id: 'gpt-6.2-sol' }],
+        models: [{ name: 'zzz-model' }, { id: '' }],
+      }),
+    );
+    const client = new OpenAICompatibleClient({ config: aiConfig, transport });
+    const result = await client.fetchModels({ base_url: 'https://api.test/v1/', api_key: 'fk' });
+    expect(result).toMatchObject({ ok: true, status: '已拉取 4 个模型', statusCode: 200 });
+    expect(result.models).toEqual(['aaa-model', 'deepseek-chat', 'gpt-6.2-sol', 'zzz-model']);
+    expect(calls[0].url).toBe('https://api.test/v1/models');
+    expect(calls[0].method).toBe('GET');
+    expect(calls[0].headers.Authorization).toBe('Bearer fk');
+    expect(calls[0].timeout).toBe(15);
+  });
+
+  it('asks for the interface address when base_url is empty', async () => {
+    const client = new OpenAICompatibleClient({ config: {}, transport: async () => ({ status: 200, text: '{}' }) });
+    await expect(client.fetchModels()).resolves.toEqual({
+      ok: false,
+      models: [],
+      status: '请先填写接口地址',
+    });
+  });
+
+  it('maps auth, region, 404, malformed and network failures to clear statuses', async () => {
+    const cases: Array<[number, string, string]> = [
+      [401, '{"error":{"message":"bad key"}}', '拉取失败：API Key 无效或未授权（HTTP 401）'],
+      [
+        403,
+        '{"error":{"code":"unsupported_country_region_territory"}}',
+        '拉取失败：当前网络/代理地区不受支持（HTTP 403）',
+      ],
+      [404, '', '拉取失败：接口不支持 /models（HTTP 404），请手动填写模型名'],
+      [500, '{"error":{"message":"boom"}}', '拉取失败：接口异常（HTTP 500）：boom'],
+      [200, '<html>not json</html>', '拉取失败：返回格式无法识别，请手动填写模型名'],
+      [200, '{"data":[]}', '接口未返回可用模型，请手动填写模型名'],
+    ];
+    for (const [status, text, expected] of cases) {
+      const client = new OpenAICompatibleClient({
+        config: aiConfig,
+        transport: makeGetTransport(status, text).transport,
+      });
+      const result = await client.fetchModels();
+      expect(result.ok).toBe(false);
+      expect(result.models).toEqual([]);
+      expect(result.status).toBe(expected);
+      expect(result.statusCode).toBe(status);
+    }
+
+    const offline = new OpenAICompatibleClient({
+      config: aiConfig,
+      transport: async () => {
+        throw new TypeError('failed to fetch');
+      },
+    });
+    await expect(offline.fetchModels()).resolves.toMatchObject({
+      ok: false,
+      models: [],
+      status: '拉取失败：接口连不上（TypeError）',
+    });
+  });
+});
+
+// --------------------------------------------------------------------------- //
 // speech
 // --------------------------------------------------------------------------- //
 

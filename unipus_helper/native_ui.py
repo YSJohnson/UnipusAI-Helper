@@ -25,7 +25,9 @@ from .accuracy_control import parse_target_accuracy
 from .paths import PROJECT_ROOT, QML_DIR
 from .record_skip import normalize_skip_record_mode
 from .task_grading import score_text
-from .workbench_controller import WorkbenchController
+from .workbench_controller import (WorkbenchController, api_error_body, api_error_summary,
+                                   is_model_missing_error, is_region_blocked_error,
+                                   rejects_max_tokens_field)
 
 
 DEFAULT_CONFIG = {
@@ -109,14 +111,9 @@ def _api_headers(api_key):
     return headers
 
 
-def _error_body(exc, limit=512):
-    try:
-        raw = exc.read(limit)
-    except Exception:  # noqa: BLE001
-        return ""
-    if isinstance(raw, bytes):
-        raw = raw.decode("utf-8", "replace")
-    return str(raw).casefold()
+def _error_body(exc, limit=1024):
+    """读取（并缓存）HTTP 错误响应体，供字段判定与错误摘要复用。"""
+    return api_error_body(exc, limit)
 
 
 def parse_model_ids(payload):
@@ -148,19 +145,28 @@ def _get_models(base, api_key):
 
 
 def _chat_probe(base, api_key, model):
-    payload = json.dumps({
-        "model": model,
-        "messages": [{"role": "user", "content": "ping"}],
-        "max_tokens": 1,
-    }).encode("utf-8")
+    """极短 chat 探活：新版模型拒绝 `max_tokens` 字段名时改用
+    `max_completion_tokens` 重试一次。"""
     headers = _api_headers(api_key)
     headers["Content-Type"] = "application/json"
-    request = urllib.request.Request(
-        _api_url(base, "/chat/completions"), data=payload, method="POST", headers=headers)
     started = time.monotonic()
-    with urllib.request.urlopen(request, timeout=API_PROBE_TIMEOUT) as response:
-        response.read(256)
-    return time.monotonic() - started
+    for field, tokens in (("max_tokens", 1), ("max_completion_tokens", 16)):
+        payload = json.dumps({
+            "model": model,
+            "messages": [{"role": "user", "content": "ping"}],
+            field: tokens,
+        }).encode("utf-8")
+        request = urllib.request.Request(
+            _api_url(base, "/chat/completions"), data=payload, method="POST", headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=API_PROBE_TIMEOUT) as response:
+                response.read(256)
+            return time.monotonic() - started
+        except urllib.error.HTTPError as exc:
+            if (field == "max_tokens" and int(getattr(exc, "code", 0) or 0) == 400
+                    and rejects_max_tokens_field(_error_body(exc))):
+                continue
+            raise
 
 
 def _network_reason(exc):
@@ -176,12 +182,19 @@ def _network_reason(exc):
 def _http_error_status(exc):
     code = int(getattr(exc, "code", 0) or 0)
     body = _error_body(exc)
+    if is_region_blocked_error(code, body):
+        return "当前网络/代理地区不受支持（HTTP 403）"
     if code in (401, 403):
         return "鉴权失败（API Key 无效或未授权 · HTTP %d）" % code
-    if code in (400, 404, 422) and ("model" in body or "模型" in body):
+    # 参数不支持（如 `max_tokens` / temperature）也会带 "model"，不能当成模型名不存在。
+    if (code in (400, 404, 422) and not rejects_max_tokens_field(body)
+            and is_model_missing_error(body)):
         return "模型名不存在（HTTP %d）" % code
     if code == 404:
         return "接口地址错误（HTTP 404）"
+    summary = api_error_summary(body) if code not in (401, 403, 404) else ""
+    if summary:
+        return "接口异常（HTTP %d）：%s" % (code, summary)
     return "接口异常（HTTP %d）" % code
 
 

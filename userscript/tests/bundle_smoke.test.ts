@@ -274,6 +274,10 @@ describe('dist/unipus-ai-helper.user.js · UserScript Header', () => {
       expect(grants).toContain(grant);
     }
     expect(headerUrls('connect')).toContain('*');
+    // AI 快捷预设的服务商域名必须可直连（`@connect` 缺失会被油猴拦截）
+    for (const host of ['api.deepseek.com', 'api.openai.com', 'openrouter.ai', 'api.siliconflow.cn']) {
+      expect(headerUrls('connect')).toContain(host);
+    }
     // P2-2：工作台样式走 Shadow DOM `<style>`，源码零调用 `GM_addStyle` → 不再声明
     expect(grants).not.toContain('GM_addStyle');
   });
