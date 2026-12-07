@@ -13422,10 +13422,6 @@ class AISolver:
             for q in questions:
                 if self._should_stop():
                     return False
-                if (q.q_type == QuestionType.DISCUSSION_BOARD
-                        and not self._discussion_auto_comment_enabled()):
-                    print("    讨论区自动评论已关闭，跳过")
-                    continue
                 for handler in self.content_handlers:
                     if self._should_stop():
                         return False
@@ -14178,6 +14174,7 @@ class AISolver:
             return jingdu_done + count
 
     DISCUSSION_CACHE = os.path.join(BASE_DIR, '.cache', 'discussion_posted.json')
+    DISCUSSION_GROUP_CSS = '[data-ipublish-question-group-type="discussion_group"]'
     DISCUSSION_IFRAME_CSS = 'iframe[src*="bbs.unipus.cn"]'
     DISCUSSION_TEXTAREA_CSS = (
         'textarea.uai-bbs-ant-input, textarea[placeholder*="评论"], '
@@ -14241,7 +14238,7 @@ class AISolver:
             '.ant-message-notice-content, .ant-notification-notice-message, '
             + '[class*="toast"], [class*="success-message"], [class*="message-success"]')]
             .find(el => el.getClientRects().length
-                && /发布成功|评论成功|成功/.test(norm(el.innerText)));
+                && /发布成功|评论成功|发表成功|提交成功/.test(norm(el.innerText)));
         return {cleared, snippetShown, toast: toastEl ? norm(toastEl.innerText) : ''};
     """
 
@@ -14259,6 +14256,19 @@ class AISolver:
         if not username:
             return ''
         return hashlib.sha1(('unipus:' + username).encode('utf-8')).hexdigest()[:10]
+
+    @staticmethod
+    def _discussion_route_token(value: str) -> bool:
+        """路径段只有在明显唯一时才当 ID：UUID、长数字，或同时含字母和数字的长 token。"""
+        value = value or ''
+        if re.fullmatch(
+                r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-'
+                r'[0-9a-fA-F]{4}-[0-9a-fA-F]{12}', value):
+            return True
+        if re.fullmatch(r'[0-9]{6,}', value):
+            return True
+        return bool(re.fullmatch(r'[A-Za-z0-9_-]{16,}', value)
+                    and re.search(r'[0-9]', value) and re.search(r'[A-Za-z]', value))
 
     def _discussion_unique_id(self, ques_id: str, iframe_src: str) -> str:
         """只接受真正唯一的标识；拿不到就返回空，宁可失败也不误判「已发」。"""
@@ -14278,7 +14288,7 @@ class AISolver:
         # 路径 / hash 路由里的独立 ID 段（长数字、uuid、长随机串）
         route = (parts.path or '') + '/' + (parts.fragment or '')
         for segment in re.split(r'[/?#=&;]+', route):
-            if re.fullmatch(r'[0-9a-fA-F]{8,}|[0-9]{6,}|[A-Za-z0-9_-]{16,}', segment):
+            if self._discussion_route_token(segment):
                 return 'id:' + segment
         return ''
 
@@ -14326,8 +14336,9 @@ class AISolver:
         cache = self._discussion_cache_dict()
         if key in cache:
             return True
-        # 旧格式直接存 quesId（无账号前缀），兼容读取一次
-        return bool(legacy_id) and legacy_id in cache
+        # 旧格式直接存裸 quesId（无账号前缀）：只有未配置账号时才可安全沿用，
+        # 否则换账号后会把别的账号发过的讨论误判为「已发」。
+        return bool(legacy_id) and not self._discussion_account_tag() and legacy_id in cache
 
     def _mark_discussion_posted(self, key: str) -> None:
         if not key:
@@ -14410,59 +14421,85 @@ class AISolver:
             if self.stop_requested.wait(0.4):
                 return False
 
-    def _publish_has_discussion_group(self) -> bool:
+    def _publish_scoped_discussion_groups(self) -> List:
+        """只返回当前任务作用域内的 discussion_group，隔壁小节的讨论区不算。"""
         try:
             with PublishFrameContext(self.driver) as context:
                 if not context.entered:
-                    return False
-                return bool(self.driver.find_elements(
-                    By.CSS_SELECTOR, '[data-ipublish-question-group-type="discussion_group"]'))
+                    return []
+                groups = self.driver.find_elements(By.CSS_SELECTOR, self.DISCUSSION_GROUP_CSS)
+                if not groups:
+                    return []
+                scoped = self._publish_scoped_groups([{'element': group} for group in groups])
+                return [item['element'] for item in scoped]
         except Exception:
-            return False
+            return []
+
+    def _publish_scoped_discussion_iframe(self, groups) -> Optional[object]:
+        """优先在作用域内讨论题组里找 iframe，找不到再按作用域过滤全页 iframe。"""
+        for group in groups:
+            try:
+                found = group.find_elements(By.CSS_SELECTOR, self.DISCUSSION_IFRAME_CSS)
+            except Exception:
+                found = []
+            if found:
+                return found[0]
+        try:
+            candidates = self.driver.find_elements(By.CSS_SELECTOR, self.DISCUSSION_IFRAME_CSS)
+        except Exception:
+            return None
+        if not candidates:
+            return None
+        try:
+            scoped = self._publish_scoped_groups([{'element': el} for el in candidates])
+        except Exception:
+            return None
+        return scoped[0]['element'] if scoped else None
+
+    def _publish_has_discussion_group(self) -> bool:
+        return bool(self._publish_scoped_discussion_groups())
 
     def _publish_post_discussion(self) -> Optional[str]:
         """新版阅读器把讨论区放在 bbs.unipus.cn 的嵌套 iframe 里：识别后自动发一条英文评论。
 
         返回可区分状态：disabled / not_present / no_ai / already_posted / posted / failed；
-        停止或窗口级异常返回 None。只有开关打开时才会进入 iframe 并发帖。
+        停止或窗口级异常返回 None。只有开关打开且当前任务作用域内确有讨论区时才进入 iframe。
         """
         if not self._discussion_auto_comment_enabled():
             return 'disabled'
+        groups = self._publish_scoped_discussion_groups()
+        if not groups:
+            # 同章节其他小节的讨论区不属于当前任务，不能代为发帖或拖慢本任务
+            print('    当前任务不包含讨论区，跳过')
+            return 'not_present'
         try:
             frame = PublishPlayer.find_frame(self.driver)
             if frame is None:
                 return 'not_present'
             self.driver.switch_to.frame(frame)
+            # 讨论区可能懒加载：先把作用域内的讨论题组滚进视口，再等 iframe
+            for group in groups:
+                try:
+                    self.driver.execute_script(
+                        'arguments[0].scrollIntoView({block:"center"});', group)
+                except Exception:
+                    pass
             deadline = time.monotonic() + 5
             ifr = None
             while time.monotonic() < deadline:
-                try:
-                    candidates = self.driver.find_elements(
-                        By.CSS_SELECTOR, self.DISCUSSION_IFRAME_CSS)
-                except Exception:
-                    candidates = []
-                if candidates:
-                    ifr = candidates[0]
+                ifr = self._publish_scoped_discussion_iframe(groups)
+                if ifr is not None:
                     break
                 if self.stop_requested.wait(0.4):
                     return None
             if ifr is None:
-                try:
-                    has_discussion_group = bool(self.driver.find_elements(
-                        By.CSS_SELECTOR,
-                        '[data-ipublish-question-group-type="discussion_group"]'))
-                except Exception:
-                    has_discussion_group = False
-                if has_discussion_group:
-                    print('    讨论区 iframe 未加载，跳过')
-                    return 'failed'
-                print('    未检测到 bbs.unipus.cn 讨论区 iframe，跳过')
-                return 'not_present'
+                print('    讨论区 iframe 未加载，跳过')
+                return 'failed'
             if not self._ai_available():
                 print('    讨论区发帖需要 AI 作答，但未配置 AI 接口，跳过')
                 return 'no_ai'
             topic = self.driver.execute_script("""
-                const ifr = document.querySelector('iframe[src*="bbs.unipus.cn"]');
+                const ifr = arguments[0];
                 const clean = t => (t || '').replace(/\\s+/g, ' ').trim();
                 const texts = [];
                 let node = ifr;
@@ -14481,7 +14518,7 @@ class AISolver:
                     if (t && texts.indexOf(t) < 0) texts.push(t);
                 }
                 return texts.join('\\n').slice(-900);
-            """) or ''
+            """, ifr) or ''
             ques_id = self._discussion_ques_id(ifr)
             iframe_src = ''
             try:
@@ -14577,6 +14614,12 @@ class AISolver:
         finally:
             try:
                 self.driver.switch_to.default_content()
+            except Exception:
+                pass
+            # 这里手动切换过 iframe，必须同步清掉 PublishFrameContext 的深度缓存，
+            # 否则后续在同一深度栈里调用会误判嵌套层数。
+            try:
+                PublishPlayer.reset(self.driver)
             except Exception:
                 pass
 

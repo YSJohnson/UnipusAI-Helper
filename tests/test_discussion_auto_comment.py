@@ -45,15 +45,18 @@ class DiscussionAutoCommentTests(unittest.TestCase):
         return solver
 
     def _wire_driver(self, solver=None, *, iframe=True, textarea=True, submit=True,
-                     discussion_group=False):
+                     discussion_group=True):
         solver = solver or self.solver
         iframe_src = self.iframe.get_attribute.return_value
+        self.group = MagicMock()
+        self.group.find_elements.side_effect = (
+            lambda by, selector: [self.iframe] if iframe and 'bbs.unipus.cn' in selector else [])
 
         def find_elements(by, selector):
             if 'bbs.unipus.cn' in selector:
                 return [self.iframe] if iframe else []
             if 'discussion_group' in selector:
-                return [MagicMock()] if discussion_group else []
+                return [self.group] if discussion_group else []
             if 'textarea' in selector:
                 return [self.textarea] if textarea else []
             if 'submit-btn' in selector:
@@ -111,16 +114,16 @@ class DiscussionAutoCommentTests(unittest.TestCase):
             self.assertEqual(self.solver._publish_post_discussion(), 'disabled')
         find_frame.assert_not_called()
 
-    def test_legacy_cache_entry_still_skips(self):
-        self.solver._discussion_cache = {'q-1': '2026-12-07 10:00:00'}
-        self._wire_driver()
+    def test_legacy_cache_entry_ignored_after_account_partition(self):
+        # 旧格式裸 quesId 没有账号前缀，配置了账号后不能再全局命中
+        solver = self._new_solver(username='alice')
+        solver._discussion_cache = {'q-1': '2026-12-07 10:00:00'}
+        self.assertFalse(solver._discussion_seen('alicehash|quesId:q-1', legacy_id='q-1'))
 
-        status = self._run()
-
-        self.assertEqual(status, 'already_posted')
-        self.solver.ai_client.ask.assert_not_called()
-        selectors = [c.args[1] for c in self.solver.driver.find_elements.call_args_list]
-        self.assertEqual(selectors, [AISolver.DISCUSSION_IFRAME_CSS])
+    def test_legacy_cache_entry_used_without_account(self):
+        solver = self._new_solver(username='')
+        solver._discussion_cache = {'q-1': '2026-12-07 10:00:00'}
+        self.assertTrue(solver._discussion_seen('quesId:q-1', legacy_id='q-1'))
 
     def test_missing_comment_box_logs_failure_and_does_not_generate(self):
         self._wire_driver(textarea=False)
@@ -272,14 +275,57 @@ class DiscussionAutoCommentTests(unittest.TestCase):
                 self.assertEqual(len(keys), 2)
             bob.ai_client.ask.assert_called_once()
 
-    def test_iframe_not_loaded_logs_not_present(self):
-        self._wire_driver(iframe=False)
+    def test_iframe_not_loaded_logs_failure(self):
+        self._wire_driver(iframe=False, discussion_group=True)
+        with self._clock_patch():
+            status = self._run()
+
+        self.assertEqual(status, 'failed')
+        self.solver.ai_client.ask.assert_not_called()
+        self.assertIn('讨论区 iframe 未加载', self._stdout())
+
+    def test_no_scoped_discussion_group_returns_not_present_without_iframe_wait(self):
+        self._wire_driver(discussion_group=False)
         with self._clock_patch():
             status = self._run()
 
         self.assertEqual(status, 'not_present')
         self.solver.ai_client.ask.assert_not_called()
-        self.assertIn('未检测到 bbs.unipus.cn 讨论区 iframe', self._stdout())
+        self.assertIn('当前任务不包含讨论区', self._stdout())
+
+    def test_scope_filter_excludes_neighbour_section_discussion(self):
+        # 同文档隔壁小节的讨论区不在当前任务作用域内：不进入 iframe、不调用 AI
+        self.solver._publish_scope = MagicMock()
+        self.solver._publish_scope.select.return_value = []
+        self._wire_driver(discussion_group=True)
+        with self._clock_patch():
+            status = self._run()
+
+        self.assertEqual(status, 'not_present')
+        self.solver.ai_client.ask.assert_not_called()
+        selectors = [c.args[1] for c in self.solver.driver.find_elements.call_args_list]
+        self.assertNotIn(AISolver.DISCUSSION_IFRAME_CSS, selectors)
+
+    def test_static_route_words_are_not_unique_ids(self):
+        self.assertEqual(
+            self.solver._discussion_unique_id('', 'https://bbs.unipus.cn/course-discussion'), '')
+        self.assertEqual(
+            self.solver._discussion_unique_id('', 'https://bbs.unipus.cn/discussion-board'), '')
+        self.assertTrue(
+            self.solver._discussion_unique_id(
+                '', 'https://bbs.unipus.cn/t/abc123def456ghi7').startswith('id:'))
+        self.assertTrue(
+            self.solver._discussion_unique_id(
+                '', 'https://bbs.unipus.cn/t/123456789').startswith('id:'))
+        self.assertTrue(
+            self.solver._discussion_unique_id(
+                '', 'https://bbs.unipus.cn/t/'
+                    '123e4567-e89b-12d3-a456-426614174000').startswith('id:'))
+
+    def test_old_discussion_board_not_gated_by_new_switch(self):
+        import inspect
+        source = inspect.getsource(AISolver._process_current_tab_content)
+        self.assertNotIn('_discussion_auto_comment_enabled', source)
 
     def test_discussion_group_without_iframe_is_failure(self):
         self._wire_driver(iframe=False, discussion_group=True)
