@@ -986,11 +986,12 @@ export class V2QuestionParser {
     const containers: Element[][] = [];
 
     // 1. 角色扮演
-    containers.push(
-      queryAll(target, '.layoutBody-container', this.win).filter((element) =>
+    containers.push([
+      ...queryAll(target, '.layoutBody-container', this.win).filter((element) =>
         element.querySelector('.role-play-wrapper'),
       ),
-    );
+      ...queryAll(target, '[class*="role-play--role-play-container"]', this.win),
+    ]);
     // 2. 词汇跟读
     containers.push(queryAll(target, '.vocabulary-wrapper', this.win));
     // 3. 段落朗读
@@ -1270,6 +1271,63 @@ export class V2QuestionParser {
   // ------------------------------------------------------------------------- //
 
   private _parseRolePlay(container: Element): ParseResult {
+    const cssRoot = matchesAny(container, '[class*="role-play--role-play-container"]')
+      ? container
+      : container.querySelector('[class*="role-play--role-play-container"]');
+    if (cssRoot && !container.querySelector('.role-play-wrapper')) {
+      const players = cssRoot.querySelector('[class*="role-play--players-container"]');
+      if (players) {
+        const items: RecordItem[] = [];
+        for (const row of queryAllRaw(players, 'li[class*="role-play--item"]')) {
+          const role = textOf(row.querySelector('.js-role, [class*="role-play--role-"]'));
+          const line =
+            textOf(row.querySelector('.js-text, [class*="role-play--text"]')) || textOf(row);
+          items.push({
+            text: role ? `${role}: ${line}` : line,
+            lines: [line].filter(Boolean),
+            url: audioUrlOf(row),
+            role_play: true,
+          });
+        }
+        return {
+          number: 0,
+          text: textOf(cssRoot).slice(0, 900) || '角色扮演',
+          q_type: QuestionType.RECORD,
+          element: container,
+          group: players,
+          record_items: items,
+          needs_speech_script: false,
+          blank_count: 1,
+        };
+      }
+      const roleItems = queryAllRaw(cssRoot, 'li[class*="role-play--roleLi"]');
+      if (roleItems.length) {
+        const options: OptionItem[] = roleItems.map((li, index) => {
+          const radio = li.querySelector('input[type="radio"]');
+          const name =
+            textOf(li.querySelector('[class*="role-play--roleName"]')) ||
+            attr(radio, 'value') ||
+            textOf(li);
+          return {
+            letter: String.fromCharCode(65 + index),
+            text: name,
+            element: radio ?? li,
+            is_selected: Boolean((radio as HTMLInputElement | null)?.checked),
+          };
+        });
+        const directions = directionTextOf(container.ownerDocument);
+        const stepTip = textOf(cssRoot.querySelector('[class*="role-play--chooseRoleTip"]'));
+        return {
+          number: 0,
+          text: [directions, stepTip].filter(Boolean).join('\n') || 'Choose a role',
+          q_type: QuestionType.SINGLE_CHOICE,
+          element: container,
+          options,
+          blank_count: 1,
+        };
+      }
+    }
+
     const wrapper = matchesAny(container, '.role-play-wrapper')
       ? container
       : container.querySelector('.role-play-wrapper');

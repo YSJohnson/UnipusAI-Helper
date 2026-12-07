@@ -985,6 +985,7 @@ export async function solveRolePlay(
       fetchAudio: deps.fetchAudio,
       rolePlayTimeoutMs: deps.rolePlayTimeoutMs,
       cardTimeoutMs: deps.cardTimeoutMs,
+      synthesizer: deps.synthesizer,
     },
     {
       fetchAudioBytes: (url) => fetchAudioBytes(url),

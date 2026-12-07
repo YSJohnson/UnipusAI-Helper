@@ -90,6 +90,7 @@ export interface VirtualMicController {
   decodeAudioBytes?(data: ArrayBuffer | Uint8Array): Promise<AudioBuffer | null>;
   pushRolePlayBuffers(buffers: AudioBuffer[]): VirtualMicState;
   clearRolePlayQueue(): VirtualMicState;
+  playNextRolePlay?(): boolean;
   getState(): VirtualMicState;
 }
 
@@ -610,6 +611,40 @@ export function installVirtualMicHook(win?: Window | null): VirtualMicController
       ? mediaDevices.getDisplayMedia.bind(mediaDevices)
       : null;
 
+  let persistentDest: MediaStreamAudioDestinationNode | null = null;
+  let activeRolePlaySource: AudioBufferSourceNode | null = null;
+  const activeDests = new Set<MediaStreamAudioDestinationNode>();
+  const ensurePersistentDest = (): MediaStreamAudioDestinationNode => {
+    const tracks =
+      persistentDest && typeof persistentDest.stream?.getAudioTracks === 'function'
+        ? persistentDest.stream.getAudioTracks()
+        : [];
+    if (
+      !persistentDest ||
+      (tracks.length > 0 && tracks.every((track) => track.readyState === 'ended'))
+    ) {
+      persistentDest = api.ctxOf().createMediaStreamDestination();
+    }
+    return persistentDest;
+  };
+  const connectActiveDests = (source: AudioNode): void => {
+    if (persistentDest) {
+      try {
+        source.connect(persistentDest);
+      } catch {
+        // ignore
+      }
+    }
+    for (const activeDest of activeDests) {
+      if (activeDest === persistentDest) continue;
+      try {
+        source.connect(activeDest);
+      } catch {
+        // ignore
+      }
+    }
+  };
+
   const exportFn = (
     globalThis as unknown as {
       exportFunction?: <F extends (...args: never[]) => unknown>(
@@ -773,7 +808,41 @@ export function installVirtualMicHook(win?: Window | null): VirtualMicController
       const source = ctx.createBufferSource();
       source.buffer = buffer;
       const destination = ctx.createMediaStreamDestination();
+      const destTracks =
+        typeof destination.stream?.getAudioTracks === 'function'
+          ? destination.stream.getAudioTracks()
+          : [];
+      let destCleaned = false;
+      const cleanupDest = (): void => {
+        if (destCleaned) return;
+        destCleaned = true;
+        activeDests.delete(destination);
+      };
+      let liveDestTracks = destTracks.length;
+      for (const track of destTracks) {
+        if (track && typeof track.stop === 'function') {
+          const origStop = track.stop.bind(track);
+          let trackStopped = false;
+          const stopWrapper = (): void => {
+            if (!trackStopped) {
+              trackStopped = true;
+              liveDestTracks -= 1;
+              if (liveDestTracks <= 0) cleanupDest();
+            }
+            origStop();
+          };
+          try {
+            track.stop = exportCallback(stopWrapper);
+          } catch {
+            track.stop = stopWrapper;
+          }
+        }
+      }
       source.connect(destination);
+      connectActiveDests(source);
+      if (destTracks.length > 0) {
+        activeDests.add(destination);
+      }
       source.start();
       api.calls += 1;
       api.dur = buffer.duration;
@@ -854,7 +923,46 @@ export function installVirtualMicHook(win?: Window | null): VirtualMicController
     },
     clearRolePlayQueue(): VirtualMicState {
       api.rolePlayQueue.length = 0;
+      if (activeRolePlaySource) {
+        try {
+          activeRolePlaySource.stop();
+        } catch {
+          // ignore
+        }
+        activeRolePlaySource = null;
+      }
       return api.getState();
+    },
+    playNextRolePlay(): boolean {
+      const selected = api.rolePlayQueue.shift() ?? null;
+      if (!selected) return false;
+      const ctx = api.ctxOf();
+      ensurePersistentDest();
+      const padSeconds = Number(api.pad) || 0;
+      const sampleRate = selected.sampleRate;
+      const sourceFrames = selected.length;
+      const padFrames = Math.round(padSeconds * sampleRate);
+      const frames = sourceFrames + padFrames;
+      const channels = Math.max(1, selected.numberOfChannels || 1);
+      const buffer = ctx.createBuffer(channels, Math.max(1, frames), sampleRate);
+      for (let channel = 0; channel < channels; channel += 1) {
+        const src = selected.getChannelData(Math.min(channel, selected.numberOfChannels - 1));
+        buffer.getChannelData(channel).set(src.subarray(0, sourceFrames), padFrames);
+      }
+      if (activeRolePlaySource) {
+        try {
+          activeRolePlaySource.stop();
+        } catch {
+          // ignore
+        }
+      }
+      const source = ctx.createBufferSource();
+      source.buffer = buffer;
+      connectActiveDests(source);
+      activeRolePlaySource = source;
+      source.start();
+      api.dur = buffer.duration;
+      return true;
     },
     getState(): VirtualMicState {
       return {
@@ -876,9 +984,13 @@ export function installVirtualMicHook(win?: Window | null): VirtualMicController
     this: MediaDevices,
     ...args: unknown[]
   ): Promise<MediaStream> {
-    if (api.armed && (api.buf || api.rolePlayQueue.length > 0)) {
+    if (api.armed) {
       try {
-        return PagePromise.resolve(api.stream());
+        if (api.buf || api.rolePlayQueue.length > 0) {
+          return PagePromise.resolve(api.stream());
+        }
+        api.calls += 1;
+        return PagePromise.resolve(ensurePersistentDest().stream);
       } catch (error) {
         return PagePromise.reject(error);
       }
@@ -892,6 +1004,57 @@ export function installVirtualMicHook(win?: Window | null): VirtualMicController
     'getUserMedia',
     getUserMedia as typeof navigator.mediaDevices.getUserMedia,
   );
+  for (const legacyKey of ['getUserMedia', 'webkitGetUserMedia', 'mozGetUserMedia']) {
+    try {
+      const holder = nav as unknown as Record<string, unknown>;
+      const origLegacy = holder[legacyKey];
+      if (typeof origLegacy !== 'function') continue;
+      const boundOrig = origLegacy.bind(nav) as (
+        constraints: MediaStreamConstraints,
+        onSuccess?: (stream: MediaStream) => void,
+        onError?: (err: unknown) => void,
+      ) => void;
+      const legacyWrapper = function legacyGetUserMedia(
+        constraints: MediaStreamConstraints,
+        onSuccess?: (stream: MediaStream) => void,
+        onError?: (err: unknown) => void,
+      ): void {
+        if (!api.armed) {
+          boundOrig(constraints, onSuccess, onError);
+          return;
+        }
+        getUserMedia.call(mediaDevices, constraints).then(
+          (stream) => {
+            try {
+              onSuccess?.(stream);
+            } catch {
+              // ignore
+            }
+          },
+          (err) => {
+            try {
+              onError?.(err);
+            } catch {
+              // ignore
+            }
+          },
+        );
+      };
+      if (typeof exportFn === 'function') {
+        try {
+          exportFn(legacyWrapper as (...args: never[]) => unknown, nav as object, {
+            defineAs: legacyKey,
+          });
+          continue;
+        } catch {
+          // 回退直接赋值
+        }
+      }
+      holder[legacyKey] = legacyWrapper;
+    } catch {
+      // ignore
+    }
+  }
 
   const getDisplayMedia = function getDisplayMedia(
     this: MediaDevices,

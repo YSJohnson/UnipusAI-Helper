@@ -40,6 +40,7 @@ export interface RolePlayDeps {
   fetchAudio?: (url: string) => Promise<ArrayBuffer | null>;
   rolePlayTimeoutMs?: number;
   cardTimeoutMs?: number;
+  synthesizer?: { synthesize?: (text: string) => Promise<ArrayBuffer | null> } | null;
 }
 
 export interface RolePlayRuntimeHelpers {
@@ -411,6 +412,220 @@ async function waitUntil(
   return predicate();
 }
 
+function isCssRecordIconVisible(row: Element, win: Window | null): boolean {
+  const icon = row.querySelector('[class*="role-play--icon-record"]') as HTMLElement | null;
+  if (!icon) return false;
+  if (icon.style?.visibility === 'hidden' || icon.style?.display === 'none') return false;
+  return isReallyVisible(icon, win);
+}
+
+async function solveCssRolePlay(
+  cssRoot: Element,
+  deps: RolePlayDeps,
+  helpers: RolePlayRuntimeHelpers,
+): Promise<boolean> {
+  const log = deps.log ?? (() => undefined);
+  const win = deps.win ?? (typeof window !== 'undefined' ? window : null);
+  const mic = helpers.virtualMicOf(win);
+  if (!mic) return false;
+  if (!deps.synthesizer?.synthesize) {
+    log('   TTS 已关闭，跳过 CSS 模块角色扮演');
+    return false;
+  }
+
+  const activeRole = textOf(cssRoot.querySelector('[class*="role-play--roleShow"]'));
+  const allRows = [...cssRoot.querySelectorAll('li[class*="role-play--item"]')];
+  if (!allRows.length) return false;
+  const targetRows = allRows.filter((row) => {
+    const scoreEl = row.querySelector('[class*="role-play--score"]') as HTMLElement | null;
+    const isMyTurn = !scoreEl || scoreEl.style?.visibility !== 'hidden';
+    if (!isMyTurn) return false;
+    if (!activeRole) return true;
+    const rowRole = textOf(row.querySelector('.js-role, [class*="role-play--role-"]'));
+    return !rowRole || rowRole.toLowerCase() === activeRole.toLowerCase();
+  });
+  if (!targetRows.length) {
+    log('   CSS 角色扮演未找到匹配当前角色的待朗读台词');
+    return false;
+  }
+
+  const configuredThreshold = Number(
+    (deps.config as { record_score_threshold?: unknown })?.record_score_threshold,
+  );
+  const threshold =
+    Number.isFinite(configuredThreshold) && configuredThreshold > 0
+      ? configuredThreshold
+      : 70;
+  const passMinScore = Math.min(60, threshold);
+  const initialScores = targetRows.map((row) =>
+    scoreOf(row.querySelector('[class*="role-play--score"]')),
+  );
+  const existingScores = initialScores.filter((v): v is number => v !== null);
+  if (
+    existingScores.length === targetRows.length &&
+    existingScores.every((v) => v >= threshold)
+  ) {
+    log(`   角色扮演已有高分（${existingScores.join('/')} ≥ ${threshold}），跳过重录`);
+    return true;
+  }
+
+  const audioBuffers: ArrayBuffer[] = [];
+  for (const row of targetRows) {
+    if (deps.signal?.aborted) return false;
+    const lineText =
+      textOf(row.querySelector('.js-text, [class*="role-play--text"]')) || textOf(row);
+    if (!lineText) {
+      log('   角色扮演存在空台词行，跳过');
+      return false;
+    }
+    log(`   TTS 合成角色台词：${lineText.slice(0, 60)}${lineText.length > 60 ? '…' : ''}`);
+    let bytes: ArrayBuffer | null = null;
+    try {
+      bytes = await deps.synthesizer.synthesize(lineText);
+    } catch {
+      bytes = null;
+    }
+    if (!bytes) {
+      log('   角色扮演 TTS 合成失败');
+      return false;
+    }
+    audioBuffers.push(bytes);
+  }
+
+  const decoded = await helpers.decodeBuffers(win, audioBuffers);
+  if (decoded.length < targetRows.length) {
+    log(`   角色扮演音频解码失败（${decoded.length}/${targetRows.length}）`);
+    return false;
+  }
+
+  const now = deps.now ?? (() => Date.now());
+  const sleepFn = deps.sleepFn ?? (async () => undefined);
+  const start = now();
+  const timeout = deps.rolePlayTimeoutMs ?? clamp(decoded.length * 30000 + 60000, 90000, 600000);
+  const hasRecordIcons = targetRows.some((row) =>
+    Boolean(row.querySelector('[class*="role-play--icon-record"]')),
+  );
+  try {
+    mic.clearRolePlayQueue?.();
+    try {
+      mic.buf = null;
+      mic.pad = hasRecordIcons ? Math.min(helpers.leadPad, 0.4) : helpers.leadPad;
+      mic.maxDur = 0;
+    } catch {
+      // ignore
+    }
+    if (!hasRecordIcons && mic.pushRolePlayBuffers) {
+      mic.pushRolePlayBuffers(decoded);
+    }
+    mic.arm(true);
+
+    const btns = [...cssRoot.querySelectorAll('[class*="role-play--btn"]')];
+    const micBtn = btns[1] ?? btns[0] ?? null;
+    if (!micBtn) {
+      log('   未找到角色扮演录音按钮');
+      return false;
+    }
+    const clickTarget = micBtn.querySelector('svg') ?? micBtn;
+    if (typeof (clickTarget as HTMLElement).click === 'function') {
+      safeClick(clickTarget, win) || jsMouseClick(clickTarget, win);
+    } else {
+      jsMouseClick(clickTarget, win);
+    }
+    log(`   开始角色扮演录音（共 ${targetRows.length} 句），等待轮到当前角色发言...`);
+
+    const playedRows = new Set<Element>();
+    const lastIdx = targetRows.length - 1;
+    let lastRowFinishedAt: number | null = null;
+    let lastRowScoreCleared = false;
+    let fallbackSawScoreChange = initialScores.some((v) => v === null);
+    for (;;) {
+      if (deps.signal?.aborted) return false;
+      if (hasRecordIcons) {
+        const activeRow = targetRows.find((row) => isCssRecordIconVisible(row, win)) ?? null;
+        if (activeRow && !playedRows.has(activeRow)) {
+          const rowIdx = targetRows.indexOf(activeRow);
+          const buf = decoded[rowIdx];
+          playedRows.add(activeRow);
+          lastRowFinishedAt = null;
+          if (buf) {
+            mic.pushRolePlayBuffers?.([buf]);
+            mic.playNextRolePlay?.();
+            log(
+              `   角色扮演第 ${rowIdx + 1}/${targetRows.length} 句开始注入（约 ${Number(buf.duration || 0).toFixed(1)}s）...`,
+            );
+          }
+        }
+        const scoresNow = targetRows.map((row) =>
+          scoreOf(row.querySelector('[class*="role-play--score"]')),
+        );
+        if (playedRows.has(targetRows[lastIdx]) && scoresNow[lastIdx] === null) {
+          lastRowScoreCleared = true;
+        }
+        if (playedRows.size >= targetRows.length && !activeRow) {
+          if (lastRowFinishedAt === null) lastRowFinishedAt = now();
+          const allHaveScore = scoresNow.every((v): v is number => v !== null);
+          const lastScore = scoresNow[lastIdx];
+          const lastSettled =
+            lastScore !== null &&
+            (initialScores[lastIdx] === null ||
+              lastRowScoreCleared ||
+              lastScore !== initialScores[lastIdx] ||
+              now() - lastRowFinishedAt >= 5000);
+          if (allHaveScore && lastSettled) {
+            const numericScores = scoresNow as number[];
+            if (numericScores.every((v) => v >= passMinScore)) {
+              log(`   角色扮演全部完成（得分 ${numericScores.join('/')}）`);
+              return true;
+            }
+            log(
+              `   角色扮演得分未达标（${numericScores.join('/')}，要求 ≥ ${passMinScore}）`,
+            );
+            return false;
+          }
+        }
+      } else {
+        const scoresRaw = targetRows.map((row) =>
+          scoreOf(row.querySelector('[class*="role-play--score"]')),
+        );
+        if (scoresRaw.some((v, idx) => v === null || v !== initialScores[idx])) {
+          fallbackSawScoreChange = true;
+        }
+        const scoresNow = scoresRaw.filter((v): v is number => v !== null);
+        const micState = mic.getState?.();
+        const queuedLeft = Number(micState?.queued ?? 0);
+        if (
+          fallbackSawScoreChange &&
+          scoresNow.length >= targetRows.length &&
+          queuedLeft === 0
+        ) {
+          if (scoresNow.every((v) => v >= passMinScore)) {
+            log(`   角色扮演全部完成（得分 ${scoresNow.join('/')}）`);
+            return true;
+          }
+          log(`   角色扮演得分未达标（${scoresNow.join('/')}，要求 ≥ ${passMinScore}）`);
+          return false;
+        }
+      }
+      if (now() - start >= timeout) {
+        log('   角色扮演等待得分超时');
+        return false;
+      }
+      try {
+        await sleepFn(hasRecordIcons ? 150 : 250);
+      } catch {
+        return false;
+      }
+    }
+  } finally {
+    try {
+      mic.clearRolePlayQueue?.();
+    } catch {
+      // ignore
+    }
+    helpers.disarmVirtualMic(win);
+  }
+}
+
 /** 角色扮演：选角色 → 读原声（fail-closed） → 队列注入 → 点座位 → 等全部得分收敛。 */
 export async function runRolePlay(
   question: Question,
@@ -419,8 +634,14 @@ export async function runRolePlay(
 ): Promise<boolean> {
   const log = deps.log ?? (() => undefined);
   const win = deps.win ?? (typeof window !== 'undefined' ? window : null);
-  const root =
-    question.element?.querySelector('.role-play-wrapper') ?? question.element ?? null;
+  const legacyRoot = question.element?.querySelector('.role-play-wrapper') ?? null;
+  if (!legacyRoot) {
+    const cssRoot = question.element?.matches?.('[class*="role-play--role-play-container"]')
+      ? question.element
+      : (question.element?.querySelector('[class*="role-play--role-play-container"]') ?? null);
+    if (cssRoot) return solveCssRolePlay(cssRoot, deps, helpers);
+  }
+  const root = legacyRoot ?? question.element ?? null;
   if (!root) return false;
 
   const roleLabel = first(root, ['.role-list label.label', '.role-list label'], win);
