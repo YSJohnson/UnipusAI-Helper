@@ -1437,8 +1437,23 @@ export async function solveRecordItems(
         } else {
           return false;
         }
+        const micCallsBefore = virtualMicOf(win)?.calls ?? 0;
         safeClick(button, win);
-        await sleepFn(Math.max(0, duration + 1.0) * 1000);
+        const totalWaitMs = Math.max(0, (duration + 1.0) * 1000);
+        if (totalWaitMs > 300) {
+          await sleepFn(300);
+          const liveMic = virtualMicOf(win);
+          if (liveMic && liveMic.calls === micCallsBefore) {
+            liveMic.playBuffered?.();
+          }
+          await sleepFn(totalWaitMs - 300);
+        } else {
+          await sleepFn(totalWaitMs);
+          const liveMic = virtualMicOf(win);
+          if (liveMic && liveMic.calls === micCallsBefore) {
+            liveMic.playBuffered?.();
+          }
+        }
         // 仅当仍在录音态时才点停止（避免把第二次点击当成新的开始录音）
         if (rowState(row).stop) safeClick(button, win) || jsMouseClick(button, win);
 

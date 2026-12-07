@@ -6674,4 +6674,82 @@ describe('v2 CSS-Module role-play regressions', () => {
     ).toBe(true);
     expect(synthSkip).not.toHaveBeenCalled();
   });
+
+  it('triggers playBuffered() when page reuses cached MediaStream without calling getUserMedia', async () => {
+    const { win, doc } = createWindow(`
+      <div class="oral-paragraph-container">
+        <div class="oral-study-sentence">
+          <div class="score_layout">0分</div>
+          <div class="component-htmlview">
+            <p>1. Test sentence to read aloud.</p>
+          </div>
+          <button class="record-icon button-record" type="button">record</button>
+        </div>
+      </div>
+    `);
+    const playBuffered = vi.fn(() => true);
+    const mic = {
+      armed: false,
+      buf: null,
+      ctx: null,
+      pad: 0.8,
+      calls: 0,
+      dur: 0,
+      srcDur: 0,
+      maxDur: 0,
+      rolePlayQueue: [],
+      ctxOf: () => ({} as AudioContext),
+      stream: () => ({} as MediaStream),
+      loadAudioBytes: vi.fn(async () => ({ ok: true, dur: 1.5, srcDur: 0.7 })),
+      arm: vi.fn((flag: boolean) => {
+        mic.armed = flag;
+        return {
+          armed: flag,
+          hasBuffer: true,
+          calls: mic.calls,
+          dur: 1.5,
+          srcDur: 0.7,
+          pad: 0.8,
+          maxDur: 0,
+          queued: 0,
+        };
+      }),
+      playBuffered,
+      getState: () => ({
+        armed: mic.armed,
+        hasBuffer: true,
+        calls: mic.calls,
+        dur: 1.5,
+        srcDur: 0.7,
+        pad: 0.8,
+        maxDur: 0,
+        queued: 0,
+      }),
+    };
+    (win as unknown as Record<string, unknown>).__ucRec = mic;
+
+    const btn = doc.querySelector('.record-icon.button-record')!;
+    const scoreWrap = doc.querySelector('.score_layout')!;
+    let clicks = 0;
+    btn.addEventListener('click', () => {
+      clicks += 1;
+      if (clicks === 1) {
+        btn.innerHTML = '<svg><rect fill="currentColor"></rect></svg>';
+      } else {
+        btn.innerHTML = '';
+        scoreWrap.textContent = '88分';
+      }
+    });
+
+    const question = new V2QuestionParser({ win }).parseAll(doc)[0];
+    const ok = await solveRecordQuestion(question, {
+      win,
+      config: { record_score_threshold: 70 },
+      synthesizer: { synthesize: vi.fn(async () => new ArrayBuffer(16)) },
+      sleepFn: async () => {},
+    });
+    expect(ok).toBe('done');
+    expect(playBuffered).toHaveBeenCalledTimes(1);
+    expect(clicks).toBe(2);
+  });
 });
