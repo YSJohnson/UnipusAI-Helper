@@ -13865,6 +13865,17 @@ class AISolver:
         if discussion is None:
             return False
         discussion_done = discussion in ('posted', 'already_posted')
+        # 任务里确有 discussion_group 时，未发出去 / 没生成内容都不能算完成
+        discussion_incomplete = False
+        if self._publish_has_discussion_group() and discussion in (
+                'failed', 'no_ai', 'not_present'):
+            discussion_incomplete = True
+            reason = {
+                'failed': '讨论区评论未发布成功',
+                'no_ai': '讨论区需要 AI 生成评论，但未配置 AI 接口',
+                'not_present': '讨论区内容未加载',
+            }[discussion]
+            print(f"    {reason}，本任务保留未完成")
 
         self._publish_log_task_snapshot(task_name)
 
@@ -13960,12 +13971,18 @@ class AISolver:
                 if discussion_done:
                     print("    本任务仅有讨论区内容，讨论区评论已完成")
                     return not self._should_stop()
+                if discussion_incomplete:
+                    self._publish_print_skip_diagnostics()
+                    return False
                 print(f"    {self._publish_no_content_reason()}")
                 self._publish_print_skip_diagnostics()
                 return False
-            print("    本任务正文已浏览，请以课程目录显示的进度为准")
+            if not discussion_incomplete:
+                print("    本任务正文已浏览，请以课程目录显示的进度为准")
         if getattr(self, "_publish_media_failed", False):
             print("    有音视频节点未能播放，本任务保留未完成")
+            return False
+        if discussion_incomplete:
             return False
         if discussion == 'failed':
             print("    讨论区评论未完成，本任务保留未完成")
@@ -14167,6 +14184,66 @@ class AISolver:
         '.ds-discussion-bottom textarea'
     )
     DISCUSSION_SUBMIT_CSS = 'button.submit-btn, .btns-submit button'
+    DISCUSSION_ID_QUERY_KEYS = ('quesId', 'questionId', 'topicId', 'discussionId', 'postId', 'id')
+    DISCUSSION_COMMENT_COUNT_RE = re.compile(
+        r'(?:全部评论|评论|回复)\s*[（(]\s*(\d+)\s*[）)]|(\d+)\s*条评论')
+    DISCUSSION_OWN_COMMENT_JS = r"""
+        const username = (arguments[0] || '').trim();
+        const norm = t => String(t || '').replace(/\s+/g, ' ').trim();
+        const items = new Set();
+        const roots = document.querySelectorAll(
+            '[class*="recordList"], [class*="record-list"], [class*="comment-list"], '
+            + '[class*="comment-item"], [class*="record-item"], '
+            + '.discussion-cloud-recordList, .ds-discussion-reply');
+        for (const root of roots) {
+            if (root.matches && (root.matches('li')
+                    || /record|comment|reply|item/i.test(String(root.className || '')))) {
+                items.add(root);
+            }
+            for (const child of (root.children || [])) items.add(child);
+        }
+        const result = {total: 0, hasDelete: false, own: false, ownBy: ''};
+        for (const item of items) {
+            if (!norm(item.innerText)) continue;
+            result.total += 1;
+            const cls = String(item.className || '');
+            const selfMarker = /(?:^|[-_\s])(?:self|mine|owner|my)(?:[-_\s]|$)/i.test(cls)
+                || !!item.querySelector(
+                    '[class*="is-self"], [class*="self-avatar"], [class*="self-info"], '
+                    + '[class*="is-mine"], [class*="is-owner"]');
+            const authorEl = item.querySelector(
+                '[class*="author"], [class*="nickname"], [class*="nick-name"], '
+                + '[class*="user-name"], [class*="username"]');
+            const author = authorEl ? norm(authorEl.innerText || authorEl.textContent) : '';
+            const deleteEl = [...item.querySelectorAll('*')].find(
+                el => el.getClientRects().length && norm(el.innerText) === '删除');
+            if (!deleteEl) continue;
+            result.hasDelete = true;
+            // 单独的「删除」不能证明是自己的评论；必须有作者名或 self 标记佐证
+            const authorMatch = !!username && !!author && author.indexOf(username) >= 0;
+            if (selfMarker || authorMatch) {
+                result.own = true;
+                result.ownBy = selfMarker ? 'self-marker' : 'author';
+                break;
+            }
+        }
+        return result;
+    """
+    DISCUSSION_SUBMIT_VERIFY_JS = r"""
+        const snippet = String(arguments[0] || '').replace(/\s+/g, ' ').trim();
+        const norm = t => String(t || '').replace(/\s+/g, ' ').trim();
+        const ta = document.querySelector(
+            'textarea.uai-bbs-ant-input, textarea[placeholder*="评论"], .ds-discussion-bottom textarea');
+        const cleared = !ta || !norm(ta.value);
+        const bodyText = norm(document.body ? document.body.innerText : '');
+        const snippetShown = !!snippet && bodyText.indexOf(snippet) >= 0;
+        const toastEl = [...document.querySelectorAll(
+            '.ant-message-notice-content, .ant-notification-notice-message, '
+            + '[class*="toast"], [class*="success-message"], [class*="message-success"]')]
+            .find(el => el.getClientRects().length
+                && /发布成功|评论成功|成功/.test(norm(el.innerText)));
+        return {cleared, snippetShown, toast: toastEl ? norm(toastEl.innerText) : ''};
+    """
 
     def _discussion_ques_id(self, iframe) -> str:
         try:
@@ -14175,63 +14252,173 @@ class AISolver:
         except Exception:
             return ''
 
-    def _discussion_cache_key(self, ques_id: str, topic: str, iframe_src: str) -> str:
-        """讨论区去重键：优先 quesId；取不到时退化为内容/地址哈希，避免重复发帖。"""
-        if ques_id:
-            return ques_id
-        seed = re.sub(r'\s+', ' ', topic or '').strip()
-        if seed:
-            return 'topic:' + hashlib.sha1(seed.encode('utf-8')).hexdigest()[:16]
-        seed = (iframe_src or '').split('#')[0].strip()
-        if seed:
-            return 'src:' + hashlib.sha1(seed.encode('utf-8')).hexdigest()[:16]
+    def _discussion_account_tag(self) -> str:
+        """用登录名派生的稳定 hash 给缓存分区，避免同机多账号互相跳过。"""
+        config = getattr(self, 'config', None)
+        username = (getattr(config, 'username', '') or '').strip().lower()
+        if not username:
+            return ''
+        return hashlib.sha1(('unipus:' + username).encode('utf-8')).hexdigest()[:10]
+
+    def _discussion_unique_id(self, ques_id: str, iframe_src: str) -> str:
+        """只接受真正唯一的标识；拿不到就返回空，宁可失败也不误判「已发」。"""
+        ques_id = (ques_id or '').strip()
+        if ques_id and re.fullmatch(r'[A-Za-z0-9_-]{3,}', ques_id):
+            return 'quesId:' + ques_id
+        try:
+            parts = urlsplit(iframe_src or '')
+        except ValueError:
+            return ''
+        query = parse_qs(parts.query)
+        for name in self.DISCUSSION_ID_QUERY_KEYS:
+            for value in query.get(name) or []:
+                value = (value or '').strip()
+                if re.fullmatch(r'[A-Za-z0-9_-]{3,}', value):
+                    return f'{name}:{value}'
+        # 路径 / hash 路由里的独立 ID 段（长数字、uuid、长随机串）
+        route = (parts.path or '') + '/' + (parts.fragment or '')
+        for segment in re.split(r'[/?#=&;]+', route):
+            if re.fullmatch(r'[0-9a-fA-F]{8,}|[0-9]{6,}|[A-Za-z0-9_-]{16,}', segment):
+                return 'id:' + segment
         return ''
 
-    def _discussion_has_own_comment(self, timeout: float = 0.6) -> bool:
-        """确认讨论区里是否已经有本账号的评论（有「删除」入口）。"""
-        script = """
-            const roots = document.querySelectorAll(
-                '[class*="recordList"], .discussion-cloud-recordList, .ds-discussion-reply');
-            return [...roots].some(root => [...root.querySelectorAll('*')].some(
-                el => el.getClientRects().length && (el.innerText || '').trim() === '删除'));
-        """
+    def _discussion_cache_key(self, unique_id: str) -> str:
+        if not unique_id:
+            return ''
+        account = self._discussion_account_tag()
+        return f'{account}|{unique_id}' if account else unique_id
+
+    def _discussion_has_own_comment(self, timeout: float = 4.0) -> bool:
+        """在评论列表里寻找本账号的评论；多信号且有作者/self 佐证，避免误认他人「删除」。"""
         deadline = time.monotonic() + max(0.0, timeout)
+        username = (getattr(getattr(self, 'config', None), 'username', '') or '').strip()
         while True:
             try:
-                if self.driver.execute_script(script):
-                    return True
+                state = self.driver.execute_script(self.DISCUSSION_OWN_COMMENT_JS, username) or {}
             except Exception:
                 return False
+            if isinstance(state, dict) and state.get('own'):
+                return True
             if time.monotonic() >= deadline:
                 return False
             if self.stop_requested.wait(0.15):
                 return False
 
-    def _discussion_seen(self, ques_id: str) -> bool:
-        if not ques_id:
-            return False
+    def _discussion_cache_dict(self) -> dict:
         cache = getattr(self, '_discussion_cache', None)
-        if cache is None:
-            try:
-                with open(self.DISCUSSION_CACHE, encoding='utf-8') as f:
-                    cache = json.load(f)
-            except Exception:
-                cache = {}
-            self._discussion_cache = cache
-        return ques_id in cache
-
-    def _mark_discussion_posted(self, ques_id: str) -> None:
-        if not ques_id:
-            return
-        cache = dict(getattr(self, '_discussion_cache', None) or {})
-        cache[ques_id] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        self._discussion_cache = cache
+        if isinstance(cache, dict):
+            return cache
         try:
-            os.makedirs(os.path.dirname(self.DISCUSSION_CACHE), exist_ok=True)
-            with open(self.DISCUSSION_CACHE, 'w', encoding='utf-8') as f:
-                json.dump(cache, f, ensure_ascii=False, indent=2)
-        except Exception:
+            with open(self.DISCUSSION_CACHE, encoding='utf-8') as f:
+                loaded = json.load(f)
+            cache = loaded if isinstance(loaded, dict) else {}
+        except FileNotFoundError:
+            cache = {}
+        except Exception as exc:
+            logger.warning("读取讨论区发帖缓存失败，按空缓存处理：%s", exc)
+            cache = {}
+        self._discussion_cache = cache
+        return cache
+
+    def _discussion_seen(self, key: str, legacy_id: str = '') -> bool:
+        if not key:
+            return False
+        cache = self._discussion_cache_dict()
+        if key in cache:
+            return True
+        # 旧格式直接存 quesId（无账号前缀），兼容读取一次
+        return bool(legacy_id) and legacy_id in cache
+
+    def _mark_discussion_posted(self, key: str) -> None:
+        if not key:
+            return
+        stamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        memory = dict(getattr(self, '_discussion_cache', None) or {})
+        memory[key] = stamp
+        # 同进程内先记为已发：即便落盘失败，本轮也不会重复发帖
+        self._discussion_cache = memory
+        merged = {}
+        try:
+            with open(self.DISCUSSION_CACHE, encoding='utf-8') as f:
+                disk = json.load(f)
+            if isinstance(disk, dict):
+                merged.update(disk)
+        except FileNotFoundError:
             pass
+        except Exception as exc:
+            logger.warning("写前重读讨论区发帖缓存失败，将基于内存合并：%s", exc)
+        merged.update(memory)
+        path = self.DISCUSSION_CACHE
+        tmp_path = f'{path}.{os.getpid()}.{threading.get_ident()}.tmp'
+        try:
+            os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
+            with open(tmp_path, 'w', encoding='utf-8') as f:
+                json.dump(merged, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, path)
+        except Exception as exc:
+            logger.warning("讨论区发帖缓存写入失败（本进程内仍按已发处理）：%s", exc)
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+
+    def _discussion_comment_count(self) -> Optional[int]:
+        try:
+            text = self.driver.execute_script(
+                'return (document.body && document.body.innerText || "").slice(0, 20000);') or ''
+        except Exception:
+            return None
+        if not isinstance(text, str):
+            return None
+        match = self.DISCUSSION_COMMENT_COUNT_RE.search(text)
+        if not match:
+            return None
+        value = next((group for group in match.groups() if group), None)
+        try:
+            return int(value) if value is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    def _discussion_confirm_submission(self, snippet: str, count_before,
+                                       timeout: float = 8.0) -> bool:
+        """可证伪地确认发帖：评论数增加 / 输入框清空且出现正文 / 明确成功提示。"""
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            count_now = self._discussion_comment_count()
+            if (count_before is not None and count_now is not None
+                    and count_now > count_before):
+                print('    讨论区评论数增加，确认发布成功')
+                return True
+            try:
+                state = self.driver.execute_script(
+                    self.DISCUSSION_SUBMIT_VERIFY_JS, snippet) or {}
+            except Exception:
+                state = {}
+            if isinstance(state, dict):
+                if state.get('toast'):
+                    print(f"    讨论区出现成功提示：{str(state.get('toast'))[:40]}")
+                    return True
+                # 只看「输入框已清空 + 正文出现」，避免正文残留在输入框导致误判
+                if state.get('cleared') and state.get('snippetShown'):
+                    print('    讨论区输入框已清空且评论区出现正文，确认发布成功')
+                    return True
+            if time.monotonic() >= deadline:
+                return False
+            if self.stop_requested.wait(0.4):
+                return False
+
+    def _publish_has_discussion_group(self) -> bool:
+        try:
+            with PublishFrameContext(self.driver) as context:
+                if not context.entered:
+                    return False
+                return bool(self.driver.find_elements(
+                    By.CSS_SELECTOR, '[data-ipublish-question-group-type="discussion_group"]'))
+        except Exception:
+            return False
 
     def _publish_post_discussion(self) -> Optional[str]:
         """新版阅读器把讨论区放在 bbs.unipus.cn 的嵌套 iframe 里：识别后自动发一条英文评论。
@@ -14301,11 +14488,15 @@ class AISolver:
                 iframe_src = ifr.get_attribute('src') or ''
             except Exception:
                 pass
-            cache_key = self._discussion_cache_key(ques_id, topic, iframe_src)
-            if not cache_key:
-                print('    讨论区缺少可用的去重标识，为避免重复发帖跳过')
+            unique_id = self._discussion_unique_id(ques_id, iframe_src)
+            if not unique_id:
+                print('    无法确定任务唯一标识，跳过发帖以避免重复')
                 return 'failed'
-            if self._discussion_seen(cache_key):
+            cache_key = self._discussion_cache_key(unique_id)
+            if not cache_key:
+                print('    无法确定任务唯一标识，跳过发帖以避免重复')
+                return 'failed'
+            if self._discussion_seen(cache_key, legacy_id=ques_id):
                 print('    该讨论已发过评论，跳过')
                 return 'already_posted'
             self.driver.switch_to.frame(ifr)
@@ -14331,6 +14522,7 @@ class AISolver:
             if textarea is None:
                 print('    讨论区未找到评论输入框，跳过')
                 return 'failed'
+            count_before = self._discussion_comment_count()
             if self._discussion_has_own_comment():
                 print('    讨论区已有本账号的评论，跳过')
                 self._mark_discussion_posted(cache_key)
@@ -14371,14 +14563,11 @@ class AISolver:
             if not clicked:
                 print('    讨论区发布按钮未找到或未启用，跳过')
                 return 'failed'
-            self.stop_requested.wait(2.5)
-            shown = self.driver.execute_script(
-                'return (document.body.innerText || "").indexOf(arguments[0]) >= 0;', body[:40])
-            if shown:
+            if self._discussion_confirm_submission(body[:40], count_before):
                 print('    讨论区评论已发布')
                 self._mark_discussion_posted(cache_key)
                 return 'posted'
-            print('    讨论区发布后未检测到新评论，保留未确认')
+            print('    提交结果未确认（评论数、输入框、成功提示均无明确变化），本次不写缓存')
             return 'failed'
         except Exception as exc:
             if self._is_window_closed_error(exc) or self._is_fatal_driver_error(exc):
