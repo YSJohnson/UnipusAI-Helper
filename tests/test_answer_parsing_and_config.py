@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import io
 import json
@@ -10,7 +11,7 @@ import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import UnipusAI_Helper as m
 from unipus_helper import accuracy_control as ac
@@ -703,6 +704,329 @@ class AnswerApiAlignmentTests(unittest.TestCase):
         )
         self.assertEqual(shifted_with_spaces, "2. 13 billion")
 
+
+class ImageContextAndFallbackTests(unittest.TestCase):
+    @staticmethod
+    def _make_solver(screenshot: bool = False):
+        solver = object.__new__(m.AISolver)
+        solver.config = MagicMock(screenshot=screenshot)
+        solver.driver = MagicMock()
+        return solver
+
+    @staticmethod
+    def _make_client():
+        client = object.__new__(m.OpenAICompatibleClient)
+        client.enabled = True
+        client.config = SimpleNamespace(
+            base_url="https://api.example.invalid/v1",
+            model="deepseek-chat",
+            temperature=0.0,
+            max_tokens=4096,
+        )
+        client.conversation_history = []
+        client.material_messages = []
+        client.client = MagicMock()
+        return client
+
+    def test_required_image_filtering_short_side_and_unreadable_dims(self):
+        solver = self._make_solver(screenshot=False)
+        q_el = MagicMock()
+        q_el.find_elements.return_value = []
+
+        # Tiny icon (<40x40) and narrow banners/dividers (short side <40) must NOT trigger
+        for dims in ({"width": 18, "height": 18}, {"width": 800, "height": 16}, {"width": 12, "height": 300}):
+            with self.subTest(img_dims=dims):
+                img = MagicMock()
+                img.size = dims
+                el = MagicMock()
+                el.find_elements.side_effect = lambda by, sel, _i=img: [_i] if "img" in sel else []
+                q_fill = m.Question(number=1, text="Fill (1)", q_type=m.QuestionType.FILL_IN, element=el)
+                q_choice = m.Question(number=1, text="Choose", q_type=m.QuestionType.SINGLE_CHOICE, element=el)
+                self.assertFalse(solver._requires_image_context([q_fill]))
+                self.assertFalse(solver._requires_image_context([q_choice]))
+
+        # Unreadable dimensions (dims is None) must NOT fail-open into image requirement
+        unknown_img = MagicMock()
+        unknown_img.size = None
+        unknown_img.rect = None
+        el_unknown = MagicMock()
+        el_unknown.find_elements.side_effect = lambda by, sel: [unknown_img] if "img" in sel else []
+        q_unknown_choice = m.Question(
+            number=1, text="Choose", q_type=m.QuestionType.SINGLE_CHOICE, element=el_unknown,
+        )
+        q_unknown_fill = m.Question(
+            number=1, text="Fill (1)", q_type=m.QuestionType.FILL_IN, element=el_unknown,
+        )
+        self.assertFalse(solver._requires_image_context([q_unknown_choice]))
+        self.assertFalse(solver._requires_image_context([q_unknown_fill]))
+
+        # Non-choice group diagram/chart must NOT trigger require_image=True
+        diagram_img = MagicMock()
+        diagram_img.size = {"width": 460, "height": 130}
+        group_img = MagicMock()
+        group_img.find_elements.side_effect = lambda by, sel: [diagram_img] if "img" in sel else []
+        q_fill_diagram = m.Question(
+            number=1, text="Complete diagram (1)", q_type=m.QuestionType.FILL_IN,
+            element=q_el, group=group_img,
+        )
+        self.assertFalse(solver._requires_image_context([q_fill_diagram]))
+
+        # Genuine image-choice question keeps require_image=True contract
+        choice_img = MagicMock()
+        choice_img.size = {"width": 200, "height": 150}
+        opt_el = MagicMock()
+        opt_el.find_elements.side_effect = lambda by, sel: [choice_img] if "img" in sel else []
+        q_img_choice = m.Question(
+            number=1, text="Which picture?", q_type=m.QuestionType.SINGLE_CHOICE,
+            element=q_el, options=[m.Option("A", "", opt_el)],
+        )
+        self.assertTrue(solver._requires_image_context([q_img_choice]))
+
+    def test_screenshot_false_non_choice_diagram_sends_plain_text_only_first_request(self):
+        solver = self._make_solver(screenshot=False)
+        diagram_img = MagicMock()
+        diagram_img.size = {"width": 460, "height": 130}
+        group_el = MagicMock()
+        group_el.find_elements.side_effect = lambda by, sel: [diagram_img] if "img" in sel else []
+        q_el = MagicMock()
+        q_el.find_elements.return_value = []
+        q_fill = m.Question(
+            number=1, text="Complete diagram (1)", q_type=m.QuestionType.FILL_IN,
+            element=q_el, group=group_el,
+        )
+
+        shot = solver._question_screenshot([q_fill])
+        require_image = solver._requires_image_context([q_fill])
+
+        self.assertIsNone(shot)
+        self.assertFalse(require_image)
+        solver.driver.execute_script.assert_not_called()
+        solver.driver.execute_cdp_cmd.assert_not_called()
+
+        client = self._make_client()
+        ok_resp = SimpleNamespace(
+            choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content="1. photosynthesis"))],
+            model="deepseek-chat",
+            usage=None,
+        )
+        client.client.chat.completions.create.return_value = ok_resp
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            answer = client.ask(
+                "Complete diagram (1)",
+                retry_count=1,
+                screenshot=shot,
+                require_image=require_image,
+            )
+
+        self.assertEqual(answer, "1. photosynthesis")
+        self.assertEqual(client.client.chat.completions.create.call_count, 1)
+        first_user_msg = client.client.chat.completions.create.call_args_list[0].kwargs["messages"][-1]
+        self.assertEqual(first_user_msg, {"role": "user", "content": "Complete diagram (1)"})
+        self.assertIsInstance(first_user_msg["content"], str)
+
+        # Contrast: required image-choice question still captures screenshot and hard-blocks on rejection
+        choice_img = MagicMock()
+        choice_img.size = {"width": 200, "height": 150}
+        opt_el = MagicMock()
+        opt_el.find_elements.side_effect = lambda by, sel: [choice_img] if "img" in sel else []
+        q_choice = m.Question(
+            number=1, text="Which picture?", q_type=m.QuestionType.SINGLE_CHOICE,
+            element=q_el, options=[m.Option("A", "", opt_el)],
+        )
+        png_bytes = b"\x89PNG_REQUIRED_CHOICE"
+        solver.driver.execute_script.side_effect = [
+            True,
+            [1440, 900],
+            False,
+            {"x": 10, "y": 20, "w": 400, "h": 240},
+        ]
+        solver.driver.execute_cdp_cmd.side_effect = [
+            {},
+            {"data": base64.b64encode(png_bytes).decode("ascii")},
+            {},
+        ]
+        with patch.object(m.time, "sleep"), contextlib.redirect_stdout(io.StringIO()):
+            choice_shot = solver._question_screenshot([q_choice])
+            choice_require_image = solver._requires_image_context([q_choice])
+
+        self.assertEqual(choice_shot, png_bytes)
+        self.assertTrue(choice_require_image)
+
+        err = Exception("Error code: 400 - unknown variant `image_url`, expected `text`")
+        err.status_code = 400
+        client_strict = self._make_client()
+        client_strict.client.chat.completions.create.side_effect = [err, ok_resp]
+        with contextlib.redirect_stdout(io.StringIO()):
+            blocked = client_strict.ask(
+                "Which picture?", retry_count=3, screenshot=choice_shot, require_image=choice_require_image,
+            )
+        self.assertIsNone(blocked)
+        self.assertEqual(client_strict.client.chat.completions.create.call_count, 1)
+
+    def test_screenshot_true_non_choice_diagram_attaches_image_and_falls_back_on_rejection(self):
+        solver = self._make_solver(screenshot=True)
+        diagram_img = MagicMock()
+        diagram_img.size = {"width": 460, "height": 130}
+        group_el = MagicMock()
+        group_el.find_elements.side_effect = lambda by, sel: [diagram_img] if "img" in sel else []
+        q_el = MagicMock()
+        q_el.find_elements.return_value = []
+        q_fill = m.Question(
+            number=1, text="Complete diagram (1)", q_type=m.QuestionType.FILL_IN,
+            element=q_el, group=group_el,
+        )
+
+        png_bytes = b"\x89PNG_OPTIONAL_DIAGRAM"
+        encoded_png = base64.b64encode(png_bytes).decode("ascii")
+        solver.driver.execute_script.side_effect = [
+            [1440, 900],
+            False,
+            {"x": 10, "y": 20, "w": 520, "h": 260},
+        ]
+        solver.driver.execute_cdp_cmd.side_effect = [
+            {},
+            {"data": encoded_png},
+            {},
+        ]
+
+        with patch.object(m.time, "sleep"), contextlib.redirect_stdout(io.StringIO()):
+            shot = solver._question_screenshot([q_fill])
+            require_image = solver._requires_image_context([q_fill])
+
+        self.assertEqual(shot, png_bytes)
+        self.assertFalse(require_image)
+        rect_call_elements = solver.driver.execute_script.call_args_list[2].args[1]
+        self.assertEqual(rect_call_elements, [group_el, q_el])
+
+        ok_resp = SimpleNamespace(
+            choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content="1. photosynthesis"))],
+            model="deepseek-chat",
+            usage=None,
+        )
+        for err_msg in (
+            "Error code: 400 - unknown variant `image_url`, expected `text`",
+            "Error code: 400 - messages[1].content must be a string",
+        ):
+            with self.subTest(err_msg=err_msg):
+                client = self._make_client()
+                err = Exception(err_msg)
+                err.status_code = 400
+                client.client.chat.completions.create.side_effect = [err, ok_resp]
+
+                with patch.object(m.time, "sleep") as mock_sleep, contextlib.redirect_stdout(io.StringIO()):
+                    answer = client.ask(
+                        "Complete diagram (1)",
+                        retry_count=1,
+                        screenshot=shot,
+                        require_image=require_image,
+                    )
+
+                self.assertEqual(answer, "1. photosynthesis")
+                self.assertEqual(client.client.chat.completions.create.call_count, 2)
+                mock_sleep.assert_not_called()
+                first_user_msg = client.client.chat.completions.create.call_args_list[0].kwargs["messages"][-1]
+                second_user_msg = client.client.chat.completions.create.call_args_list[1].kwargs["messages"][-1]
+                self.assertIsInstance(first_user_msg["content"], list)
+                self.assertTrue(any(part.get("type") == "image_url" for part in first_user_msg["content"]))
+                self.assertEqual(second_user_msg, {"role": "user", "content": "Complete diagram (1)"})
+
+        # If optional screenshot capture fails (None), non-choice question still answers in plain text
+        client_no_shot = self._make_client()
+        client_no_shot.client.chat.completions.create.return_value = ok_resp
+        with contextlib.redirect_stdout(io.StringIO()):
+            plain_answer = client_no_shot.ask(
+                "Complete diagram (1)", retry_count=1, screenshot=None, require_image=False,
+            )
+        self.assertEqual(plain_answer, "1. photosynthesis")
+
+    def test_single_execute_script_inspection_cache_reuse_and_cdp_union_elements(self):
+        solver = self._make_solver(screenshot=False)
+        shared_group = MagicMock()
+        q1_el = MagicMock()
+        opt1_el = MagicMock()
+        q2_el = MagicMock()
+        q1 = m.Question(
+            number=1, text="Choose (1)", q_type=m.QuestionType.SINGLE_CHOICE,
+            element=q1_el, options=[m.Option("A", "", opt1_el)], group=shared_group,
+        )
+        q2 = m.Question(
+            number=2, text="Choose (2)", q_type=m.QuestionType.SINGLE_CHOICE,
+            element=q2_el, group=shared_group,
+        )
+
+        # Case 1: screenshot=False, no required images -> 1 execute_script total across paired checks
+        solver.driver.execute_script.return_value = False
+        self.assertIsNone(solver._question_screenshot([q1, q2]))
+        self.assertFalse(solver._requires_image_context([q1, q2]))
+        self.assertEqual(solver.driver.execute_script.call_count, 1)
+        shared_group.find_elements.assert_not_called()
+        q1_el.find_elements.assert_not_called()
+
+        # Case 2: screenshot=False, required choice image -> single inspection reused + CDP union includes group & options
+        solver.driver.execute_script.reset_mock()
+        png_bytes = b"\x89PNG_CDP_UNION"
+        solver.driver.execute_script.side_effect = [
+            True,
+            [1440, 900],
+            False,
+            {"x": 0, "y": 0, "w": 640, "h": 420},
+        ]
+        solver.driver.execute_cdp_cmd.side_effect = [
+            {},
+            {"data": base64.b64encode(png_bytes).decode("ascii")},
+            {},
+        ]
+        with patch.object(m.time, "sleep"), contextlib.redirect_stdout(io.StringIO()):
+            shot = solver._question_screenshot([q1, q2])
+            req = solver._requires_image_context([q1, q2])
+
+        self.assertEqual(shot, png_bytes)
+        self.assertTrue(req)
+        inspect_calls = [
+            call for call in solver.driver.execute_script.call_args_list
+            if call.args and call.args[0] == m.AISolver._HAS_REQUIRED_IMAGE_JS
+        ]
+        self.assertEqual(len(inspect_calls), 1)
+        # Rect script receives deduplicated union: [shared_group, q1_el, opt1_el, q2_el]
+        rect_call_elements = solver.driver.execute_script.call_args_list[3].args[1]
+        self.assertEqual(rect_call_elements, [shared_group, q1_el, opt1_el, q2_el])
+        cdp_cmds = [call.args[0] for call in solver.driver.execute_cdp_cmd.call_args_list]
+        self.assertEqual(
+            cdp_cmds,
+            [
+                "Emulation.setDeviceMetricsOverride",
+                "Page.captureScreenshot",
+                "Emulation.clearDeviceMetricsOverride",
+            ],
+        )
+
+        # Case 3: screenshot=True on multi-blank fill-in group -> skips choice JS inspection, captures group union
+        solver_on = self._make_solver(screenshot=True)
+        f1 = m.Question(number=1, text="Fill (1)", q_type=m.QuestionType.FILL_IN, element=q1_el, group=shared_group)
+        f2 = m.Question(number=2, text="Fill (2)", q_type=m.QuestionType.FILL_IN, element=q2_el, group=shared_group)
+        solver_on.driver.execute_script.side_effect = [
+            [1440, 900],
+            False,
+            {"x": 0, "y": 0, "w": 640, "h": 420},
+        ]
+        solver_on.driver.execute_cdp_cmd.side_effect = [
+            {},
+            {"data": base64.b64encode(png_bytes).decode("ascii")},
+            {},
+        ]
+        with patch.object(m.time, "sleep"), contextlib.redirect_stdout(io.StringIO()):
+            fill_shot = solver_on._question_screenshot([f1, f2])
+            fill_req = solver_on._requires_image_context([f1, f2])
+
+        self.assertEqual(fill_shot, png_bytes)
+        self.assertFalse(fill_req)
+        fill_inspect_calls = [
+            call for call in solver_on.driver.execute_script.call_args_list
+            if call.args and call.args[0] == m.AISolver._HAS_REQUIRED_IMAGE_JS
+        ]
+        self.assertEqual(len(fill_inspect_calls), 0)
+        self.assertEqual(solver_on.driver.execute_script.call_args_list[2].args[1], [shared_group, q1_el, q2_el])
 
 
 if __name__ == "__main__":  # pragma: no cover
