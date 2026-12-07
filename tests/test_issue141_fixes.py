@@ -72,7 +72,7 @@ class PublishChoiceEmptyStemTests(_QuietTest):
         parser._question_type = lambda _n: 'single_choice'
         parser._choice_options = lambda n: (
             [] if n is node3_empty_opts
-            else [Option(letter='A', text='Opt A'), Option(letter='B', text='Opt B')]
+            else [Option(letter='A', text='Opt A', element=None), Option(letter='B', text='Opt B', element=None)]
         )
 
         questions = parser._parse_choices(group, 'single_choice_group', start_number=1)
@@ -90,7 +90,10 @@ class PublishChoiceEmptyStemTests(_QuietTest):
         parser._stem_text = lambda _n, skip_class='': ''
         parser.group_direction = lambda _g: 'Listen and choose the best answer.'
         parser._question_type = lambda _n: 'single_choice'
-        parser._choice_options = lambda _n: [Option(letter='A', text='Yes'), Option(letter='B', text='No')]
+        parser._choice_options = lambda _n: [
+            Option(letter='A', text='Yes', element=None),
+            Option(letter='B', text='No', element=None),
+        ]
 
         questions = parser._parse_choices(group, 'single_choice_group', start_number=1)
 
@@ -141,15 +144,15 @@ class PublishRecordStaleRecoveryTests(_QuietTest):
         driver.find_elements.side_effect = find_elements_by_css
 
         def exec_script(script, *args):
-            if 'closest(' in script:
-                return group
-            if '准备时长' in script:
-                return 0
             if 'window.__ucRec' in script:
                 root = args[0]
                 if getattr(root, 'stale_on_state', False) and calls['clicks'] >= 1:
                     raise StaleElementReferenceException('stale state root')
                 return {'calls': calls['count'], 'uploaded': list(calls['uploaded'])}
+            if 'data-ipublish-question-group-type' in script:
+                return group
+            if '准备时长' in script:
+                return 0
             return None
 
         driver.execute_script.side_effect = exec_script
@@ -268,6 +271,7 @@ class PublishMultiRecordFlowTests(_QuietTest):
         solver._ai_available = lambda: True
 
         parser = MagicMock(spec=PublishQuestionParser)
+        parser.unsupported = []
         parser.group_submitted.return_value = False
         parser.group_key.return_value = 'oral_personal_state_group:g1:q1,q2'
         parser.group_direction.return_value = 'Answer both questions.'
@@ -297,12 +301,14 @@ class PublishMultiRecordFlowTests(_QuietTest):
         parser.parse_group.return_value = [q1, q2]
 
         current_group = lambda: fresh_group if state['rendered'] == 'fresh' else old_group
+        parser.collect_groups.side_effect = lambda: [{'element': current_group()}]
         solver._publish_scoped_groups = lambda items: [item for item in items if item['element'] is current_group()]
         solver._publish_find_group_by_key = lambda _key: current_group()
         solver._publish_group_index = lambda _key: 0
 
         executor = MagicMock(spec=PublishAnswerExecutor)
         executor.last_rejection = ''
+        executor.reveal_group.return_value = True
         executor.dismiss_rules_popup.return_value = False  # No popup closed, still must relocate submit_group
         executor.publish_record_uploaded.return_value = False
         executor.find_submit_button.return_value = SimpleNamespace(text='提交', is_displayed=lambda: True)
@@ -336,11 +342,16 @@ class PublishMultiRecordFlowTests(_QuietTest):
                 return True
             return False
 
-        group_entry = {'element': old_group, 'type': 'oral_personal_state_group', 'key': 'oral_personal_state_group:g1:q1,q2'}
         with patch.object(helper, 'PublishFrameContext', _FrameContext), \
              patch.object(helper.PublishPlayer, 'reset'), \
+             patch.object(helper.time, 'sleep'), \
              patch.object(helper.WebDriverHelper, 'safe_click', side_effect=fake_safe_click):
-            outcome = solver._publish_answer_group(group_entry, answer_index=0)
+            outcome = solver._publish_answer_group(
+                old_group,
+                'oral_personal_state_group',
+                'oral_personal_state_group:g1:q1,q2',
+                answer_index=0,
+            )
 
         self.assertEqual(outcome, 'submitted')
         self.assertEqual(executed_qids, ['q1', 'q2'])
@@ -352,7 +363,7 @@ class PublishMultiRecordFlowTests(_QuietTest):
 class ScreenshotOverrideTests(_QuietTest):
     def test_skips_device_metrics_override_when_viewport_already_large_enough(self):
         solver = object.__new__(AISolver)
-        solver.config = SimpleNamespace(ai_question_screenshot=True)
+        solver.config = SimpleNamespace(screenshot=True)
         solver.driver = MagicMock()
         solver.driver.execute_script.side_effect = [
             [1600, 1250],
