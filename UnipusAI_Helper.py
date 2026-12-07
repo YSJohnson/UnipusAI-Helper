@@ -13861,9 +13861,12 @@ class AISolver:
         if discussion is None:
             return False
         discussion_done = discussion in ('posted', 'already_posted')
-        # 任务里确有 discussion_group 时，未发出去 / 没生成内容都不能算完成
+        # 只有任务自身确实带 discussion 叶子时才要求发帖；页面里其他分节的讨论组不算
+        discussion_leaf = self._publish_task_has_discussion_leaf()
+        requires_discussion = (self._publish_has_discussion_group()
+                               if discussion_leaf is None else discussion_leaf)
         discussion_incomplete = False
-        if self._publish_has_discussion_group() and discussion in (
+        if requires_discussion and discussion in (
                 'failed', 'no_ai', 'not_present'):
             discussion_incomplete = True
             reason = {
@@ -13980,7 +13983,8 @@ class AISolver:
             return False
         if discussion_incomplete:
             return False
-        if discussion == 'failed':
+        if discussion_leaf is None and discussion == 'failed':
+            # 叶子信息不可用（旧页面/测试桩）时保留原有保守判定
             print("    讨论区评论未完成，本任务保留未完成")
             return False
         return (not self._should_stop() and not skipped and not upload_skipped
@@ -14455,6 +14459,20 @@ class AISolver:
         except Exception:
             return None
         return scoped[0]['element'] if scoped else None
+
+    def _publish_task_leaf_types(self) -> Optional[set]:
+        """当前任务在目录扫描时读到的叶子类型；无快照时返回 None。"""
+        tab = getattr(self, '_current_tab', None) or {}
+        leaves = tab.get('_leaf_nodes') if isinstance(tab, dict) else None
+        if not isinstance(leaves, list) or not leaves:
+            return None
+        return {str(leaf.get('tabType') or '').strip()
+                for leaf in leaves if isinstance(leaf, dict)}
+
+    def _publish_task_has_discussion_leaf(self) -> Optional[bool]:
+        """当前任务是否自带 discussion 叶子；无法判定时返回 None。"""
+        types = self._publish_task_leaf_types()
+        return None if types is None else ('discussion' in types)
 
     def _publish_has_discussion_group(self) -> bool:
         return bool(self._publish_scoped_discussion_groups())

@@ -368,9 +368,24 @@ class DiscussionAutoCommentTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertIn('本任务仅有讨论区内容，讨论区评论已完成', buf.getvalue())
 
-    def _process_solver(self, *, discussion, reading, has_group=False):
+    def test_text_only_task_ignores_out_of_scope_discussion_failure(self):
+        # 实跑日志：任务自身只有 text 叶子，页面其它分节的 discussion_group 发不出去
+        # 不应把本任务判为未完成
+        solver = self._process_solver(
+            discussion='failed', reading=1, has_group=True,
+            leaves=[{'nodeId': 'u3g261', 'tabType': 'text'}])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            ok = solver._process_publish_content(
+                'Constantino Aucca Chutas: Inspiration and action')
+
+        self.assertTrue(ok)
+        self.assertNotIn('讨论区评论未发布成功', buf.getvalue())
+
+    def _process_solver(self, *, discussion, reading, has_group=False, leaves=None):
         solver = object.__new__(AISolver)
         solver.driver = MagicMock()
+        solver._current_tab = {'_leaf_nodes': leaves} if leaves is not None else {}
         solver.publish_executor = MagicMock()
         solver.stop_requested = threading.Event()
         solver._last_tab_outcome = ''
