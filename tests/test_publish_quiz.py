@@ -1225,6 +1225,525 @@ class PublishQuizFlowTests(QuietQuizTests):
         self.assertIn('80–90%', acc_buf.getvalue())
         self.assertIn('成绩提交', acc_buf.getvalue())
 
+    def test_vtt_subtitle_extraction_and_glossary_inline_audio_skip(self):
+        vtt = (
+            "WEBVTT\n"
+            "Kind: captions\n"
+            "Language: en\n\n"
+            "NOTE comment line\n"
+            "00:00:00.100 --> 00:00:00.500\n"
+            "ignored note body\n\n"
+            "STYLE\n"
+            "::cue { color: white; }\n\n"
+            "intro-cue-1\n"
+            "00:00:01.000 --> 00:00:04.000\n"
+            "<i>Only&nbsp;about 60% &amp; &lt;more&gt;</i>\n\n"
+            "cue_alpha\n"
+            "00:00:04.000 --> 00:00:07.000\n"
+            "recognized AI in daily tools.\n"
+        )
+        self.assertEqual(
+            AISolver._parse_vtt_subtitles(vtt),
+            "Only about 60% & <more> recognized AI in daily tools.",
+        )
+
+        # Vocabulary page skips inline span[data-lexical-node-type="insert-audio"] icons
+        solver = self._build_solver()
+        solver._publish_scope = SimpleNamespace(title='Vocabulary')
+        solver._publish_expand_task_content = MagicMock(return_value=True)
+        inline_spans = []
+        for idx in range(8):
+            sp = MagicMock()
+            sp.tag_name = 'span'
+            sp.get_attribute.side_effect = lambda attr, i=idx: (
+                'insert-audio' if attr == 'data-lexical-node-type'
+                else f'vocab-{i}' if attr == 'data-lexical-node-anchor'
+                else ''
+            )
+            inline_spans.append(sp)
+        solver.driver.find_elements.return_value = inline_spans
+        solver._publish_scoped_groups = MagicMock(
+            return_value=[{'element': sp} for sp in inline_spans]
+        )
+        with patch('UnipusAI_Helper.PublishFrameContext') as ctx:
+            ctx.return_value.__enter__.return_value = SimpleNamespace(entered=True)
+            played = solver._publish_play_task_media()
+        self.assertEqual(played, 0)
+
+        # Task video extracts official VTT subtitle from data-subtitle-array without Whisper
+        solver2 = self._build_solver()
+        solver2._publish_expand_task_content = MagicMock(return_value=True)
+        video_wrapper = MagicMock()
+        video_wrapper.tag_name = 'div'
+        video_wrapper.get_attribute.side_effect = lambda attr: (
+            'insert-video' if attr == 'data-lexical-node-type'
+            else 'vid-1' if attr == 'data-lexical-node-anchor'
+            else '[{"fileUrl":"https://static.unipus.cn/u6.vtt"}]' if attr == 'data-subtitle-array'
+            else ''
+        )
+        video_el = MagicMock()
+        video_wrapper.find_elements.side_effect = [[], [video_el]]
+        solver2.driver.find_elements.return_value = [video_wrapper]
+        solver2.publish_parser.collect_groups.return_value = [
+            {'element': MagicMock(), 'kind': 'fill', 'type': 'fill_blanks_group'}
+        ]
+        solver2._publish_scoped_groups = MagicMock(side_effect=lambda items: items)
+        solver2.driver.execute_script.side_effect = [
+            None,  # closest group check -> task-level video
+            None,  # scrollIntoView
+            None,  # lazy cover click
+            None,  # video readyState===0 load
+            {'ended': True, 'paused': False, 't': 12.0, 'error': False, 'code': 0, 'ready': 4, 'hasPopup': False},
+            None,  # mark media seen
+        ]
+        solver2.driver.execute_async_script.side_effect = [
+            {'ok': True, 'text': vtt, 'url': 'https://static.unipus.cn/u6.vtt'},
+            'ok',
+        ]
+
+        wait_vals = iter([[video_el], 12.0])
+        with patch('UnipusAI_Helper.PublishFrameContext') as ctx, \
+                patch('UnipusAI_Helper.urllib.request.urlopen') as mock_urlopen, \
+                patch('UnipusAI_Helper.WebDriverWait') as wait_cls:
+            ctx.return_value.__enter__.return_value = SimpleNamespace(entered=True)
+            wait_cls.return_value.until.side_effect = lambda pred: next(wait_vals)
+            played2 = solver2._publish_play_task_media()
+
+        self.assertEqual(played2, 1)
+        mock_urlopen.assert_not_called()
+        solver2.ai_client.add_video_transcript_if_new.assert_called_once_with(
+            "Only about 60% & <more> recognized AI in daily tools."
+        )
+
+    def test_subtitle_multitrack_prefers_english_and_rejects_untrusted_hosts(self):
+        solver = self._build_solver()
+        solver.driver.current_url = 'https://ipub.unipus.cn/learner/textbook/1'
+        en_vtt = (
+            "WEBVTT\n\n"
+            "00:00:01.000 --> 00:00:05.000\n"
+            "English subtitle track should always win over Chinese.\n"
+        )
+        zh_vtt = (
+            "WEBVTT\n\n"
+            "00:00:01.000 --> 00:00:05.000\n"
+            "这是中文字幕，不应优先于英文字幕被选入英文题。\n"
+        )
+        wrapper = MagicMock()
+        tracks = (
+            '['
+            '{"lang":"zh-CN","name":"中文","fileUrl":"https://static.unipus.cn/zh.vtt"},'
+            '{"label":"中英双语","fileUrl":"https://static.unipus.cn/bi.vtt"},'
+            '{"lang":"en-US","name":"English","fileUrl":"https://static.unipus.cn/en.vtt"}'
+            ']'
+        )
+        wrapper.get_attribute.side_effect = lambda attr: (
+            tracks if attr == 'data-subtitle-array' else ''
+        )
+        fetched_urls = []
+
+        def fake_async(_script, url, _max_chars):
+            fetched_urls.append(url)
+            if url.endswith('/en.vtt'):
+                return {'ok': True, 'text': en_vtt, 'url': url}
+            return {'ok': True, 'text': zh_vtt, 'url': url}
+
+        solver.driver.execute_async_script.side_effect = fake_async
+        with patch('UnipusAI_Helper.urllib.request.urlopen') as mock_urlopen:
+            transcript = solver._fetch_publish_subtitle_transcript(wrapper)
+
+        self.assertEqual(transcript, "English subtitle track should always win over Chinese.")
+        self.assertEqual(fetched_urls, ['https://static.unipus.cn/en.vtt'])
+        mock_urlopen.assert_not_called()
+
+        # Verify invalid / external / private / loopback hosts are strictly rejected
+        bad_urls = (
+            '['
+            '{"lang":"en","fileUrl":"http://127.0.0.1:8080/secret.vtt"},'
+            '{"lang":"en","fileUrl":"http://169.254.169.254/latest/meta-data/"},'
+            '{"lang":"en","fileUrl":"http://localhost/internal.vtt"},'
+            '{"lang":"en","fileUrl":"https://evil.example/sub.vtt"},'
+            '{"lang":"en","fileUrl":"https://unipus.cn.evil.com/sub.vtt"},'
+            '{"lang":"en","fileUrl":"https://user:pass@static.unipus.cn/sub.vtt"},'
+            '{"lang":"en","fileUrl":"https://evil-bucket.oss-cn-beijing.aliyuncs.com/sub.vtt"}'
+            ']'
+        )
+        bad_wrapper = MagicMock()
+        bad_wrapper.get_attribute.side_effect = lambda attr: (
+            bad_urls if attr == 'data-subtitle-array'
+            else 'https://legit-bucket.oss-cn-beijing.aliyuncs.com/video.mp4' if attr == 'data-video-url'
+            else ''
+        )
+        solver.driver.execute_async_script.reset_mock()
+        with patch('UnipusAI_Helper.urllib.request.urlopen') as mock_urlopen:
+            rejected = solver._fetch_publish_subtitle_transcript(bad_wrapper)
+        self.assertEqual(rejected, '')
+        solver.driver.execute_async_script.assert_not_called()
+        mock_urlopen.assert_not_called()
+
+        # Exact host match with data-video-url is allowed; different host on same cloud suffix is rejected
+        self.assertTrue(
+            AISolver._is_trusted_subtitle_url(
+                'https://legit-bucket.oss-cn-beijing.aliyuncs.com/en.vtt',
+                ('https://legit-bucket.oss-cn-beijing.aliyuncs.com/video.mp4',),
+            )
+        )
+        self.assertFalse(
+            AISolver._is_trusted_subtitle_url(
+                'https://other-bucket.oss-cn-beijing.aliyuncs.com/en.vtt',
+                ('https://legit-bucket.oss-cn-beijing.aliyuncs.com/video.mp4',),
+            )
+        )
+
+    def test_subtitle_fetch_failure_logs_diagnostic_and_prepare_media_transcribes_once(self):
+        solver = self._build_solver()
+        solver.video_handler = SimpleNamespace(transcriber=MagicMock())
+        solver.video_handler.transcriber.transcribe.return_value = 'Fallback whisper transcript text.'
+        solver._publish_prepare_media = AISolver._publish_prepare_media.__get__(solver, AISolver)
+        solver.publish_executor.play_material.return_value = True
+
+        video_el = MagicMock()
+        wrapper = MagicMock()
+        wrapper.get_attribute.side_effect = lambda attr: (
+            'insert-video' if attr == 'data-lexical-node-type'
+            else '[{"lang":"en","fileUrl":"https://static.unipus.cn/u6.vtt?token=secret123"}]'
+            if attr == 'data-subtitle-array'
+            else 'https://static.unipus.cn/u6.mp4' if attr == 'data-video-url'
+            else ''
+        )
+        wrapper.find_elements.return_value = [video_el]
+        group = MagicMock()
+        group.find_elements.return_value = [wrapper]
+
+        solver.driver.execute_async_script.return_value = {'ok': False, 'error': 'HTTP 403'}
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), \
+                patch('UnipusAI_Helper.urllib.request.urlopen', side_effect=OSError('network down')):
+            ok = solver._publish_prepare_media(group)
+
+        self.assertTrue(ok)
+        # VTT failure must fall back to transcriber ONCE and only ONCE
+        solver.video_handler.transcriber.transcribe.assert_called_once_with(
+            'https://static.unipus.cn/u6.mp4', language='en'
+        )
+        solver.ai_client.add_video_transcript_if_new.assert_called_once_with(
+            'Fallback whisper transcript text.'
+        )
+        log_output = buf.getvalue()
+        self.assertIn('官方字幕获取失败', log_output)
+        self.assertIn('static.unipus.cn', log_output)
+        self.assertNotIn('secret123', log_output)
+
+        # Redirect to untrusted host from in-page fetch must be rejected without calling urllib
+        solver.driver.execute_async_script.return_value = {
+            'ok': True,
+            'text': 'WEBVTT\n\n00:00:01.000 --> 00:00:04.000\nPrivate internal payload text here.\n',
+            'url': 'http://127.0.0.1/secret.vtt',
+        }
+        with patch('UnipusAI_Helper.urllib.request.urlopen') as mock_urlopen:
+            self.assertEqual(solver._fetch_publish_subtitle_transcript(wrapper), '')
+        mock_urlopen.assert_not_called()
+
+        # When in-page fetch fails (e.g. CORS) but urllib fallback succeeds, prepare_media skips transcriber
+        solver.video_handler.transcriber.transcribe.reset_mock()
+        solver.ai_client.add_video_transcript_if_new.reset_mock()
+        solver.driver.execute_async_script.return_value = {'ok': False, 'error': 'Failed to fetch'}
+
+        class _FakeVttResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def geturl(self):
+                return 'https://static.unipus.cn/u6.vtt'
+
+            def read(self, _limit=None):
+                return (
+                    b"WEBVTT\n\n00:00:01.000 --> 00:00:04.000\n"
+                    b"Official subtitle fetched cleanly via urllib fallback.\n"
+                )
+
+        with patch('UnipusAI_Helper.urllib.request.urlopen', return_value=_FakeVttResp()):
+            ok_vtt = solver._publish_prepare_media(group)
+        self.assertTrue(ok_vtt)
+        solver.video_handler.transcriber.transcribe.assert_not_called()
+        solver.ai_client.add_video_transcript_if_new.assert_called_once_with(
+            'Official subtitle fetched cleanly via urllib fallback.'
+        )
+
+    def test_play_one_media_audio_ingests_once_and_popup_pauses_auto_resume(self):
+        # 1) insert-audio (is_video=False) must only call _ingest_publish_media_transcript once
+        solver = self._build_solver()
+        audio_wrapper = MagicMock()
+        audio_wrapper.get_attribute.side_effect = lambda attr: (
+            'insert-audio' if attr == 'data-lexical-node-type' else ''
+        )
+        audio_el = MagicMock()
+        audio_wrapper.find_elements.return_value = [audio_el]
+        solver._ingest_publish_media_transcript = MagicMock(return_value=True)
+        solver.driver.execute_async_script.return_value = 'ok'
+        solver.driver.execute_script.side_effect = [
+            None,   # scrollIntoView
+            False,  # _publish_media_is_vocab_audio
+            {'ended': True, 'paused': False, 't': 5.0, 'error': False, 'code': 0, 'ready': 4, 'hasPopup': False},
+            None,   # mark media seen
+        ]
+        wait_vals = iter([[audio_el], 5.0])
+        with patch('UnipusAI_Helper.WebDriverWait') as wait_cls:
+            wait_cls.return_value.until.side_effect = lambda pred: next(wait_vals)
+            played = solver._publish_play_one_media(
+                audio_wrapper, 'aud-1', 1, 1, need_transcript=True
+            )
+
+        self.assertEqual(played, 1)
+        solver._ingest_publish_media_transcript.assert_called_once_with(
+            audio_wrapper, audio_el, is_video=False
+        )
+
+        # 2) While a visible popup dialog is shown (hasPopup=True), paused auto-resume must NOT force play()
+        solver2 = self._build_solver()
+        video_wrapper = MagicMock()
+        video_wrapper.get_attribute.side_effect = lambda attr: (
+            'insert-video' if attr == 'data-lexical-node-type' else ''
+        )
+        video_el = MagicMock()
+        video_wrapper.find_elements.return_value = [video_el]
+        solver2.driver.execute_async_script.return_value = 'ok'
+        solver2._publish_click_media_play = MagicMock()
+        solver2.driver.execute_script.side_effect = [
+            None,  # scrollIntoView
+            None,  # video readyState===0 load
+            {'ended': False, 'paused': True, 't': 2.0, 'error': False, 'code': 0, 'ready': 4, 'hasPopup': True},
+            {'ended': False, 'paused': True, 't': 2.0, 'error': False, 'code': 0, 'ready': 4, 'hasPopup': True},
+            {'ended': True, 'paused': False, 't': 10.0, 'error': False, 'code': 0, 'ready': 4, 'hasPopup': False},
+            None,  # mark media seen
+        ]
+        mono_vals = iter([100.0, 100.0, 112.0, 112.0, 125.0, 125.0, 130.0])
+        wait_vals2 = iter([[video_el], 10.0])
+        with patch('UnipusAI_Helper.WebDriverWait') as wait_cls, \
+                patch('UnipusAI_Helper.time.monotonic', side_effect=lambda: next(mono_vals)), \
+                patch.object(solver2.stop_requested, 'wait', return_value=False):
+            wait_cls.return_value.until.side_effect = lambda pred: next(wait_vals2)
+            played2 = solver2._publish_play_one_media(
+                video_wrapper, 'vid-popup', 1, 1, need_transcript=False
+            )
+
+        self.assertEqual(played2, 1)
+        solver2._publish_click_media_play.assert_not_called()
+
+    def test_play_one_media_waits_near_end_until_ended_true(self):
+        # Near-end timestamps (duration - currentTime <= 0.15) with ended=False must keep waiting
+        # and NOT return early or pause media before ended=True arrives.
+        solver = self._build_solver()
+        solver._publish_media_failed = False
+        video_wrapper = MagicMock()
+        video_wrapper.get_attribute.side_effect = lambda attr: (
+            'insert-video' if attr == 'data-lexical-node-type' else ''
+        )
+        video_el = MagicMock()
+        video_wrapper.find_elements.return_value = [video_el]
+        solver.driver.execute_async_script.return_value = 'ok'
+
+        polls = iter([
+            {'ended': False, 'paused': False, 't': 9.86, 'error': False, 'code': 0, 'ready': 4, 'hasPopup': False},
+            {'ended': False, 'paused': False, 't': 9.92, 'error': False, 'code': 0, 'ready': 4, 'hasPopup': False},
+            {'ended': False, 'paused': False, 't': 9.98, 'error': False, 'code': 0, 'ready': 4, 'hasPopup': False},
+            {'ended': False, 'paused': False, 't': 10.0, 'error': False, 'code': 0, 'ready': 4, 'hasPopup': False},
+            {'ended': True, 'paused': True, 't': 10.0, 'error': False, 'code': 0, 'ready': 4, 'hasPopup': False},
+        ])
+        scripts_run = []
+        progress_polls = 0
+
+        def fake_exec(script, *args):
+            nonlocal progress_polls
+            scripts_run.append(script)
+            if 'v.ended' in script:
+                progress_polls += 1
+                return next(polls)
+            return None
+
+        solver.driver.execute_script.side_effect = fake_exec
+        clock = {'now': 100.0}
+
+        def tick():
+            clock['now'] += 0.5
+            return clock['now']
+
+        wait_vals = iter([[video_el], 10.0])
+        with patch('UnipusAI_Helper.WebDriverWait') as wait_cls, \
+                patch('UnipusAI_Helper.time.monotonic', side_effect=tick), \
+                patch.object(solver.stop_requested, 'wait', return_value=False) as mock_wait:
+            wait_cls.return_value.until.side_effect = lambda pred: next(wait_vals)
+            played = solver._publish_play_one_media(
+                video_wrapper, 'vid-near-end', 1, 1, need_transcript=False
+            )
+
+        self.assertEqual(played, 1)
+        self.assertEqual(progress_polls, 5)
+        self.assertEqual(mock_wait.call_count, 4)
+        self.assertFalse(solver._publish_media_failed)
+        self.assertFalse(any('pause()' in s for s in scripts_run))
+
+        # If ended stays False forever near the end (e.g. t=9.95 of 10.0), it must NOT report success
+        solver2 = self._build_solver()
+        solver2._publish_media_failed = False
+        solver2.driver.execute_async_script.return_value = 'ok'
+        scripts_run2 = []
+
+        def fake_exec_stuck(script, *args):
+            scripts_run2.append(script)
+            if 'v.ended' in script:
+                return {'ended': False, 'paused': True, 't': 9.95, 'error': False, 'code': 0, 'ready': 4, 'hasPopup': False}
+            return None
+
+        solver2.driver.execute_script.side_effect = fake_exec_stuck
+        clock2 = {'now': 0.0}
+
+        def tick2():
+            clock2['now'] += 1.0
+            return clock2['now']
+
+        wait_vals2 = iter([[video_el], 10.0])
+        with patch('UnipusAI_Helper.WebDriverWait') as wait_cls, \
+                patch('UnipusAI_Helper.time.monotonic', side_effect=tick2), \
+                patch.object(solver2.stop_requested, 'wait', return_value=False):
+            wait_cls.return_value.until.side_effect = lambda pred: next(wait_vals2)
+            played2 = solver2._publish_play_one_media(
+                video_wrapper, 'vid-stuck-end', 1, 1, need_transcript=False
+            )
+
+        self.assertEqual(played2, 0)
+        self.assertTrue(solver2._publish_media_failed)
+        self.assertTrue(any('pause()' in s for s in scripts_run2))
+
+    def test_non_vocab_page_inline_audio_not_skipped_while_structural_vocab_is_skipped(self):
+        # 1) Non-vocab listening page with 8 inline span[insert-audio] MUST NOT be skipped
+        solver = self._build_solver()
+        solver._publish_scope = SimpleNamespace(title='Listening comprehension')
+        solver._publish_expand_task_content = MagicMock(return_value=True)
+        sentence_spans = []
+        for idx in range(8):
+            sp = MagicMock()
+            sp.tag_name = 'span'
+            sp.get_attribute.side_effect = lambda attr, i=idx: (
+                'insert-audio' if attr == 'data-lexical-node-type'
+                else f'listen-{i}' if attr == 'data-lexical-node-anchor'
+                else ''
+            )
+            sentence_spans.append(sp)
+        solver.driver.find_elements.return_value = sentence_spans
+        solver._publish_scoped_groups = MagicMock(
+            return_value=[{'element': sp} for sp in sentence_spans]
+        )
+        solver.publish_parser.collect_groups.return_value = []
+        solver.driver.execute_script.side_effect = (
+            [
+                {
+                    'in_question_group': False,
+                    'media_inline': False,
+                    'in_vocab_container': False,
+                    'in_collapsible': False,
+                    'heading': 'Listening comprehension',
+                },
+                None,  # closest question group check for each played wrapper
+            ] * 8
+        )
+
+        def fake_play_one(wrapper, key, index, total, *, need_transcript=False):
+            solver._publish_played_media_keys.add(key)
+            return 1
+
+        solver._publish_play_one_media = MagicMock(side_effect=fake_play_one)
+
+        with patch('UnipusAI_Helper.PublishFrameContext') as ctx:
+            ctx.return_value.__enter__.return_value = SimpleNamespace(entered=True)
+            played = solver._publish_play_task_media()
+
+        self.assertEqual(played, 8)
+        self.assertEqual(solver._publish_play_one_media.call_count, 8)
+
+        # 2) Non-vocab page containing a collapsible inline glossary word audio + one normal audio:
+        #    ONLY the glossary inline audio is skipped, normal audio is still played.
+        solver2 = self._build_solver()
+        solver2._publish_scope = SimpleNamespace(title='Text A')
+        solver2._publish_expand_task_content = MagicMock(return_value=True)
+        glossary_sp = MagicMock()
+        glossary_sp.tag_name = 'span'
+        glossary_sp.get_attribute.side_effect = lambda attr: (
+            'insert-audio' if attr == 'data-lexical-node-type'
+            else 'gloss-1' if attr == 'data-lexical-node-anchor'
+            else 'true' if attr == 'data-media-inline'
+            else ''
+        )
+        normal_audio = MagicMock()
+        normal_audio.tag_name = 'div'
+        normal_audio.get_attribute.side_effect = lambda attr: (
+            'insert-audio' if attr == 'data-lexical-node-type'
+            else 'norm-1' if attr == 'data-lexical-node-anchor'
+            else ''
+        )
+        solver2.driver.find_elements.return_value = [glossary_sp, normal_audio]
+        solver2._publish_scoped_groups = MagicMock(
+            return_value=[{'element': glossary_sp}, {'element': normal_audio}]
+        )
+        solver2.publish_parser.collect_groups.return_value = []
+        solver2.driver.execute_script.side_effect = [
+            {
+                'in_question_group': False,
+                'media_inline': True,
+                'in_vocab_container': False,
+                'in_collapsible': True,
+                'heading': 'New words',
+            },
+            None,  # mark glossary_sp seen
+            None,  # closest question group check for normal_audio
+        ]
+
+        def fake_play_one2(wrapper, key, index, total, *, need_transcript=False):
+            solver2._publish_played_media_keys.add(key)
+            return 1
+
+        solver2._publish_play_one_media = MagicMock(side_effect=fake_play_one2)
+
+        with patch('UnipusAI_Helper.PublishFrameContext') as ctx:
+            ctx.return_value.__enter__.return_value = SimpleNamespace(entered=True)
+            played2 = solver2._publish_play_task_media()
+
+        self.assertEqual(played2, 1)
+        solver2._publish_play_one_media.assert_called_once_with(
+            normal_audio, 'norm-1', 1, 1, need_transcript=False
+        )
+
+        # 3) Mixed "Listening and Vocabulary" scope MUST NOT blindly skip ordinary inline audio,
+        #    while an element explicitly inside a vocab container IS still skipped.
+        mixed_solver = self._build_solver()
+        mixed_sp = MagicMock()
+        mixed_sp.tag_name = 'span'
+        mixed_sp.get_attribute.side_effect = lambda attr: (
+            'insert-audio' if attr == 'data-lexical-node-type' else ''
+        )
+        mixed_solver.driver.execute_script.return_value = {
+            'in_question_group': False,
+            'media_inline': False,
+            'in_vocab_container': False,
+            'in_collapsible': False,
+            'heading': 'Listening and Vocabulary',
+        }
+        self.assertFalse(
+            mixed_solver._is_inline_glossary_audio_wrapper(mixed_sp, scope_title='Listening and Vocabulary')
+        )
+        mixed_solver.driver.execute_script.return_value = {
+            'in_question_group': False,
+            'media_inline': True,
+            'in_vocab_container': True,
+            'in_collapsible': False,
+            'heading': 'Listening and Vocabulary',
+        }
+        self.assertTrue(
+            mixed_solver._is_inline_glossary_audio_wrapper(mixed_sp, scope_title='Listening and Vocabulary')
+        )
+
 
 if __name__ == '__main__':
     unittest.main()
