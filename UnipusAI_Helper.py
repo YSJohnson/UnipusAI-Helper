@@ -7925,6 +7925,7 @@ class PublishQuestionParser:
         except Exception:
             sample_text = ''
         return {
+            'element': element,
             'reason': reason,
             'type': group_type or '',
             'class': css_class,
@@ -13924,6 +13925,10 @@ class AISolver:
         reading = self._publish_read_task()
         if reading is None:
             return False
+        # 记录本任务是否真的完成了音视频/正文：用于区分“无题任务正常完成”和
+        # “范围内 0 题但隔壁小节有题”的范围异常，不再依赖任务标题关键词。
+        self._publish_task_media_done = bool(videos)
+        self._publish_task_reading_done = bool(reading)
 
         self._publish_log_task_snapshot(task_name)
 
@@ -13934,6 +13939,7 @@ class AISolver:
         ai_skipped = 0
         rejected = 0
         idle_reveals = 0
+        body_retry_exhausted = False
         while not self._should_stop():
             result = self._publish_process_next_group()
             if result in ('blocked_unrecognized', 'blocked_scope'):
@@ -13944,6 +13950,7 @@ class AISolver:
                 if idle_reveals < 6 and self._publish_expand_task_content(max_steps=6, wait=0.3):
                     idle_reveals += 1
                     continue
+                body_retry_exhausted = True
                 break
             if result == 'error':
                 return False
@@ -13982,6 +13989,14 @@ class AISolver:
                 idle_reveals += 1
                 continue
             break
+
+        if body_retry_exhausted:
+            # 多次滚动后正文仍未渲染：不能因为 _publish_read_task 计到了少量文本就判成功
+            with PublishFrameContext(self.driver) as context:
+                rendered = bool(context.entered and self._publish_frame_body_rendered())
+            if not rendered:
+                print("    ipublish 正文始终未渲染出来，本任务保留未完成")
+                return False
 
         # 题组处理会滚动页面，后续视频可能此时才渲染出来；再补播一轮
         extra_media = self._publish_play_task_media()
@@ -15660,9 +15675,11 @@ class AISolver:
                 const root = document.querySelector('.editor-content') || document.body;
                 if (!root) return false;
                 const text = (root.innerText || root.textContent || '').trim();
-                // 只有骨架/加载提示（很短且没有 Lexical 节点）时视为未渲染完，走重试
-                return !!root.querySelector('[data-lexical-node-type], [data-question-id]')
-                    || text.length >= 20;
+                if (root.querySelector('[data-lexical-node-type], [data-question-id]')) return true;
+                if (!text) return false;
+                // 只有加载骨架/提示文案才视为未渲染完；纯短正文本身是合法内容，
+                // 不能因为不足 20 字就空滚重试。
+                return !/^(?:加载中|正在加载|请稍候|loading)[.…\\s]*$/i.test(text);
             """))
         except Exception:
             return False
@@ -15680,8 +15697,11 @@ class AISolver:
         if diag.get('scope_empty'):
             print("      页面存在题组但当前任务范围 0 个，已保留任务未确认")
 
-    def _publish_log_unrecognized_containers(self, parser) -> None:
-        items = list(getattr(parser, 'unrecognized_containers', None) or [])
+    def _publish_log_unrecognized_containers(self, parser, items=None) -> None:
+        if items is None:
+            items = list(getattr(parser, 'unrecognized_containers', None) or [])
+        else:
+            items = list(items)
         total = getattr(parser, 'group_container_total', 0) or len(items)
         count = len(items) or (getattr(parser, 'missing_group_type_count', 0)
                                + getattr(parser, 'group_type_unknown_count', 0))
@@ -15693,6 +15713,26 @@ class AISolver:
                   f"文本={info.get('text') or '(空)'}")
         if len(items) > 8:
             print(f"      ... 其余 {len(items) - 8} 个未识别容器已省略")
+
+    def _publish_scoped_unrecognized(self, parser) -> List[Dict[str, Any]]:
+        """只保留落在当前任务作用域内的未识别容器，避免隔壁小节的容器连坐失败。"""
+        items = list(getattr(parser, 'unrecognized_containers', None) or [])
+        if not items:
+            return []
+        elements = [info.get('element') for info in items
+                    if info.get('element') is not None]
+        if not elements:
+            # 没有元素引用时无法按范围过滤（仅测试/旧数据会走到这里）
+            return items
+        try:
+            scoped = self._publish_scoped_groups([{'element': el} for el in elements])
+        except ValueError:
+            raise
+        except Exception:
+            return items
+        kept = {id(item['element']) for item in scoped if item.get('element') is not None}
+        return [info for info in items
+                if info.get('element') is None or id(info.get('element')) in kept]
 
     def _publish_no_content_reason(self) -> str:
         diag = getattr(self, '_publish_diag', None) or {}
@@ -15726,12 +15766,15 @@ class AISolver:
 
             parser = self.publish_parser
             groups = parser.collect_groups()
+            try:
+                scoped_unrecognized = self._publish_scoped_unrecognized(parser)
+            except ValueError as exc:
+                print(f"    {exc}")
+                return 'error'
             if not groups:
-                missing = getattr(parser, 'missing_group_type_count', 0)
-                unknown = getattr(parser, 'group_type_unknown_count', 0)
-                if missing or unknown:
-                    # 页面存在题组容器，但类型属性缺失/改名：不能当成“只有正文”而静默成功
-                    self._publish_log_unrecognized_containers(parser)
+                if scoped_unrecognized:
+                    # 当前任务范围内存在题组容器，但类型属性缺失/改名：不能当成“只有正文”而静默成功
+                    self._publish_log_unrecognized_containers(parser, scoped_unrecognized)
                     self._publish_diag_flag('group_type_unrecognized')
                     return 'blocked_unrecognized'
                 if self._publish_frame_body_rendered():
@@ -15743,11 +15786,10 @@ class AISolver:
                 print("    ipublish 内容 iframe 已进入，但正文内容暂未渲染出来，准备重试")
                 return 'retry'
 
-            # 已认出部分题组，但页面仍有容器类型缺失/未知：先记日志，处理完已知题组后仍判未确认
-            if (getattr(parser, 'missing_group_type_count', 0)
-                    or getattr(parser, 'group_type_unknown_count', 0)):
+            # 已认出部分题组，但当前任务范围内仍有容器类型缺失/未知：处理完已知题组后仍判未确认
+            if scoped_unrecognized:
                 if not self._publish_diag.get('group_type_unrecognized'):
-                    self._publish_log_unrecognized_containers(parser)
+                    self._publish_log_unrecognized_containers(parser, scoped_unrecognized)
                     self._publish_diag_flag('group_type_unrecognized')
                 self._publish_unrecognized_seen = True
 
@@ -15762,16 +15804,19 @@ class AISolver:
                 scoped_groups = self._publish_recover_scope(groups)
 
             if not scoped_groups and groups:
-                task_name = getattr(self, '_current_publish_task_name', '') or ''
-                task_lower = task_name.lower()
-                is_reading = (any(token in task_lower for token in ('reading', 'viewing'))
-                              or '精读' in task_name or '阅读' in task_name)
                 answerable = [state for state in groups if state.get('kind') != 'skip']
-                if answerable and not is_reading:
+                # 当前任务已实际播完音视频 / 读完正文时，页面其他小节的题组不应连坐；
+                # 只有既没有媒体/正文完成信号、范围内又无题组时才判范围异常。
+                task_done = bool(getattr(self, '_publish_task_media_done', False)
+                                 or getattr(self, '_publish_task_reading_done', False))
+                if answerable and not task_done:
                     self._publish_diag_flag('scope_empty')
                     print(f"    [范围] 检测到 {len(groups)} 个题组，但当前任务范围内 0 个；"
                           f"为避免静默成功，本任务保持未确认")
                     return 'blocked_scope'
+                if task_done:
+                    print(f"    [范围] 页面其他小节有 {len(answerable)} 个题组，"
+                          f"但当前任务已完成正文/音视频，按无题任务继续")
 
             scoped_ids = {id(state) for state in scoped_groups}
             scope = getattr(self, '_publish_scope', None)
@@ -15792,22 +15837,39 @@ class AISolver:
             pending = None
             answer_index = -1
             for state in scoped_groups:
-                if state['kind'] in self.ANSWER_API_ITEM_KINDS:
-                    answer_index += 1
                 if state['kind'] == 'skip':
                     self._publish_log_group_event(
                         '题组被分类为 skip（静态阅读/讨论区）',
                         state['element'], state.get('type', ''))
                     continue
                 if state['kind'] == 'unknown':
-                    # 组类型属性存在但值不认识：保留未确认，并记录容器特征便于后续适配
-                    self._publish_unrecognized_seen = True
-                    info = parser.describe_container(state['element'], '未知值',
-                                                     state.get('type', ''))
-                    self._publish_unrecognized_containers.append(info)
-                    self._publish_log_group_event(
-                        '题组类型无法识别', state['element'], state.get('type', ''))
-                    continue
+                    # 已提交的组优先按“无需再答”处理，不能因为类型未知就误判任务未确认
+                    if parser.group_submitted(state['element']):
+                        self._publish_log_group_event(
+                            '题组已提交，跳过', state['element'], state.get('type', ''))
+                        continue
+                    # 类型值不认识时先按子题类型兜底解析，能解析就继续正常作答
+                    try:
+                        fallback_questions = parser.parse_group(
+                            state['element'], state.get('type', ''))
+                    except Exception:
+                        fallback_questions = []
+                    if not fallback_questions:
+                        # 确实解析不出任何子题：保留未确认，并记录容器特征便于后续适配
+                        self._publish_unrecognized_seen = True
+                        self._publish_diag_add(
+                            'unknown_type', state.get('type', ''),
+                            self._publish_group_container(state['element']))
+                        info = parser.describe_container(state['element'], '未知值',
+                                                         state.get('type', ''))
+                        self._publish_unrecognized_containers.append(info)
+                        self._publish_log_group_event(
+                            '题组类型无法识别', state['element'], state.get('type', ''))
+                        continue
+                    kind = parser._kind_from_questions(state['element'])
+                    state['kind'] = kind if kind != 'unknown' else 'choice'
+                if state['kind'] in self.ANSWER_API_ITEM_KINDS:
+                    answer_index += 1
                 if parser.group_submitted(state['element']):
                     self._publish_log_group_event(
                         '题组已提交，跳过', state['element'], state.get('type', ''))

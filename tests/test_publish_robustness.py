@@ -285,6 +285,90 @@ class SilentSuccessGuardTests(SolverHelpers, Quiet):
         solver._publish_recover_scope = lambda groups: []
         self.assertEqual(self._run(solver), 'blocked_scope')
 
+    def test_scope_empty_after_reading_is_allowed(self):
+        # 当前任务已完成正文/音视频时，隔壁小节的题组不能连坐判失败
+        element = FakeElement()
+        parser = mock.MagicMock()
+        parser.collect_groups.return_value = [
+            {'element': element, 'type': 'single_choice_group', 'kind': 'choice'}
+        ]
+        parser.missing_group_type_count = 0
+        parser.group_type_unknown_count = 0
+        parser.group_container_total = 1
+        parser.unrecognized_containers = []
+        parser.collect_passages.return_value = []
+        solver = self._solver(parser)
+        solver._publish_task_reading_done = True
+        solver._publish_task_media_done = False
+        solver._publish_scoped_groups = lambda groups: []
+        solver._publish_recover_scope = lambda groups: []
+        self.assertEqual(self._run(solver), 'done')
+
+    def test_unrecognized_container_outside_scope_does_not_block(self):
+        current = FakeElement()
+        outside_a = FakeElement()
+        outside_b = FakeElement()
+        parser = mock.MagicMock()
+        parser.collect_groups.return_value = []
+        parser.missing_group_type_count = 2
+        parser.group_type_unknown_count = 0
+        parser.group_container_total = 2
+        parser.unrecognized_containers = [
+            {'element': outside_a, 'reason': '属性缺失', 'type': '',
+             'class': '', 'has_options': True, 'text': ''},
+            {'element': outside_b, 'reason': '属性缺失', 'type': '',
+             'class': '', 'has_options': True, 'text': ''},
+        ]
+        solver = self._solver(parser)
+        solver._publish_scoped_groups = lambda groups: [
+            item for item in groups if item['element'] is current]
+        solver._publish_frame_body_rendered = lambda: True
+        self.assertEqual(self._run(solver), 'done')
+        self.assertFalse(solver._publish_diag.get('group_type_unrecognized'))
+
+    def test_unknown_kind_uses_question_type_fallback(self):
+        element = FakeElement()
+        parser = mock.MagicMock()
+        parser.collect_groups.return_value = [
+            {'element': element, 'type': 'new_group_type', 'kind': 'unknown'}
+        ]
+        parser.missing_group_type_count = 0
+        parser.group_type_unknown_count = 1
+        parser.group_container_total = 1
+        parser.unrecognized_containers = []
+        parser.collect_passages.return_value = []
+        parser.group_submitted.return_value = False
+        parser.parse_group.return_value = [object()]
+        parser._kind_from_questions.return_value = 'choice'
+        parser.group_key.return_value = 'k1'
+        solver = self._solver(parser)
+        solver._publish_processed_groups = set()
+        solver._publish_scoped_groups = lambda groups: groups
+        solver._publish_answer_group = mock.MagicMock(return_value='submitted')
+        self.assertEqual(self._run(solver), 'answered')
+        solver._publish_answer_group.assert_called_once()
+
+    def test_unknown_kind_without_any_subquestion_is_unrecognized(self):
+        element = FakeElement()
+        parser = mock.MagicMock()
+        parser.collect_groups.return_value = [
+            {'element': element, 'type': 'new_group_type', 'kind': 'unknown'}
+        ]
+        parser.missing_group_type_count = 0
+        parser.group_type_unknown_count = 1
+        parser.group_container_total = 1
+        parser.unrecognized_containers = []
+        parser.collect_passages.return_value = []
+        parser.group_submitted.return_value = False
+        parser.parse_group.return_value = []
+        parser.describe_container.return_value = {
+            'class': '', 'has_options': False, 'text': '', 'reason': '未知值', 'type': 'new_group_type'}
+        solver = self._solver(parser)
+        solver._publish_processed_groups = set()
+        solver._publish_scoped_groups = lambda groups: groups
+        self.assertEqual(self._run(solver), 'done')
+        self.assertTrue(solver._publish_unrecognized_seen)
+
 
 if __name__ == '__main__':
     unittest.main()
