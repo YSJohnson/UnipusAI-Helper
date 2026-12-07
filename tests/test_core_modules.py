@@ -273,6 +273,67 @@ class TaskGradingTests(unittest.TestCase):
         self.assertFalse(tg.selectable_task({"is_scored": False}, exclude_ungraded=True))
         self.assertTrue(tg.selectable_task({"is_scored": None}, exclude_ungraded=True))
 
+    def test_find_unlinked_study_records_reports_missing_compulsory_modules(self):
+        units = [
+            {
+                "unit_id": "u3",
+                "tree": [
+                    {
+                        "nodeId": "u3",
+                        "role": "unit",
+                        "name": "Unit 3",
+                        "children": [
+                            {
+                                "role": "node",
+                                "name": "Linked Row",
+                                "children": [
+                                    {"nodeId": "l1", "role": "group", "name": "Sub Leaf", "scoreTaskFlag": True, "finishProgress": 0}
+                                ],
+                            },
+                            {
+                                "role": "section",
+                                "name": "词汇学练",
+                                "children": [
+                                    {"nodeId": "v1", "role": "group", "name": "Viewing through the lens", "scoreTaskFlag": True, "finishProgress": 0},
+                                    {"nodeId": "v2", "role": "group", "name": "Reading 1-1", "required": True, "finishProgress": 0},
+                                    {"nodeId": "v3", "role": "group", "name": "Reading 1-2", "scoreTaskFlag": True, "finishProgress": 0},
+                                    {"nodeId": "v4", "role": "group", "name": "Done Item", "scoreTaskFlag": True, "finishProgress": 100},
+                                    {"nodeId": "v5", "role": "group", "name": "Optional Item", "scoreTaskFlag": False, "finishProgress": 0},
+                                ],
+                            },
+                        ],
+                    }
+                ],
+            },
+            {
+                "unit_id": "u4",
+                "tree": [
+                    {
+                        "nodeId": "u4",
+                        "role": "unit",
+                        "name": "Unit 4",
+                        "children": [
+                            {"nodeId": "x1", "role": "group", "name": "Unscanned Unit Task", "scoreTaskFlag": True, "finishProgress": 0}
+                        ],
+                    }
+                ],
+            },
+        ]
+        tasks = [{"_unit_id": "u3", "unit_label": "Unit 3", "section": "", "l1_title": "Linked Row"}]
+        groups = tg.find_unlinked_study_records(units, tasks, {"u3": "Unit 3"})
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0]["unit_name"], "Unit 3")
+        self.assertEqual(groups[0]["module"], "词汇学练")
+        self.assertEqual(groups[0]["count"], 3)
+        self.assertEqual(
+            groups[0]["items"],
+            ["Viewing through the lens", "Reading 1-1", "Reading 1-2"],
+        )
+        warnings = tg.format_unlinked_study_record_warnings(groups)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("Unit 3 学习记录中有 3 项「词汇学练」必修/计分任务未完成", warnings[0])
+        self.assertIn("Viewing through the lens、Reading 1-1 等", warnings[0])
+
 
 class CourseCatalogTests(unittest.TestCase):
     def test_status_key_handles_negations_and_chinese_english(self):
@@ -347,6 +408,56 @@ class CourseCatalogTests(unittest.TestCase):
         self.assertEqual(state["title"], "课程目录")
         self.assertEqual(state["task_count"], 0)
         self.assertFalse(state["spinning"])
+
+    def test_enrich_task_grading_logs_unlinked_compulsory_warnings(self):
+        class _Catalog(CourseCatalogMixin):
+            pass
+
+        catalog = _Catalog()
+        catalog.gui_log_queue = queue.Queue()
+        catalog.driver = MagicMock()
+        catalog.driver.current_url = "https://ucloud.unipus.cn/app/cmgt/resource-detail/12345"
+        catalog.driver.execute_async_script.return_value = {
+            "units": [
+                {
+                    "unit_id": "u3",
+                    "tree": [
+                        {
+                            "nodeId": "u3",
+                            "role": "unit",
+                            "name": "Unit 3",
+                            "children": [
+                                {"nodeId": "t1", "role": "group", "name": "Reading", "scoreTaskFlag": True, "finishProgress": 100},
+                                {
+                                    "role": "section",
+                                    "name": "词汇学练",
+                                    "children": [
+                                        {"nodeId": "v1", "role": "group", "name": "Viewing through the lens", "scoreTaskFlag": True, "finishProgress": 0},
+                                    ],
+                                },
+                            ],
+                        }
+                    ],
+                }
+            ]
+        }
+        tabs = [{
+            "_unit_id": "u3",
+            "unit_label": "Unit 3",
+            "section": "",
+            "l1_title": "Reading",
+            "is_compulsory": True,
+            "status_text": "已完成",
+            "display": "Reading",
+        }]
+        catalog._enrich_task_grading(tabs)
+        logs = []
+        while not catalog.gui_log_queue.empty():
+            logs.append(catalog.gui_log_queue.get_nowait())
+        self.assertTrue(
+            any("词汇学练" in line and "无对应入口" in line for line in logs),
+            msg=f"expected unlinked warning in {logs}",
+        )
 
 
 class BrowserAndControllerTests(unittest.TestCase):

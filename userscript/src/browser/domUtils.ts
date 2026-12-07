@@ -32,12 +32,30 @@ export function resolveDocument(
   return resolved ? resolved.document : null;
 }
 
-/** 优先 `innerText`，JSDOM 下回退 `textContent`。 */
+const MEDIA_AND_NOISE_TEXT_SELECTOR = 'audio, video, script, style, noscript, template';
+
+function safeTextContent(el: Element): string {
+  try {
+    if (typeof el.querySelector === 'function' && el.querySelector(MEDIA_AND_NOISE_TEXT_SELECTOR)) {
+      const clone = el.cloneNode(true) as Element;
+      for (const noise of clone.querySelectorAll(MEDIA_AND_NOISE_TEXT_SELECTOR)) {
+        noise.remove();
+      }
+      return clone.textContent ?? '';
+    }
+  } catch {
+    // 兼容不含 querySelector / cloneNode 的轻量桩对象
+  }
+  return el.textContent ?? '';
+}
+
+/** 优先 `innerText`，回退时剥离 `<audio>`/`<video>`/`<script>` 等噪声节点，防止读出媒体回退文案。 */
 export function elementText(el: Element | null | undefined): string {
   if (!el) return '';
+  if (el.matches?.(MEDIA_AND_NOISE_TEXT_SELECTOR)) return '';
   const inner = (el as HTMLElement).innerText;
-  if (typeof inner === 'string') return inner;
-  return el.textContent ?? '';
+  if (typeof inner === 'string' && inner) return inner;
+  return safeTextContent(el);
 }
 
 export function cleanText(text: unknown): string {

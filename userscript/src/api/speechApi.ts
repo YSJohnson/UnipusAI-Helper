@@ -86,6 +86,42 @@ function authHeaders(apiKey: unknown): Record<string, string> {
   return key ? { Authorization: `Bearer ${key}` } : {};
 }
 
+function decodeErrorText(response: SpeechTransportResponse): string {
+  const rawText = String(response.text ?? '').trim();
+  if (rawText) return rawText;
+  const buffer = toArrayBuffer(response.response);
+  if (!buffer || buffer.byteLength === 0) return '';
+  try {
+    return new TextDecoder('utf-8', { fatal: false }).decode(buffer).trim();
+  } catch {
+    return '';
+  }
+}
+
+function pickErrorMessage(value: unknown): string {
+  if (typeof value === 'string') return value.trim();
+  if (!value || typeof value !== 'object') return '';
+  const record = value as Record<string, unknown>;
+  for (const key of ['message', 'detail']) {
+    if (typeof record[key] === 'string' && String(record[key]).trim()) {
+      return String(record[key]).trim();
+    }
+  }
+  return pickErrorMessage(record.error);
+}
+
+function errorSummaryFromText(raw: string, limit = 160): string {
+  if (!raw) return '';
+  let text = raw;
+  try {
+    const picked = pickErrorMessage(JSON.parse(raw));
+    if (picked) text = picked;
+  } catch {
+    // 保持纯文本退回
+  }
+  return text.replace(/\s+/g, ' ').trim().slice(0, limit);
+}
+
 const TENCENT_ASR_HOST = 'asr.tencentcloudapi.com';
 const TENCENT_FLASH_HOST = 'asr.cloud.tencent.com';
 const TENCENT_ASR_VERSION = '2019-06-14';
@@ -669,6 +705,14 @@ export class SpeechSynthesizer {
       return null;
     }
 
+    const debugMode = Boolean(this._config.debug_mode);
+    if (debugMode) {
+      const preview = value.replace(/\s+/g, ' ').slice(0, 120);
+      this._log(
+        `       [DEBUG] TTS 请求：url=${url}，model=${model}，voice=${voice}，文本="${preview}"`,
+      );
+    }
+
     try {
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
@@ -683,7 +727,17 @@ export class SpeechSynthesizer {
         timeout: 120,
       });
       if (response.status < 200 || response.status >= 300) {
-        this._log(`       TTS 合成失败（HTTP ${response.status}）`);
+        const rawError = decodeErrorText(response);
+        const summary = errorSummaryFromText(rawError);
+        this._log(
+          `       TTS 合成失败（HTTP ${response.status}${summary ? `：${summary}` : ''}）`,
+        );
+        if (debugMode) {
+          const detail = (rawError || '(无响应体)').replace(/\s+/g, ' ').slice(0, 300);
+          this._log(
+            `       [DEBUG] TTS 失败详情：url=${url}，HTTP ${response.status}，响应=${detail}`,
+          );
+        }
         return null;
       }
       const buffer = toArrayBuffer(response.response);
@@ -694,7 +748,11 @@ export class SpeechSynthesizer {
       this._remember(key, buffer);
       return buffer;
     } catch (error) {
-      this._log(`       TTS 合成失败：${error instanceof Error ? error.message : String(error)}`);
+      const msg = error instanceof Error ? error.message : String(error);
+      this._log(`       TTS 合成失败：${msg}`);
+      if (debugMode) {
+        this._log(`       [DEBUG] TTS 失败详情：url=${url}，异常=${msg.slice(0, 200)}`);
+      }
       return null;
     }
   }

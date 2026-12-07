@@ -1283,6 +1283,35 @@ describe('SpeechSynthesizer', () => {
     expect(synth.size).toBe(16);
     expect(SpeechSynthesizer.CACHE_LIMIT).toBe(16);
   });
+
+  it('logs TTS url, text preview and decoded ArrayBuffer error details in debug_mode without leaking secrets (#123)', async () => {
+    const logs: string[] = [];
+    const errorBytes = new TextEncoder().encode(
+      JSON.stringify({ error: { message: 'model qwen-tts is unavailable' } }),
+    ).buffer;
+    const synth = new SpeechSynthesizer(
+      {
+        tts_engine: 'openai',
+        tts_base_url: 'https://openrouter.ai/api/v1',
+        tts_api_key: 'sk-super-secret-tts',
+        tts_model: 'qwen/qwen-audio-3.1-tts-flash',
+        tts_voice: 'alloy',
+        debug_mode: true,
+      },
+      {
+        transport: async () => ({ status: 400, text: '', response: errorBytes }),
+        log: (msg) => logs.push(msg),
+      },
+    );
+
+    await expect(synth.synthesize('Hello dubbing line')).resolves.toBeNull();
+    const joined = logs.join('\n');
+    expect(joined).toContain('https://openrouter.ai/api/v1/audio/speech');
+    expect(joined).toContain('Hello dubbing line');
+    expect(joined).toContain('TTS 合成失败（HTTP 400：model qwen-tts is unavailable）');
+    expect(joined).toContain('HTTP 400');
+    expect(joined).not.toContain('sk-super-secret-tts');
+  });
 });
 
 // --------------------------------------------------------------------------- //

@@ -9,7 +9,7 @@
  * - 老版章节内嵌页兜底
  */
 
-import type { CatalogTask, LogLevel, TaskStatus } from '../types/models';
+import type { CatalogTask, LogLevel, TaskStatus, UnitGradingResult } from '../types/models';
 import type { Logger } from '../core/logger';
 import { sleep } from '../core/py';
 import {
@@ -18,6 +18,8 @@ import {
   buildRecordIndex,
   buildUnitNames,
   fetchUnitGradingRecords,
+  findUnlinkedStudyRecords,
+  formatUnlinkedStudyRecordWarnings,
   gradingText,
   scoreText,
 } from '../core/taskGrading';
@@ -1208,6 +1210,7 @@ export async function enrichTaskGrading(
   const route = options.route ?? win?.location?.href ?? '';
   let index = new Map<string, { scored: boolean | null; score: number | null; progress: number | null } | null>();
   let unitNames = new Map<string, string>();
+  let units: UnitGradingResult[] = [];
 
   let parsed: URL | null = null;
   try {
@@ -1241,7 +1244,7 @@ export async function enrichTaskGrading(
       const result = await fetchGrading(resourceId, unitIds, {
         log: (message: string) => emitCatalogLog(logger, message, 'debug'),
       });
-      const units = result?.units ?? [];
+      units = result?.units ?? [];
       const failedUnits = result?.failed ?? 0;
       if (failedUnits > 0) {
         emitCatalogLog(
@@ -1315,6 +1318,11 @@ export async function enrichTaskGrading(
   );
   if (graded) {
     emitCatalogLog(logger, `学习记录里已有 ${graded} 个任务带分数`);
+  }
+  for (const warning of formatUnlinkedStudyRecordWarnings(
+    findUnlinkedStudyRecords(units, tasks, unitNames),
+  )) {
+    emitCatalogLog(logger, warning, 'warning');
   }
   return tasks;
 }

@@ -9,6 +9,7 @@ from selenium.webdriver.support.ui import WebDriverWait
 
 from .task_grading import (READ_GRADING_JS, assign_task_records, attach_task_leaves,
                            build_leaf_index, build_record_index, build_unit_names,
+                           find_unlinked_study_records, format_unlinked_study_record_warnings,
                            grading_text, score_text)
 
 
@@ -524,6 +525,7 @@ class CourseCatalogMixin:
         index = {}
         leaf_index = {}
         unit_names = {}
+        units = []
         try:
             route = urlsplit(self.driver.current_url)
             resource = re.fullmatch(r'/app/cmgt/resource-detail/(\d+)/?', route.path)
@@ -582,6 +584,9 @@ class CourseCatalogMixin:
             + ('；未知任务不会被排除，请按需检查学习记录' if unknown else ''))
         if graded:
             self.gui_log_queue.put(f'学习记录里已有 {graded} 个任务带分数')
+        for warning in format_unlinked_study_record_warnings(
+                find_unlinked_study_records(units, tabs, unit_names)):
+            self.gui_log_queue.put(warning)
 
     @staticmethod
     def _format_task_display(compulsory, unit_name, section, name, status_text):

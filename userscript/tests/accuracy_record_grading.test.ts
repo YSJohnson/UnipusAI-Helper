@@ -28,6 +28,8 @@ import {
   buildUnitNames,
   cleanText,
   fetchUnitGradingRecords,
+  findUnlinkedStudyRecords,
+  formatUnlinkedStudyRecordWarnings,
   gradingText,
   pathParts,
   scoreText,
@@ -580,6 +582,65 @@ describe('task grading', () => {
     const scoring = new Map([[taskGradingKey('u1', 'Reading', 'Quiz 1'), true]]);
     expect(taskScoring(scoring, 'u1', 'Reading', 'Quiz 1')).toBe(true);
     expect(taskScoring(scoring, 'u1', 'Writing', 'Quiz 1')).toBeUndefined();
+  });
+
+  it('finds unlinked incomplete compulsory/scored study records without false positives (#87)', () => {
+    const units: UnitInfo[] = [
+      {
+        unit_id: 'u3',
+        tree: [
+          {
+            nodeId: 'u3',
+            role: 'unit',
+            name: 'Unit 3',
+            children: [
+              {
+                role: 'node',
+                name: 'Linked Row',
+                children: [leaf('Sub Leaf', { scoreTaskFlag: true, finishProgress: 0 })],
+              },
+              {
+                role: 'section',
+                name: '词汇学练',
+                children: [
+                  leaf('Viewing through the lens', { scoreTaskFlag: true, finishProgress: 0 }),
+                  leaf('Reading 1-1', { required: true, finishProgress: 50 }),
+                  leaf('Reading 1-2', { scoreTaskFlag: true, finishProgress: 100 }),
+                  leaf('Optional Vocab', { scoreTaskFlag: false, finishProgress: 0 }),
+                ],
+              },
+            ],
+          },
+        ],
+      },
+      {
+        unit_id: 'u4',
+        tree: [
+          {
+            nodeId: 'u4',
+            role: 'unit',
+            name: 'Unit 4',
+            children: [leaf('Unscanned Leaf', { scoreTaskFlag: true, finishProgress: 0 })],
+          },
+        ],
+      },
+    ];
+    const tasks = [task({ _unit_id: 'u3', unit_label: 'Unit 3', section: '', l1_title: 'Linked Row' })];
+    const groups = findUnlinkedStudyRecords(units, tasks);
+    expect(groups).toEqual([
+      {
+        unit_id: 'u3',
+        unit_name: 'Unit 3',
+        module: '词汇学练',
+        count: 2,
+        items: ['Viewing through the lens', 'Reading 1-1'],
+      },
+    ]);
+    const warnings = formatUnlinkedStudyRecordWarnings(groups);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain(
+      '[警告] Unit 3 学习记录中有 2 项「词汇学练」必修/计分任务未完成（Viewing through the lens、Reading 1-1）',
+    );
   });
 });
 

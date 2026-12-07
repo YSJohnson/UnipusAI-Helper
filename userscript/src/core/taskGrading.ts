@@ -440,3 +440,119 @@ export function snapshotRecordIndex(
 ): Array<{ key: string; record: GradingRecord | null }> {
   return [...index].map(([key, record]) => ({ key, record }));
 }
+
+export interface UnlinkedStudyRecordGroup {
+  unit_id: string;
+  unit_name: string;
+  module: string;
+  count: number;
+  items: string[];
+}
+
+/** 找出学习记录里未完成且计分/必修、但网页目录无对应入口的任务，按单元与顶层模块聚合。 */
+export function findUnlinkedStudyRecords(
+  units: readonly UnitInfo[] | null | undefined,
+  tasks: readonly CatalogTask[] | null | undefined,
+  unitNames?: ReadonlyMap<string, string> | null,
+): UnlinkedStudyRecordGroup[] {
+  if (!units?.length || !tasks?.length) return [];
+  const scannedUnits = new Set(
+    tasks.map((task) => String(task._unit_id ?? '')).filter(Boolean),
+  );
+  if (!scannedUnits.size) return [];
+
+  const linkedKeys = new Set(
+    tasks
+      .filter((task) => Boolean(task._unit_id))
+      .map((task) =>
+        taskGradingKey(String(task._unit_id ?? ''), task.section ?? '', task.l1_title ?? ''),
+      ),
+  );
+  const unitLabels = new Map<string, string>();
+  for (const task of tasks) {
+    const uid = String(task._unit_id ?? '');
+    const label = String(task.unit_label ?? '').trim();
+    if (uid && label && !unitLabels.has(uid)) unitLabels.set(uid, label);
+  }
+
+  const grouped = new Map<string, { unitId: string; module: string; items: string[] }>();
+
+  const visit = (
+    node: unknown,
+    unitId: string,
+    parents: string[],
+    topModule: string,
+  ): void => {
+    if (!isPlainObject(node)) return;
+    const name = nodeName(node);
+    const key = gradingKey(
+      unitId,
+      parents.map((part) => cleanText(part)),
+      cleanText(name),
+    );
+    if (name && linkedKeys.has(key)) return;
+    const moduleName = topModule || name;
+    const children = node.children;
+    if (Array.isArray(children) && children.length) {
+      const nextParents = name ? [...parents, name] : parents;
+      for (const child of children) visit(child, unitId, nextParents, moduleName);
+      return;
+    }
+    if (!isLeafNode(node) || !name) return;
+    const isImportant =
+      node.scoreTaskFlag === true || node.required === true || node.isRequired === true;
+    const progress = node.finishProgress;
+    const isDone =
+      typeof progress === 'number' && Number.isFinite(progress) && progress >= 100;
+    if (!isImportant || isDone) return;
+
+    const resolvedModule = moduleName || name;
+    const groupKey = `${unitId}\u0000${resolvedModule}`;
+    let bucket = grouped.get(groupKey);
+    if (!bucket) {
+      bucket = { unitId, module: resolvedModule, items: [] };
+      grouped.set(groupKey, bucket);
+    }
+    bucket.items.push(name);
+  };
+
+  for (const unit of units) {
+    const unitId = String(unit?.unit_id ?? '');
+    if (!unitId || !scannedUnits.has(unitId)) continue;
+    for (const root of unit.tree ?? []) {
+      if (isPlainObject(root) && root.nodeId === unitId && root.role === 'unit') {
+        for (const child of Array.isArray(root.children) ? root.children : []) {
+          visit(child, unitId, [], '');
+        }
+        break;
+      }
+    }
+  }
+
+  return [...grouped.values()].map((bucket) => ({
+    unit_id: bucket.unitId,
+    unit_name: unitLabels.get(bucket.unitId) || unitNames?.get(bucket.unitId) || bucket.unitId,
+    module: bucket.module,
+    count: bucket.items.length,
+    items: bucket.items,
+  }));
+}
+
+export function formatUnlinkedStudyRecordWarnings(
+  groups: readonly UnlinkedStudyRecordGroup[] | null | undefined,
+  sampleLimit = 2,
+): string[] {
+  const warnings: string[] = [];
+  for (const group of groups ?? []) {
+    const items = group.items ?? [];
+    let sample = items.slice(0, sampleLimit).join('、');
+    if (items.length > sampleLimit) sample += ' 等';
+    const samplePart = sample ? `（${sample}）` : '';
+    warnings.push(
+      `[警告] ${group.unit_name} 学习记录中有 ${group.count} 项「${group.module}」` +
+        `必修/计分任务未完成${samplePart}，「教程目录」中无对应入口，` +
+        '请前往对应模块（如手机端 App）单独完成',
+    );
+  }
+  return warnings;
+}

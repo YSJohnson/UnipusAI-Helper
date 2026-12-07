@@ -6328,4 +6328,29 @@ describe('v2 multi-page pagination & choice stem extraction regressions', () => 
     expect(multiQuestions[0].text).toBe('Stem one');
     expect(multiQuestions[1].text).toBe('Stem two');
   });
+
+  it('does not leak <audio> fallback text into record item prompts when innerText is empty (#123)', () => {
+    const { win, doc } = createWindow(`
+      <div class="question-video-dub-pc">
+        <div class="question-common-abs-reply">
+          <div class="item">
+            <div class="component-htmlview"></div>
+            <div class="audio-origin"><audio>Your browser doesn't support the audio element.</audio></div>
+            <div class="record-icon button-record"></div>
+          </div>
+          <div class="item">
+            <div class="component-htmlview">Real dubbing line<audio>Your browser doesn't support the audio element.</audio></div>
+            <div class="record-icon button-record"></div>
+          </div>
+        </div>
+      </div>
+    `);
+    for (const el of doc.querySelectorAll('.item, .component-htmlview')) {
+      Object.defineProperty(el, 'innerText', { configurable: true, value: '' });
+    }
+    const questions = new V2QuestionParser({ win }).parseAll(doc);
+    expect(questions).toHaveLength(1);
+    expect(questions[0].record_items?.[0]?.text).toBe('');
+    expect(questions[0].record_items?.[1]?.text).toBe('Real dubbing line');
+  });
 });

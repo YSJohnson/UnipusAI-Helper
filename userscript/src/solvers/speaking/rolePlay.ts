@@ -58,7 +58,7 @@ const ROLE_SEAT_SELECTORS = [
 ] as const;
 
 function textOf(element: Element | null | undefined): string {
-  return element ? cleanText(elementText(element) || element.textContent || '') : '';
+  return element ? cleanText(elementText(element)) : '';
 }
 
 function queryAll(root: ParentNode, selector: string, win?: Window | null): Element[] {

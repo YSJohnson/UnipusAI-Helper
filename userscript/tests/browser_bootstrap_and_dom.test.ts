@@ -18,6 +18,7 @@ import {
 import {
   attachPdfToFileInput,
   buildMinimalPdfBytes,
+  elementText,
   extractImagesAsDataUrls,
   fillTextInputVerified,
   isReallyVisible,
@@ -1138,5 +1139,24 @@ describe('page hook target', () => {
     const decoded = await mic.decodeAudioBytes?.(new Uint8Array([9, 8, 7, 6]).buffer);
     expect(decoded?.duration).toBe(1.5);
     expect(calls).toEqual([1, 3]);
+  });
+});
+
+describe('elementText media fallback stripping (#123)', () => {
+  it('ignores <audio>/<video> fallback text even when innerText is empty or missing', () => {
+    const { doc } = createWindow(`
+      <div id="audio-only"><audio src="https://cdn.example/a.mp3">Your browser doesn't support the audio element.</audio></div>
+      <div id="mixed"><span>Hello world</span><audio>Your browser doesn't support the audio element.</audio></div>
+    `);
+    const audioOnly = doc.querySelector('#audio-only')!;
+    const mixed = doc.querySelector('#mixed')!;
+    expect(elementText(audioOnly).trim()).toBe('');
+    expect(elementText(mixed).trim()).toBe('Hello world');
+
+    // 模拟真实浏览器里元素隐藏/未布局时 innerText === '' 的路径
+    Object.defineProperty(audioOnly, 'innerText', { configurable: true, value: '' });
+    Object.defineProperty(mixed, 'innerText', { configurable: true, value: '' });
+    expect(elementText(audioOnly).trim()).toBe('');
+    expect(elementText(mixed).trim()).toBe('Hello world');
   });
 });

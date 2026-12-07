@@ -358,7 +358,7 @@ function resolveWin(deps: SpeakingDeps): Window & typeof globalThis | null {
 }
 
 function textOf(element: Element | null | undefined): string {
-  return element ? cleanText(elementText(element) || element.textContent || '') : '';
+  return element ? cleanText(elementText(element)) : '';
 }
 
 function queryAll(root: ParentNode, selector: string, win?: Window | null): Element[] {

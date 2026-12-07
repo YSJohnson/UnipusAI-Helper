@@ -154,15 +154,12 @@ function attr(element: Element | null | undefined, name: string): string {
 }
 
 function textOf(element: Element | null | undefined): string {
-  if (!element) return '';
-  return cleanText(elementText(element) || element.textContent || '');
+  return element ? cleanText(elementText(element)) : '';
 }
 
 function linesOf(element: Element | null | undefined): string[] {
   if (!element) return [];
-  const raw = (element as HTMLElement).innerText;
-  const text = typeof raw === 'string' ? raw : element.textContent ?? '';
-  return text
+  return elementText(element)
     .split(/\r?\n/)
     .map((line) => cleanText(line))
     .filter(Boolean);

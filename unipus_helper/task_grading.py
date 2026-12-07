@@ -463,3 +463,94 @@ def grading_text(scored):
 
 def selectable_task(task, exclude_ungraded=False):
     return not (exclude_ungraded and task.get('is_scored') is False)
+
+
+def find_unlinked_study_records(units, tasks, unit_names=None):
+    """找出学习记录里未完成且计分/必修、但网页目录无对应入口的任务，按单元与顶层模块聚合。"""
+    if not units or not tasks:
+        return []
+    scanned_units = {t.get('_unit_id') for t in tasks if t.get('_unit_id')}
+    if not scanned_units:
+        return []
+    linked_keys = {
+        task_key(t.get('_unit_id'), t.get('section') or '', t.get('l1_title'))
+        for t in tasks if t.get('_unit_id')
+    }
+    unit_labels = {}
+    for t in tasks:
+        uid = t.get('_unit_id')
+        label = str(t.get('unit_label') or '').strip()
+        if uid and label and uid not in unit_labels:
+            unit_labels[uid] = label
+    api_names = unit_names or {}
+
+    grouped = defaultdict(list)
+    group_order = []
+
+    def visit(node, unit_id, parents, top_module):
+        if not isinstance(node, dict):
+            return
+        name = ' '.join(str(node.get(k) or '').strip() for k in ('caption', 'name')).strip()
+        key = (unit_id, tuple(_clean(p) for p in parents), _clean(name))
+        if name and key in linked_keys:
+            return
+        module_name = top_module or name
+        children = node.get('children')
+        if isinstance(children, list) and children:
+            next_parents = parents + ([name] if name else [])
+            for child in children:
+                visit(child, unit_id, next_parents, module_name)
+            return
+        if not (_is_leaf_node(node) and name):
+            return
+        is_important = (
+            node.get('scoreTaskFlag') is True
+            or node.get('required') is True
+            or node.get('isRequired') is True
+        )
+        progress = node.get('finishProgress')
+        is_done = type(progress) in (int, float) and progress >= 100
+        if not is_important or is_done:
+            return
+        group_key = (unit_id, module_name or name)
+        if group_key not in grouped:
+            group_order.append(group_key)
+        grouped[group_key].append(name)
+
+    for unit in units:
+        unit_id = unit.get('unit_id')
+        if not unit_id or unit_id not in scanned_units:
+            continue
+        for root in unit.get('tree', []):
+            if isinstance(root, dict) and root.get('nodeId') == unit_id and root.get('role') == 'unit':
+                for child in root.get('children', []):
+                    visit(child, unit_id, [], '')
+                break
+
+    results = []
+    for unit_id, module_name in group_order:
+        items = grouped[(unit_id, module_name)]
+        results.append({
+            'unit_id': unit_id,
+            'unit_name': unit_labels.get(unit_id) or api_names.get(unit_id) or str(unit_id),
+            'module': module_name,
+            'count': len(items),
+            'items': items,
+        })
+    return results
+
+
+def format_unlinked_study_record_warnings(groups, sample_limit=2):
+    warnings = []
+    for group in groups or []:
+        items = group.get('items') or []
+        sample = '、'.join(items[:sample_limit])
+        if len(items) > sample_limit:
+            sample += ' 等'
+        sample_part = f'（{sample}）' if sample else ''
+        warnings.append(
+            f"[警告] {group['unit_name']} 学习记录中有 {group['count']} 项「{group['module']}」"
+            f"必修/计分任务未完成{sample_part}，「教程目录」中无对应入口，"
+            f"请前往对应模块（如手机端 App）单独完成"
+        )
+    return warnings
