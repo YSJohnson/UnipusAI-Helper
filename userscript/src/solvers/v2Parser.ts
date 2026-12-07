@@ -276,9 +276,14 @@ const CHOICE_OPTION_SELECTOR =
 function extractOptions(root: Element, win?: Window | null): OptionItem[] {
   let raw = queryAllRaw(root, CHOICE_OPTION_SELECTOR);
   if (raw.length < 2 && isMultipleChoice(root, '', '')) {
-    const checkboxRaw = queryAllRaw(root, '.ant-checkbox-wrapper, [role="checkbox"]');
-    if (checkboxRaw.length >= 2) {
-      raw = checkboxRaw;
+    const antWrappers = queryAllRaw(root, '.ant-checkbox-wrapper');
+    if (antWrappers.length >= 2) {
+      raw = antWrappers;
+    } else {
+      const roleCheckboxes = queryAllRaw(root, '[role="checkbox"]');
+      if (roleCheckboxes.length >= 2) {
+        raw = roleCheckboxes;
+      }
     }
   }
   const seen = new Set<Element>();
@@ -1082,11 +1087,11 @@ export class V2QuestionParser {
           !videoTier.some((other) => other !== element && other.contains(element)),
       ),
     );
-    // 13. layout-container 含作答控件（含「点击选择」自定义 dropdown trigger）
+    // 13. layout-container 含可见作答控件（含「点击选择」自定义 dropdown trigger）
     containers.push(
       queryAll(target, '.layout-container', this.win).filter(
         (element) =>
-          element.querySelector(VIDEO_CONTROL_SELECTOR) !== null ||
+          pageWidgets.some((widget) => element.contains(widget)) ||
           this._hasClozeDropdownPlaceholder(element),
       ),
     );
