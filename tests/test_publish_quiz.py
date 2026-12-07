@@ -3,7 +3,7 @@ import io
 import threading
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 from UnipusAI_Helper import (
     AISolver,
@@ -1743,6 +1743,267 @@ class PublishQuizFlowTests(QuietQuizTests):
         self.assertTrue(
             mixed_solver._is_inline_glossary_audio_wrapper(mixed_sp, scope_title='Listening and Vocabulary')
         )
+
+    def test_publish_complete_jingdu_mode_opens_and_verifies_close(self):
+        solver = self._build_solver()
+        grp = MagicMock()
+        grp.get_attribute.return_value = 'rich_text_read_group'
+        jingdu_btn = MagicMock()
+        close_btn = MagicMock()
+        solver.driver.find_elements.return_value = [grp]
+        solver._publish_scoped_groups = MagicMock(return_value=[{'element': grp}])
+        exec_results = iter([
+            None,        # scrollIntoView(grp)
+            None,        # poll attempt 1 -> not rendered yet
+            jingdu_btn,  # poll attempt 2 -> found open button
+            0,           # count_overlays before open
+            close_btn,   # find_text -> primary text close button
+            True,        # verify -> closed
+        ])
+        solver.driver.execute_script.side_effect = lambda *a: next(exec_results)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), \
+                patch('UnipusAI_Helper.WebDriverHelper.safe_click', return_value=True) as click_mock, \
+                patch.object(solver.stop_requested, 'wait', return_value=False):
+            done = solver._publish_complete_jingdu_mode()
+
+        self.assertEqual(done, 1)
+        self.assertEqual(
+            click_mock.call_args_list,
+            [call(solver.driver, jingdu_btn), call(solver.driver, close_btn)],
+        )
+        open_js = solver.driver.execute_script.call_args_list[1].args[0]
+        self.assertLess(open_js.index('button, [role="button"]'), open_js.index('div, span'))
+        # Close/verify JS receives only primitive args (no live WebElements across clicks)
+        verify_args = solver.driver.execute_script.call_args_list[-1].args
+        self.assertEqual(verify_args[1], 'verify')
+        self.assertEqual(verify_args[3], 0)
+        output = buf.getvalue()
+        self.assertIn('已点击「打开精读模式」完成精读课文', output)
+        self.assertNotIn('Warning', output)
+
+    def test_publish_complete_jingdu_mode_fallback_icon_close_verified(self):
+        solver = self._build_solver()
+        grp = MagicMock()
+        grp.get_attribute.return_value = 'rich_text_read_group'
+        jingdu_btn = MagicMock()
+        icon_close_btn = MagicMock()
+        solver.driver.find_elements.return_value = [grp]
+        solver._publish_scoped_groups = MagicMock(return_value=[{'element': grp}])
+        exec_results = iter([
+            None,            # scrollIntoView(grp)
+            jingdu_btn,      # find open button
+            1,               # count_overlays -> 1 pre-existing drawer (plain int)
+            None,            # find_text -> icon-only close button missed
+            False,           # verify -> overlay still open
+            icon_close_btn,  # find_fallback -> icon close button inside newly opened overlay
+            True,            # verify -> closed
+        ])
+        solver.driver.execute_script.side_effect = lambda *a: next(exec_results)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), \
+                patch('UnipusAI_Helper.WebDriverHelper.safe_click', return_value=True) as click_mock, \
+                patch.object(solver.stop_requested, 'wait', return_value=False):
+            done = solver._publish_complete_jingdu_mode()
+
+        self.assertEqual(done, 1)
+        self.assertEqual(
+            click_mock.call_args_list,
+            [call(solver.driver, jingdu_btn), call(solver.driver, icon_close_btn)],
+        )
+        fallback_args = solver.driver.execute_script.call_args_list[-2].args
+        verify_args = solver.driver.execute_script.call_args_list[-1].args
+        self.assertEqual((fallback_args[1], fallback_args[3]), ('find_fallback', 1))
+        self.assertEqual((verify_args[1], verify_args[3]), ('verify', 1))
+        self.assertIn('已点击「打开精读模式」完成精读课文', buf.getvalue())
+        self.assertNotIn('Warning', buf.getvalue())
+
+    def test_publish_complete_jingdu_mode_returns_none_when_close_not_verified(self):
+        cases = (
+            ('icon_close_missed', None, [None, False, None]),
+            ('text_close_ineffective', MagicMock(), [False, None, False]),
+        )
+        for name, close_btn, tail_results in cases:
+            with self.subTest(case=name):
+                solver = self._build_solver()
+                grp = MagicMock()
+                grp.get_attribute.return_value = 'rich_text_read_group'
+                second_grp = MagicMock()
+                second_grp.get_attribute.return_value = 'rich_text_read_group'
+                jingdu_btn = MagicMock()
+                solver.driver.find_elements.return_value = [grp, second_grp]
+                solver._publish_scoped_groups = MagicMock(
+                    return_value=[{'element': grp}, {'element': second_grp}]
+                )
+                exec_results = iter([
+                    None,        # scrollIntoView(grp)
+                    jingdu_btn,  # find open button
+                    0,           # count_overlays
+                    *([close_btn, *tail_results] if close_btn is not None else tail_results),
+                ])
+                solver.driver.execute_script.side_effect = lambda *a: next(exec_results)
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf), \
+                        patch('UnipusAI_Helper.WebDriverHelper.safe_click', return_value=True) as click_mock, \
+                        patch.object(solver.stop_requested, 'wait', return_value=False):
+                    done = solver._publish_complete_jingdu_mode()
+
+                self.assertIsNone(done)
+                second_grp.get_attribute.assert_not_called()
+                expected_clicks = [call(solver.driver, jingdu_btn)]
+                if close_btn is not None:
+                    expected_clicks.append(call(solver.driver, close_btn))
+                self.assertEqual(click_mock.call_args_list, expected_clicks)
+                output = buf.getvalue()
+                self.assertIn('[Warning]', output)
+                self.assertIn('未能确认精读遮罩已关闭', output)
+        self.assertIn('elementFromPoint', AISolver._PUBLISH_JINGDU_JS)
+        self.assertIn('打开精读模式', AISolver._PUBLISH_JINGDU_JS)
+        self.assertIn('for (let i = overlays.length - 1; i >= preOverlays; i--)', AISolver._PUBLISH_JINGDU_JS)
+        self.assertIn('cy > window.innerHeight) return false;', AISolver._PUBLISH_JINGDU_JS)
+        self.assertIn('return !!topEl && (', AISolver._PUBLISH_JINGDU_JS)
+
+    def test_publish_process_content_aborts_before_question_groups_when_jingdu_close_fails(self):
+        solver = self._build_solver()
+        solver._publish_prepare_scope = MagicMock(return_value=True)
+        solver._answer_api_prepare = MagicMock(return_value=False)
+        solver._publish_expand_task_content = MagicMock(return_value=False)
+        solver._publish_process_quiz = MagicMock(return_value=None)
+        solver._publish_play_task_media = MagicMock(return_value=0)
+        solver._publish_processed_groups = set()
+        solver._publish_group_in_scope = MagicMock(return_value=True)
+        solver._publish_wait_group_rendered = MagicMock(return_value=True)
+
+        # Mixed page: a rich_text_read_group whose jingdu close fails + readable paragraph + answerable question group
+        jingdu_grp = MagicMock()
+        jingdu_grp.get_attribute.return_value = 'rich_text_read_group'
+        jingdu_btn = MagicMock()
+        para_node = MagicMock()
+        para_node.get_attribute.return_value = 'Reading passage paragraph'
+
+        q_group_el = MagicMock()
+        q_item = Question(
+            number=1,
+            text='1. Choose the best answer.',
+            q_type=QuestionType.SINGLE_CHOICE,
+            element=q_group_el,
+            group=q_group_el,
+            options=[Option(letter='A', text='Option A', element=MagicMock())],
+        )
+        solver.publish_parser.collect_groups.return_value = [
+            {'type': 'single_choice_group', 'kind': 'choice', 'element': q_group_el},
+        ]
+        solver.publish_parser.collect_passages.return_value = []
+        solver.publish_parser.group_submitted.return_value = False
+        solver.publish_parser.group_key.return_value = 'q1'
+        solver.publish_parser.unsupported = []
+        solver.publish_parser.group_direction.return_value = ''
+        solver.publish_parser.parse_group.return_value = [q_item]
+        solver.ai_client.ask.return_value = 'A'
+
+        def fake_find_elements(by, sel):
+            if sel == '[data-ipublish-question-group-type="rich_text_read_group"]':
+                return [jingdu_grp]
+            if sel == AISolver.PUBLISH_READ_NODE_CSS:
+                return [para_node]
+            return []
+
+        solver.driver.find_elements.side_effect = fake_find_elements
+        exec_results = iter([
+            None,        # scrollIntoView(jingdu_grp)
+            jingdu_btn,  # find open button
+            0,           # count_overlays
+            None,        # find_text -> missed
+            False,       # verify -> still open
+            None,        # find_fallback -> missed -> close returns False
+        ])
+        solver.driver.execute_script.side_effect = lambda *a: next(exec_results)
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), \
+                patch('UnipusAI_Helper.PublishFrameContext') as ctx, \
+                patch('UnipusAI_Helper.WebDriverHelper.safe_click', return_value=True) as click_mock, \
+                patch.object(solver.stop_requested, 'wait', return_value=False), \
+                patch.object(
+                    solver, '_publish_process_next_group',
+                    wraps=solver._publish_process_next_group,
+                ) as next_group_spy:
+            ctx.return_value.__enter__.return_value = SimpleNamespace(entered=True)
+            ok = solver._process_publish_content('Reading in detail')
+
+        self.assertFalse(ok)
+        ctx.return_value.__enter__.assert_called_once()
+        ctx.return_value.__exit__.assert_called_once()
+        self.assertEqual(click_mock.call_args_list, [call(solver.driver, jingdu_btn)])
+        find_selectors = [c.args[1] for c in solver.driver.find_elements.call_args_list]
+        self.assertEqual(find_selectors, ['[data-ipublish-question-group-type="rich_text_read_group"]'])
+        next_group_spy.assert_not_called()
+        solver.publish_parser.collect_groups.assert_not_called()
+        solver.publish_parser.parse_group.assert_not_called()
+        solver.ai_client.ask.assert_not_called()
+        solver.publish_executor.execute.assert_not_called()
+        solver.publish_executor.submit.assert_not_called()
+        solver._publish_play_task_media.assert_called_once()
+        output = buf.getvalue()
+        self.assertIn('[Warning]', output)
+        self.assertIn('未能确认精读遮罩已关闭', output)
+
+    def test_publish_read_task_selects_collapsible_block_and_list_nodes(self):
+        solver = self._build_solver()
+        collapsible = MagicMock()
+        collapsible.get_attribute.return_value = 'Vocabulary list item'
+        ul_node = MagicMock()
+        ul_node.get_attribute.return_value = 'Bullet point'
+        ol_node = MagicMock()
+        ol_node.get_attribute.return_value = 'Numbered point'
+        empty_node = MagicMock()
+        empty_node.get_attribute.return_value = '   '
+        question_node = MagicMock()
+        question_node.get_attribute.return_value = 'Inside question group'
+        all_nodes = [collapsible, ul_node, ol_node, empty_node, question_node]
+
+        solver.driver.find_elements.return_value = all_nodes
+        solver._publish_scoped_groups = MagicMock(
+            side_effect=lambda items: items
+        )
+        scrolled = []
+
+        def fake_exec(script, *args):
+            if 'data-ipublish-question-group-type' in script:
+                return 'single_choice_group' if args[0] is question_node else ''
+            if 'scrollIntoView' in script:
+                scrolled.append(args[0])
+            return None
+
+        solver.driver.execute_script.side_effect = fake_exec
+        with patch('UnipusAI_Helper.PublishFrameContext') as ctx, \
+                patch.object(solver, '_publish_complete_jingdu_mode', return_value=1), \
+                patch.object(solver.stop_requested, 'wait', return_value=False):
+            ctx.return_value.__enter__.return_value = SimpleNamespace(entered=True)
+            total = solver._publish_read_task()
+
+        self.assertEqual(total, 4)
+        self.assertEqual(scrolled, [collapsible, ul_node, ol_node])
+        selector = solver.driver.find_elements.call_args.args[1]
+        for expected in (
+            '.editor-content [data-lexical-node-type="base-paragraph"]',
+            '.editor-content [data-lexical-node-type="highlight-block"]',
+            '.editor-content [data-lexical-node-type="collapsible-block"]',
+            '.editor-content ul.editor-unordered-list > li',
+            '.editor-content ol.editor-ordered-list > li',
+            '.editor-content > ul:not(.editor-unordered-list)',
+            '.editor-content > ol:not(.editor-ordered-list)',
+        ):
+            self.assertIn(expected, selector)
+
+        # When jingdu close fails, _publish_read_task returns None without querying reading nodes
+        solver.driver.find_elements.reset_mock()
+        with patch('UnipusAI_Helper.PublishFrameContext') as ctx, \
+                patch.object(solver, '_publish_complete_jingdu_mode', return_value=None):
+            ctx.return_value.__enter__.return_value = SimpleNamespace(entered=True)
+            aborted = solver._publish_read_task()
+        self.assertIsNone(aborted)
+        solver.driver.find_elements.assert_not_called()
 
 
 if __name__ == '__main__':

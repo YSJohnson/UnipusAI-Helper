@@ -13620,15 +13620,148 @@ class AISolver:
     PUBLISH_READ_NODE_CSS = (
         '.editor-content [data-lexical-node-type="base-paragraph"], '
         '.editor-content [data-lexical-node-type="highlight-block"], '
+        '.editor-content [data-lexical-node-type="collapsible-block"], '
         '.editor-content ul.editor-unordered-list > li, '
-        '.editor-content ol.editor-ordered-list > li'
+        '.editor-content ol.editor-ordered-list > li, '
+        '.editor-content > ul:not(.editor-unordered-list), '
+        '.editor-content > ol:not(.editor-ordered-list)'
     )
     # 静态阅读/讨论区的正文也算“已阅读”，不应因为范围内没有可作答题组而误判为空
     PUBLISH_READ_SKIP_GROUP_TYPES = frozenset({'rich_text_read_group', 'discussion_group'})
 
+    _PUBLISH_JINGDU_CLOSE_TEXTS = ('关闭精读模式', '退出精读')
+    _PUBLISH_JINGDU_JS = r"""
+        const mode = arguments[0], closeTexts = arguments[1] || [], preOverlays = Number(arguments[2] || 0);
+        const vis = el => {
+            if (!el || !el.isConnected) return false;
+            const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+            return r.width > 0 && r.height > 0 && s.display !== 'none' &&
+                s.visibility !== 'hidden' && parseFloat(s.opacity || '1') > 0;
+        };
+        const visibleOverlays = () => [...document.querySelectorAll(
+            '[role="dialog"], .ant-modal-wrap, .ant-drawer-open, .ipublish-modal'
+        )].filter(vis);
+        const findCloseText = () => ['button, [role="button"]', 'a, span, div'].reduce((hit, sel) => hit ||
+            [...document.querySelectorAll(sel)].find(el => vis(el) && closeTexts.includes((el.innerText || '').trim())), null);
+        if (mode === 'count_overlays') return visibleOverlays().length;
+        if (mode === 'find_text') return findCloseText();
+        if (mode === 'find_fallback') {
+            const explicit = [...document.querySelectorAll('button, [role="button"], a, span, div')].find(el => {
+                if (!vis(el)) return false;
+                const lbl = (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '');
+                return lbl.includes('关闭精读') || lbl.includes('退出精读');
+            });
+            if (explicit) return explicit;
+            const closeSel = 'button.ant-modal-close, button.ant-drawer-close, [aria-label="Close"], [aria-label="关闭"], [title="关闭"]';
+            const overlays = visibleOverlays();
+            for (let i = overlays.length - 1; i >= preOverlays; i--) {
+                const btn = [...overlays[i].querySelectorAll(closeSel)].find(vis);
+                if (btn) return btn;
+            }
+            return null;
+        }
+        if (findCloseText() || visibleOverlays().length > preOverlays) return false;
+        return [...document.querySelectorAll('[data-ipublish-question-group-type="rich_text_read_group"]')].some(g => {
+            const byAttr = g.querySelector('[data-marker-progress-node="jingdukewen"]');
+            const btn = (byAttr && vis(byAttr) && !closeTexts.some(t => (byAttr.innerText || '').includes(t)))
+                ? byAttr
+                : ['button, [role="button"]', 'div, span'].reduce((hit, sel) => hit ||
+                    [...g.querySelectorAll(sel)].find(el => vis(el) && (el.innerText || '').trim() === '打开精读模式'), null);
+            if (!btn) return false;
+            const r = btn.getBoundingClientRect(), cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+            if (cx < 0 || cy < 0 || cx > window.innerWidth || cy > window.innerHeight) return false;
+            const topEl = document.elementFromPoint(cx, cy);
+            return !!topEl && (topEl === btn || btn.contains(topEl) || topEl.contains(btn));
+        });
+    """
+
+    def _publish_jingdu_js(self, mode: str, pre_overlays: int = 0):
+        try:
+            return self.driver.execute_script(
+                self._PUBLISH_JINGDU_JS, mode, list(self._PUBLISH_JINGDU_CLOSE_TEXTS), pre_overlays,
+            )
+        except Exception as exc:
+            print(f"    [Warning] 精读模式脚本执行失败({mode}): {str(exc)[:80]}")
+            return None
+
+    def _publish_close_jingdu_mode(self, pre_overlays: int) -> Optional[bool]:
+        """关闭精读模式并校验遮罩已消失或原按钮已恢复，收到停止信号返回 None。"""
+        primary_clicked = False
+        for mode in ('find_text', 'find_fallback'):
+            btn = self._publish_jingdu_js(mode, pre_overlays)
+            if btn is not None and WebDriverHelper.safe_click(self.driver, btn):
+                primary_clicked = primary_clicked or (mode == 'find_text')
+                if self.stop_requested.wait(0.5):
+                    return None
+            elif mode == 'find_fallback':
+                if not primary_clicked:
+                    return False
+                if self.stop_requested.wait(0.5):
+                    return None
+            if bool(self._publish_jingdu_js('verify', pre_overlays)):
+                return True
+        return False
+
+    def _publish_complete_jingdu_mode(self) -> Optional[int]:
+        """在 Reading in detail（rich_text_read_group）内点击「打开精读模式」完成精读课文节点；停止或关闭遮罩失败返回 None。"""
+        try:
+            groups = self.driver.find_elements(By.CSS_SELECTOR, '[data-ipublish-question-group-type="rich_text_read_group"]')
+        except Exception as exc:
+            print(f"    [Warning] 查找精读阅读组失败: {str(exc)[:80]}")
+            return 0
+        completed = 0
+        for state in self._publish_scoped_groups([{'element': g} for g in (groups or [])]):
+            if self._should_stop():
+                return None
+            grp = state['element']
+            try:
+                if grp.get_attribute('data-ipublish-question-group-type') != 'rich_text_read_group':
+                    continue
+                self.driver.execute_script('arguments[0].scrollIntoView({block:"center"});', grp)
+            except Exception as exc:
+                print(f"    [Warning] 定位精读阅读组失败: {str(exc)[:80]}")
+                continue
+            btn = None
+            for attempt in range(4):
+                try:
+                    btn = self.driver.execute_script(
+                        'const grp = arguments[0];'
+                        'return grp.querySelector(\'[data-marker-progress-node="jingdukewen"]\')'
+                        ' || [\'button, [role="button"]\', \'div, span\'].reduce((hit, sel) => hit || '
+                        '[...grp.querySelectorAll(sel)].find(x => (x.innerText || "").trim() === "打开精读模式"), null);',
+                        grp,
+                    )
+                except Exception as exc:
+                    print(f"    [Warning] 查找「打开精读模式」按钮失败: {str(exc)[:80]}")
+                    btn = None
+                if btn is not None:
+                    break
+                if attempt < 3 and self.stop_requested.wait(0.4):
+                    return None
+            if btn is None:
+                continue
+            count = self._publish_jingdu_js('count_overlays', 0)
+            pre_overlays = int(count) if isinstance(count, (int, float)) else 0
+            if not WebDriverHelper.safe_click(self.driver, btn):
+                continue
+            if self.stop_requested.wait(2.5):
+                return None
+            closed = self._publish_close_jingdu_mode(pre_overlays)
+            if closed is None:
+                return None
+            if not closed:
+                print("    [Warning] 已点击「打开精读模式」，但未能确认精读遮罩已关闭，中止当前任务以避免误操作")
+                return None
+            print("    已点击「打开精读模式」完成精读课文")
+            completed += 1
+        return completed
+
     def _publish_read_task(self):
         with PublishFrameContext(self.driver) as context:
             if not context.entered:
+                return None
+            jingdu_done = self._publish_complete_jingdu_mode()
+            if jingdu_done is None or self._should_stop():
                 return None
             try:
                 nodes = self.driver.find_elements(By.CSS_SELECTOR, self.PUBLISH_READ_NODE_CSS)
@@ -13643,7 +13776,7 @@ class AISolver:
                 except Exception:
                     nodes = []
             if not nodes:
-                return 0
+                return jingdu_done
             scoped = self._publish_scoped_groups([{'element': node} for node in nodes])
             count = 0
             for state in scoped:
@@ -13669,7 +13802,7 @@ class AISolver:
                 if self.stop_requested.wait(3):
                     return None
                 count += 1
-            return count
+            return jingdu_done + count
 
     # 只按词汇容器/发音控件识别短音频，不能仅凭时长判断，否则普通短听力会被误跳过
     PUBLISH_VOCAB_CONTEXT_HINTS = (
