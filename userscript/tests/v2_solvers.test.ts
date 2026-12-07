@@ -6246,4 +6246,36 @@ describe('v2 multi-page pagination & choice stem extraction regressions', () => 
     const ok = await exec.execute(questions[0], 'A,B');
     expect(ok).toBe(false);
   });
+
+  it('does not let Tier 12/14 swallow a hybrid video + MultipleChoice split page as VIDEO-only', () => {
+    const { win, doc } = createWindow(`
+      <div class="layout-direction-container">
+        <div class="component-htmlview">Read the statements. Then watch the video clip and check the reasons mentioned.</div>
+      </div>
+      <div class="layoutBody-container">
+        <div class="video-box">
+          <div class="video-js"><video src="https://local.cdn.unipus.cn/nhce_3_vls_1/U2_1_3_360P.mp4"></video></div>
+        </div>
+      </div>
+      <div class="pclayout--main-top-123">
+        <div class="MultipleChoice--container-456">
+          <div class="MultipleChoice--checkbox-item-abc">
+            <label class="ant-checkbox-wrapper"><span class="ant-checkbox"><input type="checkbox" /></span><span>A. Reason 1</span></label>
+          </div>
+          <div class="MultipleChoice--checkbox-item-abc">
+            <label class="ant-checkbox-wrapper"><span class="ant-checkbox"><input type="checkbox" /></span><span>B. Reason 2</span></label>
+          </div>
+          <div class="MultipleChoice--checkbox-item-abc">
+            <label class="ant-checkbox-wrapper"><span class="ant-checkbox"><input type="checkbox" /></span><span>C. Reason 3</span></label>
+          </div>
+        </div>
+      </div>
+    `);
+    const parser = new V2QuestionParser({ win });
+    const questions = parser.parseAll(doc);
+    expect(questions).toHaveLength(1);
+    expect(questions[0].q_type).toBe(QuestionType.MULTIPLE_CHOICE);
+    expect(questions[0].options?.map((o) => o.letter)).toEqual(['A', 'B', 'C']);
+    expect(parser.pageNeedsAnswer(doc).needsAnswer).toBe(true);
+  });
 });
