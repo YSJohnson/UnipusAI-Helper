@@ -224,6 +224,7 @@ class Config:
     answer_api_host: str = ""
     answer_api_timeout: float = 30.0
     update_check: bool = True
+    discussion_auto_comment: bool = False
 
     @property
     def ai_configured(self) -> bool:
@@ -281,6 +282,7 @@ class Config:
             answer_api_host=(data.get("answer_api_host") or "").strip(),
             answer_api_timeout=answer_api_timeout,
             update_check=_as_bool(data.get("update_check"), True),
+            discussion_auto_comment=_as_bool(data.get("discussion_auto_comment"), False),
         )
 
 
@@ -11212,6 +11214,10 @@ class AISolver:
             and (getattr(config, 'model', '') or '').strip()
         )
 
+    def _discussion_auto_comment_enabled(self) -> bool:
+        """讨论区自动评论默认关闭；关闭时不进入 iframe，也不发任何发帖请求。"""
+        return bool(getattr(getattr(self, 'config', None), 'discussion_auto_comment', False))
+
     def _tab_failure_status(self) -> str:
         outcome = getattr(self, '_last_tab_outcome', '')
         if outcome == 'needs_upload':
@@ -13416,6 +13422,10 @@ class AISolver:
             for q in questions:
                 if self._should_stop():
                     return False
+                if (q.q_type == QuestionType.DISCUSSION_BOARD
+                        and not self._discussion_auto_comment_enabled()):
+                    print("    讨论区自动评论已关闭，跳过")
+                    continue
                 for handler in self.content_handlers:
                     if self._should_stop():
                         return False
@@ -13851,6 +13861,10 @@ class AISolver:
         reading = self._publish_read_task()
         if reading is None:
             return False
+        discussion = self._publish_post_discussion()
+        if discussion is None:
+            return False
+        discussion_done = discussion in ('posted', 'already_posted')
 
         self._publish_log_task_snapshot(task_name)
 
@@ -13943,12 +13957,18 @@ class AISolver:
         if (not handled and not skipped and not upload_skipped and not rejected
                 and not record_skipped and not ai_skipped):
             if not videos and not reading:
+                if discussion_done:
+                    print("    本任务仅有讨论区内容，讨论区评论已完成")
+                    return not self._should_stop()
                 print(f"    {self._publish_no_content_reason()}")
                 self._publish_print_skip_diagnostics()
                 return False
             print("    本任务正文已浏览，请以课程目录显示的进度为准")
         if getattr(self, "_publish_media_failed", False):
             print("    有音视频节点未能播放，本任务保留未完成")
+            return False
+        if discussion == 'failed':
+            print("    讨论区评论未完成，本任务保留未完成")
             return False
         return (not self._should_stop() and not skipped and not upload_skipped
                 and not rejected and not record_skipped and not ai_skipped)
@@ -14139,6 +14159,237 @@ class AISolver:
                     return None
                 count += 1
             return jingdu_done + count
+
+    DISCUSSION_CACHE = os.path.join(BASE_DIR, '.cache', 'discussion_posted.json')
+    DISCUSSION_IFRAME_CSS = 'iframe[src*="bbs.unipus.cn"]'
+    DISCUSSION_TEXTAREA_CSS = (
+        'textarea.uai-bbs-ant-input, textarea[placeholder*="评论"], '
+        '.ds-discussion-bottom textarea'
+    )
+    DISCUSSION_SUBMIT_CSS = 'button.submit-btn, .btns-submit button'
+
+    def _discussion_ques_id(self, iframe) -> str:
+        try:
+            src = iframe.get_attribute('src') or ''
+            return (parse_qs(urlsplit(src).query).get('quesId') or [''])[0]
+        except Exception:
+            return ''
+
+    def _discussion_cache_key(self, ques_id: str, topic: str, iframe_src: str) -> str:
+        """讨论区去重键：优先 quesId；取不到时退化为内容/地址哈希，避免重复发帖。"""
+        if ques_id:
+            return ques_id
+        seed = re.sub(r'\s+', ' ', topic or '').strip()
+        if seed:
+            return 'topic:' + hashlib.sha1(seed.encode('utf-8')).hexdigest()[:16]
+        seed = (iframe_src or '').split('#')[0].strip()
+        if seed:
+            return 'src:' + hashlib.sha1(seed.encode('utf-8')).hexdigest()[:16]
+        return ''
+
+    def _discussion_has_own_comment(self, timeout: float = 0.6) -> bool:
+        """确认讨论区里是否已经有本账号的评论（有「删除」入口）。"""
+        script = """
+            const roots = document.querySelectorAll(
+                '[class*="recordList"], .discussion-cloud-recordList, .ds-discussion-reply');
+            return [...roots].some(root => [...root.querySelectorAll('*')].some(
+                el => el.getClientRects().length && (el.innerText || '').trim() === '删除'));
+        """
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            try:
+                if self.driver.execute_script(script):
+                    return True
+            except Exception:
+                return False
+            if time.monotonic() >= deadline:
+                return False
+            if self.stop_requested.wait(0.15):
+                return False
+
+    def _discussion_seen(self, ques_id: str) -> bool:
+        if not ques_id:
+            return False
+        cache = getattr(self, '_discussion_cache', None)
+        if cache is None:
+            try:
+                with open(self.DISCUSSION_CACHE, encoding='utf-8') as f:
+                    cache = json.load(f)
+            except Exception:
+                cache = {}
+            self._discussion_cache = cache
+        return ques_id in cache
+
+    def _mark_discussion_posted(self, ques_id: str) -> None:
+        if not ques_id:
+            return
+        cache = dict(getattr(self, '_discussion_cache', None) or {})
+        cache[ques_id] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        self._discussion_cache = cache
+        try:
+            os.makedirs(os.path.dirname(self.DISCUSSION_CACHE), exist_ok=True)
+            with open(self.DISCUSSION_CACHE, 'w', encoding='utf-8') as f:
+                json.dump(cache, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+    def _publish_post_discussion(self) -> Optional[str]:
+        """新版阅读器把讨论区放在 bbs.unipus.cn 的嵌套 iframe 里：识别后自动发一条英文评论。
+
+        返回可区分状态：disabled / not_present / no_ai / already_posted / posted / failed；
+        停止或窗口级异常返回 None。只有开关打开时才会进入 iframe 并发帖。
+        """
+        if not self._discussion_auto_comment_enabled():
+            return 'disabled'
+        try:
+            frame = PublishPlayer.find_frame(self.driver)
+            if frame is None:
+                return 'not_present'
+            self.driver.switch_to.frame(frame)
+            deadline = time.monotonic() + 5
+            ifr = None
+            while time.monotonic() < deadline:
+                try:
+                    candidates = self.driver.find_elements(
+                        By.CSS_SELECTOR, self.DISCUSSION_IFRAME_CSS)
+                except Exception:
+                    candidates = []
+                if candidates:
+                    ifr = candidates[0]
+                    break
+                if self.stop_requested.wait(0.4):
+                    return None
+            if ifr is None:
+                try:
+                    has_discussion_group = bool(self.driver.find_elements(
+                        By.CSS_SELECTOR,
+                        '[data-ipublish-question-group-type="discussion_group"]'))
+                except Exception:
+                    has_discussion_group = False
+                if has_discussion_group:
+                    print('    讨论区 iframe 未加载，跳过')
+                    return 'failed'
+                print('    未检测到 bbs.unipus.cn 讨论区 iframe，跳过')
+                return 'not_present'
+            if not self._ai_available():
+                print('    讨论区发帖需要 AI 作答，但未配置 AI 接口，跳过')
+                return 'no_ai'
+            topic = self.driver.execute_script("""
+                const ifr = document.querySelector('iframe[src*="bbs.unipus.cn"]');
+                const clean = t => (t || '').replace(/\\s+/g, ' ').trim();
+                const texts = [];
+                let node = ifr;
+                for (let i = 0; i < 6 && node; i++) {
+                    let prev = node.previousElementSibling;
+                    while (prev && texts.length < 3) {
+                        const t = clean(prev.innerText);
+                        if (t.length > 20) { texts.unshift(t); break; }
+                        prev = prev.previousElementSibling;
+                    }
+                    node = node.parentElement;
+                }
+                const heads = [...document.querySelectorAll('.editor-content h1, .editor-content h2, .editor-content h3')].slice(-2);
+                for (const h of heads) {
+                    const t = clean(h.innerText);
+                    if (t && texts.indexOf(t) < 0) texts.push(t);
+                }
+                return texts.join('\\n').slice(-900);
+            """) or ''
+            ques_id = self._discussion_ques_id(ifr)
+            iframe_src = ''
+            try:
+                iframe_src = ifr.get_attribute('src') or ''
+            except Exception:
+                pass
+            cache_key = self._discussion_cache_key(ques_id, topic, iframe_src)
+            if not cache_key:
+                print('    讨论区缺少可用的去重标识，为避免重复发帖跳过')
+                return 'failed'
+            if self._discussion_seen(cache_key):
+                print('    该讨论已发过评论，跳过')
+                return 'already_posted'
+            self.driver.switch_to.frame(ifr)
+            deadline = time.monotonic() + 6
+            textarea = None
+            while time.monotonic() < deadline:
+                try:
+                    candidates = self.driver.find_elements(
+                        By.CSS_SELECTOR, self.DISCUSSION_TEXTAREA_CSS)
+                except Exception:
+                    candidates = []
+                for el in candidates:
+                    try:
+                        if el.is_displayed():
+                            textarea = el
+                            break
+                    except Exception:
+                        continue
+                if textarea is not None:
+                    break
+                if self.stop_requested.wait(0.4):
+                    return None
+            if textarea is None:
+                print('    讨论区未找到评论输入框，跳过')
+                return 'failed'
+            if self._discussion_has_own_comment():
+                print('    讨论区已有本账号的评论，跳过')
+                self._mark_discussion_posted(cache_key)
+                return 'already_posted'
+            prompt = (f"【讨论题】{topic or '课程讨论'}\n\n"
+                      "请用英文写一段 60-90 词的讨论回复（观点明确、3 个要点、举一个具体例子），"
+                      "直接输出正文，不要标题、编号或解释。")
+            body = self.ai_client.ask(prompt, retry_count=2, stop_requested=self.stop_requested)
+            if not body:
+                print('    讨论区评论生成失败，跳过')
+                return 'failed'
+            body = re.sub(r'\s+', ' ', body).strip()[:1200]
+            print(f"    讨论区发帖：{body[:60]}")
+            self.driver.execute_script("""
+                const el = arguments[0], value = arguments[1];
+                el.focus();
+                const desc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value');
+                if (desc && desc.set) { desc.set.call(el, value); } else { el.value = value; }
+                el.dispatchEvent(new Event('input', {bubbles: true}));
+            """, textarea, body)
+            deadline = time.monotonic() + 5
+            clicked = False
+            while time.monotonic() < deadline:
+                for btn in self.driver.find_elements(
+                        By.CSS_SELECTOR, self.DISCUSSION_SUBMIT_CSS):
+                    try:
+                        if (btn.is_displayed() and not btn.get_attribute('disabled')
+                                and '发布' in re.sub(r'\s+', '', btn.text or '')):
+                            self.driver.execute_script('arguments[0].click();', btn)
+                            clicked = True
+                            break
+                    except Exception:
+                        continue
+                if clicked:
+                    break
+                if self.stop_requested.wait(0.4):
+                    return None
+            if not clicked:
+                print('    讨论区发布按钮未找到或未启用，跳过')
+                return 'failed'
+            self.stop_requested.wait(2.5)
+            shown = self.driver.execute_script(
+                'return (document.body.innerText || "").indexOf(arguments[0]) >= 0;', body[:40])
+            if shown:
+                print('    讨论区评论已发布')
+                self._mark_discussion_posted(cache_key)
+                return 'posted'
+            print('    讨论区发布后未检测到新评论，保留未确认')
+            return 'failed'
+        except Exception as exc:
+            if self._is_window_closed_error(exc) or self._is_fatal_driver_error(exc):
+                raise
+            print(f"    讨论区处理失败：{str(exc)[:80]}")
+            return 'failed'
+        finally:
+            try:
+                self.driver.switch_to.default_content()
+            except Exception:
+                pass
 
     # 只按词汇容器/发音控件识别短音频，不能仅凭时长判断，否则普通短听力会被误跳过
     PUBLISH_VOCAB_CONTEXT_HINTS = (

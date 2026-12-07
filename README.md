@@ -227,6 +227,7 @@ git pull
   "tts_proxy": "",
   "screenshot": false,
   "answer_api_enabled": true,
+  "discussion_auto_comment": false,
   "browser": "edge"
 }
 ```
@@ -266,6 +267,7 @@ git pull
 | `tts_proxy` | `""` | `edge-tts` 代理地址（如 `http://127.0.0.1:7890`） |
 | `token_full` | `""` | 认证兜底 Token，正常登录留空 |
 | `answer_api_enabled` | `true` | **[实验性]** 启用官方答案接口；设为 `false` 则纯 AI 作答 |
+| `discussion_auto_comment` | `false` | 讨论区自动评论：开启后进入 `bbs.unipus.cn` 讨论区发一条 AI 英文评论；同一任务只发一次，已发过会跳过 |
 | `debug_mode` | `false` | 开启调试日志 |
 
 </details>

@@ -19,5 +19,6 @@
   "screenshot": false,
   "answer_api_enabled": true,
   "update_check": true,
+  "discussion_auto_comment": false,
   "browser": "edge"
 }
