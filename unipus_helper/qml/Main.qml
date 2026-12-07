@@ -25,6 +25,7 @@ ApplicationWindow {
     readonly property bool compactHeight: height < 720
     readonly property var appState: workbench.state
     readonly property var summary: workbench.summary
+    readonly property var uploadTasks: (summary && summary.uploadTasks) ? summary.uploadTasks : []
     readonly property bool busy: !!appState.busy
     readonly property var reloader: typeof uiReloader !== "undefined" ? uiReloader : null
     ConfigEditor { id: settingsWindow; visible: false }
@@ -214,6 +215,7 @@ ApplicationWindow {
                 objectName: "courseOverview"; visible: window.currentPage === 0
                 Layout.fillWidth: true; Layout.bottomMargin: window.compactHeight ? 12 : 16
                 counts: summary.counts
+                leafCounts: summary.leaves || ({ done: 0, pending: 0, total: 0, excluded: 0 })
                 compact: window.width < 1100 || window.compactHeight
             }
             Rectangle {
