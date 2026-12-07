@@ -70,7 +70,7 @@ class PublishChoiceEmptyStemTests(_QuietTest):
         parser._stem_text = lambda _n, skip_class='': ''
         parser.group_direction = lambda _g: 'Part 1 News report'
         parser._question_type = lambda _n: 'single_choice'
-        parser._choice_options = lambda n: (
+        parser._choice_options = lambda n, group_type='': (
             [] if n is node3_empty_opts
             else [Option(letter='A', text='Opt A', element=None), Option(letter='B', text='Opt B', element=None)]
         )
@@ -90,7 +90,7 @@ class PublishChoiceEmptyStemTests(_QuietTest):
         parser._stem_text = lambda _n, skip_class='': ''
         parser.group_direction = lambda _g: 'Listen and choose the best answer.'
         parser._question_type = lambda _n: 'single_choice'
-        parser._choice_options = lambda _n: [
+        parser._choice_options = lambda _n, group_type='': [
             Option(letter='A', text='Yes', element=None),
             Option(letter='B', text='No', element=None),
         ]

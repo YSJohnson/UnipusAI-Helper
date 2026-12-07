@@ -134,12 +134,40 @@ class FillBlanksChoiceTests(Quiet):
         question, chips = self._parse_question()
         executor = PublishAnswerExecutor(driver=mock.MagicMock())
         executor._bank_chips = lambda q: chips
-        executor._place_bank_chip = lambda chip, blank, word: True
+        placed = []
+        executor._place_bank_chip = lambda chip, blank, word: placed.append(word) or True
         self.assertFalse(executor._fill_blanks_choice_group(question, '1.one 2.three'))
         self.assertIn('不在候选词池', self.stdout.getvalue())
+        self.assertEqual(placed, [])
+
+    def test_phrase_blank_filled_ignores_whitespace(self):
+        blank = FakeElement(text='in advance')
+        executor = PublishAnswerExecutor(driver=mock.MagicMock())
+        with mock.patch.object(helper.PublishPlayer, 'button_text',
+                               return_value='inadvance'):
+            self.assertTrue(executor._blank_filled(blank, 'in advance'))
 
 
 class TrueFalseEvaluationSortingMixedTests(Quiet):
+    def test_true_false_does_not_treat_false_as_true(self):
+        node = FakeElement(
+            children={
+                '[role="radio"]': [
+                    FakeElement(text='Select False'),
+                    FakeElement(text='Statement is not true'),
+                ]
+            })
+        parser = PublishQuestionParser(FakeDriver())
+        options = parser._true_false_options(node)
+        self.assertEqual([option.letter for option in options], ['F'])
+
+    def test_option_checked_honors_explicit_checked_false(self):
+        radio = FakeElement(attrs={'checked': 'false'})
+        option = Option('A', 'A', radio)
+        self.assertFalse(PublishAnswerExecutor._option_checked(option))
+        radio.attrs['checked'] = 'true'
+        self.assertTrue(PublishAnswerExecutor._option_checked(option))
+
     def test_true_false_uses_second_selector_when_first_missing(self):
         node = FakeElement(
             children={
@@ -235,27 +263,14 @@ class TrueFalseEvaluationSortingMixedTests(Quiet):
             self.assertTrue(executor._reorder_sorting_with_buttons(question, ['A', 'B']))
         self.assertEqual(order, ['A', 'B'])
 
-    def test_mixed_group_dispatches_per_question_type(self):
-        node_choice = FakeElement(attrs={
-            'data-question-id': 'q1', 'data-ipublish-question-type': 'single_choice'})
-        node_fill = FakeElement(attrs={
-            'data-question-id': 'q2', 'data-ipublish-question-type': 'fill_blanks'})
-        group = FakeElement(children={'[data-question-id]': [node_choice, node_fill]})
+    def test_multi_choice_question_type_enables_kind_fallback(self):
+        node = FakeElement(attrs={
+            'data-question-id': 'q1', 'data-ipublish-question-type': 'multi_choice'})
+        group = FakeElement(children={'[data-question-id]': [node]})
         parser = object.__new__(PublishQuestionParser)
         parser.driver = FakeDriver()
         parser.unsupported = []
-
-        def fake_parse(_group, kind, _group_type, start):
-            q_type = (QuestionType.SINGLE_CHOICE if kind == 'choice'
-                      else QuestionType.FILL_IN)
-            return [Question(number=start, text=kind, q_type=q_type, element=None,
-                             group=group)]
-
-        with mock.patch.object(parser, '_parse_kind', side_effect=fake_parse) as parse:
-            questions = parser.parse_group(group, 'multi_choice_group', 1)
-        kinds = [call.args[1] for call in parse.call_args_list]
-        self.assertEqual(kinds, ['choice', 'fill'])
-        self.assertEqual([q.number for q in questions], [1, 2])
+        self.assertEqual(parser._kind_from_questions(group), 'choice')
 
 
 class SelectorFallbackTests(Quiet):

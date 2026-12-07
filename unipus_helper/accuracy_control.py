@@ -519,6 +519,9 @@ class AccuracyController:
             return None
         if getattr(q, "is_evaluation", False):
             return None
+        # 拖拽选词的词块是唯一消费的：改写词形后既匹配不到词块，也可能重复使用同一词块
+        if getattr(q, "drag_blanks", None):
+            return None
 
         if q_name in ("SINGLE_CHOICE", "LISTENING_CHOICE", "VIDEO_CHOICE", "VOCABULARY_TEST"):
             options = list(getattr(q, "options", None) or [])

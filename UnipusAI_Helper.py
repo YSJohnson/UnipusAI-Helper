@@ -5152,8 +5152,11 @@ class PromptBuilder:
             lines.extend(EXPRESSION_BANK_HINTS)
         if q.banked_options:
             lines.append(f"   可选词: {', '.join(q.banked_options)}")
-            lines.append("   （只能从可选词中选择；必要时改变词形：单复数/时态/词性/派生词）")
-            lines.append("   （若空位位于句子开头，首字母必须大写，否则会扣分）")
+            if q.drag_blanks:
+                lines.append("   （只能从候选词块中原样选择，不要改变词形、单复数或大小写）")
+            else:
+                lines.append("   （只能从可选词中选择；必要时改变词形：单复数/时态/词性/派生词）")
+                lines.append("   （若空位位于句子开头，首字母必须大写，否则会扣分）")
         hints = [b for b in q.banked_blanks if b.get('hint')]
         contexts = [b for b in q.banked_blanks if b.get('context')]
 
@@ -7578,7 +7581,6 @@ class PublishV3Selectors:
         'div[class*="answer_option"]',
         '[role="radio"]',
         'button[class*="option"]',
-        'button',
     )
     BLANK_NODES = (
         'span[data-dig-empty-id]',
@@ -7592,7 +7594,6 @@ class PublishV3Selectors:
     )
     BANK_CHIPS = (
         '[data-option-value][draggable="true"]',
-        '[data-option-value]',
     )
     DROPDOWN_TRIGGERS = (
         '[class*="selectTrigger"]',
@@ -7633,11 +7634,6 @@ class PublishV3Selectors:
         '[role="radio"]',
         '[aria-posinset]',
         'input[type="radio"]',
-    )
-    FEATURE_NODES = (
-        '[class*="strongListView"]', '[role="radio"]', '[role="checkbox"]',
-        '[data-option-value]', '[data-dig-empty-id]', '[data-optionid][data-index]',
-        'input', 'textarea', 'select', 'button',
     )
 
 
@@ -7947,28 +7943,6 @@ class PublishTaskScope:
         return [state for state, included in zip(groups, result) if included]
 
 
-class _SingleNodeGroup:
-    """混排组内部使用：让解析器只看到一个小题节点，其余调用委托给真实题组。"""
-
-    def __init__(self, node, group):
-        self.node = node
-        self.group = group
-
-    def find_elements(self, by, value):
-        if value == PublishPlayer.QUESTION_CSS:
-            return [self.node]
-        return self.group.find_elements(by, value)
-
-    def find_element(self, by, value):
-        return self.group.find_element(by, value)
-
-    def get_attribute(self, name):
-        return self.group.get_attribute(name)
-
-    def is_displayed(self):
-        return self.group.is_displayed()
-
-
 class PublishQuestionParser:
 
     GROUP_KINDS = {
@@ -7997,6 +7971,7 @@ class PublishQuestionParser:
     QUESTION_TYPE_KINDS = {
         'single_choice': 'choice',
         'multiple_choice': 'choice',
+        'multi_choice': 'choice',
         'evaluation': 'choice',
         'true_false': 'true_false',
         'fill_blanks': 'fill',
@@ -8008,26 +7983,9 @@ class PublishQuestionParser:
         'oral_personal_state': 'record',
         'oral_sentence_scoop': 'record',
     }
-
-    # 混排组按子题类型分派时，用子题类型还原成对应的“组类型”语义
-    NODE_GROUP_TYPES = {
-        'single_choice': 'single_choice_group',
-        'multiple_choice': 'multi_choice_group',
-        'evaluation': 'evaluation_group',
-        'true_false': 'true_false_group',
-        'fill_blanks': 'fill_blanks_group',
-        'fill_blanks_choice': 'fill_blanks_choice_group',
-        'fill_blanks_dropdown': 'fill_blanks_dropdown_group',
-        'short_answer': 'short_answer_group',
-        'translation': 'translation_group',
-        'writing': 'writing_group',
-        'oral_personal_state': 'oral_personal_state_group',
-        'oral_sentence_scoop': 'oral_sentence_scoop_group',
-    }
     CHOICE_HEADER_SKIP = 'strongListView'
     EXPLANATION_PLACEHOLDERS = ('请输入',)
     TITLE_NOISE_WORDS = ('自动判题', 'AI判题', 'AI 判题', '计分', '已提交', '重新作答', '提交')
-    TRUE_FALSE_LABELS = {'T': ('T', 'TRUE', '正确'), 'F': ('F', 'FALSE', '错误')}
 
     def __init__(self, driver):
         self.driver = driver
@@ -8331,10 +8289,6 @@ class PublishQuestionParser:
             return ''
 
     def parse_group(self, group, group_type: str, start_number: int = 1) -> List[Question]:
-        nodes = self._question_nodes(group)
-        node_types = {self._question_type(node) for node in nodes} - {''}
-        if len(node_types) > 1:
-            return self._parse_mixed_group(group, nodes, group_type, start_number)
         kind = self.classify_group(group_type)
         if kind == 'unknown':
             kind = self._kind_from_questions(group)
@@ -8363,29 +8317,6 @@ class PublishQuestionParser:
         if kind != 'skip':
             self.unsupported.append(group_type)
         return []
-
-    def _parse_mixed_group(self, group, nodes, group_type: str,
-                           start_number: int) -> List[Question]:
-        """一个题组内混排多题型：按每个小题的 data-ipublish-question-type 分派。"""
-        default_kind = self.classify_group(group_type)
-        questions: List[Question] = []
-        for node in nodes:
-            question_type = self._question_type(node)
-            kind = self.QUESTION_TYPE_KINDS.get(question_type)
-            if not kind:
-                kind = default_kind
-            node_group_type = self.NODE_GROUP_TYPES.get(question_type, group_type)
-            proxy = _SingleNodeGroup(node, group)
-            parsed = self._parse_kind(proxy, kind, node_group_type,
-                                      start_number + len(questions))
-            for question in parsed:
-                question.number = start_number + len(questions)
-                question.group = group
-                questions.append(question)
-        if questions:
-            print(f"    [混排组] 按子题类型分派 {len(questions)} 道题："
-                  f"{', '.join(sorted({q.q_type.name for q in questions}))}")
-        return questions
 
     def _kind_from_questions(self, group) -> str:
         for node in self._question_nodes(group):
@@ -8438,10 +8369,7 @@ class PublishQuestionParser:
             g_key = ''
         nodes = self._question_nodes(group)
         for node in nodes:
-            buttons = node.find_elements(
-                By.CSS_SELECTOR,
-                '[class*="i-record_record-wave-wrapper"], [class*="result_re-record-wrapper"], '
-                '[class*="i-oral-reply_oral-base-re-record-wrapper"]')
+            buttons = _find_first_css(node, PublishV3Selectors.RECORD_BUTTONS)
             text = self._stem_text(node)
             if group_type == 'vocabulary_group':
                 words = node.find_elements(By.CSS_SELECTOR, '[class*="q-oral-vocabulary-content_word-text"]')
@@ -8476,7 +8404,7 @@ class PublishQuestionParser:
     def _parse_sequence(self, group, start_number: int) -> List[Question]:
         questions = []
         for node in self._question_nodes(group):
-            rows = node.find_elements(By.CSS_SELECTOR, '[data-optionid][data-index]')
+            rows = _find_first_css(node, PublishV3Selectors.SORT_ROWS)
             if not rows:
                 continue
             questions.append(Question(number=start_number + len(questions),
@@ -8515,11 +8443,24 @@ class PublishQuestionParser:
         rows = _find_first_css(node, PublishV3Selectors.CHOICE_ROWS)
         for row in rows:
             letter_elements = _find_first_css(row, PublishV3Selectors.CHOICE_LETTERS)
-            letter_element = letter_elements[0] if letter_elements else row
-            letter = self.element_text(letter_element, 8).strip().strip('.、):：')
-            if not letter:
+            if letter_elements:
+                letter_element = letter_elements[0]
+                letter = self.element_text(letter_element, 8).strip().strip('.、):：')
+            else:
+                # 没有强选项标签时，不能把整行文案当前 8 个字符当字母；
+                # 只接受行首的 A/B/C 或 aria-label 里的单字母。
+                letter_element = row
+                letter = ''
+                row_text = self.element_text(row, 40).strip()
+                match = re.match(r'^\s*([A-Za-z])\s*(?:[.、):：]|\s)', row_text)
+                if match:
+                    letter = match.group(1)
+            if not re.fullmatch(r'[A-Za-z]', letter or ''):
                 label = (row.get_attribute('aria-label') or '').strip()
-                letter = label[:8]
+                match = re.match(r'^\s*([A-Za-z])(?:\s|[.、):：]|$)', label)
+                letter = match.group(1) if match else ''
+            if not letter:
+                letter = chr(65 + len(options))
             option_text = ''
             for content in row.find_elements(By.CSS_SELECTOR, '.editor-content'):
                 option_text = self.element_text(content)
@@ -8527,8 +8468,6 @@ class PublishQuestionParser:
                     break
             if not option_text:
                 option_text = self.element_text(row, 300)
-            if not letter:
-                letter = chr(65 + len(options))
             try:
                 classes = ((letter_element.get_attribute('class') or '') + ' ' +
                            (row.get_attribute('class') or ''))
@@ -8568,17 +8507,25 @@ class PublishQuestionParser:
         options = []
         rows = _find_first_css(node, PublishV3Selectors.TRUE_FALSE_ROWS)
         for row in rows:
-            label = ' '.join(filter(None, (
+            raw = ' '.join(filter(None, (
                 self.element_text(row, 24),
                 (row.get_attribute('aria-label') or ''),
                 (row.get_attribute('title') or ''),
                 (row.get_attribute('data-value') or ''),
-            ))).strip().upper()
+            ))).strip()
+            label = re.sub(r'\s+', ' ', raw).upper()
+            tokens = set(re.findall(r'[A-Z]+', label))
             letter = ''
-            for candidate, labels in self.TRUE_FALSE_LABELS.items():
-                if any(item in label for item in labels):
-                    letter = candidate
-                    break
+            # 先判否定/完整词，避免 "Select False" / "Not true" 里的 T 被单字符误伤
+            if (tokens & {'FALSE', 'INCORRECT', 'WRONG', 'NO'} or '错误' in raw
+                    or re.search(r'\bNOT\s+TRUE\b', label)):
+                letter = 'F'
+            elif tokens & {'TRUE', 'CORRECT', 'YES'} or '正确' in raw:
+                letter = 'T'
+            elif 'T' in tokens:
+                letter = 'T'
+            elif 'F' in tokens:
+                letter = 'F'
             if not letter:
                 continue
             if any(option.letter == letter for option in options):
@@ -8613,10 +8560,8 @@ class PublishQuestionParser:
             blanks = _find_first_css(node, PublishV3Selectors.BLANK_NODES)
             inputs = self._blank_inputs(node, blanks=blanks)
             chips = _find_first_css(node, PublishV3Selectors.BANK_CHIPS)
-            # 拖拽选词：fill_blanks_choice_group 明确走拖拽；其他模板按“无输入框”兜底识别
-            is_drag_type = (group_type == 'fill_blanks_choice_group')
-            drag_blanks = (blanks if chips and blanks and (is_drag_type or not inputs)
-                           else [])
+            # 只有空位没有输入框时才走拖拽选词；带 <input> 的既有选词填空仍按输入框作答
+            drag_blanks = blanks if chips and blanks and not inputs else []
             if drag_blanks:
                 print(f"    [拖拽选词] 识别到 {len(blanks)} 个空位、"
                       f"{len(chips)} 个候选词块")
@@ -8799,8 +8744,11 @@ class PublishAnswerExecutor(AnswerExecutor):
     @staticmethod
     def _option_checked(option) -> bool:
         try:
-            return (str(option.element.get_attribute('aria-checked') or '').lower() == 'true'
-                    or option.element.get_attribute('checked') is not None)
+            if str(option.element.get_attribute('aria-checked') or '').lower() == 'true':
+                return True
+            checked = option.element.get_attribute('checked')
+            # checked="false" / checked="0" 不能因为属性存在就当成已选中
+            return checked is not None and str(checked).strip().lower() not in ('false', '0')
         except Exception:
             return False
 
@@ -9132,7 +9080,8 @@ class PublishAnswerExecutor(AnswerExecutor):
                 button = up if position > target_index else down
                 if button is None or not WebDriverHelper.safe_click(self.driver, button):
                     return False
-                time.sleep(0.2)
+                if self.stop_requested.wait(0.2):
+                    return False
         return [self._sorting_row_id(row) for row in self._sorting_rows(q)] == expected
 
     @staticmethod
@@ -9200,16 +9149,21 @@ class PublishAnswerExecutor(AnswerExecutor):
         if len(chips) < len(blanks):
             print(f"\t拖拽选词填空：候选词 {len(chips)} 个少于空位 {len(blanks)} 个，不填写")
             return False
+        # 先完成全部空位→词块的映射校验，再动页面，避免第 2 空缺词块时
+        # 第 1 空已经留下半成品。
         used = set()
+        placements = []
         for index, (blank, word) in enumerate(zip(blanks, completed), 1):
             chip = self._find_bank_chip(chips, word, used)
             if chip is None:
                 print(f"\t拖拽选词填空：答案「{word}」不在候选词池，不填写")
                 return False
+            placements.append((index, chip, blank, word))
+            used.add(id(chip))
+        for index, chip, blank, word in placements:
             if not self._place_bank_chip(chip, blank, word):
                 print(f"\t拖拽选词填空：空{index} 填入「{word}」失败，不提交")
                 return False
-            used.add(id(chip))
             print(f"\t空{index}: {word}")
         return True
 
@@ -9287,11 +9241,12 @@ class PublishAnswerExecutor(AnswerExecutor):
             text = PublishPlayer.button_text(blank)
         except Exception:
             text = ''
-        target = re.sub(r'\s+', ' ', word or '').strip()
+        # button_text 会去掉全部空白，短语答案（in advance）必须同样去空白比对，
+        # 否则拖拽成功也会被误判为未填入。
+        target = re.sub(r'\s+', '', word or '')
         if not target:
             return False
-        return re.search(r'(?<!\w)' + re.escape(target) + r'(?!\w)',
-                         text, re.IGNORECASE) is not None
+        return target.casefold() in re.sub(r'\s+', '', text).casefold()
 
     @staticmethod
     def _normalize_bank_word(text: str) -> str:
@@ -9875,7 +9830,10 @@ class PublishAnswerExecutor(AnswerExecutor):
         target = re.sub(r'\s+', '', (value or '')).lower()
         if not target:
             return False
-        selectors = PublishV3Selectors.DROPDOWN_OPTIONS + ('[class*="option"]',)
+        # 先找带 option 语义的类名，最后才退回裸 li，避免误点页面其它列表项
+        selectors = ('[class*="optionItem"]', '[class*="OptionItem"]',
+                     '[class*="option"]', '[role="option"]',
+                     '.ant-select-item-option', 'li')
         for css in selectors:
             try:
                 candidates = self.driver.find_elements(By.CSS_SELECTOR, css)
@@ -15168,6 +15126,17 @@ class AISolver:
         for question in questions:
             if any(opt.is_selected for opt in question.options):
                 return True
+            if question.drag_blanks:
+                for blank in question.drag_blanks:
+                    try:
+                        if blank.find_elements(By.CSS_SELECTOR, '[data-option-value]'):
+                            return True
+                        text = re.sub(r'\s+', '', PublishPlayer.button_text(blank))
+                    except Exception:
+                        continue
+                    if (text and not re.fullmatch(r'\d+', text)
+                            and text not in ('(', '（', '请选择', '选择答案')):
+                        return True
             if question.q_type == QuestionType.LINK_MATCH:
                 try:
                     if self.publish_executor._link_edge_count(question.group or question.element) > 0:
@@ -15627,7 +15596,8 @@ class AISolver:
                     questions = self.publish_parser.parse_group(state['element'], state['type'], 1)
                     nodes = self.publish_parser._question_nodes(state['element'])
                     mismatch_fill = any(
-                        q.q_type == QuestionType.FILL_IN and q.blank_count and q.blank_count != len(q.inputs)
+                        q.q_type == QuestionType.FILL_IN and not q.drag_blanks
+                        and q.blank_count and q.blank_count != len(q.inputs)
                         for q in questions
                     )
                     if (not questions
