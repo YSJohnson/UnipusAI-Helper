@@ -29,6 +29,7 @@ import { shouldSkipRecordQuestion } from '../core/recordSkip';
 import {
   completeBlankSpeakingLines,
   extractFiberReferenceText,
+  walkReactFibers,
   fillRecordBlankTemplate,
   hasBlankPlaceholder,
   insertOfficialPhraseIntoTemplate,
@@ -1003,7 +1004,7 @@ function buildScriptPrompt(question: Question, item: RecordItem, deps: SpeakingD
   const builder = deps.promptBuilder ?? new PromptBuilder();
   const target = Number(deps.targetSeconds ?? 89);
   const base = builder.buildSpeakingScript(
-    { ...question, text: itemText(item, question) || question.text },
+    { ...question, text: itemText(item, question) || item.prompt || question.text },
     String(question.directions ?? ''),
     target,
   );
@@ -1083,7 +1084,7 @@ function rowState(row: Element): RecordRowState {
   const scoreText = scoreNode ? textOf(scoreNode) : '';
   const scoreMatch = /(\d{1,3})/.exec(scoreText);
   const icon = row.querySelector(RECORD_BUTTON_SELECTOR);
-  const stop = Boolean(icon?.querySelector('svg rect[fill="currentColor"]'));
+  const stop = Boolean(icon?.querySelector('svg rect[fill="currentColor"], svg circle[stroke-dasharray]'));
   const audios = [...scope.querySelectorAll('audio')].filter((audio) => {
     if (audio.closest('.paragraphPlayerContainer')) return false;
     if (audio.closest('.record-button-wrap') && !audio.closest('.audio-replay')) return false;
@@ -1107,6 +1108,19 @@ function recordRowOf(button: Element): Element {
     button.parentElement ??
     button
   );
+}
+
+function videoDubRange(row: Element): { start: number; end: number } | null {
+  for (const fiber of walkReactFibers(row, 12)) {
+    const point = (fiber.memoizedProps as { point?: { start?: number; end?: number } } | undefined)
+      ?.point;
+    const { start, end } = point ?? {};
+    if (typeof start === 'number' && typeof end === 'number' &&
+      Number.isFinite(start) && Number.isFinite(end) && start >= 0 && end > start) {
+      return { start, end };
+    }
+  }
+  return null;
 }
 
 /** 逐句跟读 / 视频配音 / 自由口语：逐行虚拟麦克风录音（首轮 + 缺失行补录）。 */
@@ -1148,11 +1162,15 @@ export async function solveRecordItems(
   }
 
   const officialList = Array.isArray(deps.officialScripts) ? deps.officialScripts : [];
+  const dub = root.matches('.question-video-dub-pc') ? root : root.querySelector('.question-video-dub-pc');
+  const video = dub?.querySelector('video');
+  const videoUrl = video?.currentSrc || video?.src;
+  let dubAudio: Promise<AudioBuffer | undefined> | undefined;
   const blankMode = isBlankFillSpeakingContext(question, targets);
 
   const resolvedSources: ResolvedRecordLineSource[] = targets.map((target, index) => {
     const row = recordRowOf(target.button);
-    const mediaUrl = String(target.item.url ?? '') || audioSrc(row);
+    const mediaUrl = dub ? audioSrc(row.querySelector('.audio-origin')) : String(target.item.url ?? '') || audioSrc(row);
     const template = String(target.item.text ?? target.item.prompt ?? '').trim();
     const context = String(target.item.context ?? '');
     const wordBank = String(target.item.word_bank ?? '');
@@ -1317,9 +1335,31 @@ export async function solveRecordItems(
     const source = resolvedSources[index];
     const mediaUrl = source.mediaUrl;
     const ownText = mediaUrl ? '' : source.spokenText;
+    const range = dub ? videoDubRange(row) : null;
+    let clip: AudioBuffer | null = null;
+    if (range && videoUrl) {
+      dubAudio ??= (async () => {
+        const bytes = await (deps.fetchAudio ?? fetchAudioBytes)(videoUrl);
+        return bytes ? (await decodeBuffers(win, [bytes]))[0] : undefined;
+      })().catch(() => undefined);
+      const audio = await dubAudio;
+      if (audio && range.end <= audio.duration + 0.05) {
+        const start = Math.round(range.start * audio.sampleRate);
+        const end = Math.min(audio.length, Math.round(range.end * audio.sampleRate));
+        const mic = virtualMicOf(win);
+        if (mic && end > start) {
+          clip = mic.ctxOf().createBuffer(audio.numberOfChannels, end - start, audio.sampleRate);
+          for (let channel = 0; channel < audio.numberOfChannels; channel += 1) {
+            clip.copyToChannel(audio.getChannelData(channel).subarray(start, end), channel);
+          }
+        }
+      }
+    }
     let bytes: ArrayBuffer | null = null;
 
-    if (mediaUrl) {
+    if (clip) {
+      log(`   第 ${index + 1} 句使用视频原声`);
+    } else if (mediaUrl) {
       bytes = await (deps.fetchAudio ?? ((url) => fetchAudioBytes(url)))(mediaUrl);
     } else if (synthesizedCache.has(index)) {
       bytes = synthesizedCache.get(index) ?? null;
@@ -1365,7 +1405,7 @@ export async function solveRecordItems(
         synthesizedCache.set(index, bytes);
       }
     }
-    if (!bytes) {
+    if (!clip && !bytes) {
       log(`   第 ${index + 1} 句缺少音频，跳过该句`);
       return false;
     }
@@ -1376,22 +1416,32 @@ export async function solveRecordItems(
     let ok = false;
     for (const pad of pads) {
       if (deps.signal?.aborted) return false;
-      let clip = 0;
       try {
-        const loaded = await loadAudioIntoVirtualMic(
-          win,
-          bytes,
-          pad,
-          mediaUrl ? 0 : RECORD_MAX_SECONDS,
-        );
-        if (!loaded.ok) return false;
-        clip = loaded.dur ?? 0;
+        let duration: number;
+        if (clip) {
+          const mic = virtualMicOf(win);
+          if (!mic) return false;
+          mic.buf = clip;
+          mic.pad = pad;
+          mic.maxDur = 0;
+          mic.srcDur = clip.duration;
+          mic.dur = duration = clip.duration + pad;
+          mic.arm(true);
+        } else if (bytes) {
+          const loaded = await loadAudioIntoVirtualMic(
+            win, bytes, pad, mediaUrl ? 0 : RECORD_MAX_SECONDS,
+          );
+          if (!loaded.ok) return false;
+          duration = loaded.dur ?? 0;
+        } else {
+          return false;
+        }
         safeClick(button, win);
-        await sleepFn(Math.max(0, clip + 1.0) * 1000);
+        await sleepFn(Math.max(0, duration + 1.0) * 1000);
         // 仅当仍在录音态时才点停止（避免把第二次点击当成新的开始录音）
         if (rowState(row).stop) safeClick(button, win) || jsMouseClick(button, win);
 
-        const timeout = deps.recordFinishTimeoutMs ?? clamp(clip * 1.2, 30, 120) * 1000;
+        const timeout = deps.recordFinishTimeoutMs ?? clamp(duration * 1.2, 30, 120) * 1000;
         const finished = await waitFor(
           deps,
           () => {
@@ -1414,7 +1464,7 @@ export async function solveRecordItems(
         disarmVirtualMic(win);
       }
       if (ok) break;
-      log(`   第 ${index + 1} 句录音未通过（pad=${pad}s），${pad === RECORD_LEAD_PAD ? '换 1.3s 重试' : '放弃'}`);
+      log(`   第 ${index + 1} 句录音未通过（pad=${pad}s），${pads.length > 1 && pad === RECORD_LEAD_PAD ? '换 1.3s 重试' : '本轮结束'}`);
     }
     return ok;
   };

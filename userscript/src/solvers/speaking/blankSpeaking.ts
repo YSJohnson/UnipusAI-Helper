@@ -141,7 +141,7 @@ export function fillRecordBlankTemplate(template: string, answer: string): strin
   return cleanText(merged);
 }
 
-function* walkReactFibers(element: Element, maxDepth = 20): Generator<Record<string, unknown>> {
+export function* walkReactFibers(element: Element, maxDepth = 20): Generator<Record<string, unknown>> {
   const record = element as unknown as Record<string, unknown>;
   let fiber: unknown = null;
   try {

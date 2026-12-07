@@ -5,8 +5,8 @@
 </p>
 
 <p align="center">
-  <img alt="Userscript" src="https://img.shields.io/badge/userscript-v0.1.3%20Beta-007AFF">
-  <img alt="Desktop" src="https://img.shields.io/badge/desktop-v3.9.20-2561C7">
+  <img alt="Userscript" src="https://img.shields.io/badge/userscript-v0.1.4%20Beta-007AFF">
+  <img alt="Desktop" src="https://img.shields.io/badge/desktop-v3.9.21-2561C7">
   <img alt="Manager" src="https://img.shields.io/badge/manager-Tampermonkey%20%7C%20ScriptCat-43B02A">
   <img alt="AI" src="https://img.shields.io/badge/api-OpenAI%20Compatible-111111">
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-AGPLv3-blue.svg"></a>
@@ -28,9 +28,9 @@
 ## 版本选型
 
 > [!IMPORTANT]
-> **油猴脚本版（`v0.1.3`）** 是后续主线版本，零环境依赖、装好即用；目前仍处于早期迭代阶段，与 Python 桌面版同步维护，后期将全面转向油猴脚本版。欢迎提前使用并通过 Issue 反馈问题。
+> **油猴脚本版（`v0.1.4`）** 是后续主线版本，零环境依赖、装好即用；目前仍处于早期迭代阶段，与 Python 桌面版同步维护，后期将全面转向油猴脚本版。欢迎提前使用并通过 Issue 反馈问题。
 
-| 对比项 | 油猴脚本版（`v0.1.3`） | Python 桌面版（`v3.9.20`） |
+| 对比项 | 油猴脚本版（`v0.1.4`） | Python 桌面版（`v3.9.21`） |
 | --- | --- | --- |
 | **适用场景** | **推荐首选**，开箱即用 | 需要本地离线 Whisper 转写或本地 TTS |
 | **运行依赖** | 浏览器 + Tampermonkey / ScriptCat | Python 3.9+、Selenium、FFmpeg、浏览器驱动 |
@@ -125,7 +125,7 @@
 
 ## Python 桌面版
 
-Python 桌面版（`v3.9.20`）适合需要本地离线 Whisper 转写或本地 TTS 的场景，详细安装、配置与图文教程见下方折叠内容：
+Python 桌面版（`v3.9.21`）适合需要本地离线 Whisper 转写或本地 TTS 的场景，详细安装、配置与图文教程见下方折叠内容：
 
 <p align="center">
   <img src="docs/images/1.png" alt="UnipusAI-Helper Python 桌面工作台" width="860" />
@@ -369,27 +369,23 @@ UnipusAI-Helper/
 
 近期版本摘要（完整记录见 [CHANGELOG.md](CHANGELOG.md)）：
 
-### Userscript v0.1.3（2026-12-05）
+### Userscript v0.1.4（2026-12-07）
 
-- `[fix]` 完善《新视野大学英语（第四版）读写教程1、3》的下拉填空、含中文注释词库及多页词库作答
-- `[fix]` 修复音频播放器覆盖静音与倍速设置的问题
-- `[fix]` 提交确认识别平台业务错误，并等待本次答题小结刷新后读取成绩
-- `[fix]` 修复视频弹题成绩读取与媒体任务完成日志
-- `[fix]` 修复《新视野大学英语（第四版）视听说教程2》词汇跟读已有录音时反复重录第一条的问题，并补齐录音页自动提交（[#95](https://github.com/YSJohnson/UnipusAI-Helper/issues/95)）
+- `[fix]` 视频配音按每句台词的时间段截取教材原声，修复前置配音任务无法完成的问题（[#93](https://github.com/YSJohnson/UnipusAI-Helper/issues/93)）
+- `[feat]` 支持按词库补全挖空口语题，并合并朗读多行对话
+- `[fix]` 修复图片下拉选错仍判成功、空位填写顺序错误的问题
+- `[feat]` 新增模型、语音识别和语音合成服务预设
 
-### Userscript v0.1.2（2026-12-05）
+以下省略 10 条，详见 [CHANGELOG.md](CHANGELOG.md)。
 
-- `[fix]` 修复视频播放完成后后续翻页题目被跳过的问题（[#82](https://github.com/YSJohnson/UnipusAI-Helper/issues/82)）
-- `[fix]` 修复选择式选词填空（Banked cloze）卡死或无法作答的问题（[#82](https://github.com/YSJohnson/UnipusAI-Helper/issues/82)）
-- `[fix]` 修复含小数、数字或时间的填空答案被误删前缀及官方答案拆分异常的问题（[#92](https://github.com/YSJohnson/UnipusAI-Helper/issues/92)）
+### Python 桌面版 v3.9.21（2026-12-07）
 
-### Userscript v0.1.1（2026-12-04）
+- `[fix]` 修复教材视频逐句配音和旧播放器首屏加载问题（[#93](https://github.com/YSJohnson/UnipusAI-Helper/issues/93)）
+- `[fix]` 支持横向轮播小测，交卷后核对本轮判分和最终成绩提交结果
+- `[feat]` 工作台展示叶子进度和待上传任务，并按平台目录状态核对完成结果
+- `[feat]` 配置界面支持检测 API 连通性并获取模型列表
 
-- `[feat]` 新增量表滑块评估题自动作答与提交
-- `[feat]` 新增多文件 / 附件上传题与已提交解析视图自动识别并跳过
-- `[fix]` 修复拖拽排序题 0 分交卷与弹窗答题视频漏点提交问题
-- `[fix]` 修复新版 UAI BBS 讨论区发帖失败及音频精读页播放异常问题
-- `[fix]` 修复目录页批量跳转误报无反应、播放器重复初始化、跨页上下文残留与过期单元误判重做问题
+以下省略 9 条，详见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 

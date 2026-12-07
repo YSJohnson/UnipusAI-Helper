@@ -1241,6 +1241,61 @@ describe('media and speaking solvers', () => {
     expect(clickCount.value).toBeGreaterThan(0);
   });
 
+  it('records each video dubbing cue from the original soundtrack with TTS disabled', async () => {
+    const { win, doc } = createWindow(`
+      <div class="question-video-dub-pc question-abs-question">
+        <video src="https://cdn/dub.mp4"></video>
+        <div class="question-common-abs-reply">
+          ${['First cue', 'Second cue'].map((line) => `
+            <div class="item"><div class="score"></div>
+              <div class="component-htmlview">${line}</div>
+              <div class="operate"><button class="button-record"></button>
+                <div class="question-audio"><audio src="https://cdn/previous.mp3"></audio></div>
+              </div>
+            </div>`).join('')}
+        </div>
+      </div>
+    `);
+    const clock = fakeClock();
+    const fetchAudio = vi.fn(async () => new Uint8Array([1]).buffer);
+    const samples = [0, 1, 2, 3, 4, 5, 6, 7];
+    const audio = {
+      duration: 4, length: samples.length, numberOfChannels: 1, sampleRate: 2,
+      getChannelData: () => Float32Array.from(samples),
+    };
+    const mic = {
+      ...fakeVirtualMic(),
+      buf: null as { samples: Float32Array } | null,
+      ctxOf: () => ({
+        decodeAudioData: async () => audio,
+        createBuffer: (_channels: number, length: number, rate: number) => {
+          const samples = new Float32Array(length);
+          return { samples, duration: length / rate, copyToChannel: (data: Float32Array) => samples.set(data) };
+        },
+      }),
+    };
+    (win as unknown as { __ucRec: unknown }).__ucRec = mic;
+    const recorded: number[][] = [];
+    [...doc.querySelectorAll('.item')].forEach((row, index) => {
+      Object.assign(row, {
+        '__reactFiber$test': { return: { memoizedProps: { point: { start: index * 2, end: index * 2 + 1 } } } },
+      });
+      row.querySelector('.button-record')!.addEventListener('click', () => {
+        recorded.push(Array.from(mic.buf?.samples ?? []));
+        row.querySelector('.score')!.textContent = '95';
+      });
+    });
+    const questions = new V2QuestionParser({ win }).parseAll(doc);
+    const question = questions.find((item) => item.q_type === QuestionType.RECORD)!;
+    expect(await solveRecordQuestion(question, {
+      win, fetchAudio, config: baseConfig({ tts_engine: 'off' }),
+      now: clock.now, sleepFn: (ms) => clock.sleepFn(ms),
+    })).toBe('done');
+    expect(fetchAudio).toHaveBeenCalledOnce();
+    expect(fetchAudio).toHaveBeenCalledWith('https://cdn/dub.mp4');
+    expect(recorded).toEqual([[0, 1], [4, 5]]);
+  });
+
   it('parses sentence recording rows with scores and text outside the button group', () => {
     const { win, doc } = createWindow(`
       <div class="layoutBody-container">
@@ -1588,6 +1643,52 @@ describe('media and speaking solvers', () => {
       sleepFn: async () => undefined,
     });
     expect(outcome).toBe('skipped_no_ai');
+  });
+
+  it('uses the personal speaking prompt for script generation instead of reading the recorder text', async () => {
+    const { win, doc } = createWindow(`
+      <div class="p-oral-personal-state"><div class="oral-personal-state-wrapper">
+        <div class="oral-personal-state-sentence-container">
+          <div class="component-htmlview">What would you change about university education?</div>
+        </div>
+        <div class="oral-personal-state__reply"><div class="record-button-group">
+          <div class="count-down-time">02:00</div><button class="button-record">结束录音</button>
+        </div></div>
+      </div></div>
+    `);
+    const question = new V2QuestionParser({ win }).parseAll(doc)[0];
+    expect(question.element?.className).toBe('p-oral-personal-state');
+    expect(question.record_items?.[0]).toMatchObject({
+      text: '', prompt: 'What would you change about university education?',
+    });
+    expect(question.needs_speech_script).toBe(true);
+    const ask = vi.fn(async () => 'I would introduce more project-based learning.');
+    const synthesize = vi.fn(async () => new Uint8Array([1]).buffer);
+    (win as unknown as { __ucRec: unknown }).__ucRec = fakeVirtualMic();
+    const button = doc.querySelector('.button-record')!;
+    let clicks = 0;
+    button.addEventListener('click', () => {
+      clicks += 1;
+      if (clicks === 1) {
+        button.innerHTML = '<svg><circle stroke-dasharray="100" /></svg>';
+      } else {
+        button.innerHTML = '';
+        doc.querySelector('.p-oral-personal-state')!.insertAdjacentHTML(
+          'beforeend', '<span class="score_layout">90</span>',
+        );
+      }
+    });
+    const clock = fakeClock();
+    expect(await solveRecordQuestion(question, {
+      win, aiClient: { ask }, synthesizer: { synthesize },
+      now: clock.now, sleepFn: (ms) => clock.sleepFn(ms),
+    })).toBe('done');
+    expect(ask).toHaveBeenCalledWith(
+      expect.stringContaining('What would you change about university education?'),
+      expect.any(Object),
+    );
+    expect(synthesize).toHaveBeenCalledWith('I would introduce more project-based learning.');
+    expect(clicks).toBe(2);
   });
 });
 

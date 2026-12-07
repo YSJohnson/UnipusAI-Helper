@@ -1134,13 +1134,13 @@ export class V2QuestionParser {
     const seen = new Set<Element>();
     for (const button of queryAll(doc, RECORD_BUTTON_SELECTOR, this.win)) {
       let node: Element | null = button.closest(
-        '.oral-study-sentence, .oral-paragraph-container, .question-video-dub-pc .question-common-abs-reply > .item',
+        '.oral-study-sentence, .oral-paragraph-container, .p-oral-personal-state, .question-video-dub-pc .question-common-abs-reply > .item',
       ) ?? button;
       let depth = 0;
       while (node && depth < 10) {
         const cls = classOf(node);
         if (
-          /oral-study-sentence|oral-paragraph-container|record-button-group|layoutBody-container|question-video-dub-pc/.test(
+          /oral-study-sentence|oral-paragraph-container|p-oral-personal-state|record-button-group|layoutBody-container|question-video-dub-pc/.test(
             cls,
           ) ||
           cls.includes('question-')
@@ -1508,6 +1508,9 @@ export class V2QuestionParser {
   private _parseRecord(container: Element): ParseResult {
     const buttons = this._visible(container, RECORD_BUTTON_SELECTOR);
     if (!buttons.length) return null;
+    const personalPrompt = container.querySelector(
+      '.oral-personal-state-sentence-container, .oral-personal-state-oral-container',
+    );
     // P1-12：只有真存在 `.vocabulary-wrapper` 时才打词汇标，不能仅凭 class 名含 vocabulary
     const vocabWrapper = matchesAny(container, '.vocabulary-wrapper')
       ? container
@@ -1872,10 +1875,10 @@ export class V2QuestionParser {
       const fallbackPrompt =
         stripScoreNoise(textOf(container.querySelector('.component-htmlview'))) || '';
       items.push({
-        text: sentence,
+        text: personalPrompt ? '' : sentence,
         url,
         lines: linesOf(scope).slice(0, 6),
-        prompt: sentence ? '' : fallbackPrompt,
+        prompt: personalPrompt ? textOf(personalPrompt) : sentence ? '' : fallbackPrompt,
         context: dialogueContext,
         word_bank: wordBankText || undefined,
         group_type: vocabWrapper ? 'vocabulary_group' : undefined,

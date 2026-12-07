@@ -969,6 +969,20 @@ describe('navigator submit safety', () => {
     );
   });
 
+  it('checks the current lock state before opening a task', async () => {
+    const { win, doc } = createWindow(`
+      <div class="taskItemInnerLayout"><span class="taskTypeName">Task A</span><span class="taskPassStateTip">已锁定</span></div>
+    `);
+    const task = makeTask({ l1_title: 'Task A', section: '' });
+    const click = vi.fn();
+    const options = { doc, win, click, verifyOpenMs: 0, sleepFn: async () => {} };
+    await expect(openCatalogTask(task, options)).resolves.toBe('locked');
+    expect(click).not.toHaveBeenCalled();
+    doc.querySelector('.taskPassStateTip')!.textContent = '未开始';
+    await expect(openCatalogTask(task, options)).resolves.toBe('opened');
+    expect(click).toHaveBeenCalledOnce();
+  });
+
   it('opens the correct same-name task through unit selection', async () => {
     const { win, doc } = createWindow(`
       <div class="unitTabScrollContainer">

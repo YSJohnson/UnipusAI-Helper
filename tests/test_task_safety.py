@@ -129,6 +129,41 @@ class TaskCompletionTests(QuietTests):
         solver.parser.parse_all.return_value = ([], '')
         self.assertFalse(self.process(solver))
 
+    def test_delayed_v2_first_page_is_retried_before_answering(self):
+        solver = solver_stub()
+        solver.driver.current_url = 'https://ucontent.unipus.cn/#/course-v2:book/courseware/task'
+        solver.parser.non_answer_containers = 0
+        ready = solver.parser.parse_all.return_value
+        solver.parser.parse_all.side_effect = [([], ''), ready]
+        self.assertTrue(self.process(solver))
+        solver.stop_requested.wait.assert_called_once_with(0.5)
+        solver.executor.submit.assert_called_once()
+
+    def test_video_dubbing_uses_original_media_and_passes_the_cue_to_the_mic(self):
+        driver = MagicMock()
+        container = MagicMock()
+        row = MagicMock()
+        container.find_elements.return_value = [row]
+        row.find_element.return_value.text = 'A cue from the original video.'
+        url = 'https://ucontent.cdn.unipus.cn/video.mp4'
+        cue = {'start': 11.474, 'end': 16.498}
+        driver.execute_script.return_value = [{'url': url, **cue}]
+        question = m.VideoDubStrategy().parse(container, driver, 1)
+        self.assertFalse(question.needs_speech_script)
+        executor = MagicMock(spec=m.AnswerExecutor)
+        executor.driver = driver
+        executor.RECORD_LEAD_PAD = 0.8
+        executor.RECORD_RETRY_PAD = 1.3
+        executor.RECORD_MIN_SCORE = 60
+        executor._download_record_audio.return_value = b'video'
+        executor._wait_record_finish.return_value = {'score': 92}
+        driver.execute_async_script.return_value = {'ok': True, 'dur': 5.8}
+        with patch.object(m.WebDriverHelper, 'safe_click', return_value=True):
+            self.assertTrue(m.AnswerExecutor._record_one_item(executor, question, 0))
+        executor._download_record_audio.assert_called_once_with(url)
+        executor._speech_audio.assert_not_called()
+        driver.execute_async_script.assert_called_once_with(m.RECORD_MIC_JS, 'dmlkZW8=', 0.8, 0.0, cue)
+
     def test_incomplete_parse_prevents_answering_and_submission(self):
         solver = solver_stub()
         solver.parser.incomplete = True
@@ -1178,6 +1213,15 @@ class UnitSelectionTests(QuietTests):
         self.assertEqual(status, 'skipped')
         self.assertEqual(solver.driver.get.call_count, 1)
         solver._wait_task_page_opened.assert_not_called()
+
+    def test_current_locked_task_never_opens_player(self):
+        solver, container, tab = self.selected_solver()
+        solver.driver.execute_script.return_value = [
+            {'index': 0, 'name': 'Practicing', 'section': 'Collocation', 'status': '已锁定'}]
+        with patch.object(m, 'WebDriverWait') as wait, patch.object(m, 'select_course_unit'):
+            wait.return_value.until.return_value = container
+            self.assertEqual(m.AISolver._process_selected_tab(solver, tab, 1, 2, 'Chapter', 'directory'), 'error')
+        solver._process_tab_with_accumulation.assert_not_called()
 
     def test_scan_does_not_label_old_tasks_as_locked_unit(self):
         catalog = CourseCatalogMixin()

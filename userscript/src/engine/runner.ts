@@ -1548,6 +1548,11 @@ export class AppRunner {
           break;
         }
         this._session.setActiveTask('');
+        if (result === 'locked') {
+          this._session.markTaskFailed(taskId);
+          this._logger.warn(`任务仍未解锁，请先完成前置学习任务，已保留勾选：${task.l1_title || task.display}`);
+          continue;
+        }
         if (result === 'not_opened') {
           // 点击已执行但页面没动（弹窗被拦 / 节点已卸载）：记失败保留勾选并继续下一个，
           // 绝不把 activeTaskId 留在会话里，否则接力轮询会永久卡死。

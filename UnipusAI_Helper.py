@@ -101,7 +101,7 @@ gui_log_queue = queue.Queue()
 
 DEBUG_MODE = False
 
-APP_VERSION = "3.9.20"
+APP_VERSION = "3.9.21"
 
 DEFAULT_LOGIN_URL = "https://uai.unipus.cn/sso/index.html?service=https%3A%2F%2Fucloud.unipus.cn%2Fhome"
 UCLOUD_HOME_URL = "https://ucloud.unipus.cn/home"
@@ -2645,6 +2645,7 @@ const done = arguments[arguments.length - 1];
 const b64 = arguments[0] || '';
 const pad = (typeof arguments[1] === 'number') ? arguments[1] : 0.8;
 const maxDur = (typeof arguments[2] === 'number') ? arguments[2] : 0;
+const range = arguments[3] !== done ? arguments[3] : null;
 (async () => {
   const api = window.__ucRec;
   if (!api) { done({ ok: false, err: 'bootstrap missing' }); return; }
@@ -2655,7 +2656,19 @@ const maxDur = (typeof arguments[2] === 'number') ? arguments[2] : 0;
   const raw = atob(b64);
   const u8 = new Uint8Array(raw.length);
   for (let i = 0; i < raw.length; i++) u8[i] = raw.charCodeAt(i);
-  const buf = await ctx.decodeAudioData(u8.buffer);
+  let buf = await ctx.decodeAudioData(u8.buffer);
+  if (range) {
+    const start = Math.round(range.start * buf.sampleRate);
+    const end = Math.min(buf.length, Math.round(range.end * buf.sampleRate));
+    if (end <= start || range.end > buf.duration + 0.05) {
+      done({ ok: false, err: 'invalid video cue' }); return;
+    }
+    const clip = ctx.createBuffer(buf.numberOfChannels, end - start, buf.sampleRate);
+    for (let channel = 0; channel < buf.numberOfChannels; channel++) {
+      clip.copyToChannel(buf.getChannelData(channel).subarray(start, end), channel);
+    }
+    buf = clip;
+  }
   api.buf = buf;
   api.srcDur = buf.duration;
   const usable = maxDur > 0 ? Math.min(buf.duration, maxDur) : buf.duration;
@@ -3328,6 +3341,26 @@ class VideoDubStrategy(QuestionParserStrategy):
                 return None
 
         rows = container.find_elements(By.CSS_SELECTOR, self.ROW_SELECTOR)
+        try:
+            cues = driver.execute_script("""
+                const root = arguments[0];
+                const video = root.querySelector('video');
+                const url = video?.currentSrc || video?.src || '';
+                if (!/^https?:/i.test(url)) return [];
+                return arguments[1].map(row => {
+                    const key = Object.keys(row).find(k => k.startsWith('__reactFiber$'));
+                    for (let fiber = row[key], depth = 0; fiber && depth < 12;
+                         fiber = fiber.return, depth++) {
+                        const {start, end} = fiber.memoizedProps?.point || {};
+                        if (Number.isFinite(start) && Number.isFinite(end) && start >= 0 && end > start) {
+                            return {url, start, end};
+                        }
+                    }
+                    return null;
+                });
+            """, container, rows) or []
+        except Exception:
+            cues = []
         items = []
         for idx, row in enumerate(rows):
             try:
@@ -3347,6 +3380,10 @@ class VideoDubStrategy(QuestionParserStrategy):
                 'element': row,
                 'row_index': idx,
             })
+            if idx < len(cues) and cues[idx]:
+                items[-1]['url'] = cues[idx]['url']
+                items[-1]['video_cue'] = {key: cues[idx][key] for key in ('start', 'end')}
+                items[-1]['needs_tts'] = False
         if not items:
             return None
 
@@ -6088,6 +6125,7 @@ class AnswerExecutor:
             return False
         item = items[idx]
         url = (item.get('url') or '').strip()
+        video_cue = item.get('video_cue')
         max_dur = 0.0
         if url:
             data = self._download_record_audio(url)
@@ -6106,7 +6144,10 @@ class AnswerExecutor:
         last_state = None
         pads = (self.RECORD_LEAD_PAD, self.RECORD_RETRY_PAD) if url else (self.RECORD_LEAD_PAD,)
         for pad in pads:
-            state = self.driver.execute_async_script(RECORD_MIC_JS, payload, pad, max_dur)
+            args = (payload, pad, max_dur)
+            if video_cue:
+                args += (video_cue,)
+            state = self.driver.execute_async_script(RECORD_MIC_JS, *args)
             if not state or not state.get("ok"):
                 print(f"\t第 {idx + 1} 条: 音频注入失败 {state}")
                 return False
@@ -11771,12 +11812,19 @@ class AISolver:
                 from unipus_helper.course_catalog import CourseCatalogMixin
                 task_rows = self.driver.execute_script(CourseCatalogMixin.READ_TASKS_JS) or []
                 expected_section = tab.get('_section_title', tab.get('section', ''))
-                matching_indices = {row['index'] for row in task_rows
+                matching_rows = {row['index']: row for row in task_rows
                                     if (row.get('name') or '').strip() == tab_name
                                     and (row.get('section') or '').strip() == expected_section}
+                occurrence = tab.get('_name_occurrence', 0)
+                same_name = [row for row in task_rows if (row.get('name') or '').strip() == tab_name]
+                if 0 <= occurrence < len(same_name):
+                    target = same_name[occurrence]
+                    if (target.get('index') in matching_rows
+                            and str(target.get('status') or '').strip().lower() in ('已锁定', 'locked')):
+                        print("    任务仍未解锁，请先完成前置学习任务")
+                        return 'error'
                 chapter_clicked = self._click_publish_task_by_name(
-                    tab_name, matching_indices, course_home_url,
-                    name_occurrence=tab.get('_name_occurrence', 0))
+                    tab_name, set(matching_rows), course_home_url, name_occurrence=occurrence)
             except Exception as e:
                 print(f"    重新定位章节失败: {_format_webdriver_error(e, self.driver)}")
 
@@ -13035,6 +13083,7 @@ class AISolver:
         total_answered = 0
         total_record_skipped = 0
         last_questions_signature = ""
+        ready_retries = 0
 
         while True:
             if self._should_stop():
@@ -13066,6 +13115,15 @@ class AISolver:
             if self.parser.incomplete:
                 print("    本页有交互题未能解析，停止当前任务")
                 return False
+            if (page_num == 1 and not questions and ready_retries < 12
+                    and self.parser.non_answer_containers == 0
+                    and 'course-v2:' in str(self.driver.current_url)):
+                if ready_retries == 0:
+                    print("    正在等待播放器加载题目...")
+                ready_retries += 1
+                if self.stop_requested.wait(0.5):
+                    return False
+                continue
             if self._should_stop():
                 return False
             self._harvest_vocabulary()

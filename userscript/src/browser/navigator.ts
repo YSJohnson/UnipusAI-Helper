@@ -47,7 +47,7 @@ import {
  * `'not_opened'`：点击已执行但页面既未跳转也无任何播放器/目录变化（弹窗拦截、
  * 命中过期节点）；调用方记失败并继续下一个任务，**不得**死锁。
  */
-export type OpenTaskResult = 'opened' | 'skipped' | 'not_ready' | 'not_opened';
+export type OpenTaskResult = 'opened' | 'skipped' | 'not_ready' | 'not_opened' | 'locked';
 
 /** 对齐 Python `_wait_for_unit_container`。 */
 export const DEFAULT_WAIT_FOR_UNITS_MS = 12000;
@@ -562,6 +562,9 @@ export async function openCatalogTask(
     return 'skipped';
   }
 
+  if (/^(已锁定|locked)$/i.test(target.status.trim())) {
+    return 'locked';
+  }
   const element = target.nameElement ?? target.element;
   // `<a target="_blank">` 的默认动作不经过 `window.open`，开新标签页后本页永远等不到跳转证据
   // （判 `not_opened` 并留下孤儿标签页）。点击前统一改成同标签页打开。
