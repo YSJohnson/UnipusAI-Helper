@@ -4,6 +4,36 @@
 
 ---
 
+## Userscript v0.1.5（2026-12-07）
+
+优化新版模型与服务商配置、日志作用域管理，并集中修复 v2 多选与 v3 口语录音、题组媒体及连线题作答问题。
+
+- `[feat]` 设置页将「选择提供商」调整至大模型 API 首位（首项为「自定义 OpenAI 兼容接口」，内置 DeepSeek / OpenAI / OpenRouter / 阿里云百炼 / 硅基流动 5 家预设），新增「拉取模型清单」（`GET /models`）与可选模型下拉框，并在 `@connect` 补充 `openrouter.ai`（issue #152）
+- `[fix]` 兼容新版 OpenAI 模型参数，在接口拒绝 `max_tokens` 或自定义 `temperature` 时自动降级为 `max_completion_tokens` / 省略温度并记住当前会话策略；补充 HTTP 403 地区受限识别与错误摘要展示（issue #152）
+- `[refactor]` 精简 STT / TTS 预设并补齐关闭 STT 选项，跨域名切换服务商时自动清空旧密钥与旧模型 ID
+- `[fix]` 持久化日志改为按标签页作用域隔离并加入过期淘汰机制，修复关闭标签页重开后残留历史日志的问题
+- `[fix]` 泛化旧版播放器多选题 CSS Modules 选择器，补全内层复选框点击、选中态校验与 `.ant-checkbox-wrapper` 题干剥离，阻止纯视频容器吞并混合页多选题（PR #154）
+- `[fix]` 剥离 `<audio>` / `<video>` 回退提示文案，避免朗读与语音合成误读浏览器提示文本，并补充 `debug_mode` 下的语音合成失败诊断信息（issue #123）
+- `[feat]` 课程扫描补充学习记录差集检测，对网页目录无入口的未完成必修/计分任务给出告警提示（issue #87）
+- `[fix]` 修复 v3 多录音小题中途 DOM 重渲染后沿用脱离文档旧引用导致仅完成第一题或停止录音失败的问题（issue #141）
+- `[fix]` 修复 v3 题组内长音频在查答案前静默播完导致的长时间阻塞，改为仅对题组外任务级媒体播完并补充播放日志、题组内媒体短预播 3 秒
+- `[fix]` 修复 v3 React Flow 连线题在沙箱环境下构造鼠标/指针事件 `view` 参数报错导致连线无响应的问题，补充全 realm PointerCapture 打桩、滚动定位与双轮拖拽重试，并优先取题组说明避免无障碍提示混入题干
+- **致谢**：感谢 [@JieZhiF](https://github.com/JieZhiF)（PR #154）、[@Site02](https://github.com/Site02)（issue #152）、[@t2x-f5i](https://github.com/t2x-f5i)（issue #141）、[@dotfrankruan](https://github.com/dotfrankruan)（issue #123）与 [@Kaiserunix](https://github.com/Kaiserunix)（issue #87）。
+
+---
+
+## v3.9.22（2026-12-07）
+
+兼容 OpenAI 新一代模型参数，补齐学习记录未挂接任务告警，并修复 v3 多录音小题失效与无题干听力选择题丢题问题。
+
+- `[fix]` 主作答、视频弹窗题分析与配置页探活支持 `max_tokens` 自动降级为 `max_completion_tokens`、自动省略不支持的 `temperature` 并记住当前会话策略，补充 HTTP 403 地区受限识别与 400 错误摘要展示（issue #152）
+- `[feat]` 课程目录扫描新增学习记录差集检测，对网页目录无入口的未完成必修/计分任务输出告警提示（issue #87）
+- `[fix]` 修复 v3 无文字题干的多小题听力单选/多选题被整组丢弃的问题（issue #141）
+- `[fix]` 为 v3 录音题补充题组与小题 ID 重定位恢复机制，提交前无条件按 key 重新定位题组，并在视口已达标时跳过 `setDeviceMetricsOverride`，修复多录音小题元素失效及仅完成第一题的问题（issue #141）
+- **致谢**：感谢 [@Site02](https://github.com/Site02)（issue #152）、[@t2x-f5i](https://github.com/t2x-f5i)（issue #141）与 [@Kaiserunix](https://github.com/Kaiserunix)（issue #87）。
+
+---
+
 ## Userscript v0.1.4（2026-12-07）
 
 - `[fix]` 修复《新视野大学英语（第四版）视听说教程2》前置配音任务无法完成的问题，按每句台词的时间段截取教材原声，并识别开放口语题干和录音倒计时（issue #93）
