@@ -7,9 +7,18 @@
   "model": "",
   "max_tokens": 32768,
   "temperature": 0.3,
+  "record_score_threshold": 70,
+  "score_threshold": 80,
+  "target_accuracy": 100,
+  "skip_record_mode": "off",
   "token_full": "",
   "debug_mode": false,
   "tts_engine": "auto",
   "tts_voice": "",
-  "tts_proxy": ""
+  "tts_proxy": "",
+  "screenshot": false,
+  "answer_api_enabled": true,
+  "update_check": true,
+  "retry_low_score": true,
+  "browser": "edge"
 }
