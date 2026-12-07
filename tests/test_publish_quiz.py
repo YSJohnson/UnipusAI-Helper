@@ -1950,6 +1950,8 @@ class PublishQuizFlowTests(QuietQuizTests):
 
     def test_publish_read_task_selects_collapsible_block_and_list_nodes(self):
         solver = self._build_solver()
+        solver.config = SimpleNamespace(read_dwell_seconds=1.5,
+                                        read_total_timeout=1200.0)
         collapsible = MagicMock()
         collapsible.get_attribute.return_value = 'Vocabulary list item'
         ul_node = MagicMock()
@@ -1980,9 +1982,11 @@ class PublishQuizFlowTests(QuietQuizTests):
                 patch.object(solver, '_publish_complete_jingdu_mode', return_value=1), \
                 patch.object(solver.stop_requested, 'wait', return_value=False):
             ctx.return_value.__enter__.return_value = SimpleNamespace(entered=True)
-            total = solver._publish_read_task()
+            result = solver._publish_read_task()
 
-        self.assertEqual(total, 4)
+        self.assertEqual(result.count, 4)
+        self.assertEqual(result.total, 4)
+        self.assertTrue(result.complete)
         self.assertEqual(scrolled, [collapsible, ul_node, ol_node])
         selector = solver.driver.find_elements.call_args.args[1]
         for expected in (

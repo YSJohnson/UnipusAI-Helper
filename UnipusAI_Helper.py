@@ -224,6 +224,9 @@ class Config:
     answer_api_host: str = ""
     answer_api_timeout: float = 30.0
     update_check: bool = True
+    # 正文结算：每个正文节点的停留时长、整篇任务的总时长硬上限（秒）
+    read_dwell_seconds: float = 1.5
+    read_total_timeout: float = 1200.0
 
     @property
     def ai_configured(self) -> bool:
@@ -251,6 +254,17 @@ class Config:
         except (ValueError, TypeError):
             answer_api_timeout = 30.0
         answer_api_timeout = min(120.0, max(5.0, answer_api_timeout))
+        try:
+            read_dwell_seconds = float(data.get("read_dwell_seconds") or 1.5)
+        except (ValueError, TypeError):
+            read_dwell_seconds = 1.5
+        read_dwell_seconds = min(5.0, max(0.5, read_dwell_seconds))
+        try:
+            read_total_timeout = float(data.get("read_total_timeout") or 1200.0)
+        except (ValueError, TypeError):
+            read_total_timeout = 1200.0
+        # 正文结算总时长硬上限放宽到 20 分钟；实际每任务上限按节点数动态计算
+        read_total_timeout = min(1200.0, max(180.0, read_total_timeout))
         global DEBUG_MODE
         DEBUG_MODE = data.get("debug_mode", False)
         return cls(
@@ -281,6 +295,8 @@ class Config:
             answer_api_host=(data.get("answer_api_host") or "").strip(),
             answer_api_timeout=answer_api_timeout,
             update_check=_as_bool(data.get("update_check"), True),
+            read_dwell_seconds=read_dwell_seconds,
+            read_total_timeout=read_total_timeout,
         )
 
 
@@ -11119,6 +11135,21 @@ def _describe_submit_timeout_state(driver, net_state: Optional[Dict[str, Any]] =
     return ' | '.join(parts)
 
 
+@dataclass(frozen=True)
+class PublishReadResult:
+    """正文结算结果：已浏览段数与平台完成结论分开，避免“读到一半”被当作完成。"""
+
+    count: int
+    total: int
+    complete: bool
+    reason: str = ''
+    # 页面是否存在正文节点；纯视频任务没有阅读要求，不能因 total=0 判失败
+    required: bool = True
+
+    def __bool__(self):
+        return self.count > 0
+
+
 class AISolver:
 
     # 只有“正文锚点还没渲染出来”才适合换标签页重开；其余锚点错误属于数据问题，重开无用。
@@ -11163,6 +11194,8 @@ class AISolver:
         self._publish_processed_groups: set = set()
         self._publish_scope: Optional[PublishTaskScope] = None
         self._publish_scope_url: str = ''
+        # 当前处理中的目录行（含扫描时读取的 _leaf_nodes），供正文结算筛未完成叶子
+        self._current_tab: Dict[str, Any] = {}
         # 已处理的音视频节点（按锚点去重），支持多轮遍历时只处理新增节点
         self._publish_played_media_keys: set = set()
         self._publish_media_failed = False
@@ -12017,6 +12050,7 @@ class AISolver:
                               _retry: bool = True) -> str:
         tab_name = tab.get('l1_title', 'unknown')
         self._current_task_section = str(tab.get('section') or tab.get('l2_title') or '')
+        self._current_tab = tab
 
         if self._should_stop():
             return 'stopped'
@@ -13848,7 +13882,7 @@ class AISolver:
             return False
         if videos:
             self._last_question_types = set(getattr(self, '_last_question_types', None) or ()) | {QuestionType.VIDEO}
-        reading = self._publish_read_task()
+        reading = self._publish_read_task(task_name)
         if reading is None:
             return False
 
@@ -13942,11 +13976,18 @@ class AISolver:
             return False
         if (not handled and not skipped and not upload_skipped and not rejected
                 and not record_skipped and not ai_skipped):
-            if not videos and not reading:
+            if not videos and not reading and not reading.complete:
                 print(f"    {self._publish_no_content_reason()}")
                 self._publish_print_skip_diagnostics()
                 return False
-            print("    本任务正文已浏览，请以课程目录显示的进度为准")
+            # 纯视频任务没有正文节点，属于“无阅读要求”；只有存在正文但未结算才算失败
+            if reading.required and not reading.complete:
+                print(f"    正文未完成结算：{reading.reason or '页面未确认完成'}，保留未确认")
+                return False
+            if reading:
+                print("    本任务正文已逐段浏览并回读页面进度，最终以页面显示进度为准")
+            elif videos:
+                print("    本任务仅包含视频，视频已播放完成")
         if getattr(self, "_publish_media_failed", False):
             print("    有音视频节点未能播放，本任务保留未完成")
             return False
@@ -13957,13 +13998,94 @@ class AISolver:
         '.editor-content [data-lexical-node-type="base-paragraph"], '
         '.editor-content [data-lexical-node-type="highlight-block"], '
         '.editor-content [data-lexical-node-type="collapsible-block"], '
-        '.editor-content ul.editor-unordered-list > li, '
+        '.editor-content [data-lexical-node-type="heading"], '
+        '.editor-content [data-lexical-node-type="h1"], '
+        '.editor-content [data-lexical-node-type="h2"], '
+        '.editor-content [data-lexical-node-type="h3"], '
+        '.editor-content [data-lexical-node-type="h4"], '        '.editor-content ul.editor-unordered-list > li, '
         '.editor-content ol.editor-ordered-list > li, '
         '.editor-content > ul:not(.editor-unordered-list), '
         '.editor-content > ol:not(.editor-ordered-list)'
     )
     # 静态阅读/讨论区的正文也算“已阅读”，不应因为范围内没有可作答题组而误判为空
     PUBLISH_READ_SKIP_GROUP_TYPES = frozenset({'rich_text_read_group', 'discussion_group'})
+    # 精读课文入口：只打开阅读视图，不提交、不产生成绩
+    PUBLISH_READ_INTENSIVE_ENTRY_CSS = '[data-marker-progress-node="jingdukewen"]'
+    PUBLISH_READ_INTENSIVE_ENTRY_FALLBACK_CSS = (
+        'button, a, [role="button"], [data-marker-progress-node], '
+        'div[class*="rich-sentences"]'
+    )
+    PUBLISH_READ_INTENSIVE_PANEL_CSS = (
+        '[class*="rich-sentences_rich-sentences-wrapper"]'
+    )
+    # 每个正文节点进入视口后的停留时长；整篇任务按节点数动态估算上限
+    PUBLISH_READ_DWELL_SECONDS = 1.5
+    PUBLISH_READ_TOTAL_TIMEOUT = 1200.0
+    PUBLISH_READ_MIN_TIMEOUT_SECONDS = 180.0
+    PUBLISH_READ_MAX_TIMEOUT_SECONDS = 1200.0
+    # 滚动过程中回读目标叶子进度的节流：每 N 个节点或每 N 秒检查一次
+    PUBLISH_READ_PROGRESS_CHECK_NODES = 10
+    PUBLISH_READ_PROGRESS_CHECK_SECONDS = 15.0
+    PUBLISH_READ_TASK_STATE_JS = r"""
+        const clean = t => (t || '').replace(/\s+/g, ' ').trim();
+        const name = clean(arguments[0]);
+        const hash = (location.hash || '').replace(/^#/, '');
+        const chapter = (location.pathname.match(/\/chapter\/([^/?#]+)/) || [])[1] || '';
+        const items = [...document.querySelectorAll('[data-marker-id]')];
+        const titleOf = el => {
+            const title = el.querySelector(
+                '[class*="i-tree-menu_title-flex"], [class*="title-flex"]');
+            return clean((title && title.innerText) || '');
+        };
+        const info = el => {
+            const right = el.querySelector('[data-marker-area="right"]');
+            return {
+                found: true,
+                marker: el.getAttribute('data-marker-id') || '',
+                text: titleOf(el) || clean(el.innerText).slice(0, 100),
+                state: clean(right ? (right.getAttribute('title') || '') : ''),
+                finishedIcon: !!(right && right.querySelector('img[src*="finished"]')),
+            };
+        };
+        let picked = null;
+        if (hash) {
+            picked = items.find(el =>
+                (el.getAttribute('data-marker-id') || '').endsWith('#' + hash));
+        }
+        if (!picked && name) {
+            const scoped = items.filter(el =>
+                (el.getAttribute('data-marker-id') || '').startsWith(chapter));
+            picked = scoped.find(el => titleOf(el) === name)
+                || scoped.find(el => titleOf(el).indexOf(name) >= 0);
+        }
+        return picked ? info(picked) : {found: false, hash: hash, chapter: chapter};
+    """
+    # 词表等进度节点直接取 DOM 上的 nodeId，避免依赖目录叶子映射
+    PUBLISH_READ_PROGRESS_NODE_JS = r"""
+        const clean = t => (t || '').replace(/\s+/g, ' ').trim();
+        return [...document.querySelectorAll('[data-marker-progress-node]')].map(el => {
+            const nodeId = clean(el.getAttribute('data-marker-progress-node'));
+            if (!nodeId || nodeId === 'jingdukewen') return null;
+            const state = clean(
+                el.getAttribute('data-marker-progress-state')
+                || el.getAttribute('data-marker-state')
+                || el.getAttribute('data-progress')
+                || el.getAttribute('title') || '');
+            const rawPercent = el.getAttribute('data-progress-percent')
+                || el.getAttribute('data-finish-progress');
+            const percent = (rawPercent === null || rawPercent === '')
+                ? NaN : Number(rawPercent);
+            const finished = (/已完成|完成/.test(state)
+                && !/未完成|未开始|进行中/.test(state))
+                || (Number.isFinite(percent) && percent >= 100);
+            return {
+                nodeId: nodeId,
+                name: clean(el.innerText).slice(0, 80),
+                state: state,
+                finished: finished,
+            };
+        }).filter(Boolean);
+    """
 
     _PUBLISH_JINGDU_CLOSE_TEXTS = ('关闭精读模式', '退出精读')
     _PUBLISH_JINGDU_JS = r"""
@@ -14092,13 +14214,246 @@ class AISolver:
             completed += 1
         return completed
 
-    def _publish_read_task(self):
+    def _publish_read_dwell_seconds(self) -> float:
+        try:
+            value = float(getattr(self.config, 'read_dwell_seconds',
+                                   self.PUBLISH_READ_DWELL_SECONDS))
+        except (TypeError, ValueError):
+            value = self.PUBLISH_READ_DWELL_SECONDS
+        return min(5.0, max(0.5, value))
+
+    def _publish_read_total_timeout(self) -> float:
+        try:
+            value = float(getattr(self.config, 'read_total_timeout',
+                                   self.PUBLISH_READ_TOTAL_TIMEOUT))
+        except (TypeError, ValueError):
+            value = self.PUBLISH_READ_TOTAL_TIMEOUT
+        return min(self.PUBLISH_READ_MAX_TIMEOUT_SECONDS,
+                   max(self.PUBLISH_READ_MIN_TIMEOUT_SECONDS, value))
+
+    def _publish_read_task_limit(self, node_count: int, dwell: float) -> float:
+        """按节点数动态估算本任务上限：N × dwell × 1.2 + 30，夹在 180–1200 秒。"""
+        dynamic = max(0, int(node_count)) * float(dwell) * 1.2 + 30.0
+        limit = min(self.PUBLISH_READ_MAX_TIMEOUT_SECONDS,
+                    max(self.PUBLISH_READ_MIN_TIMEOUT_SECONDS, dynamic))
+        return min(self._publish_read_total_timeout(), limit)
+
+    @staticmethod
+    def _publish_element_visible(element) -> bool:
+        try:
+            return bool(element.is_displayed())
+        except Exception:
+            return False
+
+    def _publish_intensive_panel_open(self) -> bool:
+        try:
+            panels = self.driver.find_elements(
+                By.CSS_SELECTOR, self.PUBLISH_READ_INTENSIVE_PANEL_CSS)
+        except Exception:
+            panels = []
+        return any(self._publish_element_visible(panel) for panel in panels)
+
+    def _publish_find_intensive_entry(self, allow_fallback: bool = True):
+        try:
+            elements = self.driver.find_elements(
+                By.CSS_SELECTOR, self.PUBLISH_READ_INTENSIVE_ENTRY_CSS)
+        except Exception:
+            elements = []
+        for element in elements:
+            if not self._publish_element_visible(element):
+                continue
+            try:
+                text = (element.text or '').strip()
+            except Exception:
+                text = ''
+            if '打开精读模式' in text or '关闭精读模式' in text:
+                return element
+        if not allow_fallback:
+            return None
+        # 兜底按文案精确匹配，避免误点包含这些字的父容器
+        try:
+            elements = self.driver.find_elements(
+                By.CSS_SELECTOR, self.PUBLISH_READ_INTENSIVE_ENTRY_FALLBACK_CSS)
+        except Exception:
+            elements = []
+        for element in elements:
+            if not self._publish_element_visible(element):
+                continue
+            try:
+                text = (element.text or '').strip()
+            except Exception:
+                text = ''
+            if text in ('打开精读模式', '关闭精读模式'):
+                return element
+        return None
+
+    def _publish_open_intensive_reading(self, allow_fallback: bool = True) -> str:
+        """检测并打开“打开精读模式”；返回 opened/already/missing/failed。"""
+        panel_open = self._publish_intensive_panel_open()
+        entry = self._publish_find_intensive_entry(allow_fallback=allow_fallback)
+        if entry is None:
+            if panel_open:
+                print("    精读模式已打开")
+                return 'already'
+            return 'missing'
+        try:
+            entry_text = (entry.text or '').strip()
+        except Exception:
+            entry_text = ''
+        if panel_open or '关闭精读模式' in entry_text:
+            print("    精读模式已打开")
+            return 'already'
+        try:
+            self.driver.execute_script(
+                'arguments[0].scrollIntoView({block:"center"});', entry)
+            self.driver.execute_script('arguments[0].click();', entry)
+        except Exception as exc:
+            print(f"    打开精读模式失败：{str(exc)[:60]}")
+            return 'failed'
+        deadline = time.monotonic() + 8.0
+        while True:
+            if self._publish_intensive_panel_open():
+                print("    检测到“打开精读模式”入口，已打开精读模式")
+                return 'opened'
+            if time.monotonic() >= deadline or self.stop_requested.wait(0.3):
+                break
+        print("    点击“打开精读模式”后未检测到精读面板，按普通正文继续")
+        return 'failed'
+
+    def _publish_read_candidates(self, nodes) -> list:
+        """筛出当前任务范围内的正文节点（段落、标题、列表项、高亮块）。"""
+        readable = []
+        for state in self._publish_scoped_groups([{'element': node} for node in nodes]):
+            node = state['element']
+            try:
+                text = (node.get_attribute('textContent') or '').strip()
+            except Exception:
+                text = ''
+            if len(text) < 2:
+                continue
+            try:
+                group_type = self.driver.execute_script("""
+                    const group = arguments[0].closest(
+                        '[data-ipublish-question-group-type]');
+                    return group ? (group.getAttribute(
+                        'data-ipublish-question-group-type') || '') : '';
+                """, node) or ''
+            except Exception:
+                group_type = ''
+            if group_type and group_type not in self.PUBLISH_READ_SKIP_GROUP_TYPES:
+                continue
+            readable.append(node)
+        return readable
+
+    def _publish_read_task_state(self, task_name: str) -> dict:
+        """在阅读器页面内回读当前任务的目录进度（不发起新的网络请求）。"""
+        try:
+            result = self.driver.execute_script(
+                self.PUBLISH_READ_TASK_STATE_JS, task_name or '') or {}
+        except Exception:
+            return {}
+        return result if isinstance(result, dict) else {}
+
+    def _publish_read_progress_nodes(self) -> list:
+        """从阅读页 DOM 取进度节点（nodeId / 状态），不依赖目录叶子映射。"""
+        try:
+            nodes = self.driver.execute_script(self.PUBLISH_READ_PROGRESS_NODE_JS) or []
+        except Exception:
+            return []
+        return nodes if isinstance(nodes, list) else []
+
+    def _publish_current_text_leaves(self) -> list:
+        """当前目录行在扫描时读到的 text 叶子（来自 unitTaskSituation 快照）。"""
+        tab = getattr(self, '_current_tab', None) or {}
+        leaves = tab.get('_leaf_nodes') if isinstance(tab, dict) else None
+        if not isinstance(leaves, list):
+            return []
+        return [leaf for leaf in leaves
+                if isinstance(leaf, dict) and str(leaf.get('tabType') or '') == 'text']
+
+    @staticmethod
+    def _publish_read_leaf_pending(leaf: dict) -> bool:
+        progress = leaf.get('finishProgress')
+        return not (type(progress) in (int, float) and progress >= 100)
+
+    def _publish_read_targets_complete(self, task_name: str,
+                                       leaves: Optional[list] = None) -> Optional[bool]:
+        """回读目标叶子进度：True 全部完成、False 仍有未完成、None 无法判定。"""
+        state = self._publish_read_task_state(task_name)
+        if state.get('found'):
+            state_text = str(state.get('state') or '').strip()
+            if bool(state.get('finishedIcon')) or '已完成' in state_text:
+                return True
+        node_ids = [str(leaf.get('nodeId') or '').strip()
+                    for leaf in (leaves or []) if isinstance(leaf, dict)]
+        node_ids = [node_id for node_id in node_ids if node_id]
+        if node_ids:
+            nodes = {str(node.get('nodeId') or '').strip(): node
+                     for node in self._publish_read_progress_nodes()
+                     if isinstance(node, dict)}
+            known = [nodes.get(node_id) for node_id in node_ids]
+            if known and all(item is not None for item in known):
+                return all(bool(item.get('finished')) for item in known)
+        if state.get('found'):
+            return False
+        return None
+
+    @staticmethod
+    def _publish_is_vocabulary_task(task_name: str) -> bool:
+        text = str(task_name or '').lower()
+        return 'vocab' in text or '词汇' in text or '词表' in text or 'new words' in text
+
+    def _publish_log_read_settlement(self, task_name: str, count: int,
+                                     total: int) -> Optional[bool]:
+        """记录并返回平台结算结论：True 已完成、False 明确未完成、None 无法判定。"""
+        state = self._publish_read_task_state(task_name)
+        if state.get('found'):
+            state_text = str(state.get('state') or '').strip()
+            if not state_text:
+                state_text = '已完成' if state.get('finishedIcon') else '未显示完成'
+            print(f"    正文结算完成：{count}/{total} 个节点；"
+                  f"页面任务进度：{state_text}")
+            settled = bool(state.get('finishedIcon')) or '已完成' in state_text
+        else:
+            print(f"    正文结算完成：{count}/{total} 个节点；"
+                  f"页面未找到当前任务进度节点")
+            settled = None
+        if not self._publish_is_vocabulary_task(task_name):
+            return settled
+        if settled is True:
+            print("    词表节点已结算（页面显示已完成）")
+            return True
+        nodes = self._publish_read_progress_nodes()
+        pending = [str(node.get('nodeId') or '').strip()
+                   for node in nodes
+                   if isinstance(node, dict) and not node.get('finished')]
+        pending = [node_id for node_id in pending if node_id]
+        if pending:
+            print(f"    词表节点未结算（nodeId {', '.join(pending)}）")
+            return False
+        if nodes:
+            print("    词表节点已结算（页面进度节点均显示完成）")
+            return True
+        print("    词表节点未结算（页面未提供 nodeId）")
+        return settled
+
+    def _publish_read_task(self, task_name: str = ''):
         with PublishFrameContext(self.driver) as context:
             if not context.entered:
                 return None
+            # 新版精读组优先走 main 的 rich_text_read_group 处理；旧版 marker 入口仅在
+            # 未命中精读组时兜底，避免同一入口被两条路径重复点击。
             jingdu_done = self._publish_complete_jingdu_mode()
-            if jingdu_done is None or self._should_stop():
+            if jingdu_done is None:
                 return None
+            task_text = str(task_name or '')
+            is_reading = 'reading' in task_text.lower() or '精读' in task_text
+            if jingdu_done:
+                mode = 'jingdu'
+            else:
+                mode = self._publish_open_intensive_reading(allow_fallback=is_reading)
+            if mode == 'missing' and is_reading:
+                print("    未找到“打开精读模式”入口，按普通正文处理")
             try:
                 nodes = self.driver.find_elements(By.CSS_SELECTOR, self.PUBLISH_READ_NODE_CSS)
             except Exception:
@@ -14112,33 +14467,89 @@ class AISolver:
                 except Exception:
                     nodes = []
             if not nodes:
-                return jingdu_done
-            scoped = self._publish_scoped_groups([{'element': node} for node in nodes])
+                if jingdu_done:
+                    return PublishReadResult(jingdu_done, jingdu_done, True, '',
+                                             required=True)
+                return PublishReadResult(0, 0, False, '页面没有正文节点', required=False)
+            nodes = self._publish_read_candidates(nodes)
+            total = len(nodes)
+            if not total:
+                if jingdu_done:
+                    return PublishReadResult(jingdu_done, jingdu_done, True, '',
+                                             required=True)
+                return PublishReadResult(0, 0, False, '页面没有正文节点', required=False)
+            dwell = self._publish_read_dwell_seconds()
+            timeout = self._publish_read_task_limit(total, dwell)
+            print(f"    本任务节点 {total}、预计上限 {timeout:g} 秒")
+            # 只处理未完成的 text 叶子：已完成的行不再滚动，仍先回读页面进度确认
+            text_leaves = self._publish_current_text_leaves()
+            pending_leaves = [leaf for leaf in text_leaves
+                              if self._publish_read_leaf_pending(leaf)]
+            if text_leaves and not pending_leaves:
+                settled = self._publish_log_read_settlement(task_name, 0, total)
+                if settled is not False:
+                    print(f"    目标叶子均已完成：{len(text_leaves)} 个 text 叶子，"
+                          f"跳过正文滚动")
+                    return PublishReadResult(jingdu_done, total + jingdu_done, True, '',
+                                             required=True)
+                print("    快照显示正文叶子已完成，但页面进度未确认，仍逐段回读")
+            deadline = time.monotonic() + timeout
+            last_check = time.monotonic()
+            since_check = 0
             count = 0
-            for state in scoped:
-                node = state['element']
-                if len((node.get_attribute('textContent') or '').strip()) < 2:
-                    continue
-                try:
-                    group_type = self.driver.execute_script("""
-                        const group = arguments[0].closest(
-                            '[data-ipublish-question-group-type]');
-                        return group ? (group.getAttribute(
-                            'data-ipublish-question-group-type') || '') : '';
-                    """, node) or ''
-                except Exception:
-                    group_type = ''
-                if group_type and group_type not in self.PUBLISH_READ_SKIP_GROUP_TYPES:
-                    continue
+            truncated = False
+            early_stopped = False
+            scroll_failed = False
+            for node in nodes:
+                if time.monotonic() >= deadline:
+                    truncated = True
+                    break
                 try:
                     self.driver.execute_script(
                         'arguments[0].scrollIntoView({block:"center"});', node)
                 except Exception:
-                    pass
-                if self.stop_requested.wait(3):
+                    # 滚动失败说明这一段并没有真正浏览到，不能计数。
+                    scroll_failed = True
+                    continue
+                pause = min(dwell, max(0.0, deadline - time.monotonic()))
+                if pause <= 0:
+                    truncated = True
+                    break
+                if self.stop_requested.wait(pause):
                     return None
                 count += 1
-            return jingdu_done + count
+                since_check += 1
+                print(f"    正文结算：节点 {count}/{total}，停留 {pause:.1f} 秒")
+                now = time.monotonic()
+                if (since_check >= self.PUBLISH_READ_PROGRESS_CHECK_NODES
+                        or now - last_check >= self.PUBLISH_READ_PROGRESS_CHECK_SECONDS):
+                    since_check = 0
+                    last_check = now
+                    if (count < total
+                            and self._publish_read_targets_complete(
+                                task_name, pending_leaves) is True):
+                        print("    提前结束：目标叶子均已完成")
+                        early_stopped = True
+                        break
+            if truncated:
+                print(f"    正文结算达到总时长上限 {timeout:g} 秒，"
+                      f"已处理 {count}/{total} 个节点")
+            # 给阅读器留出批量上报 finishNode 的时间，再回读页面进度
+            settle = min(1.0, max(0.0, deadline - time.monotonic()))
+            if count and settle > 0 and self.stop_requested.wait(settle):
+                return None
+            settled = self._publish_log_read_settlement(task_name, count, total)
+            reasons = []
+            if truncated:
+                reasons.append(f"达到总时长上限 {timeout:g} 秒，已浏览 {count}/{total}")
+            elif count < total and not early_stopped:
+                reasons.append(f"仅浏览 {count}/{total} 个节点")
+            if scroll_failed:
+                reasons.append("有段落未能滚动到视口")
+            if settled is False:
+                reasons.append("页面任务进度显示未完成")
+            return PublishReadResult(jingdu_done + count, total + jingdu_done,
+                                     not reasons, '；'.join(reasons))
 
     # 只按词汇容器/发音控件识别短音频，不能仅凭时长判断，否则普通短听力会被误跳过
     PUBLISH_VOCAB_CONTEXT_HINTS = (
@@ -16477,6 +16888,8 @@ class AISolver:
         self._reading_ctx_tried = False
         self._pending_reading_context = None
         self._accuracy_controller().reset()
+        # 当前页模式没有目录行快照，正文结算退回“全部节点逐段浏览”
+        self._current_tab = {}
 
         quick_tab_name = f"quick_current_page_{int(time.time())}"
         self.ai_client.force_reset(f"{chapter_name}_{quick_tab_name}")

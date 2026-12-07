@@ -19,5 +19,7 @@
   "screenshot": false,
   "answer_api_enabled": true,
   "update_check": true,
+  "read_dwell_seconds": 1.5,
+  "read_total_timeout": 1200,
   "browser": "edge"
 }
