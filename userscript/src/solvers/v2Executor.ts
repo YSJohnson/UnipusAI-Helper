@@ -238,7 +238,7 @@ function triggerReactChange(element: Element, value: string): boolean {
 
 const CHOICE_OPTION_SELECTOR =
   '.option.isNotReview, div.option, .option-wrap .option, .question-common-abs-choice .option, ' +
-  '.answer_option, .MultipleChoice--checkbox-item-34A_-, ul[class*="single-choice"] li label, ' +
+  '.answer_option, [class*="MultipleChoice--checkbox-item"], ul[class*="single-choice"] li label, ' +
   '[data-option-value]';
 
 function optionElementsOf(question: Question, win?: Window | null): Element[] {
@@ -261,7 +261,7 @@ function optionLetter(option: Element, index: number): string {
   if (/^[A-Za-z]$/.test(listed)) return listed.toUpperCase();
   const label = option.querySelector(
     '.caption, .option-label, .choice-label, span[class*="index"], [class*="optionIndex"], ' +
-      '.MultipleChoice--checkbox-opt-2F4xY, span',
+      '[class*="MultipleChoice--checkbox-opt"], span',
   );
   const raw = textOf(label).replace(/[.、)\]]/g, '').trim();
   if (/^[A-Za-z]$/.test(raw)) return raw.toUpperCase();
@@ -520,17 +520,47 @@ export class V2AnswerExecutor {
     const options = optionElementsOf(question, this.win);
     if (!options.length) return false;
     const letters = options.map((option, index) => optionLetter(option, index));
-    const selected = parseChoiceLetters(answer, letters);
+    let selected = parseChoiceLetters(answer, letters);
+    if (!selected.length) {
+      selected = lettersFromOptionText(answer, {
+        ...question,
+        options: options.map((option, index) => ({
+          letter: letters[index],
+          text: optionText(option, letters[index]),
+        })),
+      });
+    }
     if (!selected.length) return false;
     const desired = new Set(selected);
     const matches = (): boolean =>
       options.every((option, index) => optionSelected(option) === desired.has(letters[index]));
     if (matches()) return true;
 
+    const controlSelector =
+      'input[type="checkbox"], .ant-checkbox-input, [role="checkbox"], .ant-checkbox-wrapper, label';
+    const clickCheckboxOption = (option: Element, shouldSelect: boolean): boolean => {
+      let ok = safeClick(option, this.win) || jsMouseClick(option, this.win);
+      if (optionSelected(option) === shouldSelect) return ok;
+      // 外层容器可能是仅包裹布局的 div，真正的 React/AntD 监听挂在内层 checkbox / label 上；
+      // 逐个尝试并在选中态与目标一致时立即停止，防止重复点击反选。
+      const subTargets = uniqueElements([
+        ...queryAll(option, 'input[type="checkbox"], .ant-checkbox-input, [role="checkbox"]', this.win),
+        ...queryAll(option, '.ant-checkbox-wrapper, label', this.win),
+      ]).filter((node) => node !== option);
+      for (const target of subTargets) {
+        if (safeClick(target, this.win) || jsMouseClick(target, this.win)) {
+          ok = true;
+        }
+        if (optionSelected(option) === shouldSelect) break;
+      }
+      return ok;
+    };
+
     // P1-2：逐项点击、失败补 jsMouseClick，最后必须校验全部选项的真实选中态。
     let clicked = 0;
     let needed = 0;
     let stateChanged = false;
+    let anyInteractiveCheckbox = false;
     for (let index = 0; index < options.length; index += 1) {
       if (signal?.aborted) return false;
       const option = options[index];
@@ -538,8 +568,14 @@ export class V2AnswerExecutor {
       const shouldSelect = desired.has(letter);
       if (optionSelected(option) === shouldSelect) continue;
       needed += 1;
+      if (
+        option.matches('input[type="checkbox"], [role="checkbox"], .ant-checkbox-wrapper, label') ||
+        Boolean(option.querySelector(controlSelector))
+      ) {
+        anyInteractiveCheckbox = true;
+      }
       const before = options.map((item) => optionSelected(item));
-      const ok = safeClick(option, this.win) || jsMouseClick(option, this.win);
+      const ok = clickCheckboxOption(option, shouldSelect);
       if (!ok) continue;
       clicked += 1;
       if (
@@ -549,9 +585,9 @@ export class V2AnswerExecutor {
       }
     }
     if (matches()) return true;
-    // 静态 DOM（点击不切换选中态、也没有 React 状态变化）：点击全部发出即按旧契约成功；
-    // 真实切换过却仍与目标不一致 → 必须失败，防止漏选 / 误取消。
-    if (!stateChanged) return needed === 0 || clicked === needed;
+    // 仅无真实 checkbox 控件的静态 DOM 才沿用「全部点击发出即成功」契约；
+    // 存在真实控件但点击后仍未达成目标选中态 → 必须失败，防止空交题触发反复重提。
+    if (!stateChanged && !anyInteractiveCheckbox) return needed === 0 || clicked === needed;
     return false;
   }
 

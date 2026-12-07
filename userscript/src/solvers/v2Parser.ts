@@ -216,7 +216,7 @@ function optionLetterOf(option: Element, index: number): string {
     '.choice-label',
     'span[class*="index"]',
     '[class*="optionIndex"]',
-    '.MultipleChoice--checkbox-opt-2F4xY',
+    '[class*="MultipleChoice--checkbox-opt"]',
   ]);
   const raw = textOf(label).replace(/[.、)\]]/g, '').trim();
   if (/^[A-Za-z]$/.test(raw)) return raw.toUpperCase();
@@ -261,7 +261,7 @@ export function optionSelected(option: Element): boolean {
   if (checked) return true;
   for (const descendant of queryAllRaw(
     option,
-    '[class*="selected"], [class*="checked"], [class*="active"]',
+    '[class*="selected" i], [class*="checked" i], [class*="active" i]',
   )) {
     if (isSelectedCssClasses(classOf(descendant))) return true;
   }
@@ -270,11 +270,22 @@ export function optionSelected(option: Element): boolean {
 
 const CHOICE_OPTION_SELECTOR =
   '.option.isNotReview, div.option, .option-wrap .option, .question-common-abs-choice .option, ' +
-  '.answer_option, .MultipleChoice--checkbox-item-34A_-, ul[class*="single-choice"] li label, ' +
+  '.answer_option, [class*="MultipleChoice--checkbox-item"], ul[class*="single-choice"] li label, ' +
   '[data-option-value]';
 
 function extractOptions(root: Element, win?: Window | null): OptionItem[] {
-  const raw = queryAllRaw(root, CHOICE_OPTION_SELECTOR);
+  let raw = queryAllRaw(root, CHOICE_OPTION_SELECTOR);
+  if (raw.length < 2 && isMultipleChoice(root, '', '')) {
+    const antWrappers = queryAllRaw(root, '.ant-checkbox-wrapper');
+    if (antWrappers.length >= 2) {
+      raw = antWrappers;
+    } else {
+      const roleCheckboxes = queryAllRaw(root, '[role="checkbox"]');
+      if (roleCheckboxes.length >= 2) {
+        raw = roleCheckboxes;
+      }
+    }
+  }
   const seen = new Set<Element>();
   const options: OptionItem[] = [];
   for (const element of raw) {
@@ -725,22 +736,36 @@ const RECORD_BUTTON_SELECTOR = [
 const VIDEO_CONTROL_SELECTOR = [
   'textarea',
   'input:not([type="hidden"])',
+  'select',
+  '[contenteditable="true"]',
+  '[role="checkbox"]',
+  '[role="radio"]',
+  '[role="combobox"]',
+  '[role="textbox"]',
   '.question-inputbox',
   '.question-inputbox [contenteditable="true"]',
   '.question-common-abs-reply [contenteditable="true"]',
   '.layout-reply-container [contenteditable="true"]',
   '.fe-scoop',
+  '.scoop-select-wrapper',
   '.question-common-abs-choice',
-  '.option',
-  '.option-wrap',
-  '.ant-radio-wrapper',
-  '.ant-checkbox-wrapper',
-  '.oral-paragraph-container',
-  '.oral-study-sentence',
+  '.question-common-abs-banked-cloze',
   '.question-common-abs-fill',
   '.question-common-abs-dropdown',
-  '.banked-options',
+  '.option',
+  '.option-wrap',
   '.option-wrapper',
+  '.answer_option',
+  '[data-option-value]',
+  '.banked-options',
+  '.ant-radio-wrapper',
+  '.ant-checkbox-wrapper',
+  'ul[class*="single-choice"]',
+  '[class*="MultipleChoice--"]',
+  '[class*="sequence-pc--sequence-container"]',
+  '[class*="sequence-pc-card--item"]',
+  '.oral-paragraph-container',
+  '.oral-study-sentence',
 ].join(', ');
 
 const AUDIO_ONLY_ACK_SELECTOR = [
@@ -788,6 +813,11 @@ export const ANSWER_WIDGET_SELECTORS: readonly string[] = [
   'input[type="text"]',
   'input[type="radio"]',
   'input[type="checkbox"]',
+  '.ant-radio-wrapper',
+  '.ant-checkbox-wrapper',
+  '[role="radio"]',
+  '[role="checkbox"]',
+  '[class*="MultipleChoice--"]',
   'textarea',
   'select',
   '[contenteditable="true"]',
@@ -1035,17 +1065,11 @@ export class V2QuestionParser {
           /got it/i.test(textOf(element)),
       ),
     );
-    // 12. 纯视频（必须排除作答控件：视频 + 选择/填空页不能被当成纯视频吞掉；
-    //     注意 `.question-video-player` / `.video-js` 是内层节点，必须往上查到
-    //     `.layout-container` / `.layoutBody-container` 整页作用域内是否含作答控件）
-    const VIDEO_WIDGET_EXCLUDE =
-      '.question-common-abs-choice, .question-common-abs-banked-cloze, .question-inputbox, ' +
-      '.option, .fe-scoop, textarea, input[type="text"], .scoop-select-wrapper, [role="combobox"], ' +
-      '[class*="sequence-pc--sequence-container"], [class*="sequence-pc-card--item"], ' +
-      '.question-inputbox [contenteditable="true"], .question-common-abs-reply [contenteditable="true"], ' +
-      '.layout-reply-container [contenteditable="true"]';
-    const pageWidgets = queryAll(target, VIDEO_WIDGET_EXCLUDE, this.win).filter(
-      (widget) => !widget.closest('.popupBox, .questionReplyBox, .video-popup'),
+    // 12. 纯视频（必须排除所有可见作答控件，包括新版多选/单选/复选框；
+    //     注意 `.video-js` / `.question-video-player` 内部控条节点不应误算作题目控件）
+    const pageWidgets = queryAll(target, VIDEO_CONTROL_SELECTOR, this.win).filter(
+      (widget) =>
+        !widget.closest('.popupBox, .questionReplyBox, .video-popup, .video-js, .question-video-player'),
     );
     const videoTier =
       pageWidgets.length > 0
@@ -1063,18 +1087,28 @@ export class V2QuestionParser {
           !videoTier.some((other) => other !== element && other.contains(element)),
       ),
     );
-    // 13. layout-container 含作答控件（含「点击选择」自定义 dropdown trigger）
+    // 13. layout-container 含可见作答控件（含「点击选择」自定义 dropdown trigger）
     containers.push(
       queryAll(target, '.layout-container', this.win).filter(
         (element) =>
-          element.querySelector(
-            '.question-inputbox, .option, .fe-scoop, textarea, input[type="text"], .scoop-select-wrapper, [role="combobox"]',
-          ) !== null || this._hasClozeDropdownPlaceholder(element),
+          pageWidgets.some((widget) => element.contains(widget)) ||
+          this._hasClozeDropdownPlaceholder(element),
       ),
     );
-    // 14. 兜底容器
+    // 14. 兜底容器（当整页其他区存在可见作答控件时，纯视频壳不应抢占 Tier 14 导致后续 Tier 16 被屏蔽）
+    const tier14 = queryAll(
+      target,
+      '.layoutBody-container, .layout-reply-container, .reply-wrap',
+      this.win,
+    );
     containers.push(
-      queryAll(target, '.layoutBody-container, .layout-reply-container, .reply-wrap', this.win),
+      pageWidgets.length > 0
+        ? tier14.filter((element) =>
+            queryAll(element, VIDEO_CONTROL_SELECTOR, this.win).some(
+              (widget) => !widget.closest('.popupBox, .questionReplyBox, .video-popup, .video-js, .question-video-player'),
+            ),
+          )
+        : tier14,
     );
     // 15. reply 内含 textarea / fe-scoop input
     containers.push(
@@ -1089,7 +1123,12 @@ export class V2QuestionParser {
       this.win,
     ).filter((element) => {
       if (element.querySelector(FILL_TEXTAREA_SELECTOR)) return true;
-      if (element.querySelector('input[type="radio"], input[type="checkbox"], ul[class*="single-choice"]')) {
+      if (
+        element.querySelector(
+          'input[type="radio"], input[type="checkbox"], [role="checkbox"], [role="radio"], ' +
+            '.ant-checkbox-wrapper, .ant-radio-wrapper, ul[class*="single-choice"], [class*="MultipleChoice--"]',
+        )
+      ) {
         return true;
       }
       const inputs = queryAll(element, FILL_INPUT_SELECTOR, this.win);
@@ -1099,6 +1138,26 @@ export class V2QuestionParser {
       cssModuleContainers.filter(
         (element) =>
           !cssModuleContainers.some((other) => other !== element && element.contains(other)),
+      ),
+    );
+    // 16b. 独立挂载的 CSS Modules 多选 / AntD 复选组兜底（排除单项 option 节点，保留最外层容器）
+    const standaloneMultipleChoice = queryAll(
+      target,
+      '[class*="MultipleChoice--"], .ant-checkbox-group',
+      this.win,
+    ).filter(
+      (element) =>
+        !/checkbox-item|checkbox-opt/i.test(classOf(element)) &&
+        queryAll(
+          element,
+          '[class*="MultipleChoice--checkbox-item"], .ant-checkbox-wrapper, [role="checkbox"]',
+          this.win,
+        ).length >= 2,
+    );
+    containers.push(
+      standaloneMultipleChoice.filter(
+        (element) =>
+          !standaloneMultipleChoice.some((other) => other !== element && other.contains(element)),
       ),
     );
 
@@ -1393,7 +1452,7 @@ export class V2QuestionParser {
     const controls = [...container.querySelectorAll(VIDEO_CONTROL_SELECTOR)].filter(
       (element) =>
         isInteractionVisible(element, this.win) &&
-        !element.closest('.popupBox, .questionReplyBox, .video-popup') &&
+        !element.closest('.popupBox, .questionReplyBox, .video-popup, .video-js, .question-video-player') &&
         element.tagName !== 'VIDEO',
     );
     if (controls.length) return null;
@@ -2350,7 +2409,7 @@ export class V2QuestionParser {
       const clone = node.cloneNode(true) as Element;
       const noiseSelector = stripOptions
         ? '.option, .option-wrap, .option-wrapper, .answer_option, [data-option-value], ' +
-          '.options, .choice-list, ul[class*="single-choice"], .MultipleChoice--checkbox-item-34A_-, ' +
+          '.options, .choice-list, ul[class*="single-choice"], [class*="MultipleChoice--checkbox-item"], ' +
           'audio, video, script, style, .component-analysis, .audio-replay'
         : 'audio, video, script, style, .component-analysis, .audio-replay';
       for (const noise of clone.querySelectorAll(noiseSelector)) {
@@ -2386,7 +2445,7 @@ export class V2QuestionParser {
    */
   private _choiceStem(root: Element, container: Element, directions: string): string {
     const optionScopeSelector =
-      '.option, .option-wrap, .option-wrapper, .answer_option, [data-option-value], .MultipleChoice--checkbox-item-34A_-';
+      '.option, .option-wrap, .option-wrapper, .answer_option, [data-option-value], [class*="MultipleChoice--checkbox-item"]';
 
     const titles = [...root.querySelectorAll('.ques-title')]
       .filter((node) => !node.closest(optionScopeSelector))
