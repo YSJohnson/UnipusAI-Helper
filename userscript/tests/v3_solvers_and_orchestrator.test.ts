@@ -3538,4 +3538,58 @@ describe('v3 batch-2 parity regressions', () => {
     expect(transcripts).toEqual(['Wind energy provides clean electricity for coastal cities.']);
   });
 
+  it('falls back to legacy provider alignment when fetchGroupAnswers returns empty items', async () => {
+    const { win, doc } = createWindow(`
+      <div class="editor-content">
+        <h2 data-lexical-node-type="heading" data-lexical-node-anchor="sec-fb" id="sec-fb">Practice</h2>
+        <div data-ipublish-question-group-type="single_choice_group" id="grp-empty-tree">
+          <div data-question-id="q-fb" data-ipublish-question-type="single_choice">
+            <div class="editor-content">Pick B</div>
+            <div class="answer_option" data-option-value="A">A. Alpha</div>
+            <div class="answer_option" data-option-value="B">B. Beta</div>
+          </div>
+          <button data-ipublish-event-type="question-submit" id="fb-submit">提交</button>
+        </div>
+      </div>
+    `);
+    for (const opt of doc.querySelectorAll('.answer_option')) {
+      opt.addEventListener('click', () => opt.classList.add('selected'));
+    }
+    doc.getElementById('fb-submit')!.addEventListener('click', (event) => {
+      (event.currentTarget as Element).textContent = '已提交';
+    });
+
+    const aiAsk = vi.fn(async () => 'A');
+    const prepareSpy = vi.fn(async () => true);
+    const provider: AnswerProviderLike = {
+      enabled: true,
+      active: true,
+      prepare: prepareSpy,
+      fetchGroupAnswers: vi.fn(async () => ({ node: 'u4g999', items: [] })),
+      answersFor: (_groupIndex, childCount) => (childCount === 1 ? [0, [['B']]] : null),
+      peekAligned: (childCount) => (childCount === 1 ? [0, [['B']]] : null),
+      consume: vi.fn(),
+    };
+    const clock = fakeClock();
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      doc,
+      aiClient: { enabled: true, ask: aiAsk },
+      answerProvider: provider,
+      sleepFn: (ms) => clock.sleepFn(ms),
+      now: clock.now,
+    });
+
+    const res = await orchestrator.solveV3InDocument({
+      doc,
+      win,
+      scope: PublishTaskScope.capture(doc, 'sec-fb'),
+    });
+    expect(res.outcome).toBe('done');
+    expect(prepareSpy).toHaveBeenCalledTimes(1);
+    expect(aiAsk).not.toHaveBeenCalled();
+    expect(doc.querySelector('[data-option-value="B"]')?.classList.contains('selected')).toBe(true);
+  });
+
 });

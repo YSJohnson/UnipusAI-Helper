@@ -366,6 +366,81 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
+const LEXICAL_BLOCK_TYPES = new Set([
+  'root',
+  'paragraph',
+  'base-paragraph',
+  'heading',
+  'quote',
+  'listitem',
+  'code',
+  'table',
+  'tablerow',
+]);
+
+function lexicalNodeToText(node: unknown): string {
+  if (!isPlainObject(node)) return '';
+  const type = String(node.type ?? '').toLowerCase();
+  if (type === 'linebreak') return '\n';
+  if (type === 'tab') return '\t';
+  const children = Array.isArray(node.children) ? node.children : null;
+  if (!children) {
+    return typeof node.text === 'string' ? node.text : '';
+  }
+  if (type === 'tablerow') {
+    return children
+      .map((cell) => lexicalNodeToText(cell).trim())
+      .filter(Boolean)
+      .join(' | ');
+  }
+  const hasBlockChild = children.some(
+    (child) =>
+      isPlainObject(child) && LEXICAL_BLOCK_TYPES.has(String(child.type ?? '').toLowerCase()),
+  );
+  if (type === 'root' || hasBlockChild) {
+    const blocks: string[] = [];
+    for (const child of children) {
+      const part = lexicalNodeToText(child).trim();
+      if (part) blocks.push(part);
+    }
+    return blocks.join('\n');
+  }
+  return children.map((child) => lexicalNodeToText(child)).join('');
+}
+
+/**
+ * 将 `course-v3` 官方答案中的 Lexical 富文本状态 JSON（`{"root":{"children":[...]}}`）
+ * 还原为纯文本；非 Lexical JSON 时返回 `null`。
+ */
+export function extractLexicalPlainText(raw: string): string | null {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}') || !trimmed.includes('"root"')) {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+  if (!isPlainObject(parsed) || !isPlainObject(parsed.root) || !Array.isArray(parsed.root.children)) {
+    return null;
+  }
+  return lexicalNodeToText(parsed.root)
+    .replace(/\r\n?/g, '\n')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function normalizeRawAnswerValue(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  const raw = String(value).trim();
+  if (!raw) return '';
+  const lexical = extractLexicalPlainText(raw);
+  return lexical !== null ? lexical : raw;
+}
+
 /** `child_answers`：双层编码的大题 → 每个小题的答案数组。 */
 export function childAnswers(item: unknown): string[][] | null {
   if (!isPlainObject(item)) return null;
@@ -396,15 +471,16 @@ export function childAnswers(item: unknown): string[][] | null {
     if (values === undefined || values === null) {
       result.push([]);
     } else if (typeof values === 'string') {
-      const text = values.trim();
+      const text = normalizeRawAnswerValue(values);
       result.push(text ? [text] : []);
     } else if (Array.isArray(values)) {
       const cleaned = values
-        .filter((value) => value !== null && value !== undefined && String(value).trim())
-        .map((value) => String(value).trim());
+        .map((value) => normalizeRawAnswerValue(value))
+        .filter(Boolean);
       result.push(cleaned);
     } else {
-      result.push([String(values).trim()]);
+      const text = normalizeRawAnswerValue(values);
+      result.push(text ? [text] : []);
     }
   }
   return result;
@@ -426,6 +502,23 @@ export function isObjectiveAnswers(
 ): boolean {
   if (!values || !values.length) return false;
   return values.every((answers) => answers.length > 0);
+}
+
+/**
+ * 识别 `course-v3`「判断并改错」（`true_false_group`）的双槽官方答案结构：
+ * 每道判断题占 2 个 children —— 偶数下标为 `T`/`F`，奇数下标为改错参考文本（选 `T` 时为空数组 `[]`）。
+ */
+export function isPairedTrueFalseAnswers(
+  values: ReadonlyArray<ReadonlyArray<string>> | null | undefined,
+): boolean {
+  if (!values || values.length < 2 || values.length % 2 !== 0) return false;
+  for (let index = 0; index < values.length; index += 2) {
+    const flagSlot = values[index];
+    if (!flagSlot || !flagSlot.length) return false;
+    const first = String(flagSlot[0] ?? '').trim().toUpperCase();
+    if (!/^(?:T|F|TRUE|FALSE|正确|错误|对|错)$/.test(first)) return false;
+  }
+  return true;
 }
 
 // --------------------------------------------------------------------------- //
@@ -704,6 +797,152 @@ export async function fetchAnswers(
 }
 
 // --------------------------------------------------------------------------- //
+// course-v3 课程树节点索引（按 externalNodeId / 唯一子任务下钻精确定位）
+// --------------------------------------------------------------------------- //
+
+export interface CourseNodeIndex {
+  /** DOM 题组 `id` / `externalNodeId` → 真正挂官方答案的课程树节点 ID（如 `u4g646`）。 */
+  byExternalNodeId: Map<string, string>;
+  /** 课程树节点 ID → 对应的 `externalNodeId`（用于下钻归属校验）。 */
+  externalNodeIdByNode: Map<string, string>;
+  /** 父节点 ID（如 `u4g644`）→ 直接子节点中 `task` / `ut` 类型节点 ID 列表。 */
+  taskChildrenByParent: Map<string, string[]>;
+}
+
+const sharedCourseNodeIndexes = new Map<string, CourseNodeIndex | null>();
+
+function isTaskLikeCourseNode(node: Record<string, unknown>): boolean {
+  const tabType = String(node.tab_type ?? node.tabType ?? '').trim().toLowerCase();
+  if (tabType === 'task' || tabType === 'ut') return true;
+  const role = String(node.role ?? '').trim().toLowerCase();
+  if (role === 'group' && tabType && !['text', 'video', 'audio', 'image'].includes(tabType)) {
+    return true;
+  }
+  return false;
+}
+
+/** 从 `/course/api/course/{instance}/default` 返回的 `course` 树构建 v3 答案节点索引。 */
+export function buildCourseNodeIndex(course: unknown): CourseNodeIndex {
+  const byExternalNodeId = new Map<string, string>();
+  const externalNodeIdByNode = new Map<string, string>();
+  const taskChildrenByParent = new Map<string, string[]>();
+
+  let root: unknown = course;
+  if (typeof root === 'string') {
+    try {
+      root = JSON.parse(root);
+    } catch {
+      return { byExternalNodeId, externalNodeIdByNode, taskChildrenByParent };
+    }
+  }
+
+  const walk = (value: unknown, parentId: string): void => {
+    if (Array.isArray(value)) {
+      value.forEach((item) => walk(item, parentId));
+      return;
+    }
+    if (!isPlainObject(value)) return;
+
+    const rawNodeId = String(value.url ?? value.id ?? '').trim();
+    const nodeId = isValidNode(rawNodeId) ? rawNodeId : '';
+    const externalId = String(value.externalNodeId ?? value.external_node_id ?? '').trim();
+    const taskLike = isTaskLikeCourseNode(value);
+
+    if (nodeId && parentId && taskLike) {
+      const list = taskChildrenByParent.get(parentId) ?? [];
+      if (!list.includes(nodeId)) list.push(nodeId);
+      taskChildrenByParent.set(parentId, list);
+    }
+    if (nodeId && externalId) {
+      if (!externalNodeIdByNode.has(nodeId)) {
+        externalNodeIdByNode.set(nodeId, externalId);
+      }
+      if (taskLike || !byExternalNodeId.has(externalId)) {
+        byExternalNodeId.set(externalId, nodeId);
+      }
+    }
+
+    const nextParent = nodeId || parentId;
+    if (Array.isArray(value.children)) {
+      for (const child of value.children) walk(child, nextParent);
+    }
+    if (Array.isArray(value.units)) {
+      for (const unit of value.units) walk(unit, nextParent);
+    }
+  };
+
+  walk(root, '');
+  return { byExternalNodeId, externalNodeIdByNode, taskChildrenByParent };
+}
+
+/** 拉取课程树结构并构建 `CourseNodeIndex`；失败时缓存空结果并返回 `null`（避免反复请求）。 */
+export async function fetchCourseNodeIndex(
+  instance: string,
+  openId: string = PLACEHOLDER_OPEN_ID,
+  options: FetchAnswersOptions = {},
+): Promise<CourseNodeIndex | null> {
+  const instanceText = String(instance ?? '').trim();
+  if (!instanceText || !isValidInstance(instanceText)) return null;
+  if (!options.transport && sharedCourseNodeIndexes.has(instanceText)) {
+    return sharedCourseNodeIndexes.get(instanceText) ?? null;
+  }
+  const cacheResult = (value: CourseNodeIndex | null): CourseNodeIndex | null => {
+    if (!options.transport) {
+      sharedCourseNodeIndexes.set(instanceText, value);
+    }
+    return value;
+  };
+  let safeHost: string;
+  let token: string;
+  try {
+    const resolvedHost = String(options.host ?? '').trim() || DEFAULT_HOST;
+    const resolvedSecret = String(options.secret ?? '').trim() || DEFAULT_SECRET;
+    const resolvedOpenId = String(openId ?? '').trim() || PLACEHOLDER_OPEN_ID;
+    safeHost = validateAnswerApiHost(resolvedHost);
+    token = buildToken(resolvedOpenId, { secret: resolvedSecret });
+  } catch {
+    return cacheResult(null);
+  }
+
+  const url =
+    safeHost + '/course/api/course/' + quoteWithSafe(instanceText, ':-_.+') + '/default';
+  const transport = options.transport ?? gmAnswerTransport();
+  const timeout = options.timeout ?? 30;
+
+  let response: AnswerTransportResponse;
+  try {
+    response = await transport({
+      url,
+      method: 'GET',
+      headers: {
+        'x-annotator-auth-token': token,
+        Accept: 'application/json',
+      },
+      timeout,
+    });
+  } catch {
+    return cacheResult(null);
+  }
+
+  const status = Number(response.status) || 0;
+  if (status !== 200) return cacheResult(null);
+  if (response.finalUrl && isRedirectedResponse(url, response.finalUrl)) return cacheResult(null);
+
+  let body: unknown;
+  try {
+    body = response.json ? response.json() : JSON.parse(response.text);
+  } catch {
+    return cacheResult(null);
+  }
+  if (!isPlainObject(body) || body.code !== 0) return cacheResult(null);
+  const index = buildCourseNodeIndex(body.course ?? body);
+  if (!index.byExternalNodeId.size && !index.taskChildrenByParent.size) {
+    return cacheResult(null);
+  }
+  return cacheResult(index);
+}
+
+// --------------------------------------------------------------------------- //
 // 本地缓存（GM 存储）
 // --------------------------------------------------------------------------- //
 
@@ -930,6 +1169,7 @@ export class OfficialAnswerProvider {
   private readonly _readOpenId: (driver?: unknown) => string | null;
   private readonly _document: Document | null;
   private readonly _win: Window | null;
+  private readonly _courseIndexCache = new Map<string, CourseNodeIndex | null>();
 
   constructor(
     config: Partial<Record<keyof import('../types/models').UserConfig, unknown>> | null | undefined = null,
@@ -1183,6 +1423,90 @@ export class OfficialAnswerProvider {
     }
 
     if (!result.ok) {
+      // course-v3 外壳 URL 指向小节父容器（No record in db）时，仅允许下钻到当前节点自身的唯一直接
+      // task / ut 子节点，绝不向上借父节点偷取同级兄弟练习的答案；若当前文档已挂载题组则进一步校验归属。
+      if (
+        instance.startsWith('course-v3:') &&
+        (result.code === 2 || /No record in db|question instance not exist/i.test(result.message))
+      ) {
+        const index = await this.resolveCourseNodeIndex();
+        if (index) {
+          const directTasks = index.taskChildrenByParent.get(node) ?? [];
+          if (directTasks.length === 1 && directTasks[0] !== node) {
+            const leafNode = directTasks[0];
+            const leafExternalId = index.externalNodeIdByNode.get(leafNode) ?? '';
+            const domGroups = this._document
+              ? [...this._document.querySelectorAll('[data-ipublish-question-group-type]')]
+              : [];
+            const domGroupIds = domGroups
+              .map((el) => String(el.id || el.getAttribute('data-group-id') || '').trim())
+              .filter(Boolean);
+            const ownershipMismatch =
+              Boolean(leafExternalId) &&
+              domGroupIds.length > 0 &&
+              !domGroupIds.includes(leafExternalId);
+            if (!ownershipMismatch) {
+              const leafCached = this.cache.get(instance, leafNode);
+              if (leafCached) {
+                this.node = leafNode;
+                this.items = Array.isArray(leafCached.items)
+                  ? leafCached.items.filter(isPlainObject)
+                  : [];
+                this.flat = flattenItems(this.items);
+                this.k = String(leafCached.k ?? '');
+                this.publishVersion = leafCached.publish_version;
+                this.active = this.items.length > 0;
+                this.reason = this.active ? '命中本地缓存（课程树定位）' : '缓存内容为空';
+                this.stats.cache_hits += 1;
+                if (this.active) {
+                  this.log(
+                    `    官方答案已就绪（课程树定位 ${node}→${leafNode}，命中缓存）：${this.items.length} 个大题 / ${this.flat.length} 个小题`,
+                  );
+                }
+                return this.active;
+              }
+              await this._throttle();
+              this.stats.requests += 1;
+              try {
+                const leafResult = await fetchAnswers(instance, leafNode, this.openId, {
+                  secret: this.secret,
+                  host: this.host,
+                  timeout: this.timeout,
+                  transport: this._transport,
+                  log: this.log,
+                  sleep: this._sleep,
+                });
+                if (leafResult.ok) {
+                  this.node = leafNode;
+                  this.items = leafResult.items.filter(isPlainObject);
+                  this.flat = [...leafResult.flat];
+                  this.k = String(leafResult.k ?? '');
+                  this.publishVersion = leafResult.publish_version;
+                  this.active = this.items.length > 0;
+                  this.reason = this.active ? '已取到答案（课程树定位）' : '接口返回空答案';
+                  if (this.active) {
+                    this.cache.put(instance, leafNode, {
+                      k: this.k,
+                      items: this.items,
+                      publish_version: this.publishVersion,
+                    });
+                    this.log(
+                      `    官方答案已就绪（课程树定位 ${node}→${leafNode}）：${this.items.length} 个大题 / ${this.flat.length} 个小题`,
+                    );
+                  }
+                  return this.active;
+                }
+              } catch {
+                // 下钻失败则回落原错误原因
+              }
+            }
+          } else if (directTasks.length > 1) {
+            this.reason = '多题组小节，将按题组 ID 匹配官方答案';
+            this.active = false;
+            return false;
+          }
+        }
+      }
       this.reason = result.message || '答案接口未返回答案';
       if (result.missing_dependency) this._disableForDependency(this.reason);
       this.active = false;
@@ -1206,6 +1530,103 @@ export class OfficialAnswerProvider {
       );
     }
     return this.active;
+  }
+
+  /** 按当前课程实例懒加载课程树节点索引；关闭官方答案时不发起任何请求，失败结果同样缓存。 */
+  async resolveCourseNodeIndex(): Promise<CourseNodeIndex | null> {
+    if (!this.enabled || !this.instance || !isValidInstance(this.instance)) return null;
+    if (this._courseIndexCache.has(this.instance)) {
+      return this._courseIndexCache.get(this.instance) ?? null;
+    }
+    if (!this._transport && sharedCourseNodeIndexes.has(this.instance)) {
+      const cached = sharedCourseNodeIndexes.get(this.instance) ?? null;
+      this._courseIndexCache.set(this.instance, cached);
+      return cached;
+    }
+    const index = await fetchCourseNodeIndex(this.instance, this.openId || PLACEHOLDER_OPEN_ID, {
+      secret: this.secret,
+      host: this.host,
+      timeout: this.timeout,
+      transport: this._transport,
+    });
+    this._courseIndexCache.set(this.instance, index);
+    if (!this._transport) {
+      sharedCourseNodeIndexes.set(this.instance, index);
+    }
+    return index;
+  }
+
+  /**
+   * 针对 `course-v3` 题组：通过题组 DOM 的 `externalNodeId`（即 `group.element.id`）
+   * 在课程树中定位其专属叶子节点 ID，并拉取（或命中缓存）该题组的官方答案。
+   */
+  async fetchGroupAnswers(
+    externalNodeId: string,
+    urlCandidates?: readonly string[],
+  ): Promise<{ node: string; items: AnswerItem[]; fromCache: boolean } | null> {
+    const extId = String(externalNodeId ?? '').trim();
+    if (!this.enabled || !extId) return null;
+    if (!this.instance && urlCandidates?.length) {
+      for (const candidate of urlCandidates) {
+        if (!candidate) continue;
+        try {
+          const [parsedInstance] = parsePlayerUrl(candidate);
+          if (parsedInstance && isValidInstance(parsedInstance)) {
+            this.instance = parsedInstance;
+            break;
+          }
+        } catch {
+          // 忽略非播放器 URL 候选
+        }
+      }
+    }
+    if (!this.instance || !isValidInstance(this.instance)) return null;
+    if (!isValidOpenId(this.openId)) this._resolveOpenId();
+
+    const index = await this.resolveCourseNodeIndex();
+    const leafNode = index?.byExternalNodeId.get(extId);
+    if (!leafNode) return null;
+
+    if (this.active && this.node === leafNode && this.items.length) {
+      return { node: leafNode, items: [...this.items], fromCache: true };
+    }
+    const cached = this.cache.get(this.instance, leafNode);
+    if (cached) {
+      const items = Array.isArray(cached.items) ? cached.items.filter(isPlainObject) : [];
+      if (items.length) {
+        this.stats.cache_hits += 1;
+        return { node: leafNode, items, fromCache: true };
+      }
+    }
+    if (!this._ensureAesReady()) return null;
+
+    await this._throttle();
+    this.stats.requests += 1;
+    let result: FetchResult;
+    try {
+      result = await fetchAnswers(this.instance, leafNode, this.openId || PLACEHOLDER_OPEN_ID, {
+        secret: this.secret,
+        host: this.host,
+        timeout: this.timeout,
+        transport: this._transport,
+        log: this.log,
+        sleep: this._sleep,
+      });
+    } catch {
+      return null;
+    }
+    if (!result.ok) {
+      if (result.missing_dependency) this._disableForDependency(result.message || '缺少依赖');
+      return null;
+    }
+    const items = result.items.filter(isPlainObject);
+    if (!items.length) return null;
+    this.cache.put(this.instance, leafNode, {
+      k: String(result.k ?? ''),
+      items,
+      publish_version: result.publish_version,
+    });
+    return { node: leafNode, items, fromCache: false };
   }
 
   answersAt(index: number): string[][] | null {
@@ -1236,7 +1657,9 @@ export class OfficialAnswerProvider {
     if (groupIndex !== null && groupIndex !== undefined && Number(groupIndex) >= 0) {
       const values = this.answersAt(Math.trunc(Number(groupIndex)));
       if (values !== null && values.length === childCount) {
-        if (isObjectiveAnswers(values)) return [Math.trunc(Number(groupIndex)), values];
+        if (isObjectiveAnswers(values) || isPairedTrueFalseAnswers(values)) {
+          return [Math.trunc(Number(groupIndex)), values];
+        }
         // 数量对得上但含空答案（主观题）：绝不回退去偷下一组
         return null;
       }
@@ -1460,17 +1883,26 @@ export function answerApiConvert(
   let grouped: ReadonlyArray<readonly string[]> = values;
 
   if (values.length !== questions.length) {
-    const totalSlots = slotCounts.reduce((sum, count) => sum + count, 0);
-    if (totalSlots !== values.length) return null;
-    const chunks: string[][] = [];
-    let offset = 0;
-    for (const slots of slotCounts) {
-      const chunk = values.slice(offset, offset + slots);
-      offset += slots;
-      if (chunk.some((item) => !item.length)) return null;
-      chunks.push(chunk.map((item) => item[0]));
+    // 兼容 course-v3「判断并改错」双槽结构：每道 TRUE_FALSE 题对应 [T/F, 改错文本(选T为空)]
+    if (
+      values.length === questions.length * 2 &&
+      questions.every((question) => questionTypeName(question) === 'TRUE_FALSE') &&
+      isPairedTrueFalseAnswers(values)
+    ) {
+      grouped = questions.map((_, index) => values[index * 2]);
+    } else {
+      const totalSlots = slotCounts.reduce((sum, count) => sum + count, 0);
+      if (totalSlots !== values.length) return null;
+      const chunks: string[][] = [];
+      let offset = 0;
+      for (const slots of slotCounts) {
+        const chunk = values.slice(offset, offset + slots);
+        offset += slots;
+        if (chunk.some((item) => !item.length)) return null;
+        chunks.push(chunk.map((item) => item[0]));
+      }
+      grouped = chunks;
     }
-    grouped = chunks;
   } else if (
     questions.length === 1 &&
     slotCounts[0] > 1 &&
@@ -1507,6 +1939,9 @@ export function answerApiAlign(
   const questionCount = questions.length;
   const slotCount = questions.reduce((sum, question) => sum + answerApiQuestionSlots(question), 0);
   const counts = slotCount === questionCount ? [slotCount] : [slotCount, questionCount];
+  if (questions.every((question) => questionTypeName(question) === 'TRUE_FALSE')) {
+    counts.push(questionCount * 2);
+  }
   const seen = new Set<number>();
   for (const count of counts) {
     if (count <= 0 || seen.has(count)) continue;

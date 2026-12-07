@@ -11,11 +11,14 @@
  * - 提交前必须校验 `答题卡共计 N 题 N/N`。
  */
 
-import type { Question, TaskOutcome, UserConfig } from '../types/models';
+import type { AnswerItem, Question, TaskOutcome, UserConfig } from '../types/models';
 import {
   ANSWER_API_ITEM_KINDS,
   answerApiAlign,
   answerApiConvert,
+  childAnswers,
+  isObjectiveAnswers,
+  isPairedTrueFalseAnswers,
   OfficialAnswerProvider,
 } from '../api/answerApi';
 import { OpenAICompatibleClient, PromptBuilder, VocabularyStore } from '../api/aiClient';
@@ -101,6 +104,10 @@ export interface AnswerProviderLike {
   abandon?(reason?: string): void;
   reset?(): void;
   setOpenId?(openId?: string | null): void;
+  fetchGroupAnswers?(
+    externalNodeId: string,
+    urlCandidates?: readonly string[],
+  ): Promise<{ node: string; items: AnswerItem[]; fromCache?: boolean } | null>;
 }
 
 export interface AiClientLike {
@@ -2773,19 +2780,64 @@ export class TaskOrchestrator {
 
         let answers: string[] = [];
         let exactOfficialMode = false;
-        const provider =
-          group.kind === 'record'
-            ? null
-            : await this._prepareProvider(doc, undefined, options.urlCandidates, options.openId);
-        if (provider && !provider.abandoned) {
-          const aligned = answerApiAlign(provider, questions, answerIndex);
-          if (aligned) {
-            const [index, converted] = aligned;
-            answers = converted;
-            exactOfficialMode = true;
-            provider.consume?.(index);
-          } else {
-            provider.markFallback?.();
+        const skipOfficialForKind = group.kind === 'record';
+        const groupExternalId = !skipOfficialForKind
+          ? String(group.element.id || attrOf(group.element, 'data-group-id') || '').trim()
+          : '';
+        let groupResolvedInTree = false;
+        if (
+          groupExternalId &&
+          this.answerProvider &&
+          this.answerProvider.enabled !== false &&
+          !this.answerProvider.abandoned &&
+          typeof this.answerProvider.fetchGroupAnswers === 'function'
+        ) {
+          this._applyProviderOpenId(this.answerProvider, options.openId);
+          const urlCandidates = this._answerCandidates(
+            doc,
+            this._documentHref(doc),
+            options.urlCandidates,
+          );
+          const groupAnswer = await this.answerProvider.fetchGroupAnswers(
+            groupExternalId,
+            urlCandidates,
+          );
+          // 仅当接口实际返回了非空 items 时才视为课程树已定位该题组，避免空结果阻断回退旧 provider
+          if (groupAnswer && groupAnswer.items.length > 0) {
+            groupResolvedInTree = true;
+            for (const item of groupAnswer.items) {
+              const values = childAnswers(item);
+              if (!isObjectiveAnswers(values) && !isPairedTrueFalseAnswers(values)) continue;
+              const converted = answerApiConvert(questions, values!);
+              if (converted) {
+                answers = converted;
+                exactOfficialMode = true;
+                this._log(
+                  `官方答案按题组 ID 命中：${groupAnswer.node}（${converted.length} 题），跳过 AI`,
+                  'success',
+                );
+                break;
+              }
+            }
+          }
+        }
+        if (!answers.length && !groupResolvedInTree && !skipOfficialForKind) {
+          const provider = await this._prepareProvider(
+            doc,
+            undefined,
+            options.urlCandidates,
+            options.openId,
+          );
+          if (provider && !provider.abandoned) {
+            const aligned = answerApiAlign(provider, questions, answerIndex);
+            if (aligned) {
+              const [index, converted] = aligned;
+              answers = converted;
+              exactOfficialMode = true;
+              provider.consume?.(index);
+            } else {
+              provider.markFallback?.();
+            }
           }
         }
 
