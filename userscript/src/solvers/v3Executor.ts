@@ -34,7 +34,7 @@ import {
   simulateDrag,
 } from '../browser/domUtils';
 import { getGmAdapter } from '../core/gm';
-import { normalizeTrueFalse } from '../core/accuracyControl';
+import { formatNumberedBlankAnswers, normalizeTrueFalse } from '../core/accuracyControl';
 import { clamp, sleep } from '../core/py';
 import {
   SUBMITTED_KEYWORDS,
@@ -237,15 +237,7 @@ export function preparePublishAnswers(
         return [[only, String(answer ?? '').trim()]];
       }
       const capitalized = capitalizeSentenceStartIfNeeded(only.text ?? '', values);
-      return [
-        [
-          only,
-          capitalized
-            .map((value, blankIndex) => (value ? `${blankIndex + 1}.${value}` : ''))
-            .filter(Boolean)
-            .join(' '),
-        ],
-      ];
+      return [[only, formatNumberedBlankAnswers(capitalized)]];
     }
     return [[only, String(answer ?? '').trim()]];
   }
@@ -279,12 +271,7 @@ export function preparePublishAnswers(
       out.push([question, cleanDirectTextAnswer(local.join(' '))]);
       continue;
     }
-    out.push([
-      question,
-      capitalized
-        .map((value, blankIndex) => `${blankIndex + 1}.${value}`)
-        .join(' '),
-    ]);
+    out.push([question, formatNumberedBlankAnswers(capitalized)]);
   }
   return out;
 }
