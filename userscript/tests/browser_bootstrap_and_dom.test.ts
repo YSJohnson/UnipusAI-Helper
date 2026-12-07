@@ -24,6 +24,7 @@ import {
   isReallyVisible,
   readAnswerAnalysis,
   readPageScore,
+  safeClick,
   setReactInputValue,
   waitForCondition,
 } from '../src/browser/domUtils';
@@ -588,6 +589,18 @@ describe('popup cleanup', () => {
 // --------------------------------------------------------------------------- //
 
 describe('dom utilities', () => {
+  it('safeClick dispatches a click event on SVG elements without HTMLElement.click', () => {
+    const { win, doc } = createWindow('<svg id="rec-svg" viewBox="0 0 24 24"></svg>');
+    const svg = doc.getElementById('rec-svg')!;
+    expect(typeof (svg as unknown as { click?: unknown }).click).toBe('undefined');
+    const seen: string[] = [];
+    for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+      svg.addEventListener(type, () => seen.push(type));
+    }
+    expect(safeClick(svg, win)).toBe(true);
+    expect(seen).toEqual(['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']);
+  });
+
   it('setReactInputValue writes value and fires React-compatible events', () => {
     const { win, doc } = createWindow('<input id="answer" />');
     const input = doc.getElementById('answer') as HTMLInputElement;

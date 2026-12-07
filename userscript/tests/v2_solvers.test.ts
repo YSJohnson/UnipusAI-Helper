@@ -6354,3 +6354,351 @@ describe('v2 multi-page pagination & choice stem extraction regressions', () => 
     expect(questions[0].record_items?.[1]?.text).toBe('Real dubbing line');
   });
 });
+
+describe('v2 sentencesToRead & individual-presentation-v2 speaking regressions', () => {
+  it('honors default record_score_threshold (70) and custom thresholds (< 80 and > 80) when skipping rows', async () => {
+    const makeDom = () =>
+      createWindow(`
+        <div class="sentencesToRead--wrapper-1abc">
+          <div class="sentencesToRead--item-2def">
+            <div class="sentencesToRead--html-view-class-3ghi">1. I go out most nights.</div>
+            <span class="sentencesToRead--score-wrap-2bJci">72分</span>
+            <svg class="sentencesToRead--record-circle-player-4jkl"></svg>
+          </div>
+        </div>
+      `);
+
+    // 默认阈值 70：72 分直接跳过，不调 TTS
+    const d1 = makeDom();
+    const q1 = new V2QuestionParser({ win: d1.win }).parseAll(d1.doc);
+    expect(q1).toHaveLength(1);
+    const synth1 = vi.fn(async () => new ArrayBuffer(8));
+    expect(
+      await solveRecordQuestion(q1[0], {
+        win: d1.win,
+        synthesizer: { synthesize: synth1 },
+        sleepFn: async () => undefined,
+      }),
+    ).toBe('done');
+    expect(synth1).not.toHaveBeenCalled();
+
+    // 自定义低阈值 65：68 分应跳过（不被硬编码 80 覆盖）
+    const d2 = createWindow(`
+      <div class="sentencesToRead--wrapper-1abc">
+        <div class="sentencesToRead--item-2def">
+          <div class="sentencesToRead--html-view-class-3ghi">1. I go out most nights.</div>
+          <span class="sentencesToRead--score-wrap-2bJci">68分</span>
+          <svg class="sentencesToRead--record-circle-player-4jkl"></svg>
+        </div>
+      </div>
+    `);
+    const q2 = new V2QuestionParser({ win: d2.win }).parseAll(d2.doc);
+    const synth2 = vi.fn(async () => new ArrayBuffer(8));
+    expect(
+      await solveRecordQuestion(q2[0], {
+        win: d2.win,
+        config: { record_score_threshold: 65 },
+        synthesizer: { synthesize: synth2 },
+        sleepFn: async () => undefined,
+      }),
+    ).toBe('done');
+    expect(synth2).not.toHaveBeenCalled();
+
+    // 自定义高阈值 85：72 分且无新进展不应假通过
+    const d3 = makeDom();
+    const q3 = new V2QuestionParser({ win: d3.win }).parseAll(d3.doc);
+    (d3.win as unknown as { __ucRec: unknown }).__ucRec = fakeVirtualMic(0.2);
+    const clock = fakeClock();
+    const outcome3 = await solveRecordQuestion(q3[0], {
+      win: d3.win,
+      now: clock.now,
+      sleepFn: (ms) => clock.sleepFn(ms),
+      config: { record_score_threshold: 85 },
+      synthesizer: { synthesize: vi.fn(async () => new ArrayBuffer(8)) },
+      recordFinishTimeoutMs: 1200,
+    });
+    expect(outcome3).toBe('failed');
+  });
+
+  it('maps sentencesToRead rows 1:1 without shifting into right replay icons or clicking sample player', async () => {
+    const { win, doc } = createWindow(`
+      <div id="main-top" class="pclayout--main-top-xcg9I">
+        <ol class="sentencesToRead--wrapper-1rriJ">
+          <li class="sentencesToRead--item-MA7ZO">
+            <span class="sentencesToRead--score-wrap-2bJci"><div><span>95分</span></div></span>
+            <div class="sentencesToRead--html-view-class-1V6QK">1. London is amazing.</div>
+            <div class="sentencesToRead--record-pos-q4YSV">
+              <div class="sentencesToRead--circle-player-wrap-1hD7Z">
+                <svg class="audio--circle-player-1X3DV audio--icon-1qTdN"></svg>
+              </div>
+              <svg class="sentencesToRead--record-circle-player-1ADLj audio--circle-player-1X3DV"></svg>
+              <svg class="sentencesToRead--record-circle-player-right-1w7mq audio--circle-player-1X3DV"><path fill="#299efd"></path></svg>
+            </div>
+          </li>
+          <li class="sentencesToRead--item-MA7ZO">
+            <span class="sentencesToRead--score-wrap-2bJci"><div><span></span></div></span>
+            <div class="sentencesToRead--html-view-class-1V6QK">2. Second sentence here.</div>
+            <div class="sentencesToRead--record-pos-q4YSV">
+              <div class="sentencesToRead--circle-player-wrap-1hD7Z">
+                <svg class="audio--circle-player-1X3DV audio--icon-1qTdN"></svg>
+              </div>
+              <svg class="sentencesToRead--record-circle-player-1ADLj audio--circle-player-1X3DV"></svg>
+              <svg class="sentencesToRead--record-circle-player-right-1w7mq audio--circle-player-1X3DV"><path fill="#e5e5e5"></path></svg>
+            </div>
+          </li>
+          <li class="sentencesToRead--item-MA7ZO">
+            <span class="sentencesToRead--score-wrap-2bJci"><div><span></span></div></span>
+            <div class="sentencesToRead--html-view-class-1V6QK">3. Third sentence here.</div>
+            <div class="sentencesToRead--record-pos-q4YSV">
+              <div class="sentencesToRead--circle-player-wrap-1hD7Z">
+                <svg class="audio--circle-player-1X3DV audio--icon-1qTdN"></svg>
+              </div>
+              <svg class="sentencesToRead--record-circle-player-1ADLj audio--circle-player-1X3DV"></svg>
+              <svg class="sentencesToRead--record-circle-player-right-1w7mq audio--circle-player-1X3DV"><path fill="#e5e5e5"></path></svg>
+            </div>
+          </li>
+        </ol>
+      </div>
+    `);
+    const questions = new V2QuestionParser({ win }).parseAll(doc);
+    expect(questions).toHaveLength(1);
+    expect(questions[0].record_items?.map((item) => item.row_index)).toEqual([0, 1, 2]);
+    (win as unknown as { __ucRec: unknown }).__ucRec = fakeVirtualMic(0.2);
+
+    const rows = [...doc.querySelectorAll('.sentencesToRead--item-MA7ZO')];
+    const sampleClicks = [0, 0, 0];
+    const recordClicks = [0, 0, 0];
+    const replayClicks = [0, 0, 0];
+    rows.forEach((row, index) => {
+      const sample = row.querySelector('.sentencesToRead--circle-player-wrap-1hD7Z svg')!;
+      const rec = row.querySelector('.sentencesToRead--record-circle-player-1ADLj')!;
+      const replay = row.querySelector('.sentencesToRead--record-circle-player-right-1w7mq')!;
+      sample.addEventListener('click', () => {
+        sampleClicks[index] += 1;
+      });
+      replay.addEventListener('click', () => {
+        replayClicks[index] += 1;
+      });
+      let recording = false;
+      rec.addEventListener('click', () => {
+        recordClicks[index] += 1;
+        if (!recording) {
+          recording = true;
+        } else {
+          recording = false;
+          row.querySelector('.sentencesToRead--score-wrap-2bJci span')!.textContent = '90分';
+        }
+      });
+    });
+
+    const synthTexts: string[] = [];
+    const outcome = await solveRecordQuestion(questions[0], {
+      win,
+      synthesizer: {
+        synthesize: vi.fn(async (text: string) => {
+          synthTexts.push(text);
+          return new ArrayBuffer(8);
+        }),
+      },
+      sleepFn: async () => undefined,
+      recordFinishTimeoutMs: 2000,
+    });
+    expect(outcome).toBe('done');
+    expect(synthTexts).toEqual(['Second sentence here.', 'Third sentence here.']);
+    expect(recordClicks).toEqual([0, 2, 2]);
+    expect(sampleClicks).toEqual([0, 0, 0]);
+    expect(replayClicks).toEqual([0, 0, 0]);
+  });
+
+  it('parses individual-presentation-v2, clicks direct-SVG stop, and defaults compact prompt to 18s', async () => {
+    const { win, doc } = createWindow(`
+      <div class="pclayout--main-top-xcg9I">
+        <div class="individual-presentation--individual-presentation-v2-36o8g">
+          <span class="individual-presentation--score-wrap-2mXTM"><div><span></span></div></span>
+          <div class="html-view individual-presentation--_text-GQylV">
+            <div><b>1.</b> What do you think about Bestival?</div>
+          </div>
+          <div class="sentencesToRead--record-wrap-3HyLd">
+            <div class="sentencesToRead--record-pos-no-tone-1gbeB">
+              <div class="sentencesToRead--circle-player-wrap-1hD7Z"></div>
+              <svg class="sentencesToRead--record-circle-player-1ADLj"></svg>
+              <svg class="sentencesToRead--record-circle-player-right-1w7mq"><path fill="#e5e5e5"></path></svg>
+            </div>
+          </div>
+        </div>
+      </div>
+    `);
+    const questions = new V2QuestionParser({ win }).parseAll(doc);
+    expect(questions).toHaveLength(1);
+    expect(questions[0].q_type).toBe(QuestionType.RECORD);
+    expect(questions[0].needs_speech_script).toBe(true);
+    expect(questions[0].record_items?.[0]?.prompt).toContain('What do you think about Bestival?');
+    (win as unknown as { __ucRec: unknown }).__ucRec = fakeVirtualMic(0.2);
+
+    const btn = doc.querySelector('.sentencesToRead--record-circle-player-1ADLj')!;
+    let recording = false;
+    let clicks = 0;
+    btn.addEventListener('click', () => {
+      clicks += 1;
+      if (!recording) {
+        recording = true;
+        btn.innerHTML = '<rect fill="currentColor"></rect>';
+      } else {
+        recording = false;
+        btn.innerHTML = '';
+        doc
+          .querySelector('.sentencesToRead--record-circle-player-right-1w7mq path')!
+          .setAttribute('fill', '#299efd');
+      }
+    });
+
+    const prompts: string[] = [];
+    const outcome = await solveRecordQuestion(questions[0], {
+      win,
+      aiClient: {
+        enabled: true,
+        ask: vi.fn(async (prompt: string) => {
+          prompts.push(prompt);
+          return 'I think Bestival sounds creative and lively.';
+        }),
+      } as unknown as NonNullable<Parameters<typeof solveRecordQuestion>[1]>['aiClient'],
+      synthesizer: { synthesize: vi.fn(async () => new ArrayBuffer(8)) },
+      sleepFn: async () => undefined,
+      recordFinishTimeoutMs: 2000,
+    });
+    expect(outcome).toBe('done');
+    expect(clicks).toBe(2);
+    expect(prompts[0]).toContain('37-52 词');
+  });
+
+  it('skips redundant stop click when CSS speaking button auto-reverts to idle before grading completes', async () => {
+    const { win, doc } = createWindow(`
+      <div class="pclayout--main-top-xcg9I">
+        <div class="individual-presentation--individual-presentation-v2-36o8g">
+          <span class="individual-presentation--score-wrap-2mXTM"><div><span></span></div></span>
+          <div class="html-view individual-presentation--_text-GQylV">
+            <div><b>1.</b> Describe a festival.</div>
+          </div>
+          <div class="sentencesToRead--record-wrap-3HyLd">
+            <div class="sentencesToRead--record-pos-no-tone-1gbeB">
+              <svg class="sentencesToRead--record-circle-player-1ADLj"><path class="mic-idle"></path></svg>
+              <svg class="sentencesToRead--record-circle-player-right-1w7mq"><path fill="#e5e5e5"></path></svg>
+            </div>
+          </div>
+        </div>
+      </div>
+    `);
+    const questions = new V2QuestionParser({ win }).parseAll(doc);
+    (win as unknown as { __ucRec: unknown }).__ucRec = fakeVirtualMic(0.2);
+    const btn = doc.querySelector('.sentencesToRead--record-circle-player-1ADLj')!;
+    let clicks = 0;
+    let sleepCount = 0;
+    btn.addEventListener('click', () => {
+      clicks += 1;
+      btn.innerHTML = '<path class="mic-active"></path>';
+    });
+    const outcome = await solveRecordQuestion(questions[0], {
+      win,
+      aiClient: {
+        enabled: true,
+        ask: vi.fn(async () => 'Short speaking answer.'),
+      } as unknown as NonNullable<Parameters<typeof solveRecordQuestion>[1]>['aiClient'],
+      synthesizer: { synthesize: vi.fn(async () => new ArrayBuffer(8)) },
+      sleepFn: async () => {
+        sleepCount += 1;
+        if (sleepCount === 2) {
+          // 模拟播音期间平台已自动停止录音回到空闲图标，但评分稍后才返回
+          btn.innerHTML = '<path class="mic-idle"></path>';
+        } else if (sleepCount === 3) {
+          doc.querySelector('.sentencesToRead--record-circle-player-right-1w7mq path')!.setAttribute('fill', '#299efd');
+        }
+      },
+      recordFinishTimeoutMs: 2000,
+    });
+    expect(outcome).toBe('done');
+    expect(clicks).toBe(1);
+  });
+
+  it('refreshes baseline per retry attempt so a low score on attempt 1 still stops and passes on attempt 2', async () => {
+    const { win, doc } = createWindow(`
+      <div class="sentencesToRead--wrapper-1rriJ">
+        <div class="sentencesToRead--item-MA7ZO">
+          <span class="sentencesToRead--score-wrap-2bJci"><div><span></span></div></span>
+          <div class="sentencesToRead--html-view-class-1V6QK">1. Retry this sentence.</div>
+          <svg class="sentencesToRead--record-circle-player-1ADLj"></svg>
+        </div>
+      </div>
+    `);
+    const questions = new V2QuestionParser({ win }).parseAll(doc);
+    (win as unknown as { __ucRec: unknown }).__ucRec = fakeVirtualMic(0.2);
+    const btn = doc.querySelector('.sentencesToRead--record-circle-player-1ADLj')!;
+    const scoreSpan = doc.querySelector('.sentencesToRead--score-wrap-2bJci span')!;
+    let clicks = 0;
+    let recording = false;
+    btn.addEventListener('click', () => {
+      clicks += 1;
+      if (!recording) {
+        recording = true;
+      } else {
+        recording = false;
+        // 第 1 轮出低分 55，第 2 轮出高分 88
+        scoreSpan.textContent = clicks === 2 ? '55分' : '88分';
+      }
+    });
+    const clock = fakeClock();
+    const outcome = await solveRecordQuestion(questions[0], {
+      win,
+      now: clock.now,
+      sleepFn: (ms) => clock.sleepFn(ms),
+      synthesizer: { synthesize: vi.fn(async () => new ArrayBuffer(8)) },
+      recordFinishTimeoutMs: 1200,
+    });
+    expect(outcome).toBe('done');
+    expect(clicks).toBe(4);
+    expect(scoreSpan.textContent).toBe('88分');
+  });
+
+  it('parses speaking duration rather than prep time in scriptTargetSeconds', async () => {
+    const runWithDirections = async (directions: string): Promise<string> => {
+      const { win, doc } = createWindow(`
+        <div class="p-oral-personal-state">
+          <div class="oral-personal-state-sentence-container">Talk about a memorable trip.</div>
+          <div class="button-record"></div>
+        </div>
+      `);
+      const questions = new V2QuestionParser({ win }).parseAll(doc);
+      questions[0].directions = directions;
+      (win as unknown as { __ucRec: unknown }).__ucRec = fakeVirtualMic(0.2);
+      const btn = doc.querySelector('.button-record')!;
+      btn.addEventListener('click', () => {
+        const audio = doc.createElement('audio');
+        audio.setAttribute('src', 'https://cdn/rec.mp3');
+        doc.querySelector('.p-oral-personal-state')!.appendChild(audio);
+      });
+      let capturedPrompt = '';
+      await solveRecordQuestion(questions[0], {
+        win,
+        aiClient: {
+          enabled: true,
+          ask: vi.fn(async (prompt: string) => {
+            capturedPrompt = prompt;
+            return 'A memorable trip.';
+          }),
+        } as unknown as NonNullable<Parameters<typeof solveRecordQuestion>[1]>['aiClient'],
+        synthesizer: { synthesize: vi.fn(async () => new ArrayBuffer(8)) },
+        sleepFn: async () => undefined,
+        recordFinishTimeoutMs: 1000,
+      });
+      return capturedPrompt;
+    };
+
+    // "30 seconds to prepare and 2 minutes to speak" -> 120s (252-312 词), NOT 30s
+    expect(
+      await runWithDirections('You have 30 seconds to prepare and 2 minutes to speak.'),
+    ).toContain('252-312 词');
+    // "准备 15 秒，作答 1 分钟" -> 60s (126-156 词), NOT 15s
+    expect(await runWithDirections('准备 15 秒，作答 1 分钟。')).toContain('126-156 词');
+    // 只有准备时间时回退默认 89s (186-231 词)，不误用准备时间
+    expect(await runWithDirections('You have 30 seconds to prepare.')).toContain('186-231 词');
+  });
+});

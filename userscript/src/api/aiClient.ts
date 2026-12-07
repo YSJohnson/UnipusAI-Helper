@@ -706,8 +706,8 @@ export class PromptBuilder {
 
   buildSpeakingScript(question: Question, directions = '', targetSeconds = 90): string {
     const seconds = Number(targetSeconds) || 90;
-    const wordsLow = Math.max(60, Math.trunc(seconds * 2.1));
-    const wordsHigh = Math.max(wordsLow + 20, Math.trunc(seconds * 2.6));
+    const wordsLow = Math.max(20, Math.trunc(seconds * 2.1));
+    const wordsHigh = Math.max(wordsLow + 15, Math.trunc(seconds * 2.6));
 
     const lines = [
       '【口语录音题】页面上只有一个计时录音按钮，没有参考答案，需要你自己说一段英文。',

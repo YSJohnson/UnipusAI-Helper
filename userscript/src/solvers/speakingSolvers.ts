@@ -38,6 +38,7 @@ import {
   type ResolvedRecordLineSource,
 } from './speaking/blankSpeaking';
 import { runRolePlay } from './speaking/rolePlay';
+import { RECORD_BUTTON_SELECTOR } from './v2Parser';
 
 // --------------------------------------------------------------------------- //
 // 音频下载（LRU 64）
@@ -340,16 +341,6 @@ export interface SpeakingDeps {
   /** 可选官方参考句列表（与当前录音题各行一一对应，仅用于无原声跟读/挖空口语）。 */
   officialScripts?: readonly string[];
 }
-
-const RECORD_BUTTON_SELECTOR = [
-  '.record-icon.button-record',
-  '.ucomp-recorder .button-record',
-  '.button-record',
-  '.oral-record-btn',
-  '.record-btn',
-  '.record-button',
-  '[class*="record"][class*="btn"]',
-].join(', ');
 
 function resolveWin(deps: SpeakingDeps): Window & typeof globalThis | null {
   if (deps.win) return deps.win as Window & typeof globalThis;
@@ -1000,9 +991,51 @@ export async function solveRolePlay(
 // 逐句跟读 / 视频配音 / 自由口语
 // --------------------------------------------------------------------------- //
 
+function durationToSeconds(amount: number, unit: string): number {
+  return /^(?:min|分钟)/i.test(unit) ? amount * 60 : amount;
+}
+
+function scriptTargetSeconds(question: Question, deps: SpeakingDeps): number {
+  if (deps.targetSeconds !== undefined) return Number(deps.targetSeconds) || 89;
+  const dirs = String(question.directions ?? '');
+  const speakingPatterns = [
+    /(?:speak|talk|present|record|answer|respond)\s+(?:for\s+)?(?:about\s+|around\s+|at\s+least\s+)?(\d{1,3})\s*(seconds?|secs?|minutes?|mins?)/i,
+    /(\d{1,3})\s*(seconds?|secs?|minutes?|mins?)\s+(?:to\s+)?(?:speak|talk|present|record|answer|respond)/i,
+    /(?:作答|朗读|口语|陈述|录音|回答|发言|说|讲)\s*(?:时间)?(?:约|大约|至少|为)?\s*(\d{1,3})\s*(秒|分钟)/i,
+    /(\d{1,3})\s*(秒|分钟)\s*(?:的)?(?:作答|朗读|陈述|录音|回答|发言)/i,
+  ];
+  for (const pattern of speakingPatterns) {
+    const match = pattern.exec(dirs);
+    if (match) return clamp(durationToSeconds(Number(match[1]), match[2]), 15, 180);
+  }
+  // 排除准备/思考/阅读时间后再尝试匹配裸时长，避免把 "30 seconds to prepare" 当作作答时长
+  const withoutPrep = dirs
+    .replace(
+      /(?:you\s+have\s+)?\d{1,3}\s*(?:seconds?|secs?|minutes?|mins?)\s+(?:to\s+)?(?:prepare|think|read|plan)\b/gi,
+      ' ',
+    )
+    .replace(
+      /(?:prepare|preparation|think|plan)\s+(?:for\s+)?\d{1,3}\s*(?:seconds?|secs?|minutes?|mins?)\b/gi,
+      ' ',
+    )
+    .replace(/(?:准备|思考|阅读)\s*(?:时间)?(?:约|大约|为)?\s*\d{1,3}\s*(?:秒|分钟)/gi, ' ')
+    .replace(/\d{1,3}\s*(?:秒|分钟)\s*(?:的)?(?:准备|思考|阅读)/gi, ' ');
+  const bareMin = /(\d{1,3})\s*(minutes?|mins?|分钟)/i.exec(withoutPrep);
+  if (bareMin) return clamp(Number(bareMin[1]) * 60, 15, 180);
+  const bareSec = /(\d{1,3})\s*(seconds?|secs?|秒)/i.exec(withoutPrep);
+  if (bareSec) return clamp(Number(bareSec[1]), 15, 180);
+  const isCompactCssSpeaking =
+    Boolean(question.element?.matches?.('[class*="individual-presentation"], [class*="sentencesToRead"]')) ||
+    Boolean(question.element?.querySelector?.('[class*="individual-presentation"], [class*="sentencesToRead"]'));
+  if (isCompactCssSpeaking && !question.element?.querySelector?.('.count-down-time')) {
+    return 18;
+  }
+  return 89;
+}
+
 function buildScriptPrompt(question: Question, item: RecordItem, deps: SpeakingDeps): string {
   const builder = deps.promptBuilder ?? new PromptBuilder();
-  const target = Number(deps.targetSeconds ?? 89);
+  const target = scriptTargetSeconds(question, deps);
   const base = builder.buildSpeakingScript(
     { ...question, text: itemText(item, question) || item.prompt || question.text },
     String(question.directions ?? ''),
@@ -1048,6 +1081,12 @@ interface RecordRowState {
   uploaded: number;
   /** blob/data 音频数（本地已录但未上传）。 */
   blob: number;
+  replayActive: boolean;
+}
+
+function buttonSignature(el: Element | null | undefined): string {
+  if (!el) return '';
+  return `${String(el.getAttribute('class') ?? '')}|${String(el.innerHTML ?? '')}`;
 }
 
 function audioSrcOf(audio: Element): string {
@@ -1062,7 +1101,13 @@ function audioSrcOf(audio: Element): string {
  * - `uploaded` / `blob` 分开统计，避免「本来就有样音」被当成已录音。
  */
 function rowState(row: Element): RecordRowState {
-  const blank: RecordRowState = { score: null, stop: false, uploaded: 0, blob: 0 };
+  const blank: RecordRowState = {
+    score: null,
+    stop: false,
+    uploaded: 0,
+    blob: 0,
+    replayActive: false,
+  };
   if (!row) return blank;
   let scope: Element = row;
   try {
@@ -1079,30 +1124,45 @@ function rowState(row: Element): RecordRowState {
   }
   const scoreNode =
     row.querySelector('.score_layout') ??
+    row.querySelector('[class*="sentencesToRead--score-wrap"]') ??
+    row.querySelector('[class*="individual-presentation--score-wrap"]') ??
     (row.matches('.item') ? row.querySelector('.score') : null) ??
     scope.querySelector('.score_layout');
   const scoreText = scoreNode ? textOf(scoreNode) : '';
   const scoreMatch = /(\d{1,3})/.exec(scoreText);
   const icon = row.querySelector(RECORD_BUTTON_SELECTOR);
-  const stop = Boolean(icon?.querySelector('svg rect[fill="currentColor"], svg circle[stroke-dasharray]'));
+  const stop = Boolean(
+    icon?.matches?.('[class*="recording"], [class*="stop"]') ||
+      icon?.querySelector(
+        'rect[fill="currentColor"], circle[stroke-dasharray], svg rect[fill="currentColor"], svg circle[stroke-dasharray]',
+      ),
+  );
   const audios = [...scope.querySelectorAll('audio')].filter((audio) => {
     if (audio.closest('.paragraphPlayerContainer')) return false;
     if (audio.closest('.record-button-wrap') && !audio.closest('.audio-replay')) return false;
     return audioSrcOf(audio).length > 0;
   });
   const blob = audios.filter((audio) => /^(?:blob:|data:)/i.test(audioSrcOf(audio))).length;
+  const replayActive = Boolean(
+    row.querySelector(
+      '[class*="replay"] svg [fill="#299efd"], [class*="replay"] svg path[fill="#299efd"], ' +
+        '[class*="individual-presentation--replay"] svg [fill="#299efd"], ' +
+        '[class*="sentencesToRead--record-circle-player-right"] [fill="#299efd"]',
+    ),
+  );
   return {
     score: scoreMatch ? Number(scoreMatch[1]) : null,
     stop,
     uploaded: audios.length - blob,
     blob,
+    replayActive,
   };
 }
 
 function recordRowOf(button: Element): Element {
   return (
     button.closest(
-      '.oral-study-sentence, .oral-paragraph-container, .question-video-dub-pc .question-common-abs-reply > .item',
+      '.oral-study-sentence, .oral-paragraph-container, .question-video-dub-pc .question-common-abs-reply > .item, [class*="sentencesToRead--item-"], [class*="individual-presentation--individual-presentation"]',
     ) ??
     button.closest('.record-button-group') ??
     button.parentElement ??
@@ -1325,6 +1385,25 @@ export async function solveRecordItems(
 
   const sleepFn = sleepDeps(deps);
   const synthesizedCache = new Map<number, ArrayBuffer>();
+  const synthesizeRowAudio = async (index: number, spoken: string): Promise<ArrayBuffer | null> => {
+    if (!deps.synthesizer?.synthesize) {
+      log('   TTS 已关闭，跳过该题');
+      return null;
+    }
+    log(`   第 ${index + 1} 句正在语音合成（${spoken.length} 字）...`);
+    let synthesized: ArrayBuffer | null;
+    try {
+      synthesized = await deps.synthesizer.synthesize(spoken);
+    } catch {
+      synthesized = null;
+    }
+    if (!synthesized) {
+      log('   TTS 合成失败，跳过该题');
+      return null;
+    }
+    synthesizedCache.set(index, synthesized);
+    return synthesized;
+  };
 
   const recordRow = async (index: number): Promise<boolean> => {
     if (deps.signal?.aborted) return false;
@@ -1332,6 +1411,29 @@ export async function solveRecordItems(
     const button = target.button;
     const item = target.item;
     const row = recordRowOf(button);
+    const initialBaseline = rowState(row);
+    const configuredThreshold = Number(deps.config?.record_score_threshold);
+    const minExistingScore =
+      Number.isFinite(configuredThreshold) && configuredThreshold > 0
+        ? configuredThreshold
+        : 70;
+    const isCssSpeakingRow =
+      /sentencesToRead|individual-presentation/.test(String(row.getAttribute('class') ?? '')) ||
+      Boolean(
+        row.querySelector(
+          '[class*="sentencesToRead--score-wrap"], [class*="individual-presentation--score-wrap"]',
+        ),
+      );
+    if (
+      isCssSpeakingRow &&
+      initialBaseline.score !== null &&
+      initialBaseline.score >= minExistingScore
+    ) {
+      log(
+        `   第 ${index + 1} 句已有成绩 ${initialBaseline.score} 分（≥${minExistingScore}），跳过重录`,
+      );
+      return true;
+    }
     const source = resolvedSources[index];
     const mediaUrl = source.mediaUrl;
     const ownText = mediaUrl ? '' : source.spokenText;
@@ -1365,20 +1467,8 @@ export async function solveRecordItems(
       bytes = synthesizedCache.get(index) ?? null;
     } else if (ownText) {
       // B-3：自带/已补全台词 → 直接 TTS 读原文，绝不调用 AI 编造 150 词独白
-      if (!deps.synthesizer?.synthesize) {
-        log('   TTS 已关闭，跳过该题');
-        return false;
-      }
-      try {
-        bytes = await deps.synthesizer.synthesize(ownText);
-      } catch {
-        bytes = null;
-      }
-      if (!bytes) {
-        log('   TTS 合成失败，跳过该题');
-        return false;
-      }
-      synthesizedCache.set(index, bytes);
+      bytes = await synthesizeRowAudio(index, ownText);
+      if (!bytes) return false;
     } else if (source.needsBlankAi) {
       log(`   第 ${index + 1} 句口语填空补全失败，跳过该句`);
       return false;
@@ -1389,20 +1479,8 @@ export async function solveRecordItems(
         return false;
       }
       if (script) {
-        if (!deps.synthesizer?.synthesize) {
-          log('   TTS 已关闭，跳过该题');
-          return false;
-        }
-        try {
-          bytes = await deps.synthesizer.synthesize(script);
-        } catch {
-          bytes = null;
-        }
-        if (!bytes) {
-          log('   TTS 合成失败，跳过该题');
-          return false;
-        }
-        synthesizedCache.set(index, bytes);
+        bytes = await synthesizeRowAudio(index, script);
+        if (!bytes) return false;
       }
     }
     if (!clip && !bytes) {
@@ -1410,12 +1488,12 @@ export async function solveRecordItems(
       return false;
     }
 
-    const baseline = rowState(row);
     // 无原声 TTS 行低分重录时复用已合成音频并切换前导静音（0.8s → 1.3s），不重复调 TTS
     const pads = [RECORD_LEAD_PAD, RECORD_RETRY_PAD];
     let ok = false;
     for (const pad of pads) {
       if (deps.signal?.aborted) return false;
+      const baseline = rowState(row);
       try {
         let duration: number;
         if (clip) {
@@ -1436,17 +1514,63 @@ export async function solveRecordItems(
         } else {
           return false;
         }
-        safeClick(button, win);
-        await sleepFn(Math.max(0, duration + 1.0) * 1000);
-        // 仅当仍在录音态时才点停止（避免把第二次点击当成新的开始录音）
-        if (rowState(row).stop) safeClick(button, win) || jsMouseClick(button, win);
+        const startButton = first(row, [RECORD_BUTTON_SELECTOR], win) ?? button;
+        const buttonBeforeClick = buttonSignature(startButton);
+        log(`   第 ${index + 1} 句开始录音（约 ${duration.toFixed(1)}s，pad=${pad}s）`);
+        safeClick(startButton, win);
+        const totalWaitMs = Math.max(0, (duration + 1.0) * 1000);
+        let sawButtonMutate = false;
+        if (isCssSpeakingRow && totalWaitMs > 300) {
+          await sleepFn(300);
+          const midButton = first(row, [RECORD_BUTTON_SELECTOR], win) ?? startButton;
+          sawButtonMutate = buttonSignature(midButton) !== buttonBeforeClick;
+          await sleepFn(totalWaitMs - 300);
+        } else {
+          await sleepFn(totalWaitMs);
+        }
+        const stateAfterRead = rowState(row);
+        const hasNewProgress =
+          stateAfterRead.uploaded > baseline.uploaded ||
+          stateAfterRead.blob > baseline.blob ||
+          (stateAfterRead.replayActive && !baseline.replayActive) ||
+          (stateAfterRead.score !== null && stateAfterRead.score !== baseline.score);
+        const liveButton = first(row, [RECORD_BUTTON_SELECTOR], win) ?? startButton;
+        const revertedToIdle =
+          sawButtonMutate && buttonSignature(liveButton) === buttonBeforeClick;
+        const shouldClickCssStop = isCssSpeakingRow && !hasNewProgress && !revertedToIdle;
+        // 仅当仍在录音态（或 CSS 口语行未自动回到空闲态且尚无新进展）时才点停止
+        if (stateAfterRead.stop || shouldClickCssStop) {
+          log(`   第 ${index + 1} 句尝试停止录音...`);
+          safeClick(liveButton, win) || jsMouseClick(liveButton, win);
+        }
+        log(`   第 ${index + 1} 句播音结束，等待评测结果...`);
 
+        let sawProgress =
+          stateAfterRead.score === null ||
+          stateAfterRead.uploaded > baseline.uploaded ||
+          stateAfterRead.blob > baseline.blob ||
+          (stateAfterRead.replayActive && !baseline.replayActive);
         const timeout = deps.recordFinishTimeoutMs ?? clamp(duration * 1.2, 30, 120) * 1000;
         const finished = await waitFor(
           deps,
           () => {
             const current = rowState(row);
-            if (current.score !== null) return current.score >= 60;
+            if (
+              current.score === null ||
+              current.uploaded > baseline.uploaded ||
+              current.blob > baseline.blob ||
+              (current.replayActive && !baseline.replayActive)
+            ) {
+              sawProgress = true;
+            }
+            const scoreChanged =
+              baseline.score === null
+                ? current.score !== null
+                : current.score !== null && current.score !== baseline.score;
+            if (current.score !== null && (sawProgress || scoreChanged)) {
+              return current.score >= 60;
+            }
+            if (current.replayActive && !baseline.replayActive) return true;
             // 必须看到**新的**上传/新录音：行内原本就有样音 audio 不算成功
             return (
               current.uploaded > baseline.uploaded || current.blob > baseline.blob
@@ -1464,6 +1588,7 @@ export async function solveRecordItems(
         disarmVirtualMic(win);
       }
       if (ok) break;
+      if (deps.signal?.aborted) return false;
       log(`   第 ${index + 1} 句录音未通过（pad=${pad}s），${pads.length > 1 && pad === RECORD_LEAD_PAD ? '换 1.3s 重试' : '本轮结束'}`);
     }
     return ok;
@@ -1479,7 +1604,7 @@ export async function solveRecordItems(
     const missing = results
       .map((value, index) => (value ? -1 : index))
       .filter((index) => index >= 0);
-    if (missing.length) {
+    if (missing.length && !deps.signal?.aborted) {
       log(`   有 ${missing.length} 条没有录制结果，补录: ${missing.map((i) => i + 1).join(',')}`);
       for (const index of missing) {
         if (deps.signal?.aborted) return 'failed';
