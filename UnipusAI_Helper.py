@@ -14002,6 +14002,10 @@ class AISolver:
         self._answer_api_report()
         if not self._should_stop() and self._publish_scope is not None:
             self._publish_retake_with_revealed_answers()
+        if getattr(self, '_publish_retake_unverified', False):
+            print("    低分重做失败且未能核实原提交/成绩，本任务保留待确认")
+            self._last_tab_outcome = 'error'
+            return False
         if ai_skipped and not skipped and not upload_skipped and not rejected:
             self._last_tab_outcome = 'skipped_no_ai'
             return False
@@ -14856,25 +14860,82 @@ return text;
         except Exception:
             return 0
 
-    def _publish_restore_after_failed_retake(self) -> None:
-        """重置后未能继续填写时刷新任务页，回到平台已保存的提交状态。"""
+    def _publish_restore_after_failed_retake(self, container=None,
+                                             expected_score: str = '') -> bool:
+        """重置后未能继续填写时刷新任务页，并核实平台原提交仍在。
+
+        只等 ``document.readyState`` 不能证明原成绩还在；这里按题目组 key 重新定位，
+        确认组仍处于已提交状态，或页面仍显示重做前的得分。无法核实时返回 False，
+        由调用方把任务保留为待确认，交给批量结束后的平台叶子核对兜底。
+        """
         if self._should_stop():
-            return
+            return False
+        group_key = ''
+        if container is not None:
+            try:
+                group = self._publish_retake_group_in(container)
+                if group is not None:
+                    group_key = self.publish_parser.group_key(group)
+            except Exception:
+                group_key = ''
         try:
             PublishPlayer.reset(self.driver)
             self.driver.refresh()
         except Exception as exc:
             logger.warning("重做失败后恢复页面异常: %s", exc)
-            return
-        deadline = time.time() + 10
+            self._publish_retake_unverified = True
+            return False
+        deadline = time.time() + 15
         while time.time() < deadline and not self._should_stop():
             try:
-                if self.driver.execute_script("return document.readyState") == 'complete':
-                    break
+                ready = self.driver.execute_script("return document.readyState") == 'complete'
             except Exception:
-                pass
+                ready = False
+            if ready and self._publish_restored_submission_verified(
+                    group_key, expected_score):
+                print("    重做未完成，已刷新页面并核实原提交/成绩仍在")
+                return True
             self.stop_requested.wait(0.4)
-        print("    重做未完成，已刷新页面恢复原提交状态")
+        print("    重做未完成，刷新后未能核实原提交/成绩，本任务保留待确认")
+        self._publish_retake_unverified = True
+        return False
+
+    def _publish_restored_submission_verified(self, group_key: str,
+                                              expected_score: str = '') -> bool:
+        """刷新后核实目标题目组已提交，或页面仍显示重做前的得分。"""
+        try:
+            with PublishFrameContext(self.driver) as context:
+                if not context.entered:
+                    return False
+                groups = self.publish_parser.collect_groups()
+                if group_key:
+                    for state in groups:
+                        try:
+                            if self.publish_parser.group_key(state['element']) != group_key:
+                                continue
+                        except Exception:
+                            continue
+                        if self.publish_parser.group_submitted(state['element']):
+                            return True
+                        break
+                else:
+                    for state in groups:
+                        try:
+                            if self.publish_parser.group_submitted(state['element']):
+                                return True
+                        except Exception:
+                            continue
+                if expected_score:
+                    try:
+                        body = self.driver.find_element(By.TAG_NAME, 'body').text
+                    except Exception:
+                        body = ''
+                    pattern = r'得分\s*[:：]?\s*' + re.escape(str(expected_score))
+                    if re.search(pattern, body or ''):
+                        return True
+        except Exception:
+            return False
+        return False
 
     def _publish_retake_group_in(self, container):
         """返回重做容器所属的题目组；容器本身就是题目组时直接返回。"""
@@ -15205,6 +15266,9 @@ return null;
             logger.info("低分重做：该任务已重做过一次，跳过")
             return
         submit_clicked = False
+        self._publish_retake_unverified = False
+        expected_score = ''
+        container = None
         with PublishFrameContext(self.driver) as context:
             if not context.entered:
                 logger.info(f"低分重做：未进入 iframe，跳过（{retake_desc}）")
@@ -15216,6 +15280,7 @@ return null;
                     logger.info(f"低分重做：页面未匹配到「得分」，跳过（{retake_desc}）")
                     return
                 score = float(score_match.group(1))
+                expected_score = score_match.group(1)
                 target_low = self._accuracy_controller().target_range[0]
                 if target_low >= 100.0:
                     # 目标正确率为 100（功能关闭）时保持原有判定：非满分即页内重做
@@ -15310,7 +15375,7 @@ return best || arguments[0].parentElement;
                     submit_root = self._publish_fill_choice_answers(target_choice_plan)
                     if submit_root is None:
                         print("    重做选择题填写校验未通过（选项未选中或答案不匹配），恢复原提交状态")
-                        self._publish_restore_after_failed_retake()
+                        self._publish_restore_after_failed_retake(container, expected_score)
                         return
                 else:
                     answers = target_answers or []
@@ -15325,7 +15390,7 @@ return best || arguments[0].parentElement;
                             break
                     if len(inputs) != len(answers):
                         print(f"    重做重置后输入框数（{len(inputs)}）与答案数（{len(answers)}）不一致，恢复原提交状态")
-                        self._publish_restore_after_failed_retake()
+                        self._publish_restore_after_failed_retake(container, expected_score)
                         return
                     for el, ans in zip(inputs, answers):
                         for _ in range(3):
@@ -15357,7 +15422,7 @@ el.dispatchEvent(new Event('change', {bubbles: true}));
                             values.append('')
                     if values != answers:
                         print(f"    重做填写校验未通过（{values}），恢复原提交状态")
-                        self._publish_restore_after_failed_retake()
+                        self._publish_restore_after_failed_retake(container, expected_score)
                         return
                 submit = None
                 try:
@@ -15370,7 +15435,7 @@ el.dispatchEvent(new Event('change', {bubbles: true}));
                     submit = None
                 if submit is None:
                     print('    重做时未找到提交按钮，恢复原提交状态')
-                    self._publish_restore_after_failed_retake()
+                    self._publish_restore_after_failed_retake(container, expected_score)
                     return
                 submit_clicked = True
                 self._publish_click_question_action(submit)
@@ -15400,7 +15465,7 @@ el.dispatchEvent(new Event('change', {bubbles: true}));
                 if self._is_window_closed_error(exc) or self._is_fatal_driver_error(exc):
                     raise
                 if getattr(self, '_publish_retake_done', False) and not submit_clicked:
-                    self._publish_restore_after_failed_retake()
+                    self._publish_restore_after_failed_retake(container, expected_score)
                 print(f"    重做流程失败：{str(exc)[:80]}")
 
     def _publish_play_task_media(self, reset_failed: bool = False):

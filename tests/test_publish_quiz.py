@@ -2211,5 +2211,56 @@ class PublishRetakeScoreGateTests(QuietQuizTests):
         solver._publish_find_question_actions.assert_not_called()
 
 
+class PublishRetakeRestoreTests(QuietQuizTests):
+    """重做失败后退回原提交：必须核实原提交/成绩，否则保留待确认。"""
+
+    class _FrameContext:
+        def __init__(self, _driver):
+            self.entered = True
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    def _solver(self):
+        solver = object.__new__(AISolver)
+        solver.driver = MagicMock()
+        solver.driver.execute_script.return_value = 'complete'
+        solver.stop_requested = MagicMock()
+        solver.stop_requested.is_set.return_value = False
+        solver.stop_requested.wait.return_value = False
+        solver._publish_retake_unverified = False
+        return solver
+
+    def test_restore_reports_verified_when_platform_submission_confirmed(self):
+        solver = self._solver()
+        solver._publish_restored_submission_verified = MagicMock(return_value=True)
+        self.assertTrue(AISolver._publish_restore_after_failed_retake(solver))
+        self.assertFalse(solver._publish_retake_unverified)
+
+    def test_restored_submission_verified_reads_group_state(self):
+        solver = self._solver()
+        element = object()
+        solver.publish_parser = MagicMock()
+        solver.publish_parser.collect_groups.return_value = [{'element': element}]
+        solver.publish_parser.group_key.return_value = 'group-key'
+        solver.publish_parser.group_submitted.return_value = False
+        with patch('UnipusAI_Helper.PublishFrameContext', self._FrameContext):
+            self.assertFalse(AISolver._publish_restored_submission_verified(
+                solver, 'group-key'))
+            solver.publish_parser.group_submitted.return_value = True
+            self.assertTrue(AISolver._publish_restored_submission_verified(
+                solver, 'group-key'))
+
+    def test_restore_marks_unverified_when_submission_cannot_be_confirmed(self):
+        solver = self._solver()
+        solver._publish_restored_submission_verified = MagicMock(return_value=False)
+        with patch('UnipusAI_Helper.time.time', side_effect=[0.0, 0.0, 100.0]):
+            self.assertFalse(AISolver._publish_restore_after_failed_retake(solver))
+        self.assertTrue(solver._publish_retake_unverified)
+
+
 if __name__ == '__main__':
     unittest.main()
