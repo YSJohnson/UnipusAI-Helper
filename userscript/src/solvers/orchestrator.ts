@@ -2456,16 +2456,11 @@ export class TaskOrchestrator {
       const isVideo = attrOf(wrapper, 'data-lexical-node-type') === 'insert-video';
       const group = wrapper.closest('[data-ipublish-question-group-type]');
       if (group) {
-        const key = this.v3Parser.groupKey(group);
-        if (
-          this._processedGroups.has(key) ||
-          this.v3Parser.groupSubmitted(group) ||
-          (scope &&
-            (scope.select(doc, [{ element: group }] as PublishGroupRef[]) ?? []).length === 0)
-        ) {
-          continue;
-        }
-      } else if (scope && (scope.select(doc, [wrapper]) ?? []).length === 0) {
+        // 题组内的媒体由 `_prepareGroupMedia` 在查答案后按短预播（3 秒）处理，
+        // 不在任务级前置播完，避免整段长音频/视频阻塞官方答案命中。
+        continue;
+      }
+      if (scope && (scope.select(doc, [wrapper]) ?? []).length === 0) {
         continue;
       }
       const element = await this._ensureMediaElement(wrapper, isVideo, signal);
@@ -2521,6 +2516,10 @@ export class TaskOrchestrator {
         }
       }
     };
+    const durRaw = Number((element as unknown as { duration?: unknown }).duration);
+    const durText = Number.isFinite(durRaw) && durRaw > 0 ? `，时长 ${Math.round(durRaw)} 秒` : '';
+    const mediaLabel = element.tagName === 'AUDIO' ? '音频' : '视频';
+    this._log(`   正在播放任务${mediaLabel}（${rate}x 倍速${durText}）...`);
     kickPlay(false);
 
     const hasExplicitTimeout = typeof options.mediaTimeoutMs === 'number';
@@ -2587,6 +2586,110 @@ export class TaskOrchestrator {
       this._log('   任务音视频未播完，停止当前任务', 'error');
       return false;
     }
+    this._log(`   任务${mediaLabel}播放完成`);
+    return true;
+  }
+
+  /**
+   * 题组内材料媒体短预播（对齐 Python `PublishAnswerExecutor.play_material`）：
+   * 静音起播并推进至少 3 秒（或播到自然结束）即暂停，不等待整段长音频播完。
+   */
+  private async _playGroupMaterial(
+    element: HTMLMediaElement,
+    signal?: AbortSignal,
+    options: { mediaTimeoutMs?: number; mediaPollMs?: number } = {},
+    wrapper?: Element | null,
+  ): Promise<boolean> {
+    const pollMs = Math.max(20, Math.trunc(options.mediaPollMs ?? 250));
+    const timeout =
+      typeof options.mediaTimeoutMs === 'number'
+        ? Math.max(1000, options.mediaTimeoutMs)
+        : 20000;
+    const win = (wrapper ?? element).ownerDocument?.defaultView ?? this._win;
+    const mediaLabel = element.tagName === 'AUDIO' ? '音频' : '视频';
+    this._log(`   正在预播题组${mediaLabel}（约 3 秒）...`);
+    try {
+      element.scrollIntoView?.({ block: 'center' });
+    } catch {
+      // ignore
+    }
+    try {
+      element.currentTime = 0;
+    } catch {
+      // ignore
+    }
+    const startTime = Number((element as unknown as { currentTime?: unknown }).currentTime) || 0;
+    const kickPlay = (clickTrigger = false): void => {
+      if (clickTrigger && wrapper) {
+        const trigger =
+          wrapper.querySelector(
+            '.vjs-big-play-button, [class*="playBtn"], [class*="play-btn"], ' +
+              '[class*="i-adaptive-video_container"], [class*="play"], button',
+          ) ?? element;
+        safeClick(trigger, win);
+      }
+      try {
+        element.muted = true;
+        const playing = element.play();
+        if (playing && typeof (playing as Promise<void>).then === 'function') {
+          (playing as Promise<void>).catch(() => undefined);
+        }
+      } catch {
+        // ignore
+      }
+    };
+    kickPlay(false);
+
+    const start = this.now();
+    let lastCurrent = startTime;
+    let lastProgressAt = start;
+    let lastKickAt = start;
+    let attempts = 0;
+    let finished = false;
+    try {
+      for (;;) {
+        attempts += 1;
+        if (this._stop(signal)) return false;
+        if ((element as unknown as { error?: unknown }).error) {
+          this._log('   题组媒体播放出错，停止当前任务', 'error');
+          return false;
+        }
+        const curTime =
+          Number((element as unknown as { currentTime?: unknown }).currentTime) || 0;
+        const elapsed = curTime - startTime;
+        const ended = (element as unknown as { ended?: unknown }).ended === true;
+        if (elapsed >= 3 || (ended && elapsed >= 0)) {
+          finished = true;
+          break;
+        }
+        const now = this.now();
+        if (curTime > lastCurrent + 0.05) {
+          lastCurrent = curTime;
+          lastProgressAt = now;
+        } else if (now - lastProgressAt >= 2000 && now - lastKickAt >= 2500) {
+          lastKickAt = now;
+          kickPlay(true);
+        }
+        if (attempts > 1000 || now - start >= timeout || attempts * pollMs > timeout + pollMs) {
+          break;
+        }
+        try {
+          await this.sleepFn(pollMs);
+        } catch {
+          return false;
+        }
+      }
+    } finally {
+      try {
+        element.pause();
+      } catch {
+        // ignore
+      }
+    }
+    if (!finished) {
+      this._log('   题组媒体未能确认播放，不提交', 'error');
+      return false;
+    }
     return true;
   }
 
@@ -2648,15 +2751,14 @@ export class TaskOrchestrator {
         return '音视频播放器未加载';
       }
       if (!this._playedMediaElements.has(media)) {
-        const played = await this._playMediaElement(
-          media,
-          signal,
-          {
-            mediaTimeoutMs: options.mediaTimeoutMs,
-            mediaPollMs: options.mediaPollMs,
-          },
-          wrapper,
-        );
+        const inGroup = Boolean(wrapper.closest('[data-ipublish-question-group-type]'));
+        const mediaOpts = {
+          mediaTimeoutMs: options.mediaTimeoutMs,
+          mediaPollMs: options.mediaPollMs,
+        };
+        const played = inGroup
+          ? await this._playGroupMaterial(media, signal, mediaOpts, wrapper)
+          : await this._playMediaElement(media, signal, mediaOpts, wrapper);
         if (!played) return '音视频播放失败';
         this._playedMediaElements.add(media);
       }

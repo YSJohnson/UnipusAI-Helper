@@ -33,6 +33,7 @@ import {
   setReactInputValue,
   simulateDrag,
 } from '../browser/domUtils';
+import { getGmAdapter } from '../core/gm';
 import { normalizeTrueFalse } from '../core/accuracyControl';
 import { clamp, sleep } from '../core/py';
 import {
@@ -288,54 +289,115 @@ export function preparePublishAnswers(
   return out;
 }
 
-/** 覆盖 `Element.prototype` 的 PointerCapture API（React Flow 必需）。 */
-export function installPointerCaptureStub(
+/** 优先解析与 `doc` 同域的真实页面 `Window`（Tampermonkey 下避开沙箱 `WindowProxy`）。 */
+function resolveRealWindow(
   win?: Window | null,
-): () => void {
-  const page = win ?? (typeof window !== 'undefined' ? window : null);
-  const ElementCtor =
-    (page as unknown as { Element?: typeof Element } | null)?.Element ??
-    (typeof Element !== 'undefined' ? Element : null);
-  const Proto = ElementCtor?.prototype;
-  if (!Proto) return () => undefined;
-  const record = Proto as unknown as Record<string, unknown>;
-  const originals = {
-    set: record.setPointerCapture,
-    release: record.releasePointerCapture,
-    has: record.hasPointerCapture,
-  };
+  doc?: Document | null,
+): Window | null {
+  const targetDoc = doc ?? win?.document ?? null;
   try {
-    Object.defineProperty(Proto, 'setPointerCapture', {
-      configurable: true,
-      value: () => undefined,
-    });
-    Object.defineProperty(Proto, 'releasePointerCapture', {
-      configurable: true,
-      value: () => undefined,
-    });
-    Object.defineProperty(Proto, 'hasPointerCapture', {
-      configurable: true,
-      value: () => true,
-    });
+    const pageWin = getGmAdapter().pageWindow();
+    if (pageWin && (!targetDoc || pageWin.document === targetDoc)) {
+      return pageWin;
+    }
   } catch {
     // ignore
   }
-  return () => {
+  return targetDoc?.defaultView ?? win ?? null;
+}
+
+/** 覆盖 `Element.prototype` 的 PointerCapture API（React Flow 必需）。 */
+export function installPointerCaptureStub(
+  win?: Window | null,
+  doc?: Document | null,
+): () => void {
+  const protos = new Set<Record<string, unknown>>();
+  for (const candidate of [
+    resolveRealWindow(win, doc),
+    doc?.defaultView ?? null,
+    win ?? null,
+    typeof window !== 'undefined' ? window : null,
+  ]) {
+    const ElCtor = (candidate as unknown as { Element?: typeof Element } | null)?.Element;
+    if (ElCtor?.prototype) {
+      protos.add(ElCtor.prototype as unknown as Record<string, unknown>);
+    }
+  }
+  if (!protos.size && typeof Element !== 'undefined' && Element.prototype) {
+    protos.add(Element.prototype as unknown as Record<string, unknown>);
+  }
+  if (!protos.size) return () => undefined;
+
+  const saved: Array<{
+    proto: Record<string, unknown>;
+    set: unknown;
+    release: unknown;
+    has: unknown;
+  }> = [];
+  for (const proto of protos) {
+    const entry = {
+      proto,
+      set: proto.setPointerCapture,
+      release: proto.releasePointerCapture,
+      has: proto.hasPointerCapture,
+    };
     try {
-      if (originals.set === undefined) delete record.setPointerCapture;
-      else Object.defineProperty(Proto, 'setPointerCapture', { configurable: true, value: originals.set });
-      if (originals.release === undefined) delete record.releasePointerCapture;
-      else
-        Object.defineProperty(Proto, 'releasePointerCapture', {
-          configurable: true,
-          value: originals.release,
-        });
-      if (originals.has === undefined) delete record.hasPointerCapture;
-      else Object.defineProperty(Proto, 'hasPointerCapture', { configurable: true, value: originals.has });
+      Object.defineProperty(proto, 'setPointerCapture', {
+        configurable: true,
+        value: () => undefined,
+      });
+      Object.defineProperty(proto, 'releasePointerCapture', {
+        configurable: true,
+        value: () => undefined,
+      });
+      Object.defineProperty(proto, 'hasPointerCapture', {
+        configurable: true,
+        value: () => true,
+      });
+      saved.push(entry);
     } catch {
       // ignore
     }
+  }
+  return () => {
+    for (const { proto, set, release, has } of saved) {
+      try {
+        if (set === undefined) delete proto.setPointerCapture;
+        else Object.defineProperty(proto, 'setPointerCapture', { configurable: true, value: set });
+        if (release === undefined) delete proto.releasePointerCapture;
+        else
+          Object.defineProperty(proto, 'releasePointerCapture', {
+            configurable: true,
+            value: release,
+          });
+        if (has === undefined) delete proto.hasPointerCapture;
+        else Object.defineProperty(proto, 'hasPointerCapture', { configurable: true, value: has });
+      } catch {
+        // ignore
+      }
+    }
   };
+}
+
+function buildMouseOrPointerEvent<T extends Event>(
+  Ctor: (new (type: string, init?: MouseEventInit) => T) | null,
+  type: string,
+  baseInit: MouseEventInit & Record<string, unknown>,
+  realWin: Window | null,
+): T | null {
+  if (!Ctor) return null;
+  if (realWin) {
+    try {
+      return new Ctor(type, { ...baseInit, view: realWin });
+    } catch {
+      // Tampermonkey 沙箱 `WindowProxy` 传给 `view` 会抛 TypeError，去掉 `view` 重试。
+    }
+  }
+  try {
+    return new Ctor(type, baseInit);
+  } catch {
+    return null;
+  }
 }
 
 function dispatchMouseAt(
@@ -345,26 +407,67 @@ function dispatchMouseAt(
   point: { x: number; y: number },
   buttons: number,
 ): void {
+  const doc = (target as Node).ownerDocument ?? null;
+  const realWin = resolveRealWindow(win, doc);
   const Ctor =
-    win && typeof (win as unknown as { MouseEvent?: typeof MouseEvent }).MouseEvent === 'function'
-      ? (win as unknown as { MouseEvent: typeof MouseEvent }).MouseEvent
-      : typeof MouseEvent === 'function'
-        ? MouseEvent
-        : null;
-  if (!Ctor) return;
+    (realWin as unknown as { MouseEvent?: typeof MouseEvent } | null)?.MouseEvent ??
+    (win as unknown as { MouseEvent?: typeof MouseEvent } | null)?.MouseEvent ??
+    (typeof MouseEvent === 'function' ? MouseEvent : null);
+  const event = buildMouseOrPointerEvent(
+    Ctor,
+    type,
+    {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      clientX: point.x,
+      clientY: point.y,
+      button: 0,
+      buttons,
+    },
+    realWin,
+  );
+  if (!event) return;
   try {
-    target.dispatchEvent(
-      new Ctor(type, {
-        bubbles: true,
-        cancelable: true,
-        composed: true,
-        view: win as unknown as Window,
-        clientX: point.x,
-        clientY: point.y,
-        button: 0,
-        buttons,
-      }),
-    );
+    target.dispatchEvent(event);
+  } catch {
+    // ignore
+  }
+}
+
+function dispatchPointerAt(
+  target: EventTarget,
+  win: Window | null | undefined,
+  type: string,
+  point: { x: number; y: number },
+  buttons: number,
+): void {
+  const doc = (target as Node).ownerDocument ?? null;
+  const realWin = resolveRealWindow(win, doc);
+  const Ctor =
+    (realWin as unknown as { PointerEvent?: typeof PointerEvent } | null)?.PointerEvent ??
+    (win as unknown as { PointerEvent?: typeof PointerEvent } | null)?.PointerEvent ??
+    (typeof PointerEvent === 'function' ? PointerEvent : null);
+  const event = buildMouseOrPointerEvent(
+    Ctor as (new (type: string, init?: MouseEventInit) => Event) | null,
+    type,
+    {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      clientX: point.x,
+      clientY: point.y,
+      button: 0,
+      buttons,
+      pointerId: 1,
+      pointerType: 'mouse',
+      isPrimary: true,
+    },
+    realWin,
+  );
+  if (!event) return;
+  try {
+    target.dispatchEvent(event);
   } catch {
     // ignore
   }
@@ -1230,16 +1333,21 @@ export class PublishAnswerExecutor {
   ): Promise<boolean> {
     const root = question.element as Element | null;
     if (!root) return false;
+    try {
+      (root as HTMLElement).scrollIntoView?.({ block: 'center', inline: 'nearest' });
+    } catch {
+      // ignore
+    }
     const prompts = this._reactFlowNodes(root, 'right');
     const options = this._reactFlowNodes(root, 'left');
     if (!prompts.length || !options.length) return false;
     const pairs = parseLinkAnswer(answer, prompts.length, options.length);
     if (!pairs.length) return false;
     const doc = root.ownerDocument;
-    // P2-3：优先打桩在题目真实 realm（ownerDocument.defaultView）的 Element.prototype，
+    // P2-3：优先打桩在页面真实 realm（`unsafeWindow` / `ownerDocument.defaultView`），
     // 避免 Tampermonkey 沙箱 window 与页面 realm 不同导致 React Flow 仍抛 NotFoundError。
-    const win = doc?.defaultView ?? this.win ?? null;
-    const restore = installPointerCaptureStub(win);
+    const win = resolveRealWindow(this.win, doc);
+    const restore = installPointerCaptureStub(win, doc);
     try {
       for (const [promptIndex, letter] of pairs) {
         if (signal?.aborted) return false;
@@ -1254,26 +1362,61 @@ export class PublishAnswerExecutor {
           target.querySelector('.react-flow__handle-left, .react-flow__handle[data-handlepos="left"]') ??
           target.querySelector('.react-flow__handle') ??
           target;
-        const from = centerOf(sourceHandle);
-        const to = centerOf(targetHandle);
         const beforeEdges = this._edgeCount(root);
-        dispatchMouseAt(sourceHandle, win, 'mousedown', from, 1);
-        for (let step = 1; step <= 12; step += 1) {
-          const ratio = step / 12;
-          const point = {
-            x: from.x + (to.x - from.x) * ratio,
-            y: from.y + (to.y - from.y) * ratio,
-          };
-          dispatchMouseAt(sourceHandle, win, 'mousemove', point, 1);
+        let added = false;
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          if (signal?.aborted) return false;
+          if (attempt > 0) {
+            await this._sleep(250);
+            try {
+              (sourceHandle as HTMLElement).scrollIntoView?.({
+                block: 'center',
+                inline: 'nearest',
+              });
+            } catch {
+              // ignore
+            }
+          }
+          const from = centerOf(sourceHandle);
+          const to = centerOf(targetHandle);
+          if (attempt === 0) {
+            dispatchMouseAt(sourceHandle, win, 'mousedown', from, 1);
+            for (let step = 1; step <= 12; step += 1) {
+              const ratio = step / 12;
+              const point = {
+                x: from.x + (to.x - from.x) * ratio,
+                y: from.y + (to.y - from.y) * ratio,
+              };
+              dispatchMouseAt(sourceHandle, win, 'mousemove', point, 1);
+            }
+            dispatchMouseAt(targetHandle, win, 'mousemove', to, 1);
+            dispatchMouseAt(targetHandle, win, 'mouseup', to, 0);
+          } else {
+            dispatchPointerAt(sourceHandle, win, 'pointerdown', from, 1);
+            dispatchMouseAt(sourceHandle, win, 'mousedown', from, 1);
+            const moveTarget = (doc ?? sourceHandle) as EventTarget;
+            for (let step = 1; step <= 12; step += 1) {
+              const ratio = step / 12;
+              const point = {
+                x: from.x + (to.x - from.x) * ratio,
+                y: from.y + (to.y - from.y) * ratio,
+              };
+              dispatchPointerAt(moveTarget, win, 'pointermove', point, 1);
+              dispatchMouseAt(sourceHandle, win, 'mousemove', point, 1);
+            }
+            dispatchPointerAt(targetHandle, win, 'pointermove', to, 1);
+            dispatchMouseAt(targetHandle, win, 'mousemove', to, 1);
+            dispatchPointerAt(targetHandle, win, 'pointerup', to, 0);
+            dispatchMouseAt(targetHandle, win, 'mouseup', to, 0);
+          }
+          added = await this._waitUntil(
+            () => this._edgeCount(root) > beforeEdges,
+            1500,
+            50,
+            signal,
+          );
+          if (added) break;
         }
-        dispatchMouseAt(targetHandle, win, 'mousemove', to, 1);
-        dispatchMouseAt(targetHandle, win, 'mouseup', to, 0);
-        const added = await this._waitUntil(
-          () => this._edgeCount(root) > beforeEdges,
-          1500,
-          50,
-          signal,
-        );
         if (!added) {
           this.log('  v3 连线未产生新的 edge');
           return false;

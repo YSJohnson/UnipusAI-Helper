@@ -3769,4 +3769,198 @@ describe('v3 batch-2 parity regressions', () => {
     expect(doc.getElementById('oral-submit')?.textContent).toBe('已提交');
   });
 
+  it('skips in-group media in _playTaskMedia, plays material for 3s after official hit, and logs standalone playback', async () => {
+    const { win, doc } = createWindow(`
+      <div class="editor-content">
+        <h2 data-lexical-node-type="heading" data-lexical-node-anchor="sec-act3" id="sec-act3">Activity 3</h2>
+        <div data-lexical-node-type="insert-video"><video id="standalone-vid" src="https://cdn/intro.mp4"></video></div>
+        <div data-ipublish-question-group-type="fill_blanks_group" id="u15g789">
+          <div data-lexical-node-type="insert-audio"><audio id="long-group-audio" src="https://cdn/report.mp3"></audio></div>
+          <div data-question-id="q-act3" data-ipublish-question-type="fill_blanks">
+            <div class="editor-content">The sky is <span data-dig-empty-id="b1"><input class="answer_answerInput" /></span>.</div>
+          </div>
+          <button data-ipublish-event-type="question-submit" id="act3-submit">提交</button>
+        </div>
+      </div>
+    `);
+
+    const events: string[] = [];
+    const logs: string[] = [];
+
+    const vid = doc.getElementById('standalone-vid') as HTMLMediaElement;
+    let vidEnded = false;
+    let vidTime = 0;
+    Object.defineProperty(vid, 'duration', { configurable: true, value: 4 });
+    Object.defineProperty(vid, 'currentTime', {
+      configurable: true,
+      get: () => vidTime,
+      set: (v: number) => {
+        vidTime = v;
+      },
+    });
+    Object.defineProperty(vid, 'ended', { configurable: true, get: () => vidEnded });
+    vid.play = (() => {
+      events.push('play:standalone-vid');
+      vidTime = 4;
+      vidEnded = true;
+      return Promise.resolve();
+    }) as HTMLMediaElement['play'];
+    vid.pause = (() => events.push('pause:standalone-vid')) as HTMLMediaElement['pause'];
+
+    const audio = doc.getElementById('long-group-audio') as HTMLMediaElement;
+    let audioPlaying = false;
+    let audioTime = 0;
+    Object.defineProperty(audio, 'duration', { configurable: true, value: 214 });
+    Object.defineProperty(audio, 'currentTime', {
+      configurable: true,
+      get: () => audioTime,
+      set: (v: number) => {
+        audioTime = v;
+      },
+    });
+    Object.defineProperty(audio, 'ended', { configurable: true, get: () => false });
+    audio.play = (() => {
+      events.push('play:long-group-audio');
+      audioPlaying = true;
+      return Promise.resolve();
+    }) as HTMLMediaElement['play'];
+    audio.pause = (() => {
+      audioPlaying = false;
+      events.push(`pause:long-group-audio@${audioTime}`);
+    }) as HTMLMediaElement['pause'];
+
+    doc.getElementById('act3-submit')!.addEventListener('click', (event) => {
+      (event.currentTarget as Element).textContent = '已提交';
+    });
+
+    const provider: AnswerProviderLike = {
+      enabled: true,
+      active: true,
+      prepare: vi.fn(async () => true),
+      fetchGroupAnswers: vi.fn(async (nodeId: string) => {
+        events.push(`fetchGroupAnswers:${nodeId}`);
+        return {
+          node: nodeId,
+          items: [{ answer: { children: [{ answers: ['blue'] }] } }],
+        };
+      }),
+      answersFor: vi.fn(() => null),
+      peekAligned: vi.fn(() => null),
+      consume: vi.fn(),
+    };
+
+    const clock = fakeClock();
+    const orchestrator = new TaskOrchestrator({
+      config: config({ video_playback_rate: 2 }),
+      win,
+      doc,
+      aiClient: { enabled: true, ask: vi.fn(async () => 'wrong') },
+      answerProvider: provider,
+      log: (msg) => {
+        logs.push(msg);
+      },
+      sleepFn: async (ms) => {
+        await clock.sleepFn(ms);
+        if (audioPlaying) audioTime += 1;
+      },
+      now: clock.now,
+    });
+
+    const res = await orchestrator.solveV3InDocument({
+      doc,
+      win,
+      scope: PublishTaskScope.capture(doc, 'sec-act3'),
+      mediaTimeoutMs: 10000,
+      mediaPollMs: 50,
+    });
+
+    expect(res.outcome).toBe('done');
+    expect((doc.querySelector('[data-question-id="q-act3"] input') as HTMLInputElement).value).toBe(
+      'blue',
+    );
+    expect(events.indexOf('fetchGroupAnswers:u15g789')).toBeGreaterThan(
+      events.indexOf('play:standalone-vid'),
+    );
+    expect(events.indexOf('fetchGroupAnswers:u15g789')).toBeLessThan(
+      events.indexOf('play:long-group-audio'),
+    );
+    expect(events).toContain('pause:long-group-audio@3');
+    expect(audioTime).toBe(3);
+    expect(logs.some((line) => line.includes('正在播放任务视频'))).toBe(true);
+    expect(logs.some((line) => line.includes('任务视频播放完成'))).toBe(true);
+    expect(logs.some((line) => line.includes('正在预播题组音频（约 3 秒）'))).toBe(true);
+  });
+
+  it('prefers groupDirection in _parseLinkMatch and retries MouseEvent without view when WindowProxy fails', async () => {
+    const { win, doc } = createWindow(`
+      <div data-ipublish-question-group-type="text_match_group" id="g-link-view-fallback">
+        <div class="title-content">Read the descriptions and match each one.</div>
+        <div class="react-flow">
+          <div class="react-flow__aria-live">Press enter or space to select a node. You can then use the arrow keys to move the node around.</div>
+          <div class="react-flow__node" data-id="p1"><div class="react-flow__handle" data-handlepos="right">1. Spirit one</div></div>
+          <div class="react-flow__node" data-id="o1"><div class="react-flow__handle" data-handlepos="left">A. Spirit A</div></div>
+        </div>
+      </div>
+    `);
+    const groupEl = doc.getElementById('g-link-view-fallback')!;
+    const parser = new PublishQuestionParser({ win });
+    const parsed = parser.parseGroup({
+      element: groupEl,
+      type: 'text_match_group',
+      kind: 'link_match',
+      visible: true,
+    });
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].text).toContain('Read the descriptions and match each one.');
+    expect(parsed[0].text).not.toContain('Press enter or space');
+
+    const NativeMouseEvent = win.MouseEvent;
+    let rejectedWithView = 0;
+    const PatchedMouseEvent = function (
+      type: string,
+      init?: MouseEventInit,
+    ): MouseEvent {
+      if (init && 'view' in init && init.view !== undefined) {
+        rejectedWithView += 1;
+        throw new TypeError("Failed to construct 'MouseEvent': Failed to read the 'view' property");
+      }
+      return new NativeMouseEvent(type, init);
+    } as unknown as typeof MouseEvent;
+    Object.defineProperty(win, 'MouseEvent', {
+      configurable: true,
+      writable: true,
+      value: PatchedMouseEvent,
+    });
+
+    const sourceHandle = groupEl.querySelector('[data-id="p1"] .react-flow__handle')!;
+    const targetHandle = groupEl.querySelector('[data-id="o1"] .react-flow__handle')!;
+    let started = false;
+    let moved = 0;
+    sourceHandle.addEventListener('mousedown', () => {
+      started = true;
+    });
+    sourceHandle.addEventListener('mousemove', () => {
+      if (started) moved += 1;
+    });
+    targetHandle.addEventListener('mouseup', () => {
+      if (started && moved >= 12) {
+        const edge = doc.createElement('g');
+        edge.setAttribute('class', 'react-flow__edge');
+        groupEl.querySelector('.react-flow')!.appendChild(edge);
+      }
+    });
+
+    const clock = fakeClock();
+    const exec = new PublishAnswerExecutor({
+      win,
+      doc,
+      now: clock.now,
+      sleepFn: (ms) => clock.sleepFn(ms),
+    });
+    const ok = await exec.answerLinkMatch({ element: groupEl }, '1.A');
+    expect(ok).toBe(true);
+    expect(rejectedWithView).toBeGreaterThan(0);
+    expect(groupEl.querySelectorAll('.react-flow__edge')).toHaveLength(1);
+  });
+
 });

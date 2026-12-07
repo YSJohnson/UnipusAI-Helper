@@ -1135,7 +1135,7 @@ export class PublishQuestionParser {
     return [
       {
         number: 0,
-        text: this.stemText(group.element) || this.groupDirection(group.element),
+        text: this.groupDirection(group.element) || this.stemText(group.element),
         q_type: QuestionType.LINK_MATCH,
         element: group.element,
         link_items: linkItems,
