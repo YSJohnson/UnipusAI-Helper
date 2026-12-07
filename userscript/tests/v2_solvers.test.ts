@@ -6278,4 +6278,54 @@ describe('v2 multi-page pagination & choice stem extraction regressions', () => 
     expect(questions[0].options?.map((o) => o.letter)).toEqual(['A', 'B', 'C']);
     expect(parser.pageNeedsAnswer(doc).needsAnswer).toBe(true);
   });
+
+  it('keeps legacy static label multiple-choice contract, splits multi-question layout-container, and strips arbitrary MultipleChoice stems', async () => {
+    // 1) 无真实 checkbox 的静态 label 多选仍沿用「全部点击发出即成功」契约
+    const staticDom = createWindow(`
+      <div class="layoutBody-container multipleChoice">
+        <div class="ques-title">Choose all that apply</div>
+        <ul class="single-choice-123">
+          <li><label>A. Static One</label></li>
+          <li><label>B. Static Two</label></li>
+        </ul>
+      </div>
+    `);
+    const staticQuestions = new V2QuestionParser({ win: staticDom.win }).parseAll(staticDom.doc);
+    expect(staticQuestions).toHaveLength(1);
+    const staticExec = new V2AnswerExecutor({ win: staticDom.win });
+    await expect(staticExec.execute(staticQuestions[0], 'A,B')).resolves.toBe(true);
+
+    // 2) 外层 .layout-container 包含多个 questions--question 时不被 Tier 13 吞并成 1 题，
+    //    且题干正确剥离任意哈希的 MultipleChoice--checkbox-item 与 .ant-checkbox-wrapper 文本
+    const multiDom = createWindow(`
+      <div class="layout-container">
+        <div class="questions--question-aaa">
+          <div class="MultipleChoice--root-111">
+            Stem one
+            <div class="MultipleChoice--checkbox-item-999">
+              <label class="ant-checkbox-wrapper"><span>A. Choice 1A</span></label>
+            </div>
+            <div class="MultipleChoice--checkbox-item-999">
+              <label class="ant-checkbox-wrapper"><span>B. Choice 1B</span></label>
+            </div>
+          </div>
+        </div>
+        <div class="questions--question-bbb">
+          <div class="MultipleChoice--root-222">
+            Stem two
+            <div class="MultipleChoice--checkbox-item-888">
+              <label class="ant-checkbox-wrapper"><span>A. Choice 2A</span></label>
+            </div>
+            <div class="MultipleChoice--checkbox-item-888">
+              <label class="ant-checkbox-wrapper"><span>B. Choice 2B</span></label>
+            </div>
+          </div>
+        </div>
+      </div>
+    `);
+    const multiQuestions = new V2QuestionParser({ win: multiDom.win }).parseAll(multiDom.doc);
+    expect(multiQuestions).toHaveLength(2);
+    expect(multiQuestions[0].text).toBe('Stem one');
+    expect(multiQuestions[1].text).toBe('Stem two');
+  });
 });

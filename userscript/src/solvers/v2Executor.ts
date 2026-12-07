@@ -536,8 +536,8 @@ export class V2AnswerExecutor {
       options.every((option, index) => optionSelected(option) === desired.has(letters[index]));
     if (matches()) return true;
 
-    const controlSelector =
-      'input[type="checkbox"], .ant-checkbox-input, [role="checkbox"], .ant-checkbox-wrapper, label';
+    const realCheckboxSelector =
+      'input[type="checkbox"], .ant-checkbox-input, [role="checkbox"], .ant-checkbox-wrapper';
     const clickCheckboxOption = (option: Element, shouldSelect: boolean): boolean => {
       let ok = safeClick(option, this.win) || jsMouseClick(option, this.win);
       if (optionSelected(option) === shouldSelect) return ok;
@@ -569,8 +569,8 @@ export class V2AnswerExecutor {
       if (optionSelected(option) === shouldSelect) continue;
       needed += 1;
       if (
-        option.matches('input[type="checkbox"], [role="checkbox"], .ant-checkbox-wrapper, label') ||
-        Boolean(option.querySelector(controlSelector))
+        option.matches(realCheckboxSelector) ||
+        Boolean(option.querySelector(realCheckboxSelector))
       ) {
         anyInteractiveCheckbox = true;
       }

@@ -346,8 +346,8 @@ function isMultipleChoice(container: Element, directions: string, title: string)
   if (cls.includes('multiplechoice') || cls.includes('multiple-choice')) return true;
   if (
     container.querySelector(
-      'input[type="checkbox"], [role="checkbox"], .multipleChoice, [class*="MultipleChoice"], ' +
-        '[class*="multiple-choice"]',
+      'input[type="checkbox"], [role="checkbox"], .ant-checkbox-wrapper, .ant-checkbox-group, ' +
+        '.multipleChoice, [class*="MultipleChoice"], [class*="multiple-choice"]',
     )
   ) {
     return true;
@@ -737,7 +737,6 @@ const VIDEO_CONTROL_SELECTOR = [
   'textarea',
   'input:not([type="hidden"])',
   'select',
-  '[contenteditable="true"]',
   '[role="checkbox"]',
   '[role="radio"]',
   '[role="combobox"]',
@@ -1087,12 +1086,14 @@ export class V2QuestionParser {
           !videoTier.some((other) => other !== element && other.contains(element)),
       ),
     );
-    // 13. layout-container 含可见作答控件（含「点击选择」自定义 dropdown trigger）
+    // 13. layout-container 含可见作答控件（含「点击选择」自定义 dropdown trigger；
+    //     若内含多道独立 CSS Modules 子题块，则让位给 Tier 16 按题拆分）
     containers.push(
       queryAll(target, '.layout-container', this.win).filter(
         (element) =>
-          pageWidgets.some((widget) => element.contains(widget)) ||
-          this._hasClozeDropdownPlaceholder(element),
+          queryAll(element, '[class*="questions--question"]', this.win).length < 2 &&
+          (pageWidgets.some((widget) => element.contains(widget)) ||
+            this._hasClozeDropdownPlaceholder(element)),
       ),
     );
     // 14. 兜底容器（当整页其他区存在可见作答控件时，纯视频壳不应抢占 Tier 14 导致后续 Tier 16 被屏蔽）
@@ -1103,11 +1104,7 @@ export class V2QuestionParser {
     );
     containers.push(
       pageWidgets.length > 0
-        ? tier14.filter((element) =>
-            queryAll(element, VIDEO_CONTROL_SELECTOR, this.win).some(
-              (widget) => !widget.closest('.popupBox, .questionReplyBox, .video-popup, .video-js, .question-video-player'),
-            ),
-          )
+        ? tier14.filter((element) => pageWidgets.some((widget) => element.contains(widget)))
         : tier14,
     );
     // 15. reply 内含 textarea / fe-scoop input
@@ -2410,7 +2407,7 @@ export class V2QuestionParser {
       const noiseSelector = stripOptions
         ? '.option, .option-wrap, .option-wrapper, .answer_option, [data-option-value], ' +
           '.options, .choice-list, ul[class*="single-choice"], [class*="MultipleChoice--checkbox-item"], ' +
-          'audio, video, script, style, .component-analysis, .audio-replay'
+          '.ant-checkbox-wrapper, [role="checkbox"], audio, video, script, style, .component-analysis, .audio-replay'
         : 'audio, video, script, style, .component-analysis, .audio-replay';
       for (const noise of clone.querySelectorAll(noiseSelector)) {
         noise.remove();
@@ -2445,7 +2442,8 @@ export class V2QuestionParser {
    */
   private _choiceStem(root: Element, container: Element, directions: string): string {
     const optionScopeSelector =
-      '.option, .option-wrap, .option-wrapper, .answer_option, [data-option-value], [class*="MultipleChoice--checkbox-item"]';
+      '.option, .option-wrap, .option-wrapper, .answer_option, [data-option-value], ' +
+      '[class*="MultipleChoice--checkbox-item"], .ant-checkbox-wrapper, [role="checkbox"]';
 
     const titles = [...root.querySelectorAll('.ques-title')]
       .filter((node) => !node.closest(optionScopeSelector))
