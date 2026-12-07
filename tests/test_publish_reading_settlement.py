@@ -164,6 +164,49 @@ class PublishReadingSettlementTests(unittest.TestCase):
         self.assertFalse(result.complete)
         self.assertIn('词表节点未结算（nodeId u3g300, u3g301）', output)
 
+    def test_stale_directory_progress_uses_finished_leaf_progress(self):
+        nodes = [_Node('Paragraph one'), _Node('Paragraph two')]
+        driver = _ReadDriver(
+            nodes,
+            progress=[{'nodeId': 'u3g892', 'name': 'Work in groups',
+                       'state': '已完成', 'finished': True}],
+            toc={'found': True, 'state': '当前学习进度：50%', 'finishedIcon': False})
+        leaves = [{'nodeId': 'u3g892', 'tabType': 'text', 'finishProgress': None}]
+        solver = self._solver(driver, leaves=leaves)
+
+        result, output = self._run(solver, 'Critical thinking')
+
+        self.assertTrue(result.complete)
+        self.assertIn('页面任务进度未刷新，但目标正文叶子均已完成', output)
+
+    def test_vocabulary_pending_nodes_only_include_task_leaves(self):
+        nodes = [_Node('New words')]
+        driver = _ReadDriver(
+            nodes,
+            progress=[
+                {'nodeId': 'u3g299', 'name': 'New words aggregate',
+                 'state': '已完成', 'finished': True},
+                {'nodeId': 'u3g300', 'name': 'New words accessible',
+                 'state': '未完成', 'finished': False},
+                {'nodeId': 'u3g301', 'name': 'New words Andean',
+                 'state': '未完成', 'finished': False},
+                {'nodeId': 'discussion_group-L3S9', 'name': '讨论',
+                 'state': '未完成', 'finished': False},
+            ],
+            toc={'found': True, 'state': '当前学习进度：33.3%', 'finishedIcon': False})
+        leaves = [
+            {'nodeId': 'u3g299', 'tabType': 'text', 'finishProgress': 100},
+            {'nodeId': 'u3g300', 'tabType': 'text', 'finishProgress': None},
+            {'nodeId': 'u3g301', 'tabType': 'text', 'finishProgress': None},
+        ]
+        solver = self._solver(driver, leaves=leaves)
+
+        result, output = self._run(solver, 'Vocabulary')
+
+        self.assertFalse(result.complete)
+        self.assertIn('u3g300, u3g301', output)
+        self.assertNotIn('discussion_group-L3S9', output)
+
     def test_partial_timeout_reports_incomplete_without_counting_unread_nodes(self):
         nodes = [_Node('Paragraph one'), _Node('Paragraph two')]
         driver = _ReadDriver(

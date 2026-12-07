@@ -14362,14 +14362,18 @@ class AISolver:
             return []
         return nodes if isinstance(nodes, list) else []
 
-    def _publish_current_text_leaves(self) -> list:
-        """当前目录行在扫描时读到的 text 叶子（来自 unitTaskSituation 快照）。"""
+    def _publish_task_leaf_nodes(self) -> list:
+        """当前任务在扫描时读到的叶子节点（来自 unitTaskSituation 快照）。"""
         tab = getattr(self, '_current_tab', None) or {}
         leaves = tab.get('_leaf_nodes') if isinstance(tab, dict) else None
         if not isinstance(leaves, list):
             return []
-        return [leaf for leaf in leaves
-                if isinstance(leaf, dict) and str(leaf.get('tabType') or '') == 'text']
+        return [leaf for leaf in leaves if isinstance(leaf, dict)]
+
+    def _publish_current_text_leaves(self) -> list:
+        """当前目录行在扫描时读到的 text 叶子（来自 unitTaskSituation 快照）。"""
+        return [leaf for leaf in self._publish_task_leaf_nodes()
+                if str(leaf.get('tabType') or '') == 'text']
 
     @staticmethod
     def _publish_read_leaf_pending(leaf: dict) -> bool:
@@ -14404,7 +14408,7 @@ class AISolver:
         return 'vocab' in text or '词汇' in text or '词表' in text or 'new words' in text
 
     def _publish_log_read_settlement(self, task_name: str, count: int,
-                                     total: int) -> Optional[bool]:
+                                     total: int, leaves: Optional[list] = None) -> Optional[bool]:
         """记录并返回平台结算结论：True 已完成、False 明确未完成、None 无法判定。"""
         state = self._publish_read_task_state(task_name)
         if state.get('found'):
@@ -14418,12 +14422,25 @@ class AISolver:
             print(f"    正文结算完成：{count}/{total} 个节点；"
                   f"页面未找到当前任务进度节点")
             settled = None
+        if settled is False and leaves:
+            # 目录进度是懒刷新：叶子已全部 100 时以叶子为准，避免把已完成任务误判为未完成
+            if self._publish_read_targets_complete(task_name, leaves) is True:
+                print("    页面任务进度未刷新，但目标正文叶子均已完成，按已结算处理")
+                settled = True
         if not self._publish_is_vocabulary_task(task_name):
             return settled
         if settled is True:
             print("    词表节点已结算（页面显示已完成）")
             return True
         nodes = self._publish_read_progress_nodes()
+        leaf_ids = {str(leaf.get('nodeId') or '').strip()
+                    for leaf in (leaves or []) if isinstance(leaf, dict)}
+        leaf_ids.discard('')
+        if leaf_ids:
+            # 阅读器会把同一章其它分节的进度节点也挂出来，只按本任务叶子过滤
+            nodes = [node for node in nodes
+                     if isinstance(node, dict)
+                     and str(node.get('nodeId') or '').strip() in leaf_ids]
         pending = [str(node.get('nodeId') or '').strip()
                    for node in nodes
                    if isinstance(node, dict) and not node.get('finished')]
@@ -14486,7 +14503,7 @@ class AISolver:
             pending_leaves = [leaf for leaf in text_leaves
                               if self._publish_read_leaf_pending(leaf)]
             if text_leaves and not pending_leaves:
-                settled = self._publish_log_read_settlement(task_name, 0, total)
+                settled = self._publish_log_read_settlement(task_name, 0, total, text_leaves)
                 if settled is not False:
                     print(f"    目标叶子均已完成：{len(text_leaves)} 个 text 叶子，"
                           f"跳过正文滚动")
@@ -14538,7 +14555,7 @@ class AISolver:
             settle = min(1.0, max(0.0, deadline - time.monotonic()))
             if count and settle > 0 and self.stop_requested.wait(settle):
                 return None
-            settled = self._publish_log_read_settlement(task_name, count, total)
+            settled = self._publish_log_read_settlement(task_name, count, total, text_leaves)
             reasons = []
             if truncated:
                 reasons.append(f"达到总时长上限 {timeout:g} 秒，已浏览 {count}/{total}")
