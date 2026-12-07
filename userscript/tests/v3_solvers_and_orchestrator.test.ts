@@ -2525,6 +2525,470 @@ describe('v3 batch-2 parity regressions', () => {
     expect((doc.querySelector('#dropdown-input') as HTMLInputElement).value).toBe('beta');
   });
 
+  it('waits for async acknowledge modal, re-reads replaced same-origin iframe contentDocument, and skips outer scope', async () => {
+    const { win, doc } = createWindow(`
+      <div class="editor-content">
+        <h2 data-lexical-node-type="heading" data-lexical-node-anchor="sec-ut" id="sec-ut">Unit test</h2>
+        <div data-lexical-node-type="quiz-paper-link" id="ut-link">
+          <div class="decorator_coverContainer__x">Start test</div>
+        </div>
+      </div>
+    `);
+    const blankFrame = createWindow('<div></div>', 'about:blank');
+    const loadedQuiz = createWindow(
+      `
+      <div data-ipublish-question-group-type="single_choice_group" id="qz-g1">
+        <div data-question-id="qz-q1" data-ipublish-question-type="single_choice">
+          <div class="editor-content">Pick A</div>
+          <div class="strongListView"><span class="strongItem">A</span><div class="editor-content">Alpha</div></div>
+          <div class="strongListView"><span class="strongItem">B</span><div class="editor-content">Beta</div></div>
+        </div>
+        <span style="display: none" id="hidden-submit">提交</span>
+      </div>
+      <div class="card">答题卡共计 1 题 1/1</div>
+      <button id="real-submit"><span>提交</span></button>
+      `,
+      'https://ipub.unipus.cn/learner/testing/paper/1',
+    );
+    for (const item of loadedQuiz.doc.querySelectorAll('.strongItem')) {
+      item.addEventListener('click', () => item.classList.add('selected'));
+    }
+    let hiddenClicked = false;
+    let submitted = false;
+    loadedQuiz.doc.getElementById('hidden-submit')!.addEventListener('click', () => {
+      hiddenClicked = true;
+    });
+    loadedQuiz.doc.getElementById('real-submit')!.addEventListener('click', () => {
+      submitted = true;
+      const done = loadedQuiz.doc.createElement('div');
+      done.textContent = '最终得分：100';
+      loadedQuiz.doc.body.appendChild(done);
+    });
+
+    let currentFrameDoc = blankFrame.doc;
+    let currentFrameWin = blankFrame.win;
+    let coverClicked = false;
+    let ackMounted = false;
+    let frameMounted = false;
+    doc.querySelector('.decorator_coverContainer__x')!.addEventListener('click', () => {
+      coverClicked = true;
+    });
+
+    let ticks = 0;
+    const clock = fakeClock();
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      aiClient: { enabled: true, ask: async () => 'A' },
+      sleepFn: async (ms) => {
+        await clock.sleepFn(ms);
+        ticks += 1;
+        if (coverClicked && !ackMounted && ticks >= 1) {
+          ackMounted = true;
+          const btn = doc.createElement('button');
+          btn.className = 'acknowledge_btn__x';
+          btn.textContent = '开始测试';
+          btn.addEventListener('click', () => {
+            btn.remove();
+            if (!frameMounted) {
+              frameMounted = true;
+              const iframe = doc.createElement('iframe');
+              iframe.setAttribute('src', 'https://ipub.unipus.cn/learner/testing/paper/1');
+              Object.defineProperty(iframe, 'contentDocument', {
+                get: () => currentFrameDoc,
+                configurable: true,
+              });
+              Object.defineProperty(iframe, 'contentWindow', {
+                get: () => currentFrameWin,
+                configurable: true,
+              });
+              doc.body.appendChild(iframe);
+            }
+          });
+          doc.body.appendChild(btn);
+        } else if (frameMounted && currentFrameDoc === blankFrame.doc) {
+          // 模拟同源 iframe 导航完成后替换为全新 Document 实例
+          currentFrameDoc = loadedQuiz.doc;
+          currentFrameWin = loadedQuiz.win;
+        }
+      },
+      now: clock.now,
+    });
+
+    const ok = await orchestrator.solvePublishQuizInDocument({
+      doc,
+      win,
+      scope: PublishTaskScope.capture(doc, 'sec-ut'),
+      quizPollMs: 50,
+    });
+    expect(ok).toBe(true);
+    expect(hiddenClicked).toBe(false);
+    expect(submitted).toBe(true);
+  });
+
+  it('scrolls and re-parses lazy-rendered quiz group during pre-scan while keeping strict 答题卡 check', async () => {
+    const { win, doc } = createWindow(
+      '<div data-lexical-node-type="quiz-paper-link" id="quiz-link"><div class="coverContainer">Unit test</div></div>',
+    );
+    const quiz = createWindow(`
+      <div data-ipublish-question-group-type="fill_blanks_choice_group" id="lazy-bank">
+        <div class="bank"><span data-option-value="foster">foster</span></div>
+        <div data-question-id="qb-lazy" data-ipublish-question-type="fill_blanks_choice">
+          <div class="editor-content" id="lazy-content">Loading...</div>
+        </div>
+      </div>
+      <div class="card">答题卡共计 1 题 1/1</div>
+      <span id="ut-submit">提交</span>
+    `);
+    const lazyGroup = quiz.doc.getElementById('lazy-bank') as HTMLElement;
+    const lazyContent = quiz.doc.getElementById('lazy-content') as HTMLElement;
+    lazyGroup.scrollIntoView = () => {
+      if (!lazyContent.querySelector('span[data-dig-empty-id]')) {
+        lazyContent.innerHTML =
+          'Policies to <span data-dig-empty-id="lazy-b1"><input id="lazy-in1" /></span> innovation.';
+      }
+    };
+    let submitted = false;
+    quiz.doc.getElementById('ut-submit')!.addEventListener('click', () => {
+      submitted = true;
+      const done = quiz.doc.createElement('div');
+      done.textContent = '最终得分：100';
+      quiz.doc.body.appendChild(done);
+    });
+
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      aiClient: { enabled: true, ask: async () => 'foster' },
+      sleepFn: async () => undefined,
+      now: () => Date.now(),
+    });
+    const ok = await orchestrator.solvePublishQuizInDocument({
+      doc,
+      win,
+      quizDocument: quiz.doc,
+    });
+    expect(ok).toBe(true);
+    expect(submitted).toBe(true);
+    expect((quiz.doc.getElementById('lazy-in1') as HTMLInputElement).value).toBe('foster');
+  });
+
+  it('ignores an unrelated visible quiz iframe when only Vocabulary is scoped', async () => {
+    const { win, doc } = createWindow(`
+      <div class="editor-content">
+        <h2 data-lexical-node-type="heading" data-lexical-node-anchor="sec-other" id="sec-other">Unit test</h2>
+        <div data-lexical-node-type="quiz-paper-link" id="other-ut-link" data-paper-id="paper-99">
+          <div class="decorator_coverContainer__x">Unit test</div>
+        </div>
+        <h2 data-lexical-node-type="heading" data-lexical-node-anchor="sec-vocab" id="sec-vocab">Vocabulary</h2>
+        <div class="vocab-placeholder">Review key words before practice.</div>
+      </div>
+    `);
+    const staleQuiz = createWindow(
+      `
+      <div data-ipublish-question-group-type="single_choice_group" id="stale-g1">
+        <div data-question-id="stale-q1" data-ipublish-question-type="single_choice">
+          <div class="editor-content">Stale quiz question</div>
+          <div class="strongListView"><span class="strongItem" id="stale-opt-a">A</span><div class="editor-content">Alpha</div></div>
+          <div class="strongListView"><span class="strongItem" id="stale-opt-b">B</span><div class="editor-content">Beta</div></div>
+        </div>
+      </div>
+      <div class="card">答题卡共计 1 题 1/1</div>
+      <button id="stale-submit">提交</button>
+      `,
+      'https://ipub.unipus.cn/learner/testing/paper/paper-99',
+    );
+    let staleAnswered = false;
+    let staleSubmitted = false;
+    for (const item of staleQuiz.doc.querySelectorAll('.strongItem')) {
+      item.addEventListener('click', () => {
+        staleAnswered = true;
+        item.classList.add('selected');
+      });
+    }
+    staleQuiz.doc.getElementById('stale-submit')!.addEventListener('click', () => {
+      staleSubmitted = true;
+      const done = staleQuiz.doc.createElement('div');
+      done.textContent = '最终得分：100';
+      staleQuiz.doc.body.appendChild(done);
+    });
+
+    const staleIframe = doc.createElement('iframe');
+    staleIframe.setAttribute('src', 'https://ipub.unipus.cn/learner/testing/paper/paper-99');
+    Object.defineProperty(staleIframe, 'contentDocument', {
+      get: () => staleQuiz.doc,
+      configurable: true,
+    });
+    Object.defineProperty(staleIframe, 'contentWindow', {
+      get: () => staleQuiz.win,
+      configurable: true,
+    });
+    doc.body.appendChild(staleIframe);
+
+    const aiAsk = vi.fn(async () => 'A');
+    const clock = fakeClock();
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      doc,
+      aiClient: { enabled: true, ask: aiAsk },
+      sleepFn: (ms) => clock.sleepFn(ms),
+      now: clock.now,
+    });
+
+    const res = await orchestrator.solveV3InDocument({
+      doc,
+      win,
+      scope: PublishTaskScope.capture(doc, 'sec-vocab'),
+    });
+    expect(res.outcome).toBe('error');
+    expect(aiAsk).not.toHaveBeenCalled();
+    expect(staleAnswered).toBe(false);
+    expect(staleSubmitted).toBe(false);
+  });
+
+  it('does not reuse a visible quiz iframe whose paper id conflicts with the scoped quiz link', async () => {
+    const { win, doc } = createWindow(`
+      <div class="editor-content">
+        <h2 data-lexical-node-type="heading" data-lexical-node-anchor="sec-ut2" id="sec-ut2">Unit test 2</h2>
+        <div data-lexical-node-type="quiz-paper-link" id="ut2-link" data-paper-id="paper-2">
+          <div class="decorator_coverContainer__x">Start Unit test 2</div>
+        </div>
+      </div>
+    `);
+    const staleQuiz = createWindow(
+      `
+      <div data-ipublish-question-group-type="single_choice_group" id="p1-g1">
+        <div data-question-id="p1-q1" data-ipublish-question-type="single_choice">
+          <div class="editor-content">Paper 1 Q1</div>
+          <div class="strongListView"><span class="strongItem">A</span><div class="editor-content">Alpha</div></div>
+        </div>
+      </div>
+      <div class="card">答题卡共计 1 题 1/1</div>
+      <button id="p1-submit">提交</button>
+      `,
+      'https://ipub.unipus.cn/learner/testing/paper/paper-1',
+    );
+    let staleSubmitted = false;
+    staleQuiz.doc.getElementById('p1-submit')!.addEventListener('click', () => {
+      staleSubmitted = true;
+    });
+    const staleIframe = doc.createElement('iframe');
+    staleIframe.setAttribute('src', 'https://ipub.unipus.cn/learner/testing/paper/paper-1');
+    Object.defineProperty(staleIframe, 'contentDocument', {
+      get: () => staleQuiz.doc,
+      configurable: true,
+    });
+    Object.defineProperty(staleIframe, 'contentWindow', {
+      get: () => staleQuiz.win,
+      configurable: true,
+    });
+    doc.body.appendChild(staleIframe);
+
+    const targetQuiz = createWindow(
+      `
+      <div data-ipublish-question-group-type="single_choice_group" id="p2-g1">
+        <div data-question-id="p2-q1" data-ipublish-question-type="single_choice">
+          <div class="editor-content">Paper 2 Q1</div>
+          <div class="strongListView"><span class="strongItem" id="p2-opt-a">A</span><div class="editor-content">Alpha</div></div>
+        </div>
+      </div>
+      <div class="card">答题卡共计 1 题 1/1</div>
+      <button id="p2-submit">提交</button>
+      `,
+      'https://ipub.unipus.cn/learner/testing/paper/paper-2',
+    );
+    targetQuiz.doc.getElementById('p2-opt-a')!.addEventListener('click', (event) => {
+      (event.currentTarget as Element).classList.add('selected');
+    });
+    let targetSubmitted = false;
+    targetQuiz.doc.getElementById('p2-submit')!.addEventListener('click', () => {
+      targetSubmitted = true;
+      const done = targetQuiz.doc.createElement('div');
+      done.textContent = '最终得分：100';
+      targetQuiz.doc.body.appendChild(done);
+    });
+
+    doc.querySelector('.decorator_coverContainer__x')!.addEventListener('click', () => {
+      const targetIframe = doc.createElement('iframe');
+      targetIframe.setAttribute('src', 'https://ipub.unipus.cn/learner/testing/paper/paper-2');
+      Object.defineProperty(targetIframe, 'contentDocument', {
+        get: () => targetQuiz.doc,
+        configurable: true,
+      });
+      Object.defineProperty(targetIframe, 'contentWindow', {
+        get: () => targetQuiz.win,
+        configurable: true,
+      });
+      doc.body.appendChild(targetIframe);
+    });
+
+    const clock = fakeClock();
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      doc,
+      aiClient: { enabled: true, ask: async () => 'A' },
+      sleepFn: (ms) => clock.sleepFn(ms),
+      now: clock.now,
+    });
+
+    const ok = await orchestrator.solvePublishQuizInDocument({
+      doc,
+      win,
+      scope: PublishTaskScope.capture(doc, 'sec-ut2'),
+      quizPollMs: 50,
+    });
+    expect(ok).toBe(true);
+    expect(staleSubmitted).toBe(false);
+    expect(targetSubmitted).toBe(true);
+  });
+
+  it('does not treat /quiz/12 and /quiz/123 as matching URLs and leaves the other paper untouched', async () => {
+    const { win, doc } = createWindow(`
+      <div class="editor-content">
+        <h2 data-lexical-node-type="heading" data-lexical-node-anchor="sec-ut12" id="sec-ut12">Unit test 12</h2>
+        <div data-lexical-node-type="quiz-paper-link" id="ut12-link" data-url="https://ipub.unipus.cn/learner/testing/quiz/12">
+          <div class="decorator_coverContainer__x">Start Unit test 12</div>
+        </div>
+      </div>
+    `);
+    const otherQuiz = createWindow(
+      `
+      <div data-ipublish-question-group-type="single_choice_group" id="q123-g1">
+        <div data-question-id="q123-q1" data-ipublish-question-type="single_choice">
+          <div class="editor-content">Quiz 123 question</div>
+          <div class="strongListView"><span class="strongItem" id="q123-opt-a">A</span><div class="editor-content">Alpha</div></div>
+        </div>
+      </div>
+      <div class="card">答题卡共计 1 题 1/1</div>
+      <button id="q123-submit">提交</button>
+      `,
+      'https://ipub.unipus.cn/learner/testing/quiz/123',
+    );
+    let otherAnswered = false;
+    let otherSubmitted = false;
+    otherQuiz.doc.getElementById('q123-opt-a')!.addEventListener('click', () => {
+      otherAnswered = true;
+    });
+    otherQuiz.doc.getElementById('q123-submit')!.addEventListener('click', () => {
+      otherSubmitted = true;
+    });
+
+    const otherIframe = doc.createElement('iframe');
+    otherIframe.setAttribute('src', 'https://ipub.unipus.cn/learner/testing/quiz/123');
+    Object.defineProperty(otherIframe, 'contentDocument', {
+      get: () => otherQuiz.doc,
+      configurable: true,
+    });
+    Object.defineProperty(otherIframe, 'contentWindow', {
+      get: () => otherQuiz.win,
+      configurable: true,
+    });
+    doc.body.appendChild(otherIframe);
+
+    const aiAsk = vi.fn(async () => 'A');
+    const clock = fakeClock();
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      doc,
+      aiClient: { enabled: true, ask: aiAsk },
+      sleepFn: (ms) => clock.sleepFn(ms),
+      now: clock.now,
+    });
+
+    // 即使点击封面未打开 /quiz/12，也绝不能复用并操作前缀相同的 /quiz/123
+    const ok = await orchestrator.solvePublishQuizInDocument({
+      doc,
+      win,
+      scope: PublishTaskScope.capture(doc, 'sec-ut12'),
+      ackTimeoutMs: 50,
+      iframeTimeoutMs: 50,
+      quizPollMs: 25,
+    });
+    expect(ok).toBe(false);
+    expect(aiAsk).not.toHaveBeenCalled();
+    expect(otherAnswered).toBe(false);
+    expect(otherSubmitted).toBe(false);
+  });
+
+  it('rejects reusing another paper iframe when taskId matches but paper ID differs (/quiz/12?taskId=7 vs /quiz/123?taskId=7)', async () => {
+    const { win, doc } = createWindow(`
+      <div class="editor-content">
+        <h2 data-lexical-node-type="heading" data-lexical-node-anchor="sec-ut12-task7" id="sec-ut12-task7">Unit test 12</h2>
+        <div data-lexical-node-type="quiz-paper-link" id="ut12-task7-link" data-url="https://ipub.unipus.cn/learner/testing/quiz/12?taskId=7">
+          <div class="decorator_coverContainer__x">Start Unit test 12</div>
+        </div>
+      </div>
+    `);
+    const otherQuiz = createWindow(
+      `
+      <div data-ipublish-question-group-type="single_choice_group" id="q123-t7-g1">
+        <div data-question-id="q123-t7-q1" data-ipublish-question-type="single_choice">
+          <div class="editor-content">Quiz 123 question</div>
+          <div class="strongListView"><span class="strongItem" id="q123-t7-opt-a">A</span><div class="editor-content">Alpha</div></div>
+        </div>
+      </div>
+      <div class="card">答题卡共计 1 题 1/1</div>
+      <button id="q123-t7-submit">提交</button>
+      `,
+      'https://ipub.unipus.cn/learner/testing/quiz/123?taskId=7',
+    );
+    let otherAnswered = false;
+    let otherSubmitted = false;
+    otherQuiz.doc.getElementById('q123-t7-opt-a')!.addEventListener('click', () => {
+      otherAnswered = true;
+    });
+    otherQuiz.doc.getElementById('q123-t7-submit')!.addEventListener('click', () => {
+      otherSubmitted = true;
+    });
+
+    const otherIframe = doc.createElement('iframe');
+    otherIframe.setAttribute('src', 'https://ipub.unipus.cn/learner/testing/quiz/123?taskId=7');
+    Object.defineProperty(otherIframe, 'contentDocument', {
+      get: () => otherQuiz.doc,
+      configurable: true,
+    });
+    Object.defineProperty(otherIframe, 'contentWindow', {
+      get: () => otherQuiz.win,
+      configurable: true,
+    });
+    doc.body.appendChild(otherIframe);
+
+    const aiAsk = vi.fn(async () => 'A');
+    const clock = fakeClock();
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      doc,
+      aiClient: { enabled: true, ask: aiAsk },
+      sleepFn: (ms) => clock.sleepFn(ms),
+      now: clock.now,
+    });
+
+    const link = doc.getElementById('ut12-task7-link')!;
+    const ownership = (
+      orchestrator as unknown as {
+        _quizIframeOwnership: (frame: HTMLIFrameElement, target?: Element | null) => string;
+      }
+    )._quizIframeOwnership(otherIframe, link);
+    expect(ownership).toBe('conflict');
+
+    const ok = await orchestrator.solvePublishQuizInDocument({
+      doc,
+      win,
+      scope: PublishTaskScope.capture(doc, 'sec-ut12-task7'),
+      ackTimeoutMs: 50,
+      iframeTimeoutMs: 50,
+      quizPollMs: 25,
+    });
+    expect(ok).toBe(false);
+    expect(aiAsk).not.toHaveBeenCalled();
+    expect(otherAnswered).toBe(false);
+    expect(otherSubmitted).toBe(false);
+  });
+
   it('topLevelQuestionNodes excludes [data-option-value] bank chips and nested question-id nodes', () => {
     const { win, doc } = createWindow(`
       <div data-ipublish-question-group-type="fill_blanks_choice_group" id="g-chips">
