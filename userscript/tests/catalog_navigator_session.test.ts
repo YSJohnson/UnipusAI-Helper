@@ -1354,6 +1354,53 @@ describe('navigator submit safety', () => {
     const empty = createWindow('<div class="editor-content"><h1>Empty</h1></div>');
     expect(() => PublishTaskScope.captureVisible(empty.doc)).toThrow(/当前视口没有题目/);
   });
+
+  it('PublishTaskScope.select dynamically bounds lazily mounted peer/higher headings (prevents Vocabulary leaking into Unit test)', () => {
+    const { doc } = createWindow(
+      `<div class="editor-content">
+        <h2 data-lexical-node-anchor="vocab">Vocabulary</h2>
+        <div id="g-vocab" data-lexical-node-type="question-block" data-lexical-node-anchor="b-v" data-ipublish-question-group-type="single_choice_group"></div>
+      </div>`,
+      'https://ucontent.unipus.cn/publishpc_default/pc.html#/course-v3:abc',
+    );
+    // 捕获时 Unit test 尚未懒加载，endAnchor 为空
+    const scope = PublishTaskScope.capture(doc, 'vocab');
+    expect(scope.startAnchor).toBe('vocab');
+    expect(scope.endAnchor).toBe('');
+
+    const editor = doc.querySelector('.editor-content')!;
+    // 1. 懒加载出同节下级子标题（h3）与题组：应仍归属当前任务
+    const sub = doc.createElement('h3');
+    sub.setAttribute('data-lexical-node-anchor', 'sub-words');
+    sub.textContent = 'New words';
+    const gSub = doc.createElement('div');
+    gSub.id = 'g-sub';
+    gSub.setAttribute('data-ipublish-question-group-type', 'single_choice_group');
+    editor.append(sub, gSub);
+
+    // 2. 随后懒加载出同级标题（h2 Unit test，即便无锚点属性）与测验卡片/题组：必须截断
+    const unitTestHeading = doc.createElement('h2');
+    unitTestHeading.textContent = 'Unit test';
+    const quizLink = doc.createElement('div');
+    quizLink.id = 'quiz-link';
+    quizLink.setAttribute('data-lexical-node-type', 'quiz-paper-link');
+    const gQuiz = doc.createElement('div');
+    gQuiz.id = 'g-quiz';
+    gQuiz.setAttribute('data-ipublish-question-group-type', 'single_choice_group');
+    editor.append(unitTestHeading, quizLink, gQuiz);
+
+    const gVocab = doc.getElementById('g-vocab') as Element;
+    expect(scope.select(doc, [gVocab, gSub, gQuiz])).toEqual([gVocab, gSub]);
+    expect(scope.select(doc, [{ element: quizLink }])).toEqual([]);
+
+    // 3. 懒加载出更高级标题（h1）同样截断
+    unitTestHeading.remove();
+    const higherHeading = doc.createElement('h1');
+    higherHeading.textContent = 'Unit 2';
+    editor.insertBefore(higherHeading, quizLink);
+    expect(scope.select(doc, [gVocab, gSub, gQuiz])).toEqual([gVocab, gSub]);
+    expect(scope.select(doc, [{ element: quizLink }])).toEqual([]);
+  });
 });
 
 // --------------------------------------------------------------------------- //
