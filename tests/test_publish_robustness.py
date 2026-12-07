@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import re
 import unittest
 from collections import Counter
 from pathlib import Path
@@ -16,20 +17,44 @@ from UnipusAI_Helper import AISolver, PublishQuestionParser
 
 from selenium.common.exceptions import NoSuchElementException
 
-DEBUG_DOM = Path(__file__).resolve().parents[1] / '.debug_dom'
+FIXTURES = Path(__file__).resolve().parents[1] / 'tests' / 'fixtures'
 
 GROUP_SELECTOR = '[data-ipublish-question-group-type]'
 CONTAINER_SELECTOR = '[class*="i-question_i-question-container"]'
 
+# 基线写死：fixture 识别数量与类型分布不得低于真机快照的识别结果
+SNAPSHOT_BASELINES = {
+    'publish_multi_choice_groups.json': (
+        3,
+        {'discussion_group': 2, 'multi_choice_group': 1},
+    ),
+    'publish_mixed_types_groups.json': (
+        16,
+        {
+            'discussion_group': 4,
+            'multi_choice_group': 2,
+            'rich_text_read_group': 2,
+            'fill_blanks_group': 2,
+            'translation_group': 2,
+            'fill_blanks_dropdown_group': 1,
+            'short_answer_group': 1,
+            'single_choice_group': 1,
+            'fill_blanks_choice_group': 1,
+        },
+    ),
+}
+
 
 class FakeElement:
     def __init__(self, attrs=None, text='', children=None, displayed=True,
-                 fail_selectors=()):
+                 fail_selectors=(), tag='div', dom_children=None):
         self.attrs = dict(attrs or {})
         self.text = text
         self.children = {key: list(value) for key, value in (children or {}).items()}
         self.displayed = displayed
         self.fail_selectors = set(fail_selectors)
+        self.tag = tag
+        self.dom_children = list(dom_children or [])
         self.clicks = 0
 
     def get_attribute(self, name):
@@ -41,7 +66,42 @@ class FakeElement:
     def find_elements(self, _by, selector):
         if selector in self.fail_selectors:
             raise RuntimeError(f'selector failed: {selector}')
-        return list(self.children.get(selector, []))
+        if selector in self.children:
+            return list(self.children[selector])
+        matches = []
+        for child in self.dom_children:
+            if child.matches(selector):
+                matches.append(child)
+            matches.extend(child.find_elements(_by, selector))
+        return matches
+
+    def matches(self, selector):
+        """只支持 fixture 用到的 CSS 子集：tag、[attr]、[attr="v"]、[attr*="v"]。"""
+        tag_match = re.match(r'^([a-zA-Z][\w-]*)', selector)
+        if tag_match:
+            if self.tag != tag_match.group(1).lower():
+                return False
+            selector = selector[tag_match.end():]
+            if not selector.strip():
+                return True
+        conditions = re.findall(r'\[([^\]]+)\]', selector)
+        if not conditions:
+            return False
+        for condition in conditions:
+            if '*=' in condition:
+                name, expected = condition.split('*=', 1)
+                expected = expected.strip().strip('"\'')
+                actual = self.attrs.get(name.strip()) or ''
+                if expected not in actual:
+                    return False
+            elif '=' in condition:
+                name, expected = condition.split('=', 1)
+                expected = expected.strip().strip('"\'')
+                if (self.attrs.get(name.strip()) or '') != expected:
+                    return False
+            elif self.attrs.get(condition.strip()) is None:
+                return False
+        return True
 
     def find_element(self, _by, selector):
         items = self.find_elements(_by, selector)
@@ -82,46 +142,15 @@ class Quiet(unittest.TestCase):
         self.addCleanup(capture.__exit__, None, None, None)
 
 
-class SnapshotGroupRecognitionTests(Quiet):
-    """用 .debug_dom 的真实快照做基线：改动后识别数量不得少于改动前。"""
-
-    def _load(self, name):
-        path = DEBUG_DOM / name
-        if not path.exists():
-            self.skipTest(f'缺少快照 {path}')
-        data = json.loads(path.read_text(encoding='utf-8'))
-        elements = [
-            FakeElement(attrs=group.get('group_attrs') or {},
-                        text=group.get('group_type') or '')
-            for group in data.get('groups', [])
-        ]
-        return data, elements
-
-    def _assert_not_less_than_baseline(self, filename):
-        data, elements = self._load(filename)
-        parser = PublishQuestionParser(FakeDriver(elements))
-        groups = parser.collect_groups()
-        baseline_count = int(data.get('group_count') or len(elements))
-        baseline_types = Counter(
-            group.get('group_type') for group in data.get('groups', []))
-        actual_types = Counter(state['type'] for state in groups)
-        # 基线写死：只允许新逻辑多认出，不允许少认出
-        self.assertGreaterEqual(len(groups), baseline_count)
-        for group_type, count in baseline_types.items():
-            self.assertGreaterEqual(actual_types[group_type], count,
-                                    f'{group_type} 识别数量少于基线')
-        self.assertEqual(parser.missing_group_type_count, 0)
-
-    def test_multi_choice_snapshot_keeps_three_groups(self):
-        self._assert_not_less_than_baseline(
-            'unit2_activity2_multi_choice_group_groups.json')
-
-    def test_upload_page_snapshot_keeps_all_groups(self):
-        self._assert_not_less_than_baseline(
-            'unit2_where_knowledge_multi_media_upload_group_groups.json')
+def _build_element(node):
+    return FakeElement(
+        attrs=node.get('attrs') or {},
+        tag=node.get('tag') or 'div',
+        dom_children=[_build_element(child) for child in node.get('children') or []],
+    )
 
 
-class SilentSuccessGuardTests(Quiet):
+class SolverHelpers:
     def _solver(self, parser):
         solver = object.__new__(AISolver)
         solver.driver = FakeDriver()
@@ -136,6 +165,53 @@ class SilentSuccessGuardTests(Quiet):
             ctx.return_value.__enter__.return_value = SimpleNamespace(entered=True)
             return solver._publish_process_next_group()
 
+
+class SnapshotGroupRecognitionTests(SolverHelpers, Quiet):
+    """用仓库内脱敏 fixture 做基线：改动后识别数量不得少于真机快照。"""
+
+    def _load(self, name):
+        path = FIXTURES / name
+        data = json.loads(path.read_text(encoding='utf-8'))
+        return data, [_build_element(node) for node in data['containers']]
+
+    def _assert_not_less_than_baseline(self, filename):
+        expected_count, baseline_types = SNAPSHOT_BASELINES[filename]
+        _, elements = self._load(filename)
+        parser = PublishQuestionParser(FakeDriver(elements))
+        groups = parser.collect_groups()
+        actual_types = Counter(state['type'] for state in groups)
+        # 基线写死：只允许新逻辑多认出，不允许少认出
+        self.assertGreaterEqual(len(groups), expected_count)
+        for group_type, count in baseline_types.items():
+            self.assertGreaterEqual(actual_types[group_type], count,
+                                    f'{group_type} 识别数量少于基线')
+        self.assertEqual(parser.missing_group_type_count, 0)
+
+    def test_multi_choice_snapshot_keeps_three_groups(self):
+        self._assert_not_less_than_baseline(
+            'publish_multi_choice_groups.json')
+
+    def test_upload_page_snapshot_keeps_all_groups(self):
+        self._assert_not_less_than_baseline(
+            'publish_mixed_types_groups.json')
+
+    def test_fixture_container_without_type_is_blocked(self):
+        _, elements = self._load('publish_multi_choice_groups.json')
+        target = next(el for el in elements
+                      if el.attrs.get('data-ipublish-question-group-type')
+                      == 'multi_choice_group')
+        # 只在内存里摘掉类型属性，模拟模板改名/丢属性，不另存 fixture
+        target.attrs.pop('data-ipublish-question-group-type')
+        parser = PublishQuestionParser(FakeDriver([target]))
+        self.assertEqual(parser.collect_groups(), [])
+        self.assertEqual(parser.missing_group_type_count, 1)
+        self.assertEqual(parser.group_type_unknown_count, 0)
+        solver = self._solver(parser)
+        self.assertEqual(self._run(solver), 'blocked_unrecognized')
+        self.assertTrue(solver._publish_diag.get('group_type_unrecognized'))
+
+
+class SilentSuccessGuardTests(SolverHelpers, Quiet):
     def test_container_without_type_is_blocked_and_warned(self):
         container = FakeElement(
             attrs={'class': 'i-question_i-question-container__abc'},
