@@ -19,6 +19,15 @@ ApplicationWindow {
     property string notice: ""
     property bool noticeOk: true
 
+    function fieldValue(key) {
+        for (let i = 0; i < fields.count; ++i) {
+            let row = fields.itemAt(i)
+            if (row && row.fieldKey === key)
+                return row.value
+        }
+        return ""
+    }
+
     function currentApiValues() {
         return {"base_url": fieldValue("base_url"),
                 "api_key": fieldValue("api_key"),
