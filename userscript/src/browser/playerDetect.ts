@@ -23,6 +23,11 @@ const PUBLISH_FRAME_SELECTORS = [
   'iframe[src*="ipub.unipus.cn"]',
 ];
 
+const UNIT_TEST_FRAME_SELECTORS = [
+  '#backlayer iframe',
+  'iframe[src*="uexercise.unipus.cn"]',
+];
+
 const V3_MARKER_SELECTOR =
   '[data-ipublish-question-group-type], [data-ipublish-event-type="question-submit"]';
 
@@ -112,6 +117,23 @@ export function findPublishIframe(doc?: Document | null): HTMLIFrameElement | nu
     try {
       const frame = target.querySelector(selector);
       // 油猴沙箱里 `instanceof HTMLIFrameElement` 恒为 false，改用跨 realm 安全的判定
+      if (frame && frame.nodeType === 1 && frame.tagName === 'IFRAME') {
+        return frame as HTMLIFrameElement;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
+/** 查找 v2 单元测试（`#backlayer` / `uexercise.unipus.cn`）内容 iframe。 */
+export function findUnitTestIframe(doc?: Document | null): HTMLIFrameElement | null {
+  const target = safeDocument(doc);
+  if (!target) return null;
+  for (const selector of UNIT_TEST_FRAME_SELECTORS) {
+    try {
+      const frame = target.querySelector(selector);
       if (frame && frame.nodeType === 1 && frame.tagName === 'IFRAME') {
         return frame as HTMLIFrameElement;
       }

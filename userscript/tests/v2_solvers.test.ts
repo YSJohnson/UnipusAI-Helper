@@ -5193,6 +5193,133 @@ describe('v2 role-play module regressions', () => {
     expect(pushed).toEqual([]);
     expect(mic.rolePlayQueue).toEqual([]);
   });
+  it('clicks utButtonStyle--toDoButton (开始做题) on v2 Unit test entry page and solves rendered questions', async () => {
+    const { win, doc } = createWindow(`
+      <div id="main-top" class="pclayout--main-top-xcg9I"></div>
+      <div class="main"><button id="start-ut" class="utButtonStyle--toDoButton-1S89L">开始做题</button></div>
+    `);
+    doc.getElementById('start-ut')!.addEventListener('click', () => {
+      doc.getElementById('main-top')!.innerHTML = `
+        <div class="layoutBody-container">
+          <div class="question-common-abs-choice">
+            <div class="ques-title">1. Unit test Q1</div>
+            <div class="option" id="opt-a"><span class="caption">A</span><div class="content">Yes</div></div>
+            <div class="option"><span class="caption">B</span><div class="content">No</div></div>
+          </div>
+        </div>
+        <footer id="pc-foot"><div class="question-common-course-page"><a class="btn submit-btn" id="submit-ut">提 交</a></div></footer>
+      `;
+      doc.getElementById('start-ut')!.remove();
+      doc.getElementById('opt-a')!.addEventListener('click', (e) => {
+        (e.currentTarget as Element).classList.add('selected');
+      });
+      doc.getElementById('submit-ut')!.addEventListener('click', (e) => {
+        (e.currentTarget as Element).remove();
+      });
+    });
+    const clock = fakeClock();
+    const orchestrator = new TaskOrchestrator({
+      config: baseConfig({ api_key: 'k', base_url: 'https://api.test/v1', model: 'm' }),
+      win,
+      aiClient: { enabled: true, ask: vi.fn(async () => 'A') },
+      answerProvider: null,
+      now: clock.now,
+      sleepFn: (ms) => clock.sleepFn(ms),
+    });
+    const res = await orchestrator.solveV2Task({ doc, win, readyTimeoutMs: 1000 });
+    expect(res.outcome).toBe('done');
+    expect(res.pages).toBe(1);
+    expect(doc.getElementById('opt-a')?.className).toContain('selected');
+  });
+
+  it('parses and solves uexercise iTest unit-test sections (radio choice + blankinput dictation) with audio transcription', async () => {
+    const { win, doc } = createWindow(`
+      <div id="all-content" class="content Question">
+        <div class="itest-section">
+          <div class="title">短对话2题</div>
+          <dl class="itest-direction"><dt>Directions:</dt><dd class="text">Listen and choose.</dd></dl>
+          <div class="itest-ques-set" questionid="20003435">
+            <div class="itest-hear-reslist active"><span>["https://cdn.test/short1.mp3","15"]</span></div>
+            <div class="itest-ques"><div class="itest-danxuan"><div class="css-danxuan row">
+              <div class="option-head QuestionNu"><div class="nu"><b>1)</b></div></div>
+              <div class="option hear-row"><label><input type="radio" name="q1" value="1" qindex="1"> A. Alpha</label></div>
+              <div class="option hear-row"><label><input type="radio" name="q1" value="2" qindex="1"> B. Beta</label></div>
+            </div></div></div>
+          </div>
+        </div>
+        <div class="itest-section">
+          <div class="title">长对话2题</div>
+          <dl class="itest-direction"><dt>Directions:</dt><dd class="text">Listen to a long conversation.</dd></dl>
+          <div class="itest-ques-set" questionid="20003440">
+            <div class="itest-hear-reslist"><span>["https://cdn.test/long.mp3","15","https://cdn.test/question_num/question.mp3","https://cdn.test/long_q2.mp3","15","https://cdn.test/question_num/question.mp3","https://cdn.test/long_q3.mp3","15"]</span></div>
+            <div class="itest-ques"><div class="itest-danxuan">
+              <div class="css-danxuan row">
+                <div class="option-head QuestionNu"><div class="nu"><b>2)</b></div></div>
+                <div class="option hear-row"><label><input type="radio" name="q2" value="1" qindex="2"> A. One</label></div>
+                <div class="option hear-row"><label><input type="radio" name="q2" value="2" qindex="2"> B. Two</label></div>
+              </div>
+              <div class="css-danxuan row">
+                <div class="option-head QuestionNu"><div class="nu"><b>3)</b></div></div>
+                <div class="option hear-row"><label><input type="radio" name="q3" value="1" qindex="3"> A. Three</label></div>
+                <div class="option hear-row"><label><input type="radio" name="q3" value="2" qindex="3"> B. Four</label></div>
+              </div>
+            </div></div>
+          </div>
+        </div>
+        <div class="itest-section">
+          <div class="title">复合式听写</div>
+          <dl class="itest-direction"><dt>Directions:</dt><dd class="text">Fill in the blanks.</dd></dl>
+          <div class="itest-ques-set" questionid="20003442">
+            <div class="itest-hear-reslist"><span>["https://cdn.test/dictation.mp3","15"]</span></div>
+            <div class="itest-ques"><div class="itest-danxuan"><div class="css-danxuan row">
+              <div class="option-head QuestionNu"><span>Hello <b>4)</b><input type="text" qindex="4" class="blankinput" value=""> <b>5)</b><input type="text" qindex="5" class="blankinput" value=""> <b>6)</b><input type="text" qindex="6" class="blankinput" value=""> <b>7)</b><input type="text" qindex="7" class="blankinput" value=""> <b>8)</b><input type="text" qindex="8" class="blankinput" value=""> <b>9)</b><input type="text" qindex="9" class="blankinput" value=""> <b>10)</b><input type="text" qindex="10" class="blankinput" value=""> <b>11)</b><input type="text" qindex="11" class="blankinput" value=""> <b>12)</b><input type="text" qindex="12" class="blankinput" value="">.</span></div>
+            </div></div></div>
+          </div>
+        </div>
+      </div>
+      <div class="submit" id="submit-answer">提交</div>
+    `);
+    doc.getElementById('submit-answer')!.addEventListener('click', (e) => {
+      (e.currentTarget as Element).remove();
+    });
+    const transcribedUrls: string[] = [];
+    const clock = fakeClock();
+    const ask = vi.fn(async (prompt: string) => {
+      if (prompt.includes('Hello')) {
+        return '1. w1\n2. w2\n3. w3\n4. w4\n5. w5\n6. w6\n7. w7\n8. w8\n9. w9';
+      }
+      return '1. B\n2. A\n3. B';
+    });
+    const orchestrator = new TaskOrchestrator({
+      config: baseConfig({ api_key: 'k', base_url: 'https://api.test/v1', model: 'm' }),
+      win,
+      aiClient: { enabled: true, ask },
+      transcriber: {
+        enabled: true,
+        transcribe: vi.fn(async (url: string) => {
+          transcribedUrls.push(url);
+          return `transcript:${url.split('/').pop()}`;
+        }),
+      },
+      answerProvider: null,
+      now: clock.now,
+      sleepFn: (ms) => clock.sleepFn(ms),
+    });
+    const res = await orchestrator.solveV2Task({ doc, win, readyTimeoutMs: 0 });
+    expect(res.outcome).toBe('done');
+    expect(transcribedUrls).toEqual([
+      'https://cdn.test/short1.mp3',
+      'https://cdn.test/long.mp3',
+      'https://cdn.test/long_q2.mp3',
+      'https://cdn.test/long_q3.mp3',
+      'https://cdn.test/dictation.mp3',
+    ]);
+    expect((doc.querySelector('input[name="q1"][value="2"]') as HTMLInputElement).checked).toBe(true);
+    expect((doc.querySelector('input[name="q2"][value="1"]') as HTMLInputElement).checked).toBe(true);
+    expect((doc.querySelector('input[name="q3"][value="2"]') as HTMLInputElement).checked).toBe(true);
+    const blanks = [...doc.querySelectorAll('input.blankinput')] as HTMLInputElement[];
+    expect(blanks.map((b) => b.value)).toEqual(['w1', 'w2', 'w3', 'w4', 'w5', 'w6', 'w7', 'w8', 'w9']);
+  });
 });
 
 // --------------------------------------------------------------------------- //

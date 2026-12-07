@@ -46,8 +46,8 @@ import {
   waitForSubmitComplete,
 } from '../browser/navigator';
 import { isReallyVisible, isLayoutAvailable, readPageScore, readSubmittedAverageScore, resolveDocument, safeClick } from '../browser/domUtils';
-import { dismissKnownPopups } from '../browser/bootstrap';
-import { findPublishIframe } from '../browser/playerDetect';
+import { dismissKnownPopups, withOpenCapture } from '../browser/bootstrap';
+import { findPublishIframe, findUnitTestIframe } from '../browser/playerDetect';
 import { isValidOpenId, openIdFromToken, readLiveToken } from '../api/token';
 import { questionAnswerCount, questionTypeName } from '../types/models';
 import {
@@ -188,6 +188,8 @@ export interface SolveV2Options {
   pageChangePollMs?: number;
   /** 低分重做时平台给出的答案解析。 */
   retryHint?: string;
+  /** 检测到单元测试跨域 iframe（`#backlayer iframe` / `uexercise.unipus.cn`）时的委托回调。 */
+  onUnitTestFrame?: (frame: HTMLIFrameElement, doc: Document) => Promise<SolveV2Result | null>;
 }
 
 export interface SolveV2Result {
@@ -931,17 +933,85 @@ export class TaskOrchestrator {
       }
 
       // 首屏没有任何题目时，先区分「纯展示页」与「容器尚未渲染」
+      // iTest 单元测试页面若弹出了「加载成功！点击确定开始考试」，先点确定
+      const loadSuccess = doc.querySelector('#load-success');
+      if (loadSuccess && isReallyVisible(loadSuccess, win)) {
+        const okBtn = loadSuccess.querySelector('#success-ok, .success-sure');
+        if (okBtn) safeClick(okBtn, win);
+      }
+
+      // 首屏没有任何题目时，先区分「纯展示页」、「单元测试入口（开始做题）」与「容器尚未渲染」
       if (!questions.length && page === 0) {
+        const findTodoButton = (): HTMLElement | undefined =>
+          [...doc.querySelectorAll('[class*="utButtonStyle--toDoButton"], button')].find(
+            (el) =>
+              isReallyVisible(el, win) &&
+              (el.matches('[class*="utButtonStyle--toDoButton"]') ||
+                /^(?:开始做题|开始答题)$/.test((el.textContent ?? '').trim())),
+          ) as HTMLElement | undefined;
+
         let probe = this.v2Parser.pageNeedsAnswer(doc);
         let incomplete = this.v2Parser.incomplete;
-        if (!probe.needsAnswer && probe.nonAnswerContainers === 0 && readyTimeoutMs > 0) {
+        let todoBtn = findTodoButton();
+        let utFrame = findUnitTestIframe(doc);
+        if (
+          !todoBtn &&
+          !utFrame &&
+          !probe.needsAnswer &&
+          probe.nonAnswerContainers === 0 &&
+          readyTimeoutMs > 0
+        ) {
           const start = this.now();
           while (this.now() - start < readyTimeoutMs && !this._stop(signal)) {
             await this.sleepFn(250);
             questions = this.v2Parser.parseAll(doc);
             incomplete = this.v2Parser.incomplete;
             probe = this.v2Parser.pageNeedsAnswer(doc);
-            if (questions.length || probe.needsAnswer || probe.nonAnswerContainers > 0) break;
+            todoBtn = findTodoButton();
+            utFrame = findUnitTestIframe(doc);
+            if (
+              questions.length ||
+              todoBtn ||
+              utFrame ||
+              probe.needsAnswer ||
+              probe.nonAnswerContainers > 0
+            ) {
+              break;
+            }
+          }
+        }
+        if (!questions.length && !utFrame && todoBtn) {
+          this._log(
+            `检测到单元测试入口（${(todoBtn.textContent ?? '').trim() || '开始做题'}），自动进入试卷…`,
+          );
+          await withOpenCapture(win, async (capture) => {
+            if (capture) capture.redirectSameTab = true;
+            safeClick(todoBtn!, win);
+            const openWaitMs = Math.min(5000, Math.max(800, readyTimeoutMs));
+            const openStart = this.now();
+            while (this.now() - openStart < openWaitMs && !this._stop(signal)) {
+              await this.sleepFn(200);
+              utFrame = findUnitTestIframe(doc);
+              if (utFrame) break;
+              if (capture && capture.urls.length > 0) break;
+              if (this.v2Parser.parseAll(doc).length > 0) break;
+            }
+            if (capture && capture.urls.length > 0) {
+              this._log(`已捕获单元测试地址：${capture.urls[0].slice(0, 80)}`);
+            }
+          });
+          utFrame = utFrame ?? findUnitTestIframe(doc);
+          questions = this.v2Parser.parseAll(doc);
+          incomplete = this.v2Parser.incomplete;
+          probe = this.v2Parser.pageNeedsAnswer(doc);
+        }
+        if (!questions.length && utFrame && options.onUnitTestFrame) {
+          const delegated = await options.onUnitTestFrame(utFrame, doc);
+          if (delegated) {
+            return {
+              ...delegated,
+              pages: delegated.pages ?? Math.max(1, pages),
+            };
           }
         }
         if (!questions.length) {
@@ -1209,6 +1279,7 @@ export class TaskOrchestrator {
           parser: this.v2Parser,
         });
         if (!preprocessed) return null;
+        await this._preprocessItestAudio(needsAiQuestions, signal);
         if (!retryHint) this._addPageContext(doc);
         const aiAnswers = await this._askV2Questions(needsAiQuestions, doc, options, signal);
         if (!aiAnswers) return null;
@@ -1921,6 +1992,97 @@ export class TaskOrchestrator {
       if (direct.length === count && direct.every(Boolean)) return String(answer ?? '').trim();
     }
     return extractAnswerByNumber(answer, question.number) || String(answer ?? '').trim();
+  }
+
+  private async _preprocessItestAudio(
+    questions: readonly Question[],
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const itestQuestions = questions.filter((q) =>
+      q.group?.classList?.contains('itest-ques-set'),
+    );
+    if (!itestQuestions.length) return;
+    const transcriber = this.transcriber;
+    if (
+      !transcriber ||
+      transcriber.enabled === false ||
+      typeof transcriber.transcribe !== 'function'
+    ) {
+      this._log('未配置音视频转写，跳过单元测试听力转写', 'warning');
+      return;
+    }
+
+    const bySet = new Map<Element, Question[]>();
+    for (const q of itestQuestions) {
+      if (!q.group) continue;
+      const list = bySet.get(q.group) ?? [];
+      list.push(q);
+      bySet.set(q.group, list);
+    }
+
+    const cache = new Map<string, string>();
+    const transcribeCached = async (rawUrl: string): Promise<string> => {
+      const url = rawUrl.startsWith('//') ? `https:${rawUrl}` : rawUrl;
+      if (cache.has(url)) return cache.get(url) ?? '';
+      if (this._stop(signal)) return '';
+      try {
+        const text = String((await transcriber.transcribe(url, 'en')) ?? '').trim();
+        cache.set(url, text);
+        if (text) this.aiClient?.addAudioTranscriptIfNew?.(text);
+        return text;
+      } catch (error) {
+        this._log(`单元测试听力转写失败：${String(error)}`, 'warning');
+        cache.set(url, '');
+        return '';
+      }
+    };
+
+    this._log(`检测到 ${bySet.size} 组单元测试听力音频，开始逐组转写…`);
+    for (const [quesSet, groupQuestions] of bySet) {
+      if (this._stop(signal)) break;
+      const rawRes = quesSet.querySelector('.itest-hear-reslist span')?.textContent?.trim() ?? '';
+      if (!rawRes) continue;
+      let items: string[] = [];
+      try {
+        const parsed = JSON.parse(rawRes);
+        if (Array.isArray(parsed)) items = parsed.map((v) => String(v ?? '').trim());
+      } catch {
+        items = rawRes.match(/(?:https?:)?\/\/[^\s"'<>]+\.mp3/gi) ?? [];
+      }
+      const urls = items.filter(
+        (item) =>
+          /^(?:https?:)?\/\//i.test(item) && !/\/question_num\/question\.mp3$/i.test(item),
+      );
+      if (!urls.length) continue;
+
+      const mainTranscript = await transcribeCached(urls[0]);
+      if (groupQuestions.length > 1 && urls.length >= 1 + groupQuestions.length) {
+        for (let i = 0; i < groupQuestions.length; i += 1) {
+          const qTranscript = await transcribeCached(urls[1 + i]);
+          const prefix = [
+            mainTranscript ? `[听力原文]\n${mainTranscript}` : '',
+            qTranscript ? `[听力问题]\n${qTranscript}` : '',
+          ]
+            .filter(Boolean)
+            .join('\n\n');
+          if (prefix) {
+            groupQuestions[i].text = `${prefix}\n\n${groupQuestions[i].text}`;
+          }
+        }
+      } else {
+        const parts: string[] = mainTranscript ? [mainTranscript] : [];
+        for (const extraUrl of urls.slice(1)) {
+          const extraText = await transcribeCached(extraUrl);
+          if (extraText) parts.push(extraText);
+        }
+        const combined = parts.join('\n');
+        if (combined) {
+          for (const q of groupQuestions) {
+            q.text = `[听力原文]\n${combined}\n\n${q.text}`;
+          }
+        }
+      }
+    }
   }
 
   private async _askV2Questions(

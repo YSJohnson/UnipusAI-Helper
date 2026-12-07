@@ -4143,4 +4143,128 @@ describe('AppRunner · v3 content iframe readiness', () => {
     expect(session.selectedIds).toEqual(['t2']);
     runner.dispose();
   });
+  it('keeps unit-test task incomplete (error) when #backlayer iframe is removed mid-answering without submit receipt or score', async () => {
+    const { win, doc } = createWindow(
+      `<!doctype html><html><body>
+        <div id="backlayer"><iframe id="iframe" src="https://uexercise.unipus.cn/uexercise/api/v2/enter_unit_test?exerciseId=453"></iframe></div>
+      </body></html>`,
+      'https://ucontent.unipus.cn/_pc_default/pc.html?cid=1#/course-v1:Unipus+nhce_3+2021_08/courseware/u1/u1g68',
+    );
+    const frame = doc.getElementById('iframe') as HTMLIFrameElement;
+    const runner = new AppRunner({
+      win,
+      doc,
+      config: makeConfig(),
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+      sleepFn: async () => undefined,
+    });
+    // 模拟已建立的 bridge host：ping 成功，但 solveUnitTest 挂起期间用户手动关闭弹窗移除 iframe
+    (runner as unknown as { _bridgeHost: unknown })._bridgeHost = {
+      call: vi.fn(async (_targetWin: Window, command: string) => {
+        if (command === 'ping') return { pong: true };
+        doc.getElementById('backlayer')!.remove();
+        expect(frame.isConnected).toBe(false);
+        return await new Promise(() => {});
+      }),
+      dispose: () => {},
+    };
+    const res = await (
+      runner as unknown as {
+        _solveCurrentPage(): Promise<{ outcome: string; reason?: string }>;
+      }
+    )._solveCurrentPage();
+    expect(res.outcome).toBe('error');
+    expect(res.reason).toContain('未确认提交完成');
+    expect(
+      runner.logger.entries.some((entry) =>
+        entry.message.includes('未检测到提交回执或成绩'),
+      ),
+    ).toBe(true);
+    runner.dispose();
+  });
+
+  it('keeps unit-test task incomplete when parent page already had prior score/completion and popup closes unchanged', async () => {
+    const { win, doc } = createWindow(
+      `<!doctype html><html><body>
+        <div class="circleTabsBox"><a class="selected compelet">1</a></div>
+        <div class="submit-bar-pc--submit-info">首次提交时间：12-06 10:00:00</div>
+        <div class="question-common-course-page"><span class="score">85分</span></div>
+        <div id="backlayer"><iframe id="iframe" src="https://uexercise.unipus.cn/uexercise/api/v2/enter_unit_test?exerciseId=453"></iframe></div>
+      </body></html>`,
+      'https://ucontent.unipus.cn/_pc_default/pc.html?cid=1#/course-v1:Unipus+nhce_3+2021_08/courseware/u1/u1g68',
+    );
+    const runner = new AppRunner({
+      win,
+      doc,
+      config: makeConfig(),
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+      sleepFn: async () => undefined,
+    });
+    (
+      runner as unknown as {
+        _session: { state: { activeTaskRetryHint: string } };
+      }
+    )._session.state.activeTaskRetryHint = 'retry';
+    (runner as unknown as { _bridgeHost: unknown })._bridgeHost = {
+      call: vi.fn(async (_targetWin: Window, command: string) => {
+        if (command === 'ping') return { pong: true };
+        doc.getElementById('backlayer')!.remove();
+        return await new Promise(() => {});
+      }),
+      dispose: () => {},
+    };
+    const res = await (
+      runner as unknown as {
+        _solveCurrentPage(): Promise<{ outcome: string; reason?: string }>;
+      }
+    )._solveCurrentPage();
+    expect(res.outcome).toBe('error');
+    expect(res.reason).toContain('未确认提交完成');
+    runner.dispose();
+  });
+
+  it('stops detachWatcher polling once bridge returns receipt while #backlayer iframe stays connected', async () => {
+    const { win, doc } = createWindow(
+      `<!doctype html><html><body>
+        <div id="backlayer"><iframe id="iframe" src="https://uexercise.unipus.cn/uexercise/api/v2/enter_unit_test?exerciseId=453"></iframe></div>
+      </body></html>`,
+      'https://ucontent.unipus.cn/_pc_default/pc.html?cid=1#/course-v1:Unipus+nhce_3+2021_08/courseware/u1/u1g68',
+    );
+    let sleepCalls = 0;
+    const runner = new AppRunner({
+      win,
+      doc,
+      config: makeConfig(),
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+      sleepFn: async () => {
+        sleepCalls += 1;
+        await Promise.resolve();
+      },
+    });
+    (runner as unknown as { _bridgeHost: unknown })._bridgeHost = {
+      call: vi.fn(async (_targetWin: Window, command: string) => {
+        if (command === 'ping') return { pong: true };
+        return { ok: true, outcome: 'done', score: 95, question_types: ['SINGLE_CHOICE'] };
+      }),
+      dispose: () => {},
+    };
+    const res = await (
+      runner as unknown as {
+        _solveCurrentPage(): Promise<{ outcome: string; score?: number | null }>;
+      }
+    )._solveCurrentPage();
+    expect(res.outcome).toBe('done');
+    expect(res.score).toBe(95);
+    const countAtReturn = sleepCalls;
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(sleepCalls).toBe(countAtReturn);
+    runner.dispose();
+  });
 });

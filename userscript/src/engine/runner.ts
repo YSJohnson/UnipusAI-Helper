@@ -52,6 +52,7 @@ import {
 import {
   classifyPage,
   findPublishIframe,
+  findUnitTestIframe,
   hasDirectoryContainers,
   DIRECTORY_ROUTE_RE,
   playerDirectoryTarget,
@@ -146,6 +147,7 @@ export interface RunnerOrchestratorLike {
     signal?: AbortSignal;
     autoSubmit?: boolean;
     retryHint?: string;
+    onUnitTestFrame?: (frame: HTMLIFrameElement, doc: Document) => Promise<SolveV2Result | null>;
   }): Promise<SolveV2Result>;
   solveV3InDocument(options: {
     doc?: Document | null;
@@ -857,8 +859,10 @@ export class AppRunner {
 
     this.tabId = resolveTabId(this._win, options.tabId);
     this._pageKind = classifyPage(currentHref(this._win), this._doc);
-    // v3 外壳尽早建立 message 监听，避免 iframe 启动日志在首次任务前丢失
-    if (this._pageKind === 'player_v3_shell') this._ensureBridgeHost();
+    // v3 外壳及 v2 单元测试弹窗页尽早建立 message 监听，避免 iframe 启动日志或桥接丢失
+    if (this._pageKind === 'player_v3_shell' || this._pageKind === 'player_v2') {
+      this._ensureBridgeHost();
+    }
   }
 
   // ----------------------------------------------------------------------- //
@@ -898,9 +902,12 @@ export class AppRunner {
       officialAnswer: this._officialAnswerSnapshot(),
       secrets,
     });
-    if (this._pageKind !== 'player_v3_shell') return snapshot;
-
-    const frame = findPublishIframe(this._doc);
+    const frame =
+      this._pageKind === 'player_v3_shell'
+        ? findPublishIframe(this._doc)
+        : this._pageKind === 'player_v2'
+          ? findUnitTestIframe(this._doc)
+          : null;
     if (!frame) return snapshot;
 
     let frameWin: Window | null = null;
@@ -921,7 +928,9 @@ export class AppRunner {
         if (child && typeof child === 'object') {
           if (child.v3) snapshot.v3 = child.v3;
           if (child.sanitizedHtml) snapshot.sanitizedHtml = child.sanitizedHtml;
-          if (!snapshot.v2 && child.v2) snapshot.v2 = child.v2;
+          if (child.v2 && (!snapshot.v2 || snapshot.v2.questions.length === 0)) {
+            snapshot.v2 = child.v2;
+          }
           return snapshot;
         }
       } catch (error) {
@@ -2240,6 +2249,115 @@ export class AppRunner {
       signal,
       autoSubmit: this._config.auto_submit,
       retryHint: this._session.state.activeTaskRetryHint,
+      onUnitTestFrame: async (frame) => {
+        let frameWin: Window | null = null;
+        try {
+          frameWin = frame.contentWindow;
+        } catch {
+          frameWin = null;
+        }
+        if (!frameWin) return null;
+        const host = this._ensureBridgeHost();
+        if (!host) return null;
+        this._logger.info('检测到单元测试试卷 iframe，正在连接子页面执行器…');
+        const ready = await this._waitBridgeReady(frameWin, signal, 25000);
+        if (!ready) {
+          return { outcome: 'error', reason: '单元测试子页面通信桥未就绪' };
+        }
+        const callPromise = host.call<BridgeSolveResult>(
+          frameWin,
+          'solveUnitTest',
+          {
+            config: { ...this._config },
+            urlCandidates: uniqueUrls([url, frame.getAttribute('src') ?? '']),
+            openId: liveOpenId(this._win),
+            autoSubmit: this._config.auto_submit,
+            retryHint: this._session.state.activeTaskRetryHint,
+          },
+          { timeoutMs: BRIDGE_SOLVE_TIMEOUT_MS, signal },
+        );
+        let detached = false;
+        const readReceiptState = () => ({
+          avg: readSubmittedAverageScore(doc),
+          pageScore: readPageScore(doc),
+          hasCompelet: Boolean(doc.querySelector('[class*="circleTabsBox"] a.selected.compelet')),
+          submitInfo:
+            doc.querySelector(
+              '[class*="submit-bar-pc--submit-info"], [class*="objective-report-info"]',
+            )?.textContent?.trim() ?? '',
+        });
+        const baseline = readReceiptState();
+        const hasVerifiedReceipt = (): boolean => {
+          const cur = readReceiptState();
+          // 必须看到相对于进入试卷前的**新状态变化**（防止重做时沿用旧成绩/旧页签误判完成）
+          if (cur.avg !== null && cur.avg !== baseline.avg) return true;
+          if (cur.pageScore !== null && cur.pageScore > 0 && cur.pageScore !== baseline.pageScore) {
+            return true;
+          }
+          if (cur.hasCompelet && !baseline.hasCompelet) return true;
+          if (
+            /首次提交时间\s*[:：]/.test(cur.submitInfo) &&
+            cur.submitInfo !== baseline.submitInfo
+          ) {
+            return true;
+          }
+          return false;
+        };
+        let callSettled = false;
+        const trackedCall = callPromise.finally(() => {
+          callSettled = true;
+        });
+        const detachWatcher = (async (): Promise<BridgeSolveResult | null> => {
+          while (!callSettled && !this._disposed && !signal?.aborted) {
+            await this._sleepFn(400);
+            if (callSettled) return null;
+            if (!frame.isConnected) {
+              // 给 postMessage 回执或 DOM 成绩刷新留一个短暂窗口，仍无回执则按未完成处理。
+              await this._sleepFn(300);
+              if (callSettled) return null;
+              detached = true;
+              if (hasVerifiedReceipt()) {
+                return {
+                  ok: true,
+                  outcome: 'done',
+                  score: readSubmittedAverageScore(doc) ?? readPageScore(doc),
+                  question_types: ['UNIT_TEST'],
+                };
+              }
+              return {
+                ok: false,
+                outcome: 'error',
+                reason: '单元测试弹窗已关闭，未确认提交完成',
+                question_types: ['UNIT_TEST'],
+              };
+            }
+          }
+          return null;
+        })();
+        let res: BridgeSolveResult;
+        try {
+          res = await Promise.race([
+            trackedCall,
+            detachWatcher.then((r) => r ?? trackedCall),
+          ]);
+        } finally {
+          callSettled = true;
+        }
+        if (detached) {
+          this._logger.log(
+            res?.outcome === 'done'
+              ? '单元测试弹窗已关闭（已确认提交成绩/完成状态）'
+              : '单元测试弹窗已关闭，但未检测到提交回执或成绩，保留未完成',
+            res?.outcome === 'done' ? 'info' : 'warning',
+          );
+        }
+        return {
+          outcome: (res?.outcome as SolveTaskResult['outcome']) ?? (res?.ok ? 'done' : 'error'),
+          score: res?.score ?? null,
+          reason: res?.reason,
+          question_types: res?.question_types ?? [],
+        };
+      },
     });
     const score =
       result.outcome === 'done'
@@ -3047,6 +3165,48 @@ export function attachIframeWorker(
 
   bridge.registerHandler('solvePublishTask', (payload) => runSolve(payload, false));
   bridge.registerHandler('solvePublishQuiz', (payload) => runSolve(payload, true));
+  bridge.registerHandler('solveUnitTest', async (payload) => {
+    if (!pageDoc) throw new Error('子页面无法定位当前文档');
+    const useConfig = buildConfig(payload);
+    const record = asRecord(payload);
+    const urlCandidates = (() => {
+      const raw = record?.urlCandidates;
+      if (!Array.isArray(raw)) return [] as string[];
+      return uniqueUrls(raw.map((value) => (typeof value === 'string' ? value : '')));
+    })();
+    const openId = typeof record?.openId === 'string' ? record.openId.trim() : '';
+    controller.abort();
+    controller = new AbortController();
+    const signal = controller.signal;
+    const orchestrator = new TaskOrchestrator({
+      config: useConfig,
+      doc: pageDoc,
+      win: pageWin,
+      log: (message, level = 'info') => logger.log(message, level),
+      sleepFn: workerSleep,
+      signal,
+    });
+    const result = await orchestrator.solveV2Task({
+      doc: pageDoc,
+      win: pageWin,
+      url: currentHref(pageWin),
+      urlCandidates,
+      openId,
+      signal,
+      autoSubmit:
+        typeof record?.autoSubmit === 'boolean'
+          ? record.autoSubmit
+          : useConfig.auto_submit !== false,
+      retryHint: typeof record?.retryHint === 'string' ? record.retryHint : '',
+    });
+    return {
+      ok: result.outcome === 'done',
+      outcome: result.outcome,
+      score: result.score ?? null,
+      reason: result.reason,
+      question_types: result.question_types ?? [],
+    };
+  });
 
   bridge.registerHandler('stop', () => {
     try {

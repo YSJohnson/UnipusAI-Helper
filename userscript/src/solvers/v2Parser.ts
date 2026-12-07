@@ -1111,6 +1111,11 @@ export class V2QuestionParser {
       ),
     );
 
+    // 18. iTest 单元测试（uexercise.unipus.cn / `.itest-section`）
+    containers.push(
+      queryAll(target, '.itest-section .itest-ques-set .css-danxuan.row', this.win),
+    );
+
     for (const tier of containers) {
       const unique: Element[] = [];
       const seen = new Set<Element>();
@@ -2744,12 +2749,70 @@ export class V2QuestionParser {
     return null;
   }
 
+  private _parseItestRow(container: Element): ParseResult {
+    if (!container.matches('.css-danxuan.row') || !container.closest('.itest-section')) {
+      return null;
+    }
+    const section = container.closest('.itest-section');
+    const quesSet = container.closest('.itest-ques-set');
+    const sectionTitle = textOf(section?.querySelector(':scope > .title'));
+    const directionText = textOf(
+      section?.querySelector(':scope > .itest-direction .text, :scope > .itest-direction dd'),
+    );
+    const directions = [sectionTitle, directionText].filter(Boolean).join('\n');
+
+    const radios = queryAllRaw(container, 'input[type="radio"]');
+    if (radios.length > 0) {
+      const options = extractOptions(container, this.win);
+      if (!options.length) return null;
+      const numRaw =
+        textOf(container.querySelector('.option-head .nu')) || attr(radios[0], 'qindex');
+      const num = parseInt(numRaw.replace(/\D+/g, ''), 10) || 0;
+      return {
+        number: num,
+        text: num ? `Question ${num}` : 'Listening Question',
+        q_type: QuestionType.SINGLE_CHOICE,
+        element: container,
+        group: quesSet ?? section,
+        options,
+        directions,
+        blank_count: 1,
+      };
+    }
+
+    const blanks = this._visible(
+      container,
+      'input.blankinput[type="text"], input[type="text"]',
+    );
+    if (blanks.length > 0) {
+      const num = parseInt(attr(blanks[0], 'qindex').replace(/\D+/g, ''), 10) || 0;
+      const passageRoot = container.querySelector('.option-head span') ?? container;
+      const clone = passageRoot.cloneNode(true) as Element;
+      for (const inp of clone.querySelectorAll('input')) {
+        inp.replaceWith(container.ownerDocument.createTextNode('____'));
+      }
+      const text = cleanText(clone.textContent ?? '');
+      return {
+        number: num,
+        text: text || `Dictation (${blanks.length} blanks)`,
+        q_type: QuestionType.FILL_IN,
+        element: container,
+        group: quesSet ?? section,
+        inputs: blanks,
+        directions,
+        blank_count: blanks.length,
+      };
+    }
+    return null;
+  }
+
   /** 对单个容器按 23 策略链顺序解析。 */
   parseContainer(container: Element): Question[] {
     const doc = container.ownerDocument;
     const directions = directionTextOf(doc);
     const chain: Array<() => ParseResult> = [
       () => this._parseRolePlay(container),
+      () => this._parseItestRow(container),
       () => this._parseParagraphMatching(container),
       () => this._parseVocabularyReadAloud(container),
       () => this._parseOralAloud(container),
