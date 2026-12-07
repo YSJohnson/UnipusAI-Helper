@@ -23,7 +23,12 @@ import {
   PublishAnswerExecutor,
   installPointerCaptureStub,
 } from '../src/solvers/v3Executor';
-import { TaskOrchestrator, type AnswerProviderLike, type AiClientLike } from '../src/solvers/orchestrator';
+import {
+  parseSubtitleText,
+  TaskOrchestrator,
+  type AnswerProviderLike,
+  type AiClientLike,
+} from '../src/solvers/orchestrator';
 import { PromptBuilder } from '../src/api/aiClient';
 import { V2AnswerExecutor } from '../src/solvers/v2Executor';
 
@@ -3228,4 +3233,309 @@ describe('v3 batch-2 parity regressions', () => {
     expect(p.groupSubmitted(doc.getElementById('g-unanswered-choice')!)).toBe(false);
     expect(p.groupSubmitted(doc.getElementById('g-submitted-choice')!)).toBe(true);
   });
+  it('parseSubtitleText strips WebVTT headers, notes, timestamps, tags, and duplicate adjacent lines', () => {
+    const vtt = [
+      '\uFEFFWEBVTT',
+      'Kind: captions',
+      'Language: en',
+      '',
+      'NOTE internal comment',
+      'still in note',
+      '',
+      '1',
+      '00:00:01.000 --> 00:00:03.500',
+      '<i>Hello</i> &amp; welcome to the lecture.',
+      '',
+      '2',
+      '00:00:03.500 --> 00:00:06.000',
+      '<i>Hello</i> &amp; welcome to the lecture.',
+      '',
+      '3',
+      '00:00:06.000 --> 00:00:09.000',
+      'Today we explore renewable energy.',
+    ].join('\n');
+    expect(parseSubtitleText(vtt)).toBe(
+      'Hello & welcome to the lecture. Today we explore renewable energy.',
+    );
+  });
+
+  it('scopes v3 task media to PublishTaskScope and skips inline word pronunciation audio', async () => {
+    const { win, doc } = createWindow(`
+      <div class="editor-content">
+        <h2 data-lexical-node-type="heading" data-lexical-node-anchor="sec-a" id="sec-a">Section A</h2>
+        <div data-lexical-node-type="insert-video"><video id="vid-a"></video></div>
+        <div data-lexical-node-type="insert-audio" data-media-inline="true"><audio id="inline-word"></audio></div>
+        <h2 data-lexical-node-type="heading" data-lexical-node-anchor="sec-b" id="sec-b">Section B</h2>
+        <div data-lexical-node-type="insert-video"><video id="vid-b"></video></div>
+      </div>
+    `);
+    const playedIds: string[] = [];
+    const bindMedia = (id: string) => {
+      const el = doc.getElementById(id) as HTMLMediaElement;
+      let isEnded = false;
+      el.play = (() => {
+        playedIds.push(id);
+        isEnded = true;
+        return Promise.resolve();
+      }) as HTMLMediaElement['play'];
+      el.pause = (() => undefined) as HTMLMediaElement['pause'];
+      Object.defineProperty(el, 'duration', { configurable: true, value: 10 });
+      Object.defineProperty(el, 'ended', { configurable: true, get: () => isEnded });
+    };
+    bindMedia('vid-a');
+    bindMedia('inline-word');
+    bindMedia('vid-b');
+
+    const clock = fakeClock();
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      doc,
+      aiClient: { enabled: true, ask: async () => 'A' },
+      sleepFn: (ms) => clock.sleepFn(ms),
+      now: clock.now,
+    });
+    const res = await orchestrator.solveV3InDocument({
+      doc,
+      win,
+      scope: PublishTaskScope.capture(doc, 'sec-a'),
+      mediaTimeoutMs: 1000,
+      mediaPollMs: 50,
+    });
+    expect(res.outcome).toBe('done');
+    expect(playedIds).toEqual(['vid-a']);
+  });
+
+  it('wakes a lazy-loaded video poster and waits for natural ended rather than finishing early', async () => {
+    const { win, doc } = createWindow(`
+      <div class="editor-content">
+        <h2 data-lexical-node-type="heading" data-lexical-node-anchor="sec-lazy" id="sec-lazy">Watching</h2>
+        <div data-lexical-node-type="insert-video" id="lazy-wrap">
+          <div class="i-adaptive-video_container"><img class="poster" alt="poster" /></div>
+        </div>
+      </div>
+    `);
+    const wrap = doc.getElementById('lazy-wrap')!;
+    let ended = false;
+    let currentTime = 0;
+    let ticks = 0;
+    let mountedVideo: HTMLVideoElement | null = null;
+    wrap.querySelector('.i-adaptive-video_container')!.addEventListener('click', () => {
+      if (mountedVideo) return;
+      mountedVideo = doc.createElement('video');
+      mountedVideo.id = 'lazy-video';
+      mountedVideo.play = (() => Promise.resolve()) as HTMLMediaElement['play'];
+      mountedVideo.pause = (() => undefined) as HTMLMediaElement['pause'];
+      Object.defineProperty(mountedVideo, 'duration', { configurable: true, value: 10 });
+      Object.defineProperty(mountedVideo, 'currentTime', {
+        configurable: true,
+        get: () => currentTime,
+      });
+      Object.defineProperty(mountedVideo, 'ended', {
+        configurable: true,
+        get: () => ended,
+      });
+      wrap.appendChild(mountedVideo);
+    });
+
+    const clock = fakeClock();
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      doc,
+      aiClient: { enabled: true, ask: async () => 'A' },
+      sleepFn: async (ms) => {
+        await clock.sleepFn(ms);
+        if (mountedVideo) {
+          ticks += 1;
+          // 即使 currentTime 已接近 duration（9.8/10），ended 仍为 false 时不得提前结束
+          if (ticks === 1) currentTime = 9.8;
+          if (ticks >= 3) {
+            currentTime = 10;
+            ended = true;
+          }
+        }
+      },
+      now: clock.now,
+    });
+    const res = await orchestrator.solveV3InDocument({
+      doc,
+      win,
+      scope: PublishTaskScope.capture(doc, 'sec-lazy'),
+      mediaTimeoutMs: 2000,
+      mediaPollMs: 50,
+    });
+    expect(res.outcome).toBe('done');
+    expect(mountedVideo).not.toBeNull();
+    expect(ticks).toBeGreaterThanOrEqual(3);
+    expect(ended).toBe(true);
+  });
+
+  it('loads embedded VTT subtitles from data-subtitle-array and skips online STT', async () => {
+    const subtitleJson = JSON.stringify([
+      { suffix: 'vtt', fileUrl: 'https://cdn.example/subs/unit1.vtt' },
+    ]).replace(/"/g, '&quot;');
+    const { win, doc } = createWindow(`
+      <div class="editor-content">
+        <h2 data-lexical-node-type="heading" data-lexical-node-anchor="sec-vtt" id="sec-vtt">Viewing</h2>
+        <div data-lexical-node-type="insert-video" data-video-url="https://cdn.example/video.mp4" data-subtitle-array="${subtitleJson}">
+          <video id="vtt-video" src="https://cdn.example/video.mp4"></video>
+        </div>
+        <div data-ipublish-question-group-type="single_choice_group" id="g-vtt">
+          <div data-question-id="q-vtt" data-ipublish-question-type="single_choice">
+            <div class="editor-content">What is the main topic?</div>
+            <div class="answer_option" data-option-value="A">A. Solar power</div>
+            <div class="answer_option" data-option-value="B">B. Coal</div>
+          </div>
+          <button data-ipublish-event-type="question-submit" id="vtt-submit">提交</button>
+        </div>
+      </div>
+    `);
+    const video = doc.getElementById('vtt-video') as HTMLMediaElement;
+    let isEnded = false;
+    video.play = (() => {
+      isEnded = true;
+      return Promise.resolve();
+    }) as HTMLMediaElement['play'];
+    video.pause = (() => undefined) as HTMLMediaElement['pause'];
+    Object.defineProperty(video, 'duration', { configurable: true, value: 5 });
+    Object.defineProperty(video, 'ended', { configurable: true, get: () => isEnded });
+    for (const opt of doc.querySelectorAll('#g-vtt .answer_option')) {
+      opt.addEventListener('click', () => opt.classList.add('selected'));
+    }
+    doc.getElementById('vtt-submit')!.addEventListener('click', (event) => {
+      (event.currentTarget as Element).textContent = '已提交';
+    });
+
+    const transcripts: string[] = [];
+    const transcribeSpy = vi.fn(async () => 'should not be called');
+    const fetchTextSpy = vi.fn(async () =>
+      [
+        'WEBVTT',
+        '',
+        '00:00:00.000 --> 00:00:04.000',
+        'Solar power is becoming the fastest growing renewable energy source worldwide.',
+      ].join('\n'),
+    );
+    const clock = fakeClock();
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      doc,
+      aiClient: {
+        enabled: true,
+        ask: async () => 'A',
+        addVideoTranscriptIfNew: (text: string) => {
+          transcripts.push(text);
+          return true;
+        },
+      },
+      transcriber: { enabled: true, transcribe: transcribeSpy },
+      fetchText: fetchTextSpy,
+      answerProvider: null,
+      sleepFn: (ms) => clock.sleepFn(ms),
+      now: clock.now,
+    });
+
+    const res = await orchestrator.solveV3InDocument({
+      doc,
+      win,
+      scope: PublishTaskScope.capture(doc, 'sec-vtt'),
+      mediaTimeoutMs: 1000,
+      mediaPollMs: 50,
+    });
+    expect(res.outcome).toBe('done');
+    expect(fetchTextSpy).toHaveBeenCalledWith('https://cdn.example/subs/unit1.vtt');
+    expect(transcribeSpy).not.toHaveBeenCalled();
+    expect(transcripts).toEqual([
+      'Solar power is becoming the fastest growing renewable energy source worldwide.',
+    ]);
+  });
+
+  it('rejects HTTP 200 HTML error pages and non-subtitle attachments, falling back to online STT', async () => {
+    // 1) 直接解析 HTML 提示页与无时间轴纯文本必须返回空串
+    expect(
+      parseSubtitleText(
+        '<!doctype html><html><head><title>Login</title></head><body>Please sign in again to access this video subtitle file.</body></html>',
+      ),
+    ).toBe('');
+    expect(
+      parseSubtitleText('Access denied: your session has expired, please refresh and log in.'),
+    ).toBe('');
+
+    // 2) 端到端：字幕 URL 返回 HTTP 200 HTML 提示页时，不得注入上下文且必须正常回退 STT
+    const htmlSubtitleJson = JSON.stringify([
+      { suffix: 'vtt', fileUrl: 'https://cdn.example/subs/expired.vtt' },
+    ]).replace(/"/g, '&quot;');
+    const { win, doc } = createWindow(`
+      <div class="editor-content">
+        <h2 data-lexical-node-type="heading" data-lexical-node-anchor="sec-html-sub" id="sec-html-sub">Viewing</h2>
+        <div data-lexical-node-type="insert-video" data-video-url="https://cdn.example/video-fallback.mp4" data-subtitle-array="${htmlSubtitleJson}">
+          <video id="html-sub-video" src="https://cdn.example/video-fallback.mp4"></video>
+        </div>
+        <div data-ipublish-question-group-type="single_choice_group" id="g-html-sub">
+          <div data-question-id="q-html-sub" data-ipublish-question-type="single_choice">
+            <div class="editor-content">What did the speaker say?</div>
+            <div class="answer_option" data-option-value="A">A. Wind energy</div>
+            <div class="answer_option" data-option-value="B">B. Nuclear</div>
+          </div>
+          <button data-ipublish-event-type="question-submit" id="html-sub-submit">提交</button>
+        </div>
+      </div>
+    `);
+    const video = doc.getElementById('html-sub-video') as HTMLMediaElement;
+    let isEnded = false;
+    video.play = (() => {
+      isEnded = true;
+      return Promise.resolve();
+    }) as HTMLMediaElement['play'];
+    video.pause = (() => undefined) as HTMLMediaElement['pause'];
+    Object.defineProperty(video, 'duration', { configurable: true, value: 5 });
+    Object.defineProperty(video, 'ended', { configurable: true, get: () => isEnded });
+    for (const opt of doc.querySelectorAll('#g-html-sub .answer_option')) {
+      opt.addEventListener('click', () => opt.classList.add('selected'));
+    }
+    doc.getElementById('html-sub-submit')!.addEventListener('click', (event) => {
+      (event.currentTarget as Element).textContent = '已提交';
+    });
+
+    const transcripts: string[] = [];
+    const transcribeSpy = vi.fn(async () => 'Wind energy provides clean electricity for coastal cities.');
+    const fetchTextSpy = vi.fn(
+      async () =>
+        '<!doctype html><html><body><div>Session expired. Please login again to continue viewing content.</div></body></html>',
+    );
+    const clock = fakeClock();
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      doc,
+      aiClient: {
+        enabled: true,
+        ask: async () => 'A',
+        addVideoTranscriptIfNew: (text: string) => {
+          transcripts.push(text);
+          return true;
+        },
+      },
+      transcriber: { enabled: true, transcribe: transcribeSpy },
+      fetchText: fetchTextSpy,
+      answerProvider: null,
+      sleepFn: (ms) => clock.sleepFn(ms),
+      now: clock.now,
+    });
+
+    const res = await orchestrator.solveV3InDocument({
+      doc,
+      win,
+      scope: PublishTaskScope.capture(doc, 'sec-html-sub'),
+      mediaTimeoutMs: 1000,
+      mediaPollMs: 50,
+    });
+    expect(res.outcome).toBe('done');
+    expect(fetchTextSpy).toHaveBeenCalledWith('https://cdn.example/subs/expired.vtt');
+    expect(transcribeSpy).toHaveBeenCalledWith('https://cdn.example/video-fallback.mp4', 'en');
+    expect(transcripts).toEqual(['Wind energy provides clean electricity for coastal cities.']);
+  });
+
 });
