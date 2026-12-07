@@ -12068,7 +12068,8 @@ class AISolver:
                         return 'skipped'
                     if self._should_stop():
                         return 'stopped'
-                    select_course_unit(self.driver, unit_tabs[unit_index], self.stop_requested)
+                    select_course_unit(self.driver, unit_tabs[unit_index], self.stop_requested,
+                                       settle_timeout=3.0)
                 except Exception as e:
                     if (AISolver._is_window_closed_error(e)
                             or AISolver._is_fatal_driver_error(e)
