@@ -378,10 +378,12 @@ class Question:
     is_evaluation: bool = False
     question_id: str = ""
     group_key: str = ""
+    # 拖拽选词填空（fill_blanks_choice_group）的空位节点
+    drag_blanks: List[Any] = field(default_factory=list)
 
     @property
     def answer_count(self) -> int:
-        return self.blank_count or len(self.inputs)
+        return self.blank_count or len(self.inputs) or len(self.drag_blanks)
 
     def is_interactive(self) -> bool:
         if self.q_type in [QuestionType.VIDEO, QuestionType.AUDIO,
@@ -391,7 +393,7 @@ class Question:
                            QuestionType.ORAL_ALOUD,
                            QuestionType.SELF_CHECK]:
             return True
-        return bool(self.options or self.inputs or self.banked_blanks)
+        return bool(self.options or self.inputs or self.banked_blanks or self.drag_blanks)
 
     @property
     def is_phrase_mode(self) -> bool:
@@ -5143,8 +5145,9 @@ class PromptBuilder:
 
     def _build_fill_in(self, q: Question) -> List[str]:
         lines = [f"{q.number}. 【填空】{q.text}"]
-        if len(q.inputs) > 1:
-            lines.append(f"   （共 {len(q.inputs)} 个空）")
+        blank_total = len(q.inputs) or q.blank_count or len(q.drag_blanks)
+        if blank_total > 1:
+            lines.append(f"   （共 {blank_total} 个空）")
         if is_expression_bank_question(q):
             lines.extend(EXPRESSION_BANK_HINTS)
         if q.banked_options:
@@ -7549,6 +7552,107 @@ class AnswerExecutor:
 
 
 
+class PublishV3Selectors:
+    """v3（ipublish）易变类名集中配置。
+
+    统一按“多选择器顺序尝试”使用：优先 data-* / ARIA / 稳定语义后缀，
+    不使用带构建哈希前缀的完整类名。换教材或播放器小版本时只改这里。
+    """
+
+    GROUP_CONTAINERS = (
+        '[data-ipublish-question-group-type]',
+        '[class*="i-question_i-question-container"]',
+    )
+    CHOICE_ROWS = (
+        '[class*="strongListView"]',
+        '[role="radio"]',
+        '[role="checkbox"]',
+        '[class*="choiceItem"]',
+    )
+    CHOICE_LETTERS = (
+        '[class*="strongItem"]',
+        '[class*="optionLabel"]',
+        '[class*="option-letter"]',
+    )
+    TRUE_FALSE_ROWS = (
+        'div[class*="answer_option"]',
+        '[role="radio"]',
+        'button[class*="option"]',
+        'button',
+    )
+    BLANK_NODES = (
+        'span[data-dig-empty-id]',
+        '[data-dig-empty-id]',
+        '[data-dig-empty]',
+    )
+    FILL_INPUTS = (
+        'input[class*="answer_answerInput"]',
+        'input[class*="answerInput"]',
+        'input[type="text"]',
+    )
+    BANK_CHIPS = (
+        '[data-option-value][draggable="true"]',
+        '[data-option-value]',
+    )
+    DROPDOWN_TRIGGERS = (
+        '[class*="selectTrigger"]',
+        '[class*="digEmptySelectView"]',
+        '[role="combobox"]',
+        '[class*="select"]',
+    )
+    DROPDOWN_POPUP = (
+        '[class*="digEmptySelectView_dropdownContent"]',
+        '[class*="digEmptySelectView_dropdown"]',
+        '[role="listbox"]',
+    )
+    DROPDOWN_OPTIONS = (
+        '[class*="optionItem"]',
+        '[role="option"]',
+        '.ant-select-item-option',
+        'li',
+    )
+    RECORD_BUTTONS = (
+        '[class*="i-record_record-wave-wrapper"]',
+        '[class*="result_re-record-wrapper"]',
+        '[class*="i-oral-reply_oral-base-re-record-wrapper"]',
+        '[class*="record-wave"]',
+        '[class*="re-record"]',
+    )
+    SORT_ROWS = (
+        '[data-optionid][data-index]',
+        '[data-option-id][data-index]',
+    )
+    SORT_HANDLES = (
+        '[class*="q-drag_dragBox"]',
+        '[class*="dragBox"]',
+        '[class*="drag-handle"]',
+        '[draggable="true"]',
+    )
+    EVALUATION_RADIOS = (
+        '[role="radio"][aria-posinset]',
+        '[role="radio"]',
+        '[aria-posinset]',
+        'input[type="radio"]',
+    )
+    FEATURE_NODES = (
+        '[class*="strongListView"]', '[role="radio"]', '[role="checkbox"]',
+        '[data-option-value]', '[data-dig-empty-id]', '[data-optionid][data-index]',
+        'input', 'textarea', 'select', 'button',
+    )
+
+
+def _find_first_css(node, selectors) -> List[Any]:
+    """按顺序尝试多个选择器，返回第一个命中的元素列表。"""
+    for css in selectors:
+        try:
+            items = node.find_elements(By.CSS_SELECTOR, css)
+        except Exception:
+            continue
+        if items:
+            return items
+    return []
+
+
 class PublishPlayer:
 
     FRAME_CSS = (
@@ -7559,7 +7663,7 @@ class PublishPlayer:
     SHELL_HOST_HINT = 'ucontent.unipus.cn'
     SHELL_PATH_HINT = 'publishpc_default'
 
-    GROUP_CSS = '[data-ipublish-question-group-type]'
+    GROUP_CSS = PublishV3Selectors.GROUP_CONTAINERS[0]
     QUESTION_CSS = '[data-question-id]'
     SUBMIT_CSS = '[data-ipublish-event-type="question-submit"]'
 
@@ -7604,7 +7708,8 @@ class PublishPlayer:
         try:
             driver.switch_to.frame(frame)
             try:
-                return bool(driver.find_elements(By.CSS_SELECTOR, cls.GROUP_CSS)
+                return bool(_find_first_css(driver, PublishV3Selectors.GROUP_CONTAINERS)
+                            or driver.find_elements(By.CSS_SELECTOR, '[data-question-id]')
                             or driver.find_elements(By.CSS_SELECTOR, cls.SUBMIT_CSS))
             finally:
                 cls.reset(driver)
@@ -7842,6 +7947,28 @@ class PublishTaskScope:
         return [state for state, included in zip(groups, result) if included]
 
 
+class _SingleNodeGroup:
+    """混排组内部使用：让解析器只看到一个小题节点，其余调用委托给真实题组。"""
+
+    def __init__(self, node, group):
+        self.node = node
+        self.group = group
+
+    def find_elements(self, by, value):
+        if value == PublishPlayer.QUESTION_CSS:
+            return [self.node]
+        return self.group.find_elements(by, value)
+
+    def find_element(self, by, value):
+        return self.group.find_element(by, value)
+
+    def get_attribute(self, name):
+        return self.group.get_attribute(name)
+
+    def is_displayed(self):
+        return self.group.is_displayed()
+
+
 class PublishQuestionParser:
 
     GROUP_KINDS = {
@@ -7880,6 +8007,22 @@ class PublishQuestionParser:
         'writing': 'text',
         'oral_personal_state': 'record',
         'oral_sentence_scoop': 'record',
+    }
+
+    # 混排组按子题类型分派时，用子题类型还原成对应的“组类型”语义
+    NODE_GROUP_TYPES = {
+        'single_choice': 'single_choice_group',
+        'multiple_choice': 'multi_choice_group',
+        'evaluation': 'evaluation_group',
+        'true_false': 'true_false_group',
+        'fill_blanks': 'fill_blanks_group',
+        'fill_blanks_choice': 'fill_blanks_choice_group',
+        'fill_blanks_dropdown': 'fill_blanks_dropdown_group',
+        'short_answer': 'short_answer_group',
+        'translation': 'translation_group',
+        'writing': 'writing_group',
+        'oral_personal_state': 'oral_personal_state_group',
+        'oral_sentence_scoop': 'oral_sentence_scoop_group',
     }
     CHOICE_HEADER_SKIP = 'strongListView'
     EXPLANATION_PLACEHOLDERS = ('请输入',)
@@ -8188,17 +8331,27 @@ class PublishQuestionParser:
             return ''
 
     def parse_group(self, group, group_type: str, start_number: int = 1) -> List[Question]:
+        nodes = self._question_nodes(group)
+        node_types = {self._question_type(node) for node in nodes} - {''}
+        if len(node_types) > 1:
+            return self._parse_mixed_group(group, nodes, group_type, start_number)
         kind = self.classify_group(group_type)
         if kind == 'unknown':
             kind = self._kind_from_questions(group)
+        return self._parse_kind(group, kind, group_type, start_number)
+
+    def _parse_kind(self, group, kind: str, group_type: str,
+                    start_number: int) -> List[Question]:
         if kind == 'choice':
             return self._parse_choices(group, group_type, start_number)
         if kind == 'true_false':
             return self._parse_true_false(group, start_number)
         if kind == 'fill':
-            return self._parse_fill_blanks(group, start_number, dropdown=False)
+            return self._parse_fill_blanks(group, start_number, dropdown=False,
+                                           group_type=group_type)
         if kind == 'dropdown':
-            return self._parse_fill_blanks(group, start_number, dropdown=True)
+            return self._parse_fill_blanks(group, start_number, dropdown=True,
+                                           group_type=group_type)
         if kind == 'text':
             return self._parse_text(group, start_number)
         if kind == 'link_match':
@@ -8210,6 +8363,29 @@ class PublishQuestionParser:
         if kind != 'skip':
             self.unsupported.append(group_type)
         return []
+
+    def _parse_mixed_group(self, group, nodes, group_type: str,
+                           start_number: int) -> List[Question]:
+        """一个题组内混排多题型：按每个小题的 data-ipublish-question-type 分派。"""
+        default_kind = self.classify_group(group_type)
+        questions: List[Question] = []
+        for node in nodes:
+            question_type = self._question_type(node)
+            kind = self.QUESTION_TYPE_KINDS.get(question_type)
+            if not kind:
+                kind = default_kind
+            node_group_type = self.NODE_GROUP_TYPES.get(question_type, group_type)
+            proxy = _SingleNodeGroup(node, group)
+            parsed = self._parse_kind(proxy, kind, node_group_type,
+                                      start_number + len(questions))
+            for question in parsed:
+                question.number = start_number + len(questions)
+                question.group = group
+                questions.append(question)
+        if questions:
+            print(f"    [混排组] 按子题类型分派 {len(questions)} 道题："
+                  f"{', '.join(sorted({q.q_type.name for q in questions}))}")
+        return questions
 
     def _kind_from_questions(self, group) -> str:
         for node in self._question_nodes(group):
@@ -8237,7 +8413,7 @@ class PublishQuestionParser:
             text = self._stem_text(node, skip_class=self.CHOICE_HEADER_SKIP)
             if not text and len(nodes) == 1:
                 text = self.group_direction(group)
-            options = self._choice_options(node)
+            options = self._choice_options(node, group_type)
             if not options:
                 continue
             if not text:
@@ -8309,35 +8485,48 @@ class PublishQuestionParser:
                     text=self._stem_text(row), element=row) for index, row in enumerate(rows)]))
         return questions
 
-    def _choice_options(self, node) -> List[Option]:
+    def _choice_options(self, node, group_type: str = '') -> List[Option]:
         options = []
-        if self._question_type(node) == 'evaluation':
-            radios = node.find_elements(By.CSS_SELECTOR, '[role="radio"][aria-posinset]')
+        is_evaluation = (group_type == 'evaluation_group'
+                         or self._question_type(node) == 'evaluation')
+        if is_evaluation:
+            radios = _find_first_css(node, PublishV3Selectors.EVALUATION_RADIOS)
             labels = node.find_elements(By.CSS_SELECTOR, '[class*="q-rates_title__"]')
             for index, radio in enumerate(radios):
-                value = radio.get_attribute('aria-posinset')
+                value = (radio.get_attribute('aria-posinset')
+                         or radio.get_attribute('data-value')
+                         or radio.get_attribute('value') or '').strip()
+                if not value:
+                    value = self.element_text(radio, 12).strip()
+                if not value:
+                    value = str(index + 1)
                 if len(labels) == 2 and index in (0, len(radios) - 1):
                     value += f' ({self.element_text(labels[0 if index == 0 else 1])})'
+                try:
+                    checked = ((radio.get_attribute('aria-checked') or '').lower() == 'true'
+                               or (radio.get_attribute('checked') is not None))
+                except Exception:
+                    checked = False
                 options.append(Option(
                     letter=chr(65 + index), text=value, element=radio,
-                    is_selected=radio.get_attribute('aria-checked') == 'true',
+                    is_selected=checked,
                 ))
             return options
-        try:
-            rows = node.find_elements(By.CSS_SELECTOR, '[class*="strongListView"]')
-        except Exception:
-            rows = []
+        rows = _find_first_css(node, PublishV3Selectors.CHOICE_ROWS)
         for row in rows:
-            try:
-                letter_element = row.find_element(By.CSS_SELECTOR, '[class*="strongItem"]')
-            except Exception:
-                continue
+            letter_elements = _find_first_css(row, PublishV3Selectors.CHOICE_LETTERS)
+            letter_element = letter_elements[0] if letter_elements else row
             letter = self.element_text(letter_element, 8).strip().strip('.、):：')
+            if not letter:
+                label = (row.get_attribute('aria-label') or '').strip()
+                letter = label[:8]
             option_text = ''
             for content in row.find_elements(By.CSS_SELECTOR, '.editor-content'):
                 option_text = self.element_text(content)
                 if option_text:
                     break
+            if not option_text:
+                option_text = self.element_text(row, 300)
             if not letter:
                 letter = chr(65 + len(options))
             try:
@@ -8345,11 +8534,16 @@ class PublishQuestionParser:
                            (row.get_attribute('class') or ''))
             except Exception:
                 classes = ''
+            try:
+                aria_selected = (row.get_attribute('aria-checked') or '').lower() == 'true'
+            except Exception:
+                aria_selected = False
             options.append(Option(
                 letter=letter.upper(),
                 text=option_text,
                 element=letter_element,
-                is_selected=_is_selected_css_classes(classes, include_sele_token=True),
+                is_selected=(aria_selected
+                             or _is_selected_css_classes(classes, include_sele_token=True)),
             ))
         return options
 
@@ -8372,15 +8566,17 @@ class PublishQuestionParser:
 
     def _true_false_options(self, node) -> List[Option]:
         options = []
-        try:
-            rows = node.find_elements(By.CSS_SELECTOR, 'div[class*="answer_option"]')
-        except Exception:
-            rows = []
+        rows = _find_first_css(node, PublishV3Selectors.TRUE_FALSE_ROWS)
         for row in rows:
-            label = self.element_text(row, 12).strip().upper()
+            label = ' '.join(filter(None, (
+                self.element_text(row, 24),
+                (row.get_attribute('aria-label') or ''),
+                (row.get_attribute('title') or ''),
+                (row.get_attribute('data-value') or ''),
+            ))).strip().upper()
             letter = ''
             for candidate, labels in self.TRUE_FALSE_LABELS.items():
-                if label in labels:
+                if any(item in label for item in labels):
                     letter = candidate
                     break
             if not letter:
@@ -8391,31 +8587,49 @@ class PublishQuestionParser:
                 classes = row.get_attribute('class') or ''
             except Exception:
                 classes = ''
+            try:
+                aria_selected = (row.get_attribute('aria-checked') or '').lower() == 'true'
+            except Exception:
+                aria_selected = False
             options.append(Option(
                 letter=letter,
                 text='True' if letter == 'T' else 'False',
                 element=row,
-                is_selected=_is_selected_css_classes(classes, include_active=True, include_select_token=True),
+                is_selected=(aria_selected
+                             or _is_selected_css_classes(
+                                 classes, include_active=True, include_select_token=True)),
             ))
         return options
 
     def _parse_fill_blanks(self, group, start_number: int,
-                           dropdown: bool = False) -> List[Question]:
+                           dropdown: bool = False,
+                           group_type: str = '') -> List[Question]:
         nodes = self._question_nodes(group) or [group]
         questions = []
         for node in nodes:
             text = self._numbered_stem_text(node) or self._stem_text(node)
             if not text:
                 continue
+            blanks = _find_first_css(node, PublishV3Selectors.BLANK_NODES)
+            inputs = self._blank_inputs(node, blanks=blanks)
+            chips = _find_first_css(node, PublishV3Selectors.BANK_CHIPS)
+            # 拖拽选词：fill_blanks_choice_group 明确走拖拽；其他模板按“无输入框”兜底识别
+            is_drag_type = (group_type == 'fill_blanks_choice_group')
+            drag_blanks = (blanks if chips and blanks and (is_drag_type or not inputs)
+                           else [])
+            if drag_blanks:
+                print(f"    [拖拽选词] 识别到 {len(blanks)} 个空位、"
+                      f"{len(chips)} 个候选词块")
             questions.append(Question(
                 number=start_number + len(questions),
                 text=text,
                 q_type=QuestionType.DROPDOWN_SELECT if dropdown else QuestionType.FILL_IN,
                 element=node,
-                inputs=self._blank_inputs(node),
+                inputs=inputs,
                 banked_options=self._banked_options(node),
                 group=group,
-                blank_count=len(node.find_elements(By.CSS_SELECTOR, 'span[data-dig-empty-id]')),
+                blank_count=len(blanks),
+                drag_blanks=drag_blanks,
             ))
         return questions
 
@@ -8498,12 +8712,10 @@ class PublishQuestionParser:
             ))
         return questions
 
-    def _blank_inputs(self, node) -> List[Any]:
+    def _blank_inputs(self, node, blanks=None) -> List[Any]:
         inputs = []
-        try:
-            blanks = node.find_elements(By.CSS_SELECTOR, 'span[data-dig-empty-id]')
-        except Exception:
-            blanks = []
+        if blanks is None:
+            blanks = _find_first_css(node, PublishV3Selectors.BLANK_NODES)
         for blank in blanks:
             try:
                 inputs.extend(blank.find_elements(By.CSS_SELECTOR, 'input'))
@@ -8511,19 +8723,12 @@ class PublishQuestionParser:
                 continue
         if inputs and len(inputs) >= len(blanks):
             return inputs
-        try:
-            all_inputs = node.find_elements(
-                By.CSS_SELECTOR, 'input[class*="answer_answerInput"]')
-        except Exception:
-            all_inputs = []
+        all_inputs = _find_first_css(node, PublishV3Selectors.FILL_INPUTS)
         return all_inputs or inputs
 
     def _banked_options(self, node) -> List[str]:
         options = []
-        try:
-            chips = node.find_elements(By.CSS_SELECTOR, '[data-option-value]')
-        except Exception:
-            chips = []
+        chips = _find_first_css(node, PublishV3Selectors.BANK_CHIPS)
         for chip in chips:
             try:
                 value = (chip.get_attribute('data-option-value') or '').strip()
@@ -8559,19 +8764,45 @@ class PublishAnswerExecutor(AnswerExecutor):
         super().__init__(driver, tts=tts, stop_requested=stop_requested)
 
     def _fill_single_choice(self, q: Question, answer: str) -> bool:
-        if q.options and q.element.find_elements(By.CSS_SELECTOR, '[data-ipublish-question-type="evaluation"]'):
-            letters = self._parse_choice_letters(answer, [opt.letter for opt in q.options])
-            if len(letters) != 1:
+        if q.options and (q.is_evaluation or q.element.find_elements(
+                By.CSS_SELECTOR, '[data-ipublish-question-type="evaluation"]')):
+            index = self._evaluation_option_index(q, answer)
+            if index is None:
+                print(f"\t评价量表答案无法匹配分值: {str(answer)[:40]!r}")
                 return False
-            index = next(i for i, opt in enumerate(q.options) if opt.letter == letters[0])
-            selected = [opt.element.get_attribute('aria-checked') == 'true' for opt in q.options]
+            selected = [self._option_checked(opt) for opt in q.options]
             if selected[index] and (index == len(selected) - 1 or not selected[index + 1]):
                 return True
             if not WebDriverHelper.safe_click(self.driver, q.options[index].element):
                 return False
-            selected = [opt.element.get_attribute('aria-checked') == 'true' for opt in q.options]
+            selected = [self._option_checked(opt) for opt in q.options]
             return selected[index] and (index == len(selected) - 1 or not selected[index + 1])
         return super()._fill_single_choice(q, answer)
+
+    def _evaluation_option_index(self, q: Question, answer: str) -> Optional[int]:
+        """量表题：既支持字母答案，也支持直接给分值（如 5 / 5分）。"""
+        letters = self._parse_choice_letters(answer, [opt.letter for opt in q.options])
+        if len(letters) == 1:
+            for index, option in enumerate(q.options):
+                if option.letter.upper() == letters[0].upper():
+                    return index
+        target = re.sub(r'\s+', '', (answer or '')).lower()
+        target = re.sub(r'^[\-—–_•·:：.…]+|[\-—–_•·:：.…分]+$', '', target)
+        if not target:
+            return None
+        for index, option in enumerate(q.options):
+            value = re.sub(r'\s+', '', option.text or '').lower()
+            if value == target or value.startswith(target + '(') or value.startswith(target + '分'):
+                return index
+        return None
+
+    @staticmethod
+    def _option_checked(option) -> bool:
+        try:
+            return (str(option.element.get_attribute('aria-checked') or '').lower() == 'true'
+                    or option.element.get_attribute('checked') is not None)
+        except Exception:
+            return False
 
     def play_material(self, media, timeout: float = 20.0) -> bool:
         try:
@@ -8749,10 +8980,7 @@ class PublishAnswerExecutor(AnswerExecutor):
             if root is None:
                 return False
             try:
-                buttons = root.find_elements(
-                    By.CSS_SELECTOR,
-                    '[class*="i-record_record-wave-wrapper"], [class*="result_re-record-wrapper"], '
-                    '[class*="i-oral-reply_oral-base-re-record-wrapper"]')
+                buttons = _find_first_css(root, PublishV3Selectors.RECORD_BUTTONS)
                 return bool(buttons and WebDriverHelper.safe_click(self.driver, buttons[0]))
             except StaleElementReferenceException:
                 if attempt > 0:
@@ -8829,19 +9057,19 @@ class PublishAnswerExecutor(AnswerExecutor):
         return super().execute(question, answer)
 
     def _fill_sorting(self, q: Question, answer: str) -> bool:
-        selector = '[data-optionid][data-index]'
-        if not q.element.find_elements(By.CSS_SELECTOR, selector):
+        if not _find_first_css(q.element, PublishV3Selectors.SORT_ROWS):
             return super()._fill_sorting(q, answer)
         order = self._parse_sorting_order(answer, [option.letter for option in q.options])
         if not order:
             return False
-        ids = {option.letter: option.element.get_attribute('data-optionid') for option in q.options}
+        ids = {option.letter: self._sorting_row_id(option.element) for option in q.options}
         expected = [ids[letter] for letter in order]
+        handle_selector = ', '.join(PublishV3Selectors.SORT_HANDLES)
         for target, option_id in enumerate(expected):
             if self.stop_requested.is_set():
                 return False
-            rows = q.element.find_elements(By.CSS_SELECTOR, selector)
-            current = [row.get_attribute('data-optionid') for row in rows]
+            rows = self._sorting_rows(q)
+            current = [self._sorting_row_id(row) for row in rows]
             if current == expected:
                 return True
             if option_id not in current:
@@ -8853,7 +9081,12 @@ class PublishAnswerExecutor(AnswerExecutor):
             self.driver.execute_script('arguments[0].scrollIntoView({block: "center"});', q.element)
             self.driver.execute_async_script("""
                 const row = arguments[0], target = arguments[1], done = arguments[2];
-                const handle = row.querySelector('[class*="q-drag_dragBox"]');
+                const selector = arguments[3];
+                let handle = null;
+                for (const css of selector.split(',')) {
+                    handle = row.querySelector(css.trim());
+                    if (handle) break;
+                }
                 if (!handle) { done(false); return; }
                 const a = handle.getBoundingClientRect(), b = target.getBoundingClientRect();
                 const x = a.left + a.width / 2, y = a.top + a.height / 2;
@@ -8872,16 +9105,197 @@ class PublishAnswerExecutor(AnswerExecutor):
                         }, 250);
                     }, 150);
                 }, 150);
-            """, row, rows[target])
+            """, row, rows[target], handle_selector)
             self.stop_requested.wait(0.2)
-        return [row.get_attribute('data-optionid') for row in
-                q.element.find_elements(By.CSS_SELECTOR, selector)] == expected
+        if [self._sorting_row_id(row) for row in self._sorting_rows(q)] == expected:
+            return True
+        if self._reorder_sorting_with_buttons(q, expected):
+            print("\t排序题：拖拽未生效，已改用上移/下移按钮完成")
+            return True
+        return False
+
+    def _reorder_sorting_with_buttons(self, q: Question, expected: List[str]) -> bool:
+        for target_index, option_id in enumerate(expected):
+            for _ in range(len(expected) * 2):
+                if self.stop_requested.is_set():
+                    return False
+                rows = self._sorting_rows(q)
+                current = [self._sorting_row_id(row) for row in rows]
+                if current == expected:
+                    return True
+                if option_id not in current:
+                    return False
+                position = current.index(option_id)
+                if position == target_index:
+                    break
+                up, down = self._sorting_move_buttons(rows[position])
+                button = up if position > target_index else down
+                if button is None or not WebDriverHelper.safe_click(self.driver, button):
+                    return False
+                time.sleep(0.2)
+        return [self._sorting_row_id(row) for row in self._sorting_rows(q)] == expected
+
+    @staticmethod
+    def _sorting_move_buttons(row):
+        try:
+            buttons = row.find_elements(
+                By.CSS_SELECTOR,
+                'button, [role="button"], [class*="move"], [class*="arrow"], [data-ipark-icon]')
+        except Exception:
+            buttons = []
+        up = down = None
+        for button in buttons:
+            try:
+                text = ' '.join(filter(None, (
+                    PublishPlayer.button_text(button),
+                    button.get_attribute('aria-label') or '',
+                    button.get_attribute('title') or '',
+                    button.get_attribute('class') or '',
+                    button.get_attribute('data-ipark-icon') or '',
+                ))).lower()
+            except Exception:
+                continue
+            compact = re.sub(r'\s+', '', text)
+            if up is None and (any(token in compact for token in (
+                    '上移', 'moveup', 'move-up', 'arrowup', 'arrow-up', 'chevron-up'))
+                    or compact in ('up', '↑', '▲')):
+                up = button
+            if down is None and (any(token in compact for token in (
+                    '下移', 'movedown', 'move-down', 'arrowdown', 'arrow-down', 'chevron-down'))
+                    or compact in ('down', '↓', '▼')):
+                down = button
+        return up, down
+
+    def _sorting_rows(self, q: Question) -> List[Any]:
+        return _find_first_css(q.element, PublishV3Selectors.SORT_ROWS)
+
+    @staticmethod
+    def _sorting_row_id(row) -> str:
+        try:
+            return (row.get_attribute('data-optionid')
+                    or row.get_attribute('data-option-id') or '')
+        except Exception:
+            return ''
 
     def _fill_fill_in(self, q: Question, answer: str) -> bool:
+        if q.drag_blanks:
+            return self._fill_blanks_choice_group(q, answer)
         if q.blank_count and q.blank_count != len(q.inputs):
             print("\t空位与输入框数量不一致，不填写该题")
             return False
         return self._fill_required_inputs(q.inputs, self._parse_banked_answer(answer, len(q.inputs)))
+
+    def _fill_blanks_choice_group(self, q: Question, answer: str) -> bool:
+        """拖拽选词填空：空位 + 候选词块，逐个填空，不猜词。"""
+        blanks = list(q.drag_blanks or [])
+        answers = self._parse_banked_answer(answer, len(blanks))
+        completed = [item.strip() for item in answers if item and item.strip()]
+        if not blanks:
+            print("\t拖拽选词填空：没有识别到空位，不填写")
+            return False
+        if len(completed) != len(blanks):
+            print(f"\t拖拽选词填空：答案数 {len(completed)} 与空位数 {len(blanks)} 不匹配，不填写")
+            return False
+        chips = self._bank_chips(q)
+        if len(chips) < len(blanks):
+            print(f"\t拖拽选词填空：候选词 {len(chips)} 个少于空位 {len(blanks)} 个，不填写")
+            return False
+        used = set()
+        for index, (blank, word) in enumerate(zip(blanks, completed), 1):
+            chip = self._find_bank_chip(chips, word, used)
+            if chip is None:
+                print(f"\t拖拽选词填空：答案「{word}」不在候选词池，不填写")
+                return False
+            if not self._place_bank_chip(chip, blank, word):
+                print(f"\t拖拽选词填空：空{index} 填入「{word}」失败，不提交")
+                return False
+            used.add(id(chip))
+            print(f"\t空{index}: {word}")
+        return True
+
+    def _bank_chips(self, q: Question) -> List[Any]:
+        try:
+            chips = _find_first_css(q.element, PublishV3Selectors.BANK_CHIPS)
+        except Exception:
+            chips = []
+        return chips
+
+    def _find_bank_chip(self, chips, word: str, used) -> Any:
+        target = self._normalize_bank_word(word)
+        for chip in chips:
+            if id(chip) in used:
+                continue
+            try:
+                value = chip.get_attribute('data-option-value') or ''
+            except Exception:
+                value = ''
+            if not value:
+                value = PublishPlayer.button_text(chip)
+            if self._normalize_bank_word(value) == target:
+                return chip
+        return None
+
+    def _place_bank_chip(self, chip, blank, word: str) -> bool:
+        try:
+            self.driver.execute_script(
+                "arguments[0].scrollIntoView({block: 'center', inline: 'nearest'});", blank)
+            time.sleep(0.15)
+        except Exception:
+            pass
+        # 方案一：先点词块、再点空位（多数 v3 拖拽题也支持 click-to-fill）
+        try:
+            if WebDriverHelper.safe_click(self.driver, chip):
+                time.sleep(0.15)
+                if WebDriverHelper.safe_click(self.driver, blank):
+                    time.sleep(0.25)
+                    if self._blank_filled(blank, word):
+                        return True
+        except Exception:
+            pass
+        # 方案二：HTML5 拖拽事件
+        if self._drag_chip_to_blank(chip, blank):
+            time.sleep(0.25)
+            if self._blank_filled(blank, word):
+                return True
+        return False
+
+    def _drag_chip_to_blank(self, chip, blank) -> bool:
+        js = """
+        const chip = arguments[0], blank = arguments[1];
+        try {
+            const dt = new DataTransfer();
+            const fire = (el, type) => el.dispatchEvent(new DragEvent(type, {
+                bubbles: true, cancelable: true, dataTransfer: dt, view: window,
+            }));
+            fire(chip, 'dragstart');
+            fire(blank, 'dragenter');
+            fire(blank, 'dragover');
+            fire(blank, 'drop');
+            fire(chip, 'dragend');
+            return true;
+        } catch (e) {
+            return false;
+        }
+        """
+        try:
+            return bool(self.driver.execute_script(js, chip, blank))
+        except Exception:
+            return False
+
+    def _blank_filled(self, blank, word: str) -> bool:
+        try:
+            text = PublishPlayer.button_text(blank)
+        except Exception:
+            text = ''
+        target = re.sub(r'\s+', ' ', word or '').strip()
+        if not target:
+            return False
+        return re.search(r'(?<!\w)' + re.escape(target) + r'(?!\w)',
+                         text, re.IGNORECASE) is not None
+
+    @staticmethod
+    def _normalize_bank_word(text: str) -> str:
+        return re.sub(r'\s+', ' ', (text or '')).strip().casefold()
 
     def _fill_text(self, q: Question, answer: str) -> bool:
         if len(q.inputs) <= 1:
@@ -9138,11 +9552,7 @@ class PublishAnswerExecutor(AnswerExecutor):
         return True
 
     def _dropdown_blanks(self, question: Question) -> List[Any]:
-        try:
-            return question.element.find_elements(
-                By.CSS_SELECTOR, 'span[data-dig-empty-id]')
-        except Exception:
-            return []
+        return _find_first_css(question.element, PublishV3Selectors.BLANK_NODES)
 
     def _select_dropdown_value(self, blank, value: str) -> bool:
         trigger = self._dropdown_trigger(blank)
@@ -9190,13 +9600,7 @@ class PublishAnswerExecutor(AnswerExecutor):
 
     @staticmethod
     def _dropdown_trigger(blank):
-        selectors = (
-            '[class*="selectTrigger"]',
-            '[class*="digEmptySelectView"]',
-            '[role="combobox"]',
-            '[class*="select"]',
-        )
-        for css in selectors:
+        for css in PublishV3Selectors.DROPDOWN_TRIGGERS:
             try:
                 candidates = blank.find_elements(By.CSS_SELECTOR, css)
             except Exception:
@@ -9209,22 +9613,19 @@ class PublishAnswerExecutor(AnswerExecutor):
                     continue
         return None
 
-    DROPDOWN_POPUP_CSS = ('[class*="digEmptySelectView_dropdownContent"], '
-                          '[class*="digEmptySelectView_dropdown"]')
-
     def _visible_dropdown_popup(self):
-        try:
-            candidates = self.driver.find_elements(By.CSS_SELECTOR,
-                                                   self.DROPDOWN_POPUP_CSS)
-        except Exception:
-            return None
-        for element in candidates:
+        for css in PublishV3Selectors.DROPDOWN_POPUP:
             try:
-                rect = element.rect
-                if element.is_displayed() and rect.get('height', 0) > 10:
-                    return element
+                candidates = self.driver.find_elements(By.CSS_SELECTOR, css)
             except Exception:
                 continue
+            for element in candidates:
+                try:
+                    rect = element.rect
+                    if element.is_displayed() and rect.get('height', 0) > 10:
+                        return element
+                except Exception:
+                    continue
         return None
 
     def _nearest_dropdown_trigger(self, popup):
@@ -9349,7 +9750,7 @@ class PublishAnswerExecutor(AnswerExecutor):
             return []
         options = []
         try:
-            items = popup.find_elements(By.CSS_SELECTOR, '[class*="optionItem"]')
+            items = _find_first_css(popup, PublishV3Selectors.DROPDOWN_OPTIONS)
         except Exception:
             items = []
         for item in items:
@@ -9400,7 +9801,7 @@ class PublishAnswerExecutor(AnswerExecutor):
             return False
         items = []
         try:
-            items = popup.find_elements(By.CSS_SELECTOR, '[class*="optionItem"]')
+            items = _find_first_css(popup, PublishV3Selectors.DROPDOWN_OPTIONS)
         except Exception:
             items = []
 
@@ -9474,13 +9875,7 @@ class PublishAnswerExecutor(AnswerExecutor):
         target = re.sub(r'\s+', '', (value or '')).lower()
         if not target:
             return False
-        selectors = (
-            '[role="option"]',
-            '.ant-select-item-option',
-            '[class*="option"]',
-            '[class*="OptionItem"]',
-            'li',
-        )
+        selectors = PublishV3Selectors.DROPDOWN_OPTIONS + ('[class*="option"]',)
         for css in selectors:
             try:
                 candidates = self.driver.find_elements(By.CSS_SELECTOR, css)
