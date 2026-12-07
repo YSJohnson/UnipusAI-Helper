@@ -13,6 +13,7 @@ import {
   GROUP_KINDS,
   TITLE_NOISE_WORDS,
   cleanPublishText,
+  textOf as v3TextOf,
   topLevelQuestionNodes,
   PublishQuestionParser,
   type PublishGroupRef,
@@ -24,6 +25,9 @@ import {
   installPointerCaptureStub,
 } from '../src/solvers/v3Executor';
 import {
+  extractQuizResultTokens,
+  extractQuizRound,
+  isQuizResultText,
   parseSubtitleText,
   TaskOrchestrator,
   type AnswerProviderLike,
@@ -1040,6 +1044,245 @@ describe('solvePublishQuizInDocument', () => {
         quizDocument: quiz.doc,
       }),
     ).toBe(false);
+    expect(submitted).toBe(false);
+  });
+
+  it('v3 textOf skips hidden / aria-hidden / display:none subtrees while preserving normal text (#114)', () => {
+    const { doc } = createWindow(`
+      <div id="stem">
+        Visible stem
+        <span hidden>hidden hint</span>
+        <span aria-hidden="true">aria hidden analysis</span>
+        <span style="display:none">collapsed answer</span>
+        <script>const secret = 1;</script>
+      </div>
+      <div id="hidden-parent" style="display:none"><span id="child">should not read</span></div>
+    `);
+    expect(v3TextOf(doc.getElementById('stem'))).toBe('Visible stem');
+    expect(v3TextOf(doc.getElementById('child'))).toBe('');
+  });
+
+  it('rejects historical/requirement quiz phrases and waits for delayed confirm dialog (#114)', async () => {
+    // 历史成绩前缀与合格线后缀反例均须返回 false
+    expect(isQuizResultText('上轮得分 85')).toBe(false);
+    expect(isQuizResultText('本次测验要求正确率 60%')).toBe(false);
+    expect(isQuizResultText('正确率 60% 合格')).toBe(false);
+    expect(isQuizResultText('正确率 60% 达标')).toBe(false);
+    expect(isQuizResultText('答案解析 答题报告 成绩提交')).toBe(false);
+    // 真正的本轮/最终得分与正确率返回 true
+    expect(isQuizResultText('本轮得分 90')).toBe(true);
+    expect(isQuizResultText('最终得分：100')).toBe(true);
+    expect(isQuizResultText('答对 4/5 题')).toBe(true);
+    expect(extractQuizResultTokens('上轮得分 85\n本次测验要求正确率 60%\n本轮得分 95')).toEqual([
+      '本轮得分 95',
+    ]);
+    expect(extractQuizRound('第 1 轮 / 第 2 轮')).toBe(2);
+
+    // 端到端：提交前页面已含「上轮得分 85」与「本次测验要求正确率 60%」，必须等待延迟确认弹窗
+    const { win, doc } = createWindow(`
+      <div class="banner">上轮得分 85 · 本次测验要求正确率 60%</div>
+      <div data-ipublish-question-group-type="single_choice_group" id="g1">
+        <div data-question-id="q1" data-ipublish-question-type="single_choice">
+          <div class="editor-content">Pick A</div>
+          <div class="strongListView"><span class="strongItem" id="opt-a">A</span><div class="editor-content">Alpha</div></div>
+        </div>
+      </div>
+      <div class="card">答题卡共计 1 题 1/1</div>
+      <button id="quiz-submit">提交</button>
+    `);
+    let confirmClicked = false;
+    let pollsAfterSubmit = 0;
+    let submitted = false;
+    doc.getElementById('quiz-submit')!.addEventListener('click', () => {
+      submitted = true;
+    });
+    const clock = fakeClock();
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      doc,
+      aiClient: { enabled: true, ask: async () => 'A' },
+      sleepFn: async (ms) => {
+        await clock.sleepFn(ms);
+        if (submitted) {
+          pollsAfterSubmit += 1;
+          // 延迟 2 次轮询后再挂载确认弹窗
+          if (pollsAfterSubmit === 2 && !doc.getElementById('delayed-confirm')) {
+            const modal = doc.createElement('div');
+            modal.className = 'ant-modal-footer';
+            const btn = doc.createElement('button');
+            btn.id = 'delayed-confirm';
+            btn.textContent = '确定';
+            btn.addEventListener('click', () => {
+              confirmClicked = true;
+              modal.remove();
+              const score = doc.createElement('div');
+              score.textContent = '本轮得分 100';
+              doc.body.appendChild(score);
+            });
+            modal.appendChild(btn);
+            doc.body.appendChild(modal);
+          }
+        }
+      },
+      now: clock.now,
+    });
+    const ok = await orchestrator.solvePublishQuizInDocument({
+      doc,
+      win,
+      publishQuiz: true,
+      quizDocument: doc,
+      confirmTimeoutMs: 5000,
+      quizTimeoutMs: 5000,
+      quizPollMs: 50,
+    });
+    expect(ok).toBe(true);
+    expect(confirmClicked).toBe(true);
+  });
+
+  it('slides horizontal carousel mini-quiz without 答题卡, clicks 成绩提交 and fails closed when 成绩提交 fails (#114)', async () => {
+    const buildCarousel = (confirmScoreSubmit: boolean) => {
+      const { win, doc } = createWindow(`
+        <div data-ipublish-question-group-type="single_choice_group" id="slide-1">
+          <div data-question-id="q1" data-ipublish-question-type="single_choice">
+            <div class="editor-content">Slide 1</div>
+            <div class="strongListView"><span class="strongItem" id="s1-a">A</span><div class="editor-content">One</div></div>
+          </div>
+        </div>
+        <div data-ipublish-question-group-type="single_choice_group" id="slide-2">
+          <div data-question-id="q2" data-ipublish-question-type="single_choice">
+            <div class="editor-content">Slide 2</div>
+            <div class="strongListView"><span class="strongItem" id="s2-a">A</span><div class="editor-content">Two</div></div>
+          </div>
+        </div>
+        <button id="btn-next">下一题</button>
+        <button id="btn-submit">提交</button>
+      `);
+      Object.defineProperty(win, 'innerWidth', { configurable: true, value: 1000 });
+      Object.defineProperty(win, 'innerHeight', { configurable: true, value: 700 });
+      let slide2Left = 1200;
+      let nextClicks = 0;
+      const slide1 = doc.getElementById('slide-1')!;
+      const slide2 = doc.getElementById('slide-2')!;
+      const rectOf = (left: number) =>
+        ({ left, top: 100, right: left + 600, bottom: 300, width: 600, height: 200, x: left, y: 100, toJSON: () => ({}) }) as DOMRect;
+      slide1.getBoundingClientRect = () => rectOf(50);
+      slide2.getBoundingClientRect = () => rectOf(slide2Left);
+      doc.body.getBoundingClientRect = () => rectOf(0);
+      doc.getElementById('btn-next')!.addEventListener('click', () => {
+        nextClicks += 1;
+        slide2Left = 100;
+      });
+      let scoreSubmitClicks = 0;
+      let scoreConfirmClicks = 0;
+      doc.getElementById('btn-submit')!.addEventListener('click', () => {
+        doc.getElementById('btn-submit')?.remove();
+        const result = doc.createElement('div');
+        result.textContent = '本轮得分 100';
+        const scoreBtn = doc.createElement('button');
+        scoreBtn.id = 'btn-score-submit';
+        scoreBtn.textContent = '成绩提交';
+        scoreBtn.addEventListener('click', () => {
+          scoreSubmitClicks += 1;
+          if (!confirmScoreSubmit) return;
+          const modal = doc.createElement('div');
+          modal.className = 'ant-modal-footer';
+          const confirmBtn = doc.createElement('button');
+          confirmBtn.textContent = '确定';
+          confirmBtn.addEventListener('click', () => {
+            scoreConfirmClicks += 1;
+            modal.remove();
+            scoreBtn.remove();
+          });
+          modal.appendChild(confirmBtn);
+          doc.body.appendChild(modal);
+        });
+        doc.body.append(result, scoreBtn);
+      });
+      return { win, doc, getStats: () => ({ nextClicks, scoreSubmitClicks, scoreConfirmClicks }) };
+    };
+
+    // 成功路径：滑屏 + 无答题卡全量执行校验 + 无确认弹窗直接出分 + 成绩提交确认
+    const okCase = buildCarousel(true);
+    const clock1 = fakeClock();
+    const orch1 = new TaskOrchestrator({
+      config: config(),
+      win: okCase.win,
+      doc: okCase.doc,
+      aiClient: { enabled: true, ask: async () => 'A' },
+      sleepFn: (ms) => clock1.sleepFn(ms),
+      now: clock1.now,
+    });
+    const passed = await orch1.solvePublishQuizInDocument({
+      doc: okCase.doc,
+      win: okCase.win,
+      publishQuiz: true,
+      quizDocument: okCase.doc,
+      confirmTimeoutMs: 1000,
+      quizTimeoutMs: 1000,
+      quizPollMs: 50,
+    });
+    expect(passed).toBe(true);
+    expect(okCase.getStats()).toEqual({ nextClicks: 1, scoreSubmitClicks: 1, scoreConfirmClicks: 1 });
+
+    // 失败路径：存在「成绩提交」按钮但点击后既不弹确认框也不消失 → 必须返回 false
+    const failCase = buildCarousel(false);
+    const clock2 = fakeClock();
+    const orch2 = new TaskOrchestrator({
+      config: config(),
+      win: failCase.win,
+      doc: failCase.doc,
+      aiClient: { enabled: true, ask: async () => 'A' },
+      sleepFn: (ms) => clock2.sleepFn(ms),
+      now: clock2.now,
+    });
+    const failed = await orch2.solvePublishQuizInDocument({
+      doc: failCase.doc,
+      win: failCase.win,
+      publishQuiz: true,
+      quizDocument: failCase.doc,
+      confirmTimeoutMs: 300,
+      quizTimeoutMs: 1000,
+      quizPollMs: 50,
+    });
+    expect(failed).toBe(false);
+    expect(failCase.getStats().scoreSubmitClicks).toBe(1);
+  });
+
+  it('refuses to submit a no-card quiz when any allowed quiz group fails to parse (#114)', async () => {
+    const { win, doc } = createWindow(`
+      <div data-ipublish-question-group-type="single_choice_group" id="g-ok">
+        <div data-question-id="q1" data-ipublish-question-type="single_choice">
+          <div class="editor-content">Slide 1</div>
+          <div class="strongListView"><span class="strongItem">A</span><div class="editor-content">One</div></div>
+        </div>
+      </div>
+      <div data-ipublish-question-group-type="single_choice_group" id="g-empty"></div>
+      <button id="btn-submit">提交</button>
+    `);
+    let submitted = false;
+    doc.getElementById('btn-submit')!.addEventListener('click', () => {
+      submitted = true;
+    });
+    const clock = fakeClock();
+    const orch = new TaskOrchestrator({
+      config: config(),
+      win,
+      doc,
+      aiClient: { enabled: true, ask: async () => 'A' },
+      sleepFn: (ms) => clock.sleepFn(ms),
+      now: clock.now,
+    });
+    const ok = await orch.solvePublishQuizInDocument({
+      doc,
+      win,
+      publishQuiz: true,
+      quizDocument: doc,
+      confirmTimeoutMs: 500,
+      quizTimeoutMs: 500,
+      quizPollMs: 50,
+    });
+    expect(ok).toBe(false);
     expect(submitted).toBe(false);
   });
 });

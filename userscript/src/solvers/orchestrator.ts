@@ -3900,10 +3900,130 @@ export class TaskOrchestrator {
     }
   }
 
+  private _hasVisibleQuizSubmitButton(quizDoc: Document): boolean {
+    const outer = this._findVisibleQuizButtons(quizDoc, /^提交$/, {
+      excludeQuestionGroups: true,
+    });
+    if (outer.length) return true;
+    return this._findVisibleQuizButtons(quizDoc, /^提交$/).length > 0;
+  }
+
+  /** 横向轮播小测（如 Activating subject knowledge）：目标题组在视口右侧时点「下一题」滑入，未位移提前退出。 */
+  private async _slideCarouselToGroup(
+    quizDoc: Document,
+    quizWin: Window | null,
+    groupEl: Element,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (!quizWin) return;
+    const viewportWidth = Number(quizWin.innerWidth) || 0;
+    if (viewportWidth <= 0) return;
+    const readLeft = (): number | null => {
+      try {
+        const rect = groupEl.getBoundingClientRect();
+        if (!(rect.width > 0 && rect.height > 0)) return null;
+        return Number.isFinite(rect.left) ? rect.left : null;
+      } catch {
+        return null;
+      }
+    };
+    let prevLeft = readLeft();
+    if (prevLeft === null || prevLeft < viewportWidth - 20) return;
+    for (let step = 0; step < 6; step += 1) {
+      if (this._stop(signal)) return;
+      const nextBtn = this._findVisibleQuizButtons(quizDoc, /^下一题$/)[0];
+      if (!nextBtn || !safeClick(nextBtn, quizWin)) break;
+      try {
+        await this.sleepFn(350);
+      } catch {
+        return;
+      }
+      const curLeft = readLeft();
+      if (curLeft === null || curLeft < viewportWidth - 20) break;
+      if (Math.abs(curLeft - prevLeft) < 1) break;
+      prevLeft = curLeft;
+    }
+  }
+
+  /**
+   * 若多轮小测出分后出现「成绩提交」按钮，点击它并确认弹窗，使平台正式写入成绩与完成状态。
+   * 返回 `null` 表示无需二次提交；`true` 表示已确认；`false` 表示存在按钮但点击或确认失败。
+   */
+  private async _finalizeQuizScoreSubmit(
+    quizDoc: Document,
+    quizWin: Window | null,
+    options: SolveQuizOptions,
+  ): Promise<boolean | null> {
+    const findScoreSubmit = (): Element | null =>
+      this._findVisibleQuizButtons(quizDoc, /成绩提交/)[0] ?? null;
+    const scoreBtn = findScoreSubmit();
+    if (!scoreBtn) return null;
+    const hadFinalScoreBefore = /最终得分/.test(this._quizBodyText(quizDoc));
+    if (this.accuracy.enabled) {
+      this._log(
+        `提示：当前目标正确率为 ${this.accuracy.label}，自动点击「成绩提交」将直接锁定本轮成绩`,
+        'warning',
+      );
+    }
+    if (!safeClick(scoreBtn, quizWin)) {
+      this._log('「成绩提交」按钮点击失败，请手动确认最终成绩', 'warning');
+      return false;
+    }
+    this._log('已点击「成绩提交」，正在确认写入最终成绩...');
+    const timeout = Math.max(0, options.confirmTimeoutMs ?? 8000);
+    const pollMs = Math.max(20, Math.trunc(options.quizPollMs ?? 100));
+    const maxAttempts = Math.max(1, Math.ceil(timeout / pollMs) + 1);
+    const start = this.now();
+    const signal = options.signal ?? this._signal;
+    let parentDoc: Document | null = null;
+    try {
+      parentDoc = quizDoc.defaultView?.parent?.document ?? null;
+    } catch {
+      parentDoc = null;
+    }
+    for (let attempt = 0; ; attempt += 1) {
+      if (this._stop(signal)) return false;
+      for (const candidate of [quizDoc, parentDoc, this._doc]) {
+        const confirmBtn = this._quizConfirmButton(candidate);
+        if (!confirmBtn) continue;
+        if (!safeClick(confirmBtn, candidate?.defaultView ?? this._win)) {
+          this._log('「成绩提交」二次确认按钮点击失败，请手动确认最终成绩', 'warning');
+          return false;
+        }
+        try {
+          await this.sleepFn(pollMs);
+        } catch {
+          return true;
+        }
+        return true;
+      }
+      if (options.confirmInParent) {
+        try {
+          if (await options.confirmInParent()) return true;
+        } catch {
+          // ignore
+        }
+      }
+      if (!findScoreSubmit() || (!hadFinalScoreBefore && /最终得分/.test(this._quizBodyText(quizDoc)))) {
+        return true;
+      }
+      if (attempt >= maxAttempts || this.now() - start >= timeout) {
+        this._log('「成绩提交」确认超时，请手动确认最终成绩', 'warning');
+        return false;
+      }
+      try {
+        await this.sleepFn(pollMs);
+      } catch {
+        return false;
+      }
+    }
+  }
+
   /** 提交后轮询确认弹窗：quizDoc → parent.document → 外壳文档 → 外部回调。 */
   private async _confirmQuizSubmit(
     quizDoc: Document,
     options: SolveQuizOptions,
+    isGraded?: () => boolean,
   ): Promise<boolean> {
     const timeout = Math.max(0, options.confirmTimeoutMs ?? 10000);
     const pollMs = Math.max(20, Math.trunc(options.quizPollMs ?? 100));
@@ -3916,8 +4036,7 @@ export class TaskOrchestrator {
       parentDoc = null;
     }
     for (let attempt = 0; ; attempt += 1) {
-      // 提交后直接出分（无确认弹窗）也算成功。
-      if (/最终得分/.test(this._quizBodyText(quizDoc))) return true;
+      // 先优先点击已出现的确认弹窗，再判断是否已无弹窗直接出分（防止历史/要求文案误跳过确认框）。
       for (const candidate of [quizDoc, parentDoc, this._doc]) {
         const button = this._quizConfirmButton(candidate);
         if (!button) continue;
@@ -3936,6 +4055,7 @@ export class TaskOrchestrator {
           // 父文档回调失败不阻断后续轮询
         }
       }
+      if (isGraded ? isGraded() : /最终得分/.test(this._quizBodyText(quizDoc))) return true;
       if (attempt >= maxAttempts || this.now() - start >= timeout) return false;
       try {
         await this.sleepFn(pollMs);
@@ -4126,6 +4246,9 @@ export class TaskOrchestrator {
     let activePassages: string[] = [];
     const maxGroups = Math.max(1, Math.min(80, options.maxGroups ?? 80));
     let processed = 0;
+    let totalQuizQuestions = 0;
+    let executedQuizQuestions = 0;
+    let hasIncompleteQuizGroup = false;
     for (const group of groups) {
       if (this._stop(signal)) return false;
       if (group.kind === 'skip') {
@@ -4139,6 +4262,7 @@ export class TaskOrchestrator {
       }
       if (!ALLOWED_QUIZ_KINDS.has(group.kind)) return false;
       if (group.type === 'translation_group') activePassages = [];
+      await this._slideCarouselToGroup(quizDoc, quizWin, group.element, signal);
       try {
         group.element.scrollIntoView?.({ block: 'center' });
       } catch {
@@ -4155,8 +4279,19 @@ export class TaskOrchestrator {
         if (!ready) this._log('连线题节点文本未在超时内全部渲染，保留空节点占位继续', 'warning');
       }
       const questions = quizParser.parseGroup(group);
-      if (!questions.length) continue;
-      if (processed >= maxGroups) break;
+      if (!questions.length) {
+        hasIncompleteQuizGroup = true;
+        continue;
+      }
+      const questionNodes = group.element.querySelectorAll('[data-question-id]').length;
+      if (group.kind !== 'link_match' && questionNodes > 0 && questions.length !== questionNodes) {
+        hasIncompleteQuizGroup = true;
+      }
+      if (processed >= maxGroups) {
+        hasIncompleteQuizGroup = true;
+        break;
+      }
+      totalQuizQuestions += questions.length;
       this.aiClient?.forceReset?.('单元测试题组');
       for (const passage of activePassages) this.aiClient?.addPassageIfNew?.(passage);
       const direction = quizParser.groupDirection(group.element);
@@ -4190,8 +4325,10 @@ export class TaskOrchestrator {
         );
         answers = applied[0];
       }
+      await this._slideCarouselToGroup(quizDoc, quizWin, group.element, signal);
       const ok = await quizExecutor.executeGroup(group, questions, answers, { signal });
       if (!ok) return false;
+      executedQuizQuestions += questions.length;
       processed += 1;
     }
 
@@ -4212,25 +4349,41 @@ export class TaskOrchestrator {
     ): boolean =>
       Boolean(state && state.total > 0 && state.total === state.done && state.done === state.expected);
 
-    let cardState = readStrictCard();
-    if (cardState && !isCardComplete(cardState) && isLayoutAvailable(quizWin)) {
-      const waitPoll = Math.max(100, Math.min(300, Math.trunc(options.quizPollMs ?? 250)));
-      const syncStart = this.now();
-      while (!this._stop(signal) && this.now() - syncStart < 3000) {
-        await this.sleepFn(waitPoll);
-        cardState = readStrictCard();
-        if (isCardComplete(cardState)) break;
+    const cardBody = String(quizDoc.body?.innerText ?? quizDoc.body?.textContent ?? '');
+    if (cardBody.includes('答题卡共计')) {
+      let cardState = readStrictCard();
+      if (cardState && !isCardComplete(cardState) && isLayoutAvailable(quizWin)) {
+        const waitPoll = Math.max(100, Math.min(300, Math.trunc(options.quizPollMs ?? 250)));
+        const syncStart = this.now();
+        while (!this._stop(signal) && this.now() - syncStart < 3000) {
+          await this.sleepFn(waitPoll);
+          cardState = readStrictCard();
+          if (isCardComplete(cardState)) break;
+        }
       }
-    }
-    if (!cardState) {
+      if (!cardState) {
+        this._log('无法确认答题卡完成情况，不提交', 'error');
+        this.lastQuizOutcome = 'failed';
+        return false;
+      }
+      if (!isCardComplete(cardState)) {
+        this._log(`答题卡未完成（${cardState.done}/${cardState.total}），不提交`, 'error');
+        return false;
+      }
+    } else if (
+      hasIncompleteQuizGroup ||
+      totalQuizQuestions <= 0 ||
+      executedQuizQuestions !== totalQuizQuestions
+    ) {
       this._log('无法确认答题卡完成情况，不提交', 'error');
       this.lastQuizOutcome = 'failed';
       return false;
     }
-    if (!isCardComplete(cardState)) {
-      this._log(`答题卡未完成（${cardState.done}/${cardState.total}），不提交`, 'error');
-      return false;
-    }
+
+    const preSubmitText = this._quizBodyText(quizDoc);
+    const preSubmitRound = extractQuizRound(preSubmitText);
+    const preResultTokens = extractQuizResultTokens(preSubmitText);
+    const prePostMarkers = extractQuizPostSubmitMarkers(preSubmitText);
 
     const outerSubmitCandidates = this._findVisibleQuizButtons(quizDoc, /^提交$/, {
       excludeQuestionGroups: true,
@@ -4244,8 +4397,24 @@ export class TaskOrchestrator {
       return false;
     }
     safeClick(submit, quizWin);
-    const confirmed = await this._confirmQuizSubmit(quizDoc, options);
-    if (!confirmed && !/最终得分/.test(this._quizBodyText(quizDoc))) {
+
+    let confirmClicked = false;
+    const isQuizGraded = (): boolean => {
+      const currentText = this._quizBodyText(quizDoc);
+      const curResultTokens = extractQuizResultTokens(currentText);
+      if (hasAddedQuizTokens(preResultTokens, curResultTokens)) return true;
+      if (preSubmitRound !== null) {
+        const curRound = extractQuizRound(currentText);
+        if (curRound !== null && curRound > preSubmitRound) return true;
+      }
+      if (this._hasVisibleQuizSubmitButton(quizDoc)) return false;
+      const curPostMarkers = extractQuizPostSubmitMarkers(currentText);
+      if (hasAddedQuizTokens(prePostMarkers, curPostMarkers)) return true;
+      return confirmClicked && curResultTokens.length > 0;
+    };
+
+    confirmClicked = await this._confirmQuizSubmit(quizDoc, options, isQuizGraded);
+    if (!confirmClicked && !isQuizGraded()) {
       this._log('单元测试提交后未找到确认按钮，保留未完成', 'error');
       this.lastQuizOutcome = 'failed';
       return false;
@@ -4256,8 +4425,13 @@ export class TaskOrchestrator {
     const start = this.now();
     for (;;) {
       if (this._stop(signal)) return false;
-      const text = this._quizBodyText(quizDoc);
-      if (text.includes('最终得分')) {
+      if (isQuizGraded()) {
+        const finalized = await this._finalizeQuizScoreSubmit(quizDoc, quizWin, options);
+        if (finalized === false) {
+          this._log('单元测试已完成本轮判分，但最终「成绩提交」失败，请手动确认', 'warning');
+          this.lastQuizOutcome = 'failed';
+          return false;
+        }
         this._log('单元测试提交完成', 'success');
         this.lastQuizOutcome = 'done';
         return true;
@@ -4288,6 +4462,96 @@ function cleanSubmitText(element: Element): string {
   return String(element.textContent ?? '')
     .replace(/\s+/g, '')
     .trim();
+}
+
+const QUIZ_RESULT_PATTERNS: readonly RegExp[] = [
+  /(?:最终|本轮|本次)(?:得分|成绩)\s*[：:]?\s*\d+(?:\.\d+)?/g,
+  /共?答对\s*\d+\s*(?:\/\s*\d+\s*题?|题)/g,
+  /(?<![\u4e00-\u9fffA-Za-z0-9])(?:(?:最终|本轮|本次)?(?:答题)?正确率)\s*(?:[：:]\s*\d+(?:\.\d+)?\s*%?|\d+(?:\.\d+)?\s*%)/g,
+];
+
+const QUIZ_RESULT_EXCLUDED_PREFIX_RE =
+  /(?:要求|目标|需(?:要)?|至少|必须|达到|不低于|高于|超过|及格|合格|达标|标准|条件|及格线|合格线|最低|最高|平均|累计|历史|上一?轮|上一?次|上一?回|前一?轮|前一?次|往期)[ \t]*[：:，,]?[ \t]*$/;
+
+const QUIZ_RESULT_EXCLUDED_SUFFIX_RE =
+  /^[ \t]*(?:分|题)?[ \t]*(?:及以上|以上|及格|方可|即可|才可|才能|可通过|(?:为|算)?(?:合格|达标))/;
+
+const QUIZ_POST_SUBMIT_KEYWORDS = [
+  '最终得分',
+  '本轮得分',
+  '本次得分',
+  '本轮成绩',
+  '本次成绩',
+  '再次作答',
+  '重新挑战',
+  '重新作答',
+  '再答一次',
+  '再测一次',
+  '再来一轮',
+  '进入下一轮',
+  '继续挑战',
+  '答案解析',
+  '查看解析',
+  '答题报告',
+  '答题结果',
+  '成绩提交',
+] as const;
+
+export function extractQuizRound(text: string): number | null {
+  const body = String(text ?? '');
+  let best: number | null = null;
+  for (const match of body.matchAll(/第\s*(\d+)\s*轮/g)) {
+    const value = Number(match[1]);
+    if (Number.isFinite(value) && (best === null || value > best)) best = value;
+  }
+  return best;
+}
+
+export function extractQuizResultTokens(text: string): string[] {
+  const body = String(text ?? '');
+  const tokens: string[] = [];
+  for (const pattern of QUIZ_RESULT_PATTERNS) {
+    pattern.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = pattern.exec(body)) !== null) {
+      if (QUIZ_RESULT_EXCLUDED_PREFIX_RE.test(body.slice(0, match.index))) continue;
+      if (QUIZ_RESULT_EXCLUDED_SUFFIX_RE.test(body.slice(match.index + match[0].length))) continue;
+      tokens.push(match[0].replace(/\s+/g, ' ').trim());
+    }
+  }
+  return tokens;
+}
+
+export function isQuizResultText(text: string): boolean {
+  return extractQuizResultTokens(text).length > 0;
+}
+
+export function extractQuizPostSubmitMarkers(text: string): string[] {
+  const body = String(text ?? '');
+  const markers: string[] = [];
+  for (const keyword of QUIZ_POST_SUBMIT_KEYWORDS) {
+    let from = 0;
+    while (from < body.length) {
+      const idx = body.indexOf(keyword, from);
+      if (idx < 0) break;
+      markers.push(keyword);
+      from = idx + keyword.length;
+    }
+  }
+  return markers;
+}
+
+function hasAddedQuizTokens(before: readonly string[], after: readonly string[]): boolean {
+  if (!after.length) return false;
+  if (!before.length) return true;
+  const counts = new Map<string, number>();
+  for (const item of before) counts.set(item, (counts.get(item) ?? 0) + 1);
+  for (const item of after) {
+    const remaining = counts.get(item) ?? 0;
+    if (remaining <= 0) return true;
+    counts.set(item, remaining - 1);
+  }
+  return false;
 }
 
 // 让 `answerApiConvert` 对调用方可见（编排器外部也需要逐题型转换）。
