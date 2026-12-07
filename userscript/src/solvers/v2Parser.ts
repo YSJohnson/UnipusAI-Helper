@@ -216,7 +216,7 @@ function optionLetterOf(option: Element, index: number): string {
     '.choice-label',
     'span[class*="index"]',
     '[class*="optionIndex"]',
-    '.MultipleChoice--checkbox-opt-2F4xY',
+    '[class*="MultipleChoice--checkbox-opt"]',
   ]);
   const raw = textOf(label).replace(/[.、)\]]/g, '').trim();
   if (/^[A-Za-z]$/.test(raw)) return raw.toUpperCase();
@@ -261,7 +261,7 @@ export function optionSelected(option: Element): boolean {
   if (checked) return true;
   for (const descendant of queryAllRaw(
     option,
-    '[class*="selected"], [class*="checked"], [class*="active"]',
+    '[class*="selected" i], [class*="checked" i], [class*="active" i]',
   )) {
     if (isSelectedCssClasses(classOf(descendant))) return true;
   }
@@ -270,11 +270,17 @@ export function optionSelected(option: Element): boolean {
 
 const CHOICE_OPTION_SELECTOR =
   '.option.isNotReview, div.option, .option-wrap .option, .question-common-abs-choice .option, ' +
-  '.answer_option, .MultipleChoice--checkbox-item-34A_-, ul[class*="single-choice"] li label, ' +
+  '.answer_option, [class*="MultipleChoice--checkbox-item"], ul[class*="single-choice"] li label, ' +
   '[data-option-value]';
 
 function extractOptions(root: Element, win?: Window | null): OptionItem[] {
-  const raw = queryAllRaw(root, CHOICE_OPTION_SELECTOR);
+  let raw = queryAllRaw(root, CHOICE_OPTION_SELECTOR);
+  if (raw.length < 2 && isMultipleChoice(root, '', '')) {
+    const checkboxRaw = queryAllRaw(root, '.ant-checkbox-wrapper, [role="checkbox"]');
+    if (checkboxRaw.length >= 2) {
+      raw = checkboxRaw;
+    }
+  }
   const seen = new Set<Element>();
   const options: OptionItem[] = [];
   for (const element of raw) {
@@ -1089,7 +1095,11 @@ export class V2QuestionParser {
       this.win,
     ).filter((element) => {
       if (element.querySelector(FILL_TEXTAREA_SELECTOR)) return true;
-      if (element.querySelector('input[type="radio"], input[type="checkbox"], ul[class*="single-choice"]')) {
+      if (
+        element.querySelector(
+          'input[type="radio"], input[type="checkbox"], [role="checkbox"], ul[class*="single-choice"], [class*="MultipleChoice--"]',
+        )
+      ) {
         return true;
       }
       const inputs = queryAll(element, FILL_INPUT_SELECTOR, this.win);
@@ -2350,7 +2360,7 @@ export class V2QuestionParser {
       const clone = node.cloneNode(true) as Element;
       const noiseSelector = stripOptions
         ? '.option, .option-wrap, .option-wrapper, .answer_option, [data-option-value], ' +
-          '.options, .choice-list, ul[class*="single-choice"], .MultipleChoice--checkbox-item-34A_-, ' +
+          '.options, .choice-list, ul[class*="single-choice"], [class*="MultipleChoice--checkbox-item"], ' +
           'audio, video, script, style, .component-analysis, .audio-replay'
         : 'audio, video, script, style, .component-analysis, .audio-replay';
       for (const noise of clone.querySelectorAll(noiseSelector)) {
@@ -2386,7 +2396,7 @@ export class V2QuestionParser {
    */
   private _choiceStem(root: Element, container: Element, directions: string): string {
     const optionScopeSelector =
-      '.option, .option-wrap, .option-wrapper, .answer_option, [data-option-value], .MultipleChoice--checkbox-item-34A_-';
+      '.option, .option-wrap, .option-wrapper, .answer_option, [data-option-value], [class*="MultipleChoice--checkbox-item"]';
 
     const titles = [...root.querySelectorAll('.ques-title')]
       .filter((node) => !node.closest(optionScopeSelector))

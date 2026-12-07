@@ -6172,4 +6172,78 @@ describe('v2 multi-page pagination & choice stem extraction regressions', () => 
     expect(res.pages).toBe(3);
     expect(picked).toEqual(['p1:E', 'p2:E', 'p3:A']);
   });
+
+  it('matches arbitrary CSS-Module MultipleChoice hashes and falls back to inner checkbox controls on click', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layoutBody-container">
+        <div class="MultipleChoice--container-9Xabc">
+          <div class="ques-title">Read the statements. Then watch the video clip and check the reasons mentioned.</div>
+          <div class="MultipleChoice--checkbox-item-9Xabc" id="item-a">
+            <label class="ant-checkbox-wrapper">
+              <span class="ant-checkbox"><input type="checkbox" class="ant-checkbox-input" /></span>
+              <span><span class="MultipleChoice--checkbox-opt-7Zdef">A.</span> Option A</span>
+            </label>
+          </div>
+          <div class="MultipleChoice--checkbox-item-9Xabc" id="item-b">
+            <label class="ant-checkbox-wrapper">
+              <span class="ant-checkbox"><input type="checkbox" class="ant-checkbox-input" /></span>
+              <span><span class="MultipleChoice--checkbox-opt-7Zdef">B.</span> Option B</span>
+            </label>
+          </div>
+          <div class="MultipleChoice--checkbox-item-9Xabc" id="item-c">
+            <label class="ant-checkbox-wrapper">
+              <span class="ant-checkbox"><input type="checkbox" class="ant-checkbox-input" /></span>
+              <span><span class="MultipleChoice--checkbox-opt-7Zdef">C.</span> Option C</span>
+            </label>
+          </div>
+        </div>
+      </div>
+    `);
+    // 仅在内层 input[type="checkbox"] 上挂载状态切换，外层 item div 不响应 click
+    for (const input of doc.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')) {
+      input.addEventListener('change', () => {
+        const span = input.closest('.ant-checkbox');
+        if (span) {
+          span.classList.toggle('ant-checkbox-checked', input.checked);
+        }
+      });
+    }
+
+    const questions = new V2QuestionParser({ win }).parseAll(doc);
+    expect(questions).toHaveLength(1);
+    expect(questions[0].q_type).toBe(QuestionType.MULTIPLE_CHOICE);
+    expect(questions[0].options?.map((o) => o.letter)).toEqual(['A', 'B', 'C']);
+
+    const exec = new V2AnswerExecutor({ win });
+    const ok = await exec.execute(questions[0], 'A,C');
+    expect(ok).toBe(true);
+    const inputs = [...doc.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')];
+    expect(inputs.map((i) => i.checked)).toEqual([true, false, true]);
+  });
+
+  it('parses pure .ant-checkbox-wrapper groups and fails instead of silent pass when checkboxes stay unchecked', async () => {
+    const { win, doc } = createWindow(`
+      <div class="pclayout--main-top-abc">
+        <div class="MultipleChoice--root-111">
+          <label class="ant-checkbox-wrapper">
+            <span class="ant-checkbox"></span>
+            <span>A. First choice</span>
+          </label>
+          <label class="ant-checkbox-wrapper">
+            <span class="ant-checkbox"></span>
+            <span>B. Second choice</span>
+          </label>
+        </div>
+      </div>
+    `);
+    const questions = new V2QuestionParser({ win }).parseAll(doc);
+    expect(questions).toHaveLength(1);
+    expect(questions[0].q_type).toBe(QuestionType.MULTIPLE_CHOICE);
+    expect(questions[0].options?.map((o) => o.letter)).toEqual(['A', 'B']);
+
+    const exec = new V2AnswerExecutor({ win });
+    // 存在真实 .ant-checkbox-wrapper 控件但点击完全未改变选中态时，必须返回 false 防止空交题
+    const ok = await exec.execute(questions[0], 'A,B');
+    expect(ok).toBe(false);
+  });
 });
