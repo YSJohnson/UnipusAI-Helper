@@ -376,6 +376,8 @@ class Question:
     record_items: List[Dict] = field(default_factory=list)
     link_items: List[Dict] = field(default_factory=list)
     is_evaluation: bool = False
+    question_id: str = ""
+    group_key: str = ""
 
     @property
     def answer_count(self) -> int:
@@ -8236,8 +8238,10 @@ class PublishQuestionParser:
             if not text and len(nodes) == 1:
                 text = self.group_direction(group)
             options = self._choice_options(node)
-            if not text or not options:
+            if not options:
                 continue
+            if not text:
+                text = f"Question {start_number + len(questions)}"
             questions.append(Question(
                 number=start_number + len(questions),
                 text=text,
@@ -8252,6 +8256,10 @@ class PublishQuestionParser:
 
     def _parse_record(self, group, start_number: int, group_type: str = '') -> List[Question]:
         questions = []
+        try:
+            g_key = self.group_key(group)
+        except Exception:
+            g_key = ''
         nodes = self._question_nodes(group)
         for node in nodes:
             buttons = node.find_elements(
@@ -8270,15 +8278,22 @@ class PublishQuestionParser:
             if group_type == 'vocabulary_group':
                 samples = node.find_elements(By.CSS_SELECTOR, '[class*="q-oral-vocabulary-content_media"] audio')
             url = samples[0].get_attribute('src') if samples else ''
+            try:
+                qid = (node.get_attribute('data-question-id') or '').strip()
+            except Exception:
+                qid = ''
             questions.append(Question(
                 number=start_number + len(questions), text=text,
                 q_type=QuestionType.RECORD, element=node, group=group,
+                question_id=qid, group_key=g_key,
                 record_items=[{'url': url or '', 'element': buttons[0],
                                'text': '' if group_type in (
                                    'oral_sentence_scoop_group', 'oral_personal_state_group'
                                ) and not url else text,
                                'sample': samples[0] if samples else None,
-                               'group_type': group_type}],
+                               'group_type': group_type,
+                               'question_id': qid,
+                               'group_key': g_key}],
             ))
         return questions
 
@@ -8590,12 +8605,70 @@ class PublishAnswerExecutor(AnswerExecutor):
                 pass
         return False
 
+    def _resolve_record_element(self, q: Question, *, force: bool = False):
+        if not force and q.element is not None:
+            return q.element
+        items = getattr(q, 'record_items', None) or []
+        qid = (getattr(q, 'question_id', '') or (items[0].get('question_id', '') if items else '')).strip()
+        if not qid:
+            return q.element
+        escaped = qid.replace('\\', '\\\\').replace('"', '\\"')
+        selector = f'[data-question-id="{escaped}"]'
+        candidates = []
+        if getattr(q, 'group', None) is not None:
+            try:
+                candidates = q.group.find_elements(By.CSS_SELECTOR, selector) or []
+            except Exception:
+                candidates = []
+        if not candidates:
+            try:
+                candidates = self.driver.find_elements(By.CSS_SELECTOR, selector) or []
+            except Exception:
+                candidates = []
+        for candidate in candidates:
+            try:
+                if candidate.get_attribute('data-option-value'):
+                    continue
+            except Exception:
+                continue
+            q.element = candidate
+            try:
+                parent_group = self.driver.execute_script(
+                    "return arguments[0] && arguments[0].closest ? "
+                    "arguments[0].closest('[data-ipublish-question-group-type]') : null;",
+                    candidate,
+                )
+                if parent_group is not None:
+                    q.group = parent_group
+            except Exception:
+                pass
+            return candidate
+        return q.element
+
     def _answer_record(self, q: Question, answer: str = "") -> bool:
         item = q.record_items[0]
         url = (item.get('url') or '').strip()
-        if url and item.get('sample') and not self.play_material(item['sample']):
-            print("\t样音播放失败")
-            return False
+        sample = item.get('sample')
+        if url and sample and not self.play_material(sample):
+            fresh_node = self._resolve_record_element(q, force=True)
+            group_type = item.get('group_type', '')
+            sample_sel = (
+                '[class*="q-oral-vocabulary-content_media"] audio'
+                if group_type == 'vocabulary_group'
+                else '[class*="answer_sample-audio-wrapper"] audio'
+            )
+            retried = False
+            if fresh_node is not None:
+                try:
+                    samples = fresh_node.find_elements(By.CSS_SELECTOR, sample_sel)
+                except Exception:
+                    samples = []
+                if samples:
+                    item['sample'] = samples[0]
+                    retried = self.play_material(samples[0])
+            if not retried:
+                print("\t样音播放失败")
+                return False
         if url:
             data = self._download_record_audio(url)
         else:
@@ -8605,15 +8678,23 @@ class PublishAnswerExecutor(AnswerExecutor):
             return False
         started = False
         try:
-            prep = self.driver.execute_script(r"""
-                const boxes = arguments[0].querySelectorAll('[class*="i-record-count-down_title-wrapper"]');
-                for (const box of boxes) {
-                    const text = (box.innerText || '').replace(/\s/g, '');
-                    const match = text.match(/准备时长(\d{2}):(\d{2})/);
-                    if (match) return Number(match[1]) * 60 + Number(match[2]);
-                }
-                return 3;
-            """, q.element)
+            prep = 3
+            for attempt in range(2):
+                root = self._resolve_record_element(q, force=(attempt > 0))
+                try:
+                    prep = self.driver.execute_script(r"""
+                        const boxes = arguments[0].querySelectorAll('[class*="i-record-count-down_title-wrapper"]');
+                        for (const box of boxes) {
+                            const text = (box.innerText || '').replace(/\s/g, '');
+                            const match = text.match(/准备时长(\d{2}):(\d{2})/);
+                            if (match) return Number(match[1]) * 60 + Number(match[2]);
+                        }
+                        return 3;
+                    """, root)
+                    break
+                except StaleElementReferenceException:
+                    if attempt > 0:
+                        raise
             prep = max(0.0, min(float(prep), 30.0))
             state = self.driver.execute_async_script(
                 RECORD_MIC_JS, base64.b64encode(data).decode(),
@@ -8663,25 +8744,43 @@ class PublishAnswerExecutor(AnswerExecutor):
         return False
 
     def _click_publish_record(self, q: Question) -> bool:
-        buttons = q.element.find_elements(
-            By.CSS_SELECTOR,
-            '[class*="i-record_record-wave-wrapper"], [class*="result_re-record-wrapper"], '
-            '[class*="i-oral-reply_oral-base-re-record-wrapper"]')
-        return bool(buttons and WebDriverHelper.safe_click(self.driver, buttons[0]))
+        for attempt in range(2):
+            root = self._resolve_record_element(q, force=(attempt > 0))
+            if root is None:
+                return False
+            try:
+                buttons = root.find_elements(
+                    By.CSS_SELECTOR,
+                    '[class*="i-record_record-wave-wrapper"], [class*="result_re-record-wrapper"], '
+                    '[class*="i-oral-reply_oral-base-re-record-wrapper"]')
+                return bool(buttons and WebDriverHelper.safe_click(self.driver, buttons[0]))
+            except StaleElementReferenceException:
+                if attempt > 0:
+                    raise
+        return False
 
     def _publish_record_state(self, q: Question) -> Dict[str, Any]:
-        return self.driver.execute_script("""
-            const root = arguments[0];
-            return {
-                calls: (window.__ucRec && window.__ucRec.calls) || 0,
-                uploaded: Array.from(root.querySelectorAll('audio[src]'))
-                    .filter(audio => !audio.closest('[class*="answer_sample-audio-wrapper"], ' +
-                        '[class*="sample-audio"], [class*="q-oral-vocabulary-content_media"], ' +
-                        '[data-lexical-node-type="insert-audio"]'))
-                    .map(audio => audio.getAttribute('src') || '')
-                    .filter(src => /^https?:/i.test(src))
-            };
-        """, q.element) or {}
+        for attempt in range(2):
+            root = self._resolve_record_element(q, force=(attempt > 0))
+            if root is None:
+                return {}
+            try:
+                return self.driver.execute_script("""
+                    const root = arguments[0];
+                    return {
+                        calls: (window.__ucRec && window.__ucRec.calls) || 0,
+                        uploaded: Array.from(root.querySelectorAll('audio[src]'))
+                            .filter(audio => !audio.closest('[class*="answer_sample-audio-wrapper"], ' +
+                                '[class*="sample-audio"], [class*="q-oral-vocabulary-content_media"], ' +
+                                '[data-lexical-node-type="insert-audio"]'))
+                            .map(audio => audio.getAttribute('src') || '')
+                            .filter(src => /^https?:/i.test(src))
+                    };
+                """, root) or {}
+            except StaleElementReferenceException:
+                if attempt > 0:
+                    raise
+        return {}
 
     def publish_record_uploaded(self, q: Question) -> bool:
         return bool(self._publish_record_state(q).get('uploaded'))
@@ -15658,9 +15757,17 @@ class AISolver:
             if not self._publish_prepare_media(group):
                 return False
             for question in questions:
-                if self._should_stop() or not self._publish_group_in_scope(group):
+                if self._should_stop():
                     return False
-                if not self._publish_select_record_question(group, question):
+                group = self._publish_refresh_group(group, key)
+                self._publish_rebind_record_question(group, question)
+                if not self._publish_group_in_scope(group):
+                    fresh = self._publish_find_group_by_key(key)
+                    if fresh is None or fresh is group or not self._publish_group_in_scope(fresh):
+                        return False
+                    group = fresh
+                    self._publish_rebind_record_question(group, question)
+                if not self._publish_select_record_question(group, question, key=key):
                     print("    无法切换到口语小题，不提交")
                     return False
                 if self.publish_executor.publish_record_uploaded(question):
@@ -15681,6 +15788,8 @@ class AISolver:
                     if not answer or self._should_stop():
                         print("    AI 未返回口语稿")
                         return False
+                    group = self._publish_refresh_group(group, key)
+                    self._publish_rebind_record_question(group, question)
                 if self.publish_executor.execute(question, answer):
                     filled += 1
         else:
@@ -15758,10 +15867,9 @@ class AISolver:
                 print("    提交前未能重新进入内容 iframe")
                 return False
             submit_group = group
-            if popup_closed:
-                relocated = self._publish_find_group_by_key(key)
-                if relocated is not None:
-                    submit_group = relocated
+            relocated = self._publish_find_group_by_key(key)
+            if relocated is not None:
+                submit_group = relocated
             if not self._publish_wait_group_rendered(submit_group, timeout=6):
                 print("    提交前题目组未渲染，跳过该组")
                 self._publish_processed_groups.add(key)
@@ -15861,28 +15969,97 @@ class AISolver:
                 continue
         return count
 
-    def _publish_select_record_question(self, group, question: Question) -> bool:
-        nodes = self.publish_parser._question_nodes(group)
-        target = question.element.get_attribute('data-question-id')
-        for _ in range(len(nodes) + 1):
+    def _publish_refresh_group(self, group, key: str):
+        if group is not None:
+            try:
+                group.get_attribute('data-ipublish-question-group-type')
+                return group
+            except StaleElementReferenceException:
+                pass
+            except Exception:
+                return group
+        if key:
+            fresh = self._publish_find_group_by_key(key)
+            if fresh is not None:
+                return fresh
+        return group
+
+    def _publish_rebind_record_question(self, group, question: Question) -> None:
+        question.group = group
+        qid = (getattr(question, 'question_id', '') or '').strip()
+        if question.element is not None:
+            try:
+                current_id = (question.element.get_attribute('data-question-id') or '').strip()
+                if current_id and not qid:
+                    question.question_id = current_id
+                return
+            except StaleElementReferenceException:
+                pass
+            except Exception:
+                return
+        if not qid or group is None:
+            return
+        try:
+            nodes = self.publish_parser._question_nodes(group)
+        except Exception:
+            nodes = []
+        for node in nodes:
+            try:
+                if (node.get_attribute('data-question-id') or '').strip() == qid:
+                    question.element = node
+                    return
+            except Exception:
+                continue
+
+    def _publish_select_record_question(self, group, question: Question, key: str = '') -> bool:
+        target = (getattr(question, 'question_id', '') or '').strip()
+        if not target and question.element is not None:
+            try:
+                target = (question.element.get_attribute('data-question-id') or '').strip()
+            except StaleElementReferenceException:
+                group = self._publish_refresh_group(group, key)
+        if not target:
+            return False
+        question.question_id = target
+        max_attempts = 4
+        attempt = 0
+        while attempt < max_attempts:
+            attempt += 1
             if self._should_stop():
                 return False
-            visible = [i for i, node in enumerate(nodes) if node.is_displayed()]
-            desired = next((i for i, node in enumerate(nodes)
-                            if node.get_attribute('data-question-id') == target), -1)
-            if desired < 0:
-                return False
-            if desired in visible:
-                return True
-            if len(visible) != 1:
-                return False
-            label = '下一个' if visible[0] < desired else '上一个'
-            buttons = group.find_elements(By.CSS_SELECTOR, '[class*="q-oral-header_handle-btn"]')
-            button = next((item for item in buttons
-                           if label in (item.text or '') and
-                           'disabled' not in (item.get_attribute('class') or '').lower()), None)
-            if not button or not WebDriverHelper.safe_click(self.driver, button):
-                return False
+            try:
+                nodes = self.publish_parser._question_nodes(group)
+                if not nodes:
+                    return False
+                max_attempts = max(max_attempts, len(nodes) + 2)
+                desired = next(
+                    (i for i, node in enumerate(nodes)
+                     if (node.get_attribute('data-question-id') or '').strip() == target),
+                    -1,
+                )
+                if desired < 0:
+                    return False
+                visible = [i for i, node in enumerate(nodes) if node.is_displayed()]
+                if desired in visible:
+                    question.group = group
+                    question.element = nodes[desired]
+                    return True
+                if len(visible) != 1:
+                    return False
+                label = '下一个' if visible[0] < desired else '上一个'
+                buttons = group.find_elements(By.CSS_SELECTOR, '[class*="q-oral-header_handle-btn"]')
+                button = next((item for item in buttons
+                               if label in (item.text or '') and
+                               'disabled' not in (item.get_attribute('class') or '').lower()), None)
+                if not button or not WebDriverHelper.safe_click(self.driver, button):
+                    return False
+            except StaleElementReferenceException:
+                fresh = self._publish_find_group_by_key(key) if key else None
+                if fresh is not None:
+                    group = fresh
+                if self.stop_requested.wait(0.2):
+                    return False
+                continue
             if self.stop_requested.wait(0.3):
                 return False
         return False
@@ -16724,12 +16901,15 @@ class AISolver:
         if not elements:
             return None
         try:
-            size = self.driver.execute_script("return [window.innerWidth, window.innerHeight];")
-            self.driver.execute_cdp_cmd('Emulation.setDeviceMetricsOverride', {
-                'width': max(1400, int(size[0])), 'height': max(1200, int(size[1])),
-                'deviceScaleFactor': 1, 'mobile': False})
+            size = self.driver.execute_script("return [window.innerWidth, window.innerHeight];") or [0, 0]
+            metrics_overridden = int(size[0]) < 1400 or int(size[1]) < 1200
+            if metrics_overridden:
+                self.driver.execute_cdp_cmd('Emulation.setDeviceMetricsOverride', {
+                    'width': max(1400, int(size[0])), 'height': max(1200, int(size[1])),
+                    'deviceScaleFactor': 1, 'mobile': False})
             try:
-                time.sleep(0.5)
+                if metrics_overridden:
+                    time.sleep(0.5)
                 self.driver.execute_script("""
                     const btn = [...document.querySelectorAll('button, span, div')].find(e => {
                         if (e.children.length || !e.getClientRects().length) return false;
@@ -16777,8 +16957,9 @@ class AISolver:
                 })
                 return base64.b64decode(shot.get('data') or '')
             finally:
-                self.driver.execute_cdp_cmd('Emulation.clearDeviceMetricsOverride', {})
-                time.sleep(0.3)
+                if metrics_overridden:
+                    self.driver.execute_cdp_cmd('Emulation.clearDeviceMetricsOverride', {})
+                    time.sleep(0.3)
         except Exception as exc:
             print(f"    题目截图失败: {str(exc)[:60]}")
             return None

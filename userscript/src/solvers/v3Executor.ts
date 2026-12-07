@@ -1309,8 +1309,83 @@ export class PublishAnswerExecutor {
     return match ? Number(match[1]) * 60 + Number(match[2]) : 0;
   }
 
-  private _recordButton(root: Element): Element | null {
+  private _recordButton(root: Element | null): Element | null {
+    if (!root) return null;
     return first(root, RECORD_BUTTON_SELECTORS, this.win) ?? first(root, ['button'], this.win);
+  }
+
+  private _recordGroupSignature(groupEl: Element): {
+    type: string;
+    groupId: string;
+    qids: string[];
+  } {
+    const type = attr(groupEl, 'data-ipublish-question-group-type');
+    const groupId = groupEl.id || attr(groupEl, 'data-group-id');
+    const qids = [...groupEl.querySelectorAll('[data-question-id]')]
+      .filter((node) => !node.hasAttribute('data-option-value'))
+      .map((node) => attr(node, 'data-question-id'))
+      .filter(Boolean);
+    return { type, groupId, qids };
+  }
+
+  private _resolveLiveRecordGroup(
+    groupEl: Element,
+    sig?: { type: string; groupId: string; qids: string[] },
+    targetId?: string,
+  ): Element {
+    if (groupEl.isConnected) return groupEl;
+    const doc = resolveDocument(this._doc, this.win) ?? groupEl.ownerDocument;
+    if (!doc) return groupEl;
+    const groups = [...doc.querySelectorAll('[data-ipublish-question-group-type]')];
+    if (targetId) {
+      const byTarget = groups.find((group) =>
+        [...group.querySelectorAll('[data-question-id]')].some(
+          (node) =>
+            !node.hasAttribute('data-option-value') &&
+            attr(node, 'data-question-id') === targetId,
+        ),
+      );
+      if (byTarget) return byTarget;
+    }
+    if (sig?.groupId) {
+      const byId = groups.find(
+        (group) =>
+          (group.id || attr(group, 'data-group-id')) === sig.groupId &&
+          (!sig.type || attr(group, 'data-ipublish-question-group-type') === sig.type),
+      );
+      if (byId) return byId;
+    }
+    if (sig?.qids.length) {
+      const wanted = new Set(sig.qids);
+      const byQid = groups.find((group) =>
+        [...group.querySelectorAll('[data-question-id]')].some(
+          (node) =>
+            !node.hasAttribute('data-option-value') &&
+            wanted.has(attr(node, 'data-question-id')),
+        ),
+      );
+      if (byQid) return byQid;
+    }
+    return groupEl;
+  }
+
+  private _resolveLiveRecordNode(groupEl: Element, question: PublishQuestion): Element | null {
+    const current = question.element as Element | null;
+    const targetId = String(
+      question.question_id ?? (current ? attr(current, 'data-question-id') : ''),
+    ).trim();
+    if (targetId) {
+      const matched = [...groupEl.querySelectorAll('[data-question-id]')].find(
+        (node) =>
+          !node.hasAttribute('data-option-value') &&
+          attr(node, 'data-question-id') === targetId,
+      );
+      if (matched) {
+        question.element = matched;
+        return matched;
+      }
+    }
+    return current?.isConnected ? current : null;
   }
 
   private async _playSample(urls: readonly string[], signal?: AbortSignal): Promise<void> {
@@ -1352,9 +1427,17 @@ export class PublishAnswerExecutor {
     groupEl: Element,
     signal?: AbortSignal,
     scriptAnswer?: string,
+    groupSig?: { type: string; groupId: string; qids: string[] },
   ): Promise<boolean> {
-    const win = this.win ?? groupEl.ownerDocument.defaultView ?? null;
-    const sampleUrls = this._sampleAudioUrls(groupEl);
+    const targetId = String(
+      question.question_id ?? attr(question.element as Element | null, 'data-question-id'),
+    ).trim();
+    const sig = groupSig ?? this._recordGroupSignature(groupEl);
+    let liveGroup = this._resolveLiveRecordGroup(groupEl, sig, targetId);
+    let liveNode =
+      this._resolveLiveRecordNode(liveGroup, question) ?? (question.element as Element | null);
+    const win = this.win ?? liveGroup.ownerDocument.defaultView ?? null;
+    const sampleUrls = this._sampleAudioUrls(liveGroup);
     const itemUrls = (question.record_items ?? [])
       .map((item) => String(item.url ?? ''))
       .filter(Boolean);
@@ -1389,14 +1472,16 @@ export class PublishAnswerExecutor {
       }
       synthesized = true;
     }
-    const prep = this._prepSeconds(groupEl, question);
-    const button = this._recordButton(question.element as Element);
-    if (!button) return false;
+    liveGroup = this._resolveLiveRecordGroup(liveGroup, sig, targetId);
+    liveNode = this._resolveLiveRecordNode(liveGroup, question) ?? liveNode;
+    const prep = this._prepSeconds(liveGroup, question);
+    const initialButton = this._recordButton(liveNode);
+    if (!initialButton) return false;
     const mic = virtualMicOf(win);
     if (!mic) return false;
     const beforeCalls = mic.calls;
     const beforeUploaded = new Set(
-      [...groupEl.querySelectorAll('audio[src]')]
+      [...liveGroup.querySelectorAll('audio[src]')]
         .map((audio) => attr(audio, 'src'))
         .filter((src) => /^https?:\/\//i.test(src) && !sampleUrls.includes(src)),
     );
@@ -1406,7 +1491,12 @@ export class PublishAnswerExecutor {
       const loaded = await loadAudioIntoVirtualMic(win, bytes, prep + 0.8, synthesized ? 105 : 0);
       if (!loaded.ok) return false;
       const clip = loaded.dur ?? 0;
-      safeClick(button, win) || jsMouseClick(button, win);
+      liveGroup = this._resolveLiveRecordGroup(liveGroup, sig, targetId);
+      liveNode = this._resolveLiveRecordNode(liveGroup, question) ?? liveNode;
+      const startButton =
+        (initialButton.isConnected ? initialButton : this._recordButton(liveNode)) ??
+        initialButton;
+      safeClick(startButton, win) || jsMouseClick(startButton, win);
       const started = await this._waitUntil(
         () => mic.calls > beforeCalls,
         (prep + 15) * 1000,
@@ -1415,11 +1505,17 @@ export class PublishAnswerExecutor {
       );
       if (!started) return false;
       await this._sleep(Math.max(0, clip + 1) * 1000);
-      safeClick(button, win) || jsMouseClick(button, win);
+      liveGroup = this._resolveLiveRecordGroup(liveGroup, sig, targetId);
+      liveNode = this._resolveLiveRecordNode(liveGroup, question) ?? liveNode;
+      const stopButton =
+        this._recordButton(liveNode) ?? (initialButton.isConnected ? initialButton : null);
+      if (!stopButton) return false;
+      safeClick(stopButton, win) || jsMouseClick(stopButton, win);
       const timeout = clamp(clip, 30, 120) * 1000;
       return this._waitUntil(
-        () =>
-          [...groupEl.querySelectorAll('audio[src]')].some((audio) => {
+        () => {
+          liveGroup = this._resolveLiveRecordGroup(liveGroup, sig, targetId);
+          return [...liveGroup.querySelectorAll('audio[src]')].some((audio) => {
             const src = attr(audio, 'src');
             return (
               /^https?:\/\//i.test(src) &&
@@ -1427,7 +1523,8 @@ export class PublishAnswerExecutor {
               !sampleUrls.includes(src) &&
               !beforeUploaded.has(src)
             );
-          }),
+          });
+        },
         Math.min(timeout, this._recordTimeout),
         250,
         signal,
@@ -1445,15 +1542,26 @@ export class PublishAnswerExecutor {
     groupEl: Element,
     question: PublishQuestion,
     signal?: AbortSignal,
+    groupSig?: { type: string; groupId: string; qids: string[] },
   ): Promise<boolean> {
-    const nodes = [...groupEl.querySelectorAll('[data-question-id]')];
-    if (!nodes.length) return true;
     const targetId = String(
       question.question_id ?? attr(question.element as Element | null, 'data-question-id'),
     ).trim();
+    const sig = groupSig ?? this._recordGroupSignature(groupEl);
+    let liveGroup = this._resolveLiveRecordGroup(groupEl, sig, targetId);
+    const findNodes = (root: Element): Element[] =>
+      [...root.querySelectorAll('[data-question-id]')].filter(
+        (node) => !node.hasAttribute('data-option-value'),
+      );
+    let nodes = findNodes(liveGroup);
+    if (!nodes.length) return true;
     if (!targetId) return false;
-    for (let attempt = 0; attempt <= nodes.length; attempt += 1) {
+    let maxAttempts = Math.max(2, nodes.length + 1);
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       if ((signal ?? this.signal)?.aborted) return false;
+      liveGroup = this._resolveLiveRecordGroup(liveGroup, sig, targetId);
+      nodes = findNodes(liveGroup);
+      maxAttempts = Math.max(maxAttempts, nodes.length + 1);
       const desired = nodes.findIndex(
         (node) => attr(node, 'data-question-id') === targetId,
       );
@@ -1462,11 +1570,14 @@ export class PublishAnswerExecutor {
         .map((node, index) => ({ node, index }))
         .filter(({ node }) => isReallyVisible(node, this.win))
         .map(({ index }) => index);
-      if (visible.includes(desired)) return true;
+      if (visible.includes(desired)) {
+        question.element = nodes[desired];
+        return true;
+      }
       if (visible.length !== 1) return false;
       const label = visible[0] < desired ? '下一个' : '上一个';
       const button = queryAll(
-        groupEl,
+        liveGroup,
         '[class*="q-oral-header_handle-btn"]',
         this.win,
       ).find(
@@ -1480,7 +1591,15 @@ export class PublishAnswerExecutor {
       }
       await this._sleep(300);
       await this._waitUntil(
-        () => isReallyVisible(nodes[desired], this.win),
+        () => {
+          liveGroup = this._resolveLiveRecordGroup(liveGroup, sig, targetId);
+          const fresh = findNodes(liveGroup).find(
+            (node) => attr(node, 'data-question-id') === targetId,
+          );
+          if (!fresh || !isReallyVisible(fresh, this.win)) return false;
+          question.element = fresh;
+          return true;
+        },
         3000,
         100,
         signal,
@@ -1516,6 +1635,7 @@ export class PublishAnswerExecutor {
     signal?: AbortSignal,
   ): Promise<boolean> {
     const questions = prepared.map(([question]) => question);
+    const sig = this._recordGroupSignature(groupRef.element);
     const sampleUrls = this._sampleAudioUrls(groupRef.element);
     const vocabularyNoRecord =
       groupRef.type === 'vocabulary_group' && !this._vocabRecordEnabled;
@@ -1525,11 +1645,15 @@ export class PublishAnswerExecutor {
     for (let index = 0; index < questions.length; index += 1) {
       if (signal?.aborted || this.signal?.aborted) return false;
       const question = questions[index];
-      if (!(await this._selectRecordQuestion(groupRef.element, question, signal))) {
+      const targetId = String(question.question_id ?? '').trim();
+      groupRef.element = this._resolveLiveRecordGroup(groupRef.element, sig, targetId);
+      if (!(await this._selectRecordQuestion(groupRef.element, question, signal, sig))) {
         this.log('  无法切换到目标口语小题，不提交');
         return false;
       }
-      if (this._isRecordNodeUploaded(question.element as Element | null, sampleUrls)) {
+      groupRef.element = this._resolveLiveRecordGroup(groupRef.element, sig, targetId);
+      const liveNode = this._resolveLiveRecordNode(groupRef.element, question);
+      if (this._isRecordNodeUploaded(liveNode, sampleUrls)) {
         this.log('  本题已有上传录音，保留现有结果');
         continue;
       }
@@ -1538,7 +1662,13 @@ export class PublishAnswerExecutor {
         await this._sleep(300);
         continue;
       }
-      const ok = await this._answerRecord(question, groupRef.element, signal, prepared[index]?.[1]);
+      const ok = await this._answerRecord(
+        question,
+        groupRef.element,
+        signal,
+        prepared[index]?.[1],
+        sig,
+      );
       if (!ok) return false;
     }
     return true;

@@ -3592,4 +3592,181 @@ describe('v3 batch-2 parity regressions', () => {
     expect(doc.querySelector('[data-option-value="B"]')?.classList.contains('selected')).toBe(true);
   });
 
+  it('completes all record subquestions and recovers when DOM nodes re-render mid-recording', async () => {
+    const { win, doc } = createWindow(`
+      <div id="mount-root">
+        <div data-ipublish-question-group-type="oral_personal_state_group" id="g-oral-multi">
+          <div class="q-oral-header_btns">
+            <span class="q-oral-header_handle-btn disabled">上一个</span>
+            <span class="q-oral-header_handle-btn">下一个</span>
+          </div>
+          <div data-question-id="o1" data-ipublish-question-type="record" style="display: block;">
+            <div class="editor-content">1. Describe an environmental innovation.</div>
+            <button class="i-record_record-wave-wrapper">点击开始</button>
+          </div>
+          <div data-question-id="o2" data-ipublish-question-type="record" style="display: none;">
+            <div class="editor-content">2. Why does it impress you?</div>
+            <button class="i-record_record-wave-wrapper">点击开始</button>
+          </div>
+          <button data-ipublish-event-type="question-submit" id="oral-submit">提交</button>
+        </div>
+      </div>
+    `);
+    const mic = {
+      armed: false,
+      calls: 0,
+      dur: 0,
+      srcDur: 0,
+      pad: 0,
+      maxDur: 0,
+      rolePlayQueue: [],
+      loadAudioBytes: async () => ({ ok: true, dur: 1.5, srcDur: 1 }),
+      arm(flag: boolean) {
+        mic.armed = flag;
+        return {
+          armed: flag,
+          hasBuffer: true,
+          calls: mic.calls,
+          dur: mic.dur,
+          srcDur: mic.srcDur,
+          pad: 0,
+          maxDur: 0,
+          queued: 0,
+        };
+      },
+      ctxOf: () => ({ decodeAudioData: () => null }),
+      pushRolePlayBuffers: () => undefined,
+      clearRolePlayQueue: () => undefined,
+      getState: () => ({
+        armed: mic.armed,
+        hasBuffer: true,
+        calls: mic.calls,
+        dur: mic.dur,
+        srcDur: mic.srcDur,
+        pad: 0,
+        maxDur: 0,
+        queued: 0,
+      }),
+    };
+    (win as unknown as { __ucRec: typeof mic }).__ucRec = mic;
+
+    let activeIndex = 0;
+    const uploadedIds: string[] = [];
+    const wireLiveDom = (): void => {
+      const group = doc.getElementById('g-oral-multi')!;
+      const btns = [...group.querySelectorAll('.q-oral-header_handle-btn')];
+      const nodes = [...group.querySelectorAll<HTMLElement>('[data-question-id]')];
+      const syncVisibility = (): void => {
+        nodes.forEach((node, idx) => {
+          node.style.display = idx === activeIndex ? 'block' : 'none';
+        });
+        btns[0].classList.toggle('disabled', activeIndex === 0);
+        btns[1].classList.toggle('disabled', activeIndex === 1);
+      };
+      btns[0].addEventListener('click', () => {
+        if (activeIndex > 0) {
+          activeIndex -= 1;
+          syncVisibility();
+        }
+      });
+      btns[1].addEventListener('click', () => {
+        if (activeIndex < nodes.length - 1) {
+          activeIndex += 1;
+          syncVisibility();
+        }
+      });
+      nodes.forEach((node) => {
+        const qid = node.getAttribute('data-question-id')!;
+        let clicksForNode = 0;
+        const btn = node.querySelector('.i-record_record-wave-wrapper')!;
+        btn.addEventListener('click', () => {
+          clicksForNode += 1;
+          mic.calls += 1;
+          if (clicksForNode === 1 && qid === 'o1') {
+            // 模拟 React 重渲染：整组 DOM 替换，导致进入 _answerRecord 前缓存的旧 button/group 脱离文档。
+            const mount = doc.getElementById('mount-root')!;
+            const freshWrapper = doc.createElement('div');
+            freshWrapper.innerHTML = group.outerHTML;
+            const freshGroup = freshWrapper.firstElementChild!;
+            mount.replaceChildren(freshGroup);
+            const freshNodes = [...freshGroup.querySelectorAll<HTMLElement>('[data-question-id]')];
+            const freshBtns = [...freshGroup.querySelectorAll('.q-oral-header_handle-btn')];
+            const syncFresh = (): void => {
+              freshNodes.forEach((n, idx) => {
+                n.style.display = idx === activeIndex ? 'block' : 'none';
+              });
+              freshBtns[0].classList.toggle('disabled', activeIndex === 0);
+              freshBtns[1].classList.toggle('disabled', activeIndex === 1);
+            };
+            freshBtns[0].addEventListener('click', () => {
+              if (activeIndex > 0) {
+                activeIndex -= 1;
+                syncFresh();
+              }
+            });
+            freshBtns[1].addEventListener('click', () => {
+              if (activeIndex < freshNodes.length - 1) {
+                activeIndex += 1;
+                syncFresh();
+              }
+            });
+            freshNodes.forEach((freshNode) => {
+              const fid = freshNode.getAttribute('data-question-id')!;
+              let freshClicks = fid === 'o1' ? 1 : 0;
+              freshNode
+                .querySelector('.i-record_record-wave-wrapper')!
+                .addEventListener('click', () => {
+                  freshClicks += 1;
+                  mic.calls += 1;
+                  if (freshClicks === 2) {
+                    const audio = doc.createElement('audio');
+                    audio.setAttribute('src', `https://cdn/${fid}.mp3`);
+                    freshNode.appendChild(audio);
+                    uploadedIds.push(fid);
+                  }
+                });
+            });
+            freshGroup
+              .querySelector('[data-ipublish-event-type="question-submit"]')!
+              .addEventListener('click', (event) => {
+                (event.currentTarget as Element).textContent = '已提交';
+              });
+          } else if (clicksForNode === 2) {
+            const audio = doc.createElement('audio');
+            audio.setAttribute('src', `https://cdn/${qid}.mp3`);
+            node.appendChild(audio);
+            uploadedIds.push(qid);
+          }
+        });
+      });
+    };
+    wireLiveDom();
+
+    const ask = vi.fn(async (prompt: string) =>
+      prompt.includes('innovation') ? 'Solar grids impress me.' : 'Because solar saves energy.',
+    );
+    const synthesize = vi.fn(async () => new Uint8Array([1, 2, 3, 4]).buffer);
+    const clock = fakeClock();
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      doc,
+      aiClient: { enabled: true, ask },
+      synthesizer: { synthesize },
+      sleepFn: (ms) => clock.sleepFn(ms),
+      now: clock.now,
+    });
+    const result = await orchestrator.solveV3InDocument({
+      doc,
+      win,
+      scope: new PublishTaskScope({}),
+    });
+
+    expect(result.outcome).toBe('done');
+    expect(ask).toHaveBeenCalledTimes(2);
+    expect(synthesize).toHaveBeenCalledTimes(2);
+    expect(uploadedIds).toEqual(['o1', 'o2']);
+    expect(doc.getElementById('oral-submit')?.textContent).toBe('已提交');
+  });
+
 });
