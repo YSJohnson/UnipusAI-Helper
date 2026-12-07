@@ -620,30 +620,33 @@ function replaceTriggerWithBlank(root: Element, trigger: Element): string {
  * `DropdownSelectStrategy._peek_dropdown_options`：没有静态候选时点开弹层读一次。
  *
  * 解析器是同步的，这里只能做同步尽力而为：点击 trigger → 读已渲染的可见候选 →
- * Escape 关闭。测试 / 同步渲染的组件可以完整验证这条路径。
+ * Escape（必要时二次点击）关闭。测试 / 同步渲染的组件可以完整验证这条路径。
  */
 export function peekDropdownOptions(trigger: Element, win?: Window | null): string[] {
   if (!trigger) return [];
   const doc = trigger.ownerDocument;
-  const read = (): string[] =>
-    dedupeStrings(
-      queryAll(
-        doc,
-        '.ant-select-item-option, .ant-dropdown-menu-item, [role="option"], li[class*="option"]',
-        win,
-      ).map((node) => textOf(node)),
+  const clickTarget =
+    trigger.querySelector('.ant-dropdown-trigger, .ant-select-selector, [role="combobox"]') ??
+    trigger;
+  const optionNodes = (): Element[] =>
+    queryAll(
+      doc,
+      '.ant-select-item-option, .ant-dropdown-menu-item, [role="option"], li[class*="option"]',
+      win,
     );
+  const read = (): string[] => dedupeStrings(optionNodes().map((node) => textOf(node)));
   try {
     const existing = read();
     if (existing.length) return existing;
-    const clickTarget = trigger.querySelector('.ant-dropdown-trigger') ?? trigger;
+    const beforeCount = optionNodes().length;
     if (!safeClick(clickTarget, win)) jsMouseClick(clickTarget, win);
-    const options = read();
+    const nodesAfter = optionNodes();
+    const options = dedupeStrings(nodesAfter.map((node) => textOf(node)));
     try {
       const view = doc.defaultView;
       const KeyboardEventCtor = view?.KeyboardEvent ?? KeyboardEvent;
       if (typeof KeyboardEventCtor === 'function') {
-        trigger.dispatchEvent(
+        clickTarget.dispatchEvent(
           new KeyboardEventCtor('keydown', {
             key: 'Escape',
             code: 'Escape',
@@ -653,6 +656,10 @@ export function peekDropdownOptions(trigger: Element, win?: Window | null): stri
       }
     } catch {
       // Escape 只用于关闭弹层，失败不影响候选读取
+    }
+    // Ant Design Dropdown 等组件可能不响应派发在 trigger 上的 Escape；若本次打开了新弹层且仍可见，再点一次收起
+    if (nodesAfter.length > beforeCount && optionNodes().length > beforeCount) {
+      if (!safeClick(clickTarget, win)) jsMouseClick(clickTarget, win);
     }
     return options;
   } catch {
@@ -2076,15 +2083,17 @@ export class V2QuestionParser {
         context: this._dropdownBlankContext(trigger, container),
       };
     });
-    // B-12：没有任何静态候选时，点开弹层同步读一次可见选项
+    // B-12：没有任何静态候选时，点开弹层同步读一次可见选项；
+    // 已有 `_peekedDropdownTriggers` 缓存避免重复点击，不在遇到首个纯图片/无文本下拉时提前 break，
+    // 确保「图片下拉 + 文本下拉」混排页也能完整探测后续文本选项。
     for (const [index, trigger] of triggers.entries()) {
       if (blanks[index].options?.length) continue;
       if (trigger.tagName === 'SELECT') continue;
       if (this._peekedDropdownTriggers.has(trigger)) continue;
       const peeked = peekDropdownOptions(trigger, this.win);
+      this._peekedDropdownTriggers.add(trigger);
       if (peeked.length) {
         blanks[index].options = peeked;
-        this._peekedDropdownTriggers.add(trigger);
       }
     }
     const bankedOptions = dedupeStrings(blanks.flatMap((blank) => blank.options ?? []));
@@ -2118,10 +2127,11 @@ export class V2QuestionParser {
     const seen = new Set<Element>();
     const selector =
       '.scoop-select-wrapper, .ant-select, .ant-select-selector, .ant-dropdown-trigger, [role="combobox"], select';
-    for (const element of queryAll(container, selector, this.win)) {
-      // 一个空只保留外层容器，内部按钮与输入框属于同一个选择控件。
-      const wrapper = element.closest('.scoop-select-wrapper, .ant-select');
-      if (wrapper && wrapper !== element) continue;
+    const matched = queryAll(container, selector, this.win);
+    for (const element of matched) {
+      // 通用祖先去重：只保留最外层触发器容器（如 .scoop-select-wrapper 内含 .ant-dropdown-trigger、
+      // .ant-select 内含 .ant-select-selector / [role="combobox"] 时绝不重复计成 2 个空位）
+      if (matched.some((other) => other !== element && other.contains(element))) continue;
       if (seen.has(element)) continue;
       seen.add(element);
       out.push(element);

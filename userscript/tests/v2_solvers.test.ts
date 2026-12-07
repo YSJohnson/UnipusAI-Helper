@@ -5194,3 +5194,331 @@ describe('v2 role-play module regressions', () => {
     expect(mic.rolePlayQueue).toEqual([]);
   });
 });
+
+// --------------------------------------------------------------------------- //
+// v2 图片下拉去重、选中确认与图文混排回归
+// --------------------------------------------------------------------------- //
+
+describe('v2 image dropdown & mixed dropdown regressions', () => {
+  it('嵌套 .scoop-select-wrapper + .ant-dropdown-trigger 不重复计数，且图片选项下拉能对齐官方字母答案并确认选中', async () => {
+    const letters = ['C', 'D', 'A', 'F', 'D', 'E', 'A', 'B', 'A'];
+    const speakerImgs = [
+      'https://cdn.example.com/speaker-a.jpg',
+      'https://cdn.example.com/speaker-b.jpg',
+      'https://cdn.example.com/speaker-c.jpg',
+      'https://cdn.example.com/speaker-d.jpg',
+      'https://cdn.example.com/speaker-e.jpg',
+      'https://cdn.example.com/speaker-f.jpg',
+    ];
+    const rowsHtml = letters
+      .map(
+        (_, idx) => `
+          <tr>
+            <td>Opinion ${idx + 1}</td>
+            <td>
+              <div class="scoop-select-wrapper" data-row="${idx}">
+                <div class="ant-dropdown-trigger" role="combobox">
+                  <span class="user-answer-text">点击选择</span>
+                </div>
+              </div>
+            </td>
+          </tr>
+        `,
+      )
+      .join('');
+    const { win, doc } = createWindow(`
+      <div class="layoutBody-container">
+        <div class="question-common-abs-dropdown">
+          <table><tbody>${rowsHtml}</tbody></table>
+        </div>
+      </div>
+    `);
+
+    const selectedByRow: string[] = Array(letters.length).fill('');
+    let activePopup: HTMLElement | null = null;
+    const wrappers = [...doc.querySelectorAll('.scoop-select-wrapper')];
+    wrappers.forEach((wrapper, rowIndex) => {
+      const triggerBtn = wrapper.querySelector('.ant-dropdown-trigger')!;
+      const displayNode = wrapper.querySelector('.user-answer-text')!;
+      triggerBtn.addEventListener('click', () => {
+        if (activePopup) {
+          activePopup.remove();
+          activePopup = null;
+          return;
+        }
+        const popup = doc.createElement('div');
+        popup.className = 'ant-dropdown';
+        const menu = doc.createElement('ul');
+        menu.className = 'ant-dropdown-menu';
+        speakerImgs.forEach((src, optIdx) => {
+          const li = doc.createElement('li');
+          li.className = 'ant-dropdown-menu-item';
+          const img = doc.createElement('img');
+          img.setAttribute('src', src);
+          li.appendChild(img);
+          li.addEventListener('click', () => {
+            displayNode.innerHTML = `<img src="${src}" />`;
+            selectedByRow[rowIndex] = String.fromCharCode(65 + optIdx);
+            popup.remove();
+            activePopup = null;
+          });
+          menu.appendChild(li);
+        });
+        popup.appendChild(menu);
+        doc.body.appendChild(popup);
+        activePopup = popup;
+      });
+    });
+
+    const parser = new V2QuestionParser({ doc, win });
+    const parsed = parser.parseAll(doc);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].q_type).toBe(QuestionType.DROPDOWN_SELECT);
+    expect(parsed[0].blank_count).toBe(9);
+    expect(parsed[0].inputs).toHaveLength(9);
+
+    const logs: string[] = [];
+    const clock = fakeClock();
+    const exec = new V2AnswerExecutor({
+      win,
+      log: (msg) => logs.push(msg),
+      now: clock.now,
+      sleepFn: (ms) => clock.sleepFn(ms),
+      dropdownTimeoutMs: 500,
+    });
+    const formatted = letters.map((letter, idx) => `${idx + 1}.${letter}`).join('\n');
+    const ok = await exec.execute(parsed[0], formatted);
+
+    expect(ok).toBe(true);
+    expect(selectedByRow).toEqual(letters);
+    expect(logs.some((line) => line.includes('React onChange'))).toBe(false);
+    wrappers.forEach((wrapper, idx) => {
+      const expectedSrc = speakerImgs[letters[idx].charCodeAt(0) - 65];
+      expect(wrapper.querySelector('img')?.getAttribute('src')).toBe(expectedSrc);
+    });
+  });
+
+  it('图片下拉与文本下拉混排时，首个图片下拉无文本不会阻断后续文本下拉选项探测', () => {
+    const { win, doc } = createWindow(`
+      <div class="layoutBody-container">
+        <div class="question-common-abs-dropdown">
+          <div class="scoop-select-wrapper" id="img-dd">
+            <div class="ant-dropdown-trigger"><span class="user-answer-text">点击选择</span></div>
+          </div>
+          <div class="scoop-select-wrapper" id="txt-dd">
+            <div class="ant-dropdown-trigger"><span class="user-answer-text">点击选择</span></div>
+          </div>
+        </div>
+      </div>
+    `);
+
+    let openPopup: HTMLElement | null = null;
+    const attachMenu = (wrapperId: string, itemsHtml: string[]) => {
+      const trigger = doc.querySelector(`#${wrapperId} .ant-dropdown-trigger`)!;
+      trigger.addEventListener('click', () => {
+        if (openPopup) {
+          openPopup.remove();
+          openPopup = null;
+          return;
+        }
+        const popup = doc.createElement('div');
+        popup.className = 'ant-dropdown';
+        popup.innerHTML = `<ul class="ant-dropdown-menu">${itemsHtml
+          .map((html) => `<li class="ant-dropdown-menu-item">${html}</li>`)
+          .join('')}</ul>`;
+        doc.body.appendChild(popup);
+        openPopup = popup;
+      });
+    };
+    attachMenu('img-dd', [
+      '<img src="https://cdn.example.com/a.jpg" />',
+      '<img src="https://cdn.example.com/b.jpg" />',
+    ]);
+    attachMenu('txt-dd', ['<span>Agree</span>', '<span>Disagree</span>']);
+
+    const parser = new V2QuestionParser({ doc, win });
+    const parsed = parser.parseAll(doc);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].blank_count).toBe(2);
+    expect(parsed[0].banked_blanks?.[0].options).toEqual([]);
+    expect(parsed[0].banked_blanks?.[1].options).toEqual(['Agree', 'Disagree']);
+  });
+
+  it('下拉空 React onChange 为 no-op 且 UI 仍停留在「点击选择」时返回 false，禁止假成功', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layoutBody-container">
+        <div class="scoop-select-wrapper" id="w1">
+          <div class="ant-dropdown-trigger"><span class="user-answer-text">点击选择</span></div>
+        </div>
+      </div>
+    `);
+    const wrapper = doc.querySelector('#w1')!;
+    (wrapper as unknown as Record<string, unknown>)['__reactFiber$noop'] = {
+      memoizedProps: {
+        options: [{ value: 'C', text: 'C' }],
+        onChange: () => undefined,
+      },
+    };
+    const question: Question = {
+      number: 1,
+      text: '',
+      q_type: QuestionType.DROPDOWN_SELECT,
+      element: doc.querySelector('.layoutBody-container'),
+      inputs: [wrapper],
+      banked_blanks: [{ options: [] }],
+      blank_count: 1,
+    };
+    const logs: string[] = [];
+    const clock = fakeClock();
+    const exec = new V2AnswerExecutor({
+      win,
+      log: (msg) => logs.push(msg),
+      now: clock.now,
+      sleepFn: (ms) => clock.sleepFn(ms),
+      dropdownTimeoutMs: 200,
+    });
+
+    const ok = await exec.execute(question, '1.C');
+    expect(ok).toBe(false);
+    expect(logs.some((line) => line.includes('React onChange 未改变占位文本'))).toBe(true);
+  });
+
+  it('图片下拉选 B 后控件实际展示图片 C 时，_pollSelected 必须返回 false', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layoutBody-container">
+        <div class="scoop-select-wrapper" id="img-wrong-w1">
+          <div class="ant-dropdown-trigger"><span class="user-answer-text">点击选择</span></div>
+        </div>
+      </div>
+    `);
+    const wrapper = doc.querySelector('#img-wrong-w1')!;
+    const triggerBtn = wrapper.querySelector('.ant-dropdown-trigger')!;
+    const display = wrapper.querySelector('.user-answer-text')!;
+    triggerBtn.addEventListener('click', () => {
+      const popup = doc.createElement('div');
+      popup.className = 'ant-dropdown';
+      popup.innerHTML =
+        '<ul class="ant-dropdown-menu">' +
+        '<li class="ant-dropdown-menu-item" id="opt-a"><img src="https://cdn.example.com/a.jpg" /></li>' +
+        '<li class="ant-dropdown-menu-item" id="opt-b"><img src="https://cdn.example.com/b.jpg" /></li>' +
+        '<li class="ant-dropdown-menu-item" id="opt-c"><img src="https://cdn.example.com/c.jpg" /></li>' +
+        '</ul>';
+      popup.querySelector('#opt-b')!.addEventListener('click', () => {
+        // 故意渲染错误图片 C 并关闭弹层
+        display.innerHTML = '<img src="https://cdn.example.com/c.jpg" />';
+        popup.remove();
+      });
+      doc.body.appendChild(popup);
+    });
+
+    const question: Question = {
+      number: 1,
+      text: '',
+      q_type: QuestionType.DROPDOWN_SELECT,
+      element: doc.querySelector('.layoutBody-container'),
+      inputs: [wrapper],
+      banked_blanks: [{ options: [] }],
+      blank_count: 1,
+    };
+    const clock = fakeClock();
+    const exec = new V2AnswerExecutor({
+      win,
+      now: clock.now,
+      sleepFn: (ms) => clock.sleepFn(ms),
+      dropdownTimeoutMs: 300,
+    });
+    const ok = await exec.execute(question, '1.B');
+    expect(ok).toBe(false);
+    expect(display.querySelector('img')?.getAttribute('src')).toBe('https://cdn.example.com/c.jpg');
+  });
+
+  it('同路径不同图片查询参数（/img?id=B 与 /img?id=C）选错必须返回 false，仅瞬态签名不同仍判匹配', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layoutBody-container">
+        <div class="scoop-select-wrapper" id="img-query-wrong">
+          <div class="ant-dropdown-trigger"><span class="user-answer-text">点击选择</span></div>
+        </div>
+        <div class="scoop-select-wrapper" id="img-query-signed">
+          <div class="ant-dropdown-trigger"><span class="user-answer-text">点击选择</span></div>
+        </div>
+      </div>
+    `);
+    const wrongWrapper = doc.querySelector('#img-query-wrong')!;
+    const wrongTrigger = wrongWrapper.querySelector('.ant-dropdown-trigger')!;
+    const wrongDisplay = wrongWrapper.querySelector('.user-answer-text')!;
+    wrongTrigger.addEventListener('click', () => {
+      const popup = doc.createElement('div');
+      popup.className = 'ant-dropdown';
+      popup.innerHTML =
+        '<ul class="ant-dropdown-menu">' +
+        '<li class="ant-dropdown-menu-item" id="q-opt-a"><img src="/img?id=A" /></li>' +
+        '<li class="ant-dropdown-menu-item" id="q-opt-b"><img src="/img?id=B" /></li>' +
+        '<li class="ant-dropdown-menu-item" id="q-opt-c"><img src="/img?id=C" /></li>' +
+        '</ul>';
+      popup.querySelector('#q-opt-b')!.addEventListener('click', () => {
+        // 同路径但 id 参数不同（选 B 实际展示 C），必须判定失败
+        wrongDisplay.innerHTML = '<img src="/img?id=C" />';
+        popup.remove();
+      });
+      doc.body.appendChild(popup);
+    });
+
+    const signedWrapper = doc.querySelector('#img-query-signed')!;
+    const signedTrigger = signedWrapper.querySelector('.ant-dropdown-trigger')!;
+    const signedDisplay = signedWrapper.querySelector('.user-answer-text')!;
+    signedTrigger.addEventListener('click', () => {
+      const popup = doc.createElement('div');
+      popup.className = 'ant-dropdown';
+      popup.innerHTML =
+        '<ul class="ant-dropdown-menu">' +
+        '<li class="ant-dropdown-menu-item" id="s-opt-a"><img src="https://cdn.example.com/img?id=A&Expires=100&Signature=sig1" /></li>' +
+        '<li class="ant-dropdown-menu-item" id="s-opt-b"><img src="https://cdn.example.com/img?id=B&Expires=100&Signature=sig1" /></li>' +
+        '</ul>';
+      popup.querySelector('#s-opt-b')!.addEventListener('click', () => {
+        // 相同资源 id=B，仅云存储签名参数刷新，应判定成功
+        signedDisplay.innerHTML = '<img src="https://cdn.example.com/img?id=B&Expires=200&Signature=sig2" />';
+        popup.remove();
+      });
+      doc.body.appendChild(popup);
+    });
+
+    const clock = fakeClock();
+    const exec = new V2AnswerExecutor({
+      win,
+      now: clock.now,
+      sleepFn: (ms) => clock.sleepFn(ms),
+      dropdownTimeoutMs: 300,
+    });
+    const sameSrc = (exec as unknown as { _sameImageSrc: (a: string, b: string) => boolean })._sameImageSrc.bind(exec);
+    expect(sameSrc('/img?id=B', '/img?id=C')).toBe(false);
+    expect(
+      sameSrc(
+        'https://cdn.example.com/img?id=B&Expires=100&Signature=sig1',
+        'https://cdn.example.com/img?id=B&Expires=200&Signature=sig2',
+      ),
+    ).toBe(true);
+
+    const wrongQuestion: Question = {
+      number: 1,
+      text: '',
+      q_type: QuestionType.DROPDOWN_SELECT,
+      element: doc.querySelector('.layoutBody-container'),
+      inputs: [wrongWrapper],
+      banked_blanks: [{ options: [] }],
+      blank_count: 1,
+    };
+    expect(await exec.execute(wrongQuestion, '1.B')).toBe(false);
+    expect(wrongDisplay.querySelector('img')?.getAttribute('src')).toBe('/img?id=C');
+
+    const signedQuestion: Question = {
+      number: 2,
+      text: '',
+      q_type: QuestionType.DROPDOWN_SELECT,
+      element: doc.querySelector('.layoutBody-container'),
+      inputs: [signedWrapper],
+      banked_blanks: [{ options: [] }],
+      blank_count: 1,
+    };
+    expect(await exec.execute(signedQuestion, '1.B')).toBe(true);
+  });
+});

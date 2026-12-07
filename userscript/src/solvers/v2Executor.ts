@@ -772,19 +772,129 @@ export class V2AnswerExecutor {
         .map((item) => asElement(item))
         .filter((element): element is Element => Boolean(element)),
     );
-    if (listed.length) return listed;
+    if (listed.length) {
+      return listed.filter(
+        (element) => !listed.some((other) => other !== element && other.contains(element)),
+      );
+    }
     const root = asElement(question.element);
     if (!root) return [];
-    return uniqueElements(
+    const matched = uniqueElements(
       queryAll(
         root,
         '.scoop-select-wrapper, .ant-select, .ant-select-selector, .ant-dropdown-trigger, [role="combobox"], select',
         this.win,
       ),
-    ).filter((element) => {
-      const wrapper = element.closest('.scoop-select-wrapper, .ant-select');
-      return !wrapper || wrapper === element;
-    });
+    );
+    return matched.filter(
+      (element) => !matched.some((other) => other !== element && other.contains(element)),
+    );
+  }
+
+  private _dropdownClickTarget(trigger: Element): Element {
+    return (
+      trigger.querySelector('.ant-dropdown-trigger, .ant-select-selector, [role="combobox"]') ??
+      trigger
+    );
+  }
+
+  private _normalizeImageSrc(raw: string): string {
+    return String(raw ?? '')
+      .trim()
+      .replace(/#.*$/, '');
+  }
+
+  /**
+   * 规范化图片 URL 用于等价比对：
+   * - 保留所有标识图片资源的查询参数（如 `id`、`file`、`key` 等）并稳定排序；
+   * - 仅剥离明确的云存储签名/过期/防缓存瞬态参数，绝不整段丢弃查询串。
+   */
+  private _canonicalImageSrc(raw: string): string {
+    const normalized = this._normalizeImageSrc(raw);
+    if (!normalized) return '';
+    if (/^(?:data|blob):/i.test(normalized)) return normalized;
+    const transientParams = new Set([
+      'ossaccesskeyid',
+      'expires',
+      'signature',
+      'security-token',
+      'x-oss-expires',
+      'x-oss-signature',
+      'x-oss-access-key-id',
+      'x-oss-security-token',
+      'x-oss-credential',
+      'x-oss-date',
+      'x-amz-expires',
+      'x-amz-signature',
+      'x-amz-credential',
+      'x-amz-date',
+      'x-amz-security-token',
+      'q-sign-algorithm',
+      'q-ak',
+      'q-sign-time',
+      'q-key-time',
+      'q-header-list',
+      'q-url-param-list',
+      'q-signature',
+      'auth_key',
+      'sign',
+      'sig',
+      'token',
+      'timestamp',
+      '_ts',
+      'nonce',
+    ]);
+    try {
+      const base =
+        (this.win?.location?.href && /^https?:/i.test(this.win.location.href)
+          ? this.win.location.href
+          : null) ?? 'https://unipus.local/';
+      const parsed = new URL(normalized, base);
+      const kept: Array<[string, string]> = [];
+      for (const [key, value] of parsed.searchParams.entries()) {
+        if (transientParams.has(key.toLowerCase())) continue;
+        kept.push([key, value]);
+      }
+      kept.sort((left, right) => {
+        if (left[0] !== right[0]) return left[0].localeCompare(right[0]);
+        return left[1].localeCompare(right[1]);
+      });
+      const query = kept.length ? `?${new URLSearchParams(kept).toString()}` : '';
+      return `${parsed.origin}${parsed.pathname}${query}`;
+    } catch {
+      return normalized;
+    }
+  }
+
+  private _sameImageSrc(left: string, right: string): boolean {
+    const a = this._normalizeImageSrc(left);
+    const b = this._normalizeImageSrc(right);
+    if (!a || !b) return false;
+    if (a === b) return true;
+    return this._canonicalImageSrc(a) === this._canonicalImageSrc(b);
+  }
+
+  private _imageSrcList(root: Element): string[] {
+    const out: string[] = [];
+    for (const img of root.querySelectorAll('img')) {
+      const src = this._normalizeImageSrc(
+        img.getAttribute('src') || (img as HTMLImageElement).currentSrc || (img as HTMLImageElement).src || '',
+      );
+      if (src && !out.includes(src)) out.push(src);
+    }
+    return out;
+  }
+
+  private _isMediaOptionNode(option: Element): boolean {
+    if (textOf(option)) return false;
+    if (option.querySelector('img, svg, canvas')) return true;
+    try {
+      const style = this.win?.getComputedStyle?.(option as HTMLElement);
+      if (style?.backgroundImage && style.backgroundImage !== 'none') return true;
+    } catch {
+      // 忽略样式读取失败
+    }
+    return false;
   }
 
   private _selectedText(trigger: Element): string {
@@ -838,44 +948,91 @@ export class V2AnswerExecutor {
     return target;
   }
 
-  private _findDropdownPopup(trigger: Element): Element | null {
-    const doc = trigger.ownerDocument;
+  private _visibleDropdownPopups(doc: Document, trigger?: Element): Element[] {
     const selector =
       '.ant-dropdown:not(.ant-dropdown-hidden) .ant-dropdown-menu, ' +
-        '.ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item, ' +
-        '[role="listbox"], [class*="dropdown"] li, [class*="dropdownContent"], ' +
-        '[class*="dropdown"]';
-    const scope = trigger.closest('.scoop-select-wrapper') ?? trigger;
-    const candidates = uniqueElements([
-      ...queryAll(scope, selector, this.win),
-      ...queryAll(doc, selector, this.win),
-    ]);
+      '.ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item, ' +
+      '[role="listbox"], [class*="dropdown"] li, [class*="dropdownContent"], ' +
+      '[class*="dropdown"]';
+    const scope = trigger ? trigger.closest('.scoop-select-wrapper') ?? trigger : null;
+    const candidates = scope
+      ? uniqueElements([
+          ...queryAll(scope, selector, this.win),
+          ...queryAll(doc, selector, this.win),
+        ])
+      : queryAll(doc, selector, this.win);
+    const seen = new Set<Element>();
+    const popups: Element[] = [];
     for (const candidate of candidates) {
-      // 教材容器也可能带 dropdown 类名；只读当前控件的菜单，跳过退出动画。
-      if (candidate.contains(trigger)) continue;
-      if (candidate.closest('.ant-select-dropdown, .ant-dropdown')) {
-        const wrapper = candidate.closest('.ant-select-dropdown, .ant-dropdown') ?? candidate;
-        if (wrapper.matches('.ant-dropdown-hidden, .ant-select-dropdown-hidden, [class*="-leave"]')) continue;
-        if (isReallyVisible(wrapper, this.win)) {
-          if (wrapper.querySelector('.ant-select-item-option, .ant-dropdown-menu-item, [role="option"], li')) {
-            return wrapper;
-          }
+      // 教材容器也可能带 dropdown 类名；跳过包含触发器本身的外层容器与退出动画节点。
+      if (trigger && candidate.contains(trigger)) continue;
+      const antWrapper = candidate.closest('.ant-select-dropdown, .ant-dropdown');
+      const wrapper = antWrapper ?? candidate;
+      if (trigger && wrapper.contains(trigger)) continue;
+      if (seen.has(wrapper)) continue;
+      if (antWrapper) {
+        if (
+          wrapper.matches('.ant-dropdown-hidden, .ant-select-dropdown-hidden, [class*="-leave"]')
+        ) {
+          continue;
         }
-        continue;
+        if (!isReallyVisible(wrapper, this.win)) continue;
       }
-      if (candidate.querySelector('.ant-select-item-option, .ant-dropdown-menu-item, [role="option"], li')) {
-        return candidate;
-      }
+      if (!this._dropdownOptionNodes(wrapper).length) continue;
+      seen.add(wrapper);
+      popups.push(wrapper);
     }
-    return null;
+    return popups;
+  }
+
+  private _popupDistance(anchor: Element, popup: Element): number {
+    try {
+      const a = anchor.getBoundingClientRect();
+      const b = popup.getBoundingClientRect();
+      if (!a.width && !a.height && !b.width && !b.height) return 0;
+      const ax = a.left + a.width / 2;
+      const ay = a.bottom;
+      const bx = b.left + b.width / 2;
+      const by = b.top >= a.top ? b.top : b.bottom;
+      return Math.hypot(ax - bx, ay - by);
+    } catch {
+      return 0;
+    }
+  }
+
+  private _findDropdownPopup(trigger: Element, exclude?: ReadonlySet<Element>): Element | null {
+    const popups = this._visibleDropdownPopups(trigger.ownerDocument, trigger);
+    if (!popups.length) return null;
+    const fresh = exclude?.size ? popups.filter((popup) => !exclude.has(popup)) : popups;
+    const pool = fresh.length ? fresh : popups;
+    if (pool.length === 1) return pool[0];
+    const anchor = this._dropdownClickTarget(trigger);
+    return [...pool].sort((left, right) => {
+      const diff = this._popupDistance(anchor, left) - this._popupDistance(anchor, right);
+      return diff;
+    })[0];
   }
 
   private _dropdownOptionNodes(popup: Element): Element[] {
-    return queryAll(
+    const standard = queryAll(
       popup,
       '.ant-select-item-option, .ant-dropdown-menu-item, [role="option"], li[class*="option"], li',
       this.win,
     );
+    if (standard.length) return standard;
+    // 兜底：部分图片匹配下拉弹层用 <div><img></div> 列表而非 <li>
+    const imgs = queryAll(popup, 'img', this.win);
+    if (imgs.length < 2) return [];
+    const seen = new Set<Element>();
+    const items: Element[] = [];
+    for (const img of imgs) {
+      const item =
+        img.closest('[class*="option"], [class*="item"], a, button') ?? img.parentElement;
+      if (!item || item === popup || !popup.contains(item) || seen.has(item)) continue;
+      seen.add(item);
+      items.push(item);
+    }
+    return items.length >= 2 ? items : [];
   }
 
   async _fillDropdownSelect(
@@ -904,7 +1061,10 @@ export class V2AnswerExecutor {
       const choice = this._resolveDropdownChoice(question, index, values[index]);
       if (!choice) return false;
       const initial = this._selectedText(trigger);
-      if (!this._isDropdownPlaceholder(initial) && normalizeComparable(initial) === normalizeComparable(choice)) {
+      if (
+        !this._isDropdownPlaceholder(initial) &&
+        normalizeComparable(initial) === normalizeComparable(choice)
+      ) {
         continue;
       }
 
@@ -913,23 +1073,64 @@ export class V2AnswerExecutor {
         return false;
       }
 
-      safeClick(trigger.querySelector('.ant-dropdown-trigger') ?? trigger, this.win);
-      const popup = await this._pollPopup(trigger, signal);
+      const beforeImgs = this._imageSrcList(trigger);
+      const beforePopups = new Set(this._visibleDropdownPopups(trigger.ownerDocument, trigger));
+      const clickTarget = this._dropdownClickTarget(trigger);
+      safeClick(clickTarget, this.win);
+      const popup = await this._pollPopup(trigger, signal, beforePopups);
+      let clickedMediaOption = false;
       if (popup) {
         let option = this._findDropdownOption(popup, choice);
-        if (!option && /^[A-Z]$/.test(choice)) {
-          option = this._dropdownOptionNodes(popup)[choice.charCodeAt(0) - 65] ?? null;
+        if (!option && /^[A-Za-z]$/.test(choice)) {
+          const allNodes = this._dropdownOptionNodes(popup);
+          const selectableNodes = allNodes.filter((node) => {
+            const label = textOf(node);
+            // 仅过滤纯占位文本项，保留无文本的图片选项
+            return !label || !this._isDropdownPlaceholder(label);
+          });
+          option = selectableNodes[choice.toUpperCase().charCodeAt(0) - 65] ?? null;
         }
         if (option) {
+          const optionText = normalizeComparable(textOf(option));
+          const optionImgs = this._imageSrcList(option);
+          const optionIds = this._optionIdentityTokens(option);
+          const optionSvgs = this._svgSignatures(option);
+          const isMediaOption = optionImgs.length > 0 || this._isMediaOptionNode(option);
+          clickedMediaOption = isMediaOption;
           safeClick(option, this.win);
-          if (await this._pollSelected(trigger, choice, signal)) continue;
+          const confirmed = await this._pollSelected(trigger, choice, signal, {
+            beforeText: initial,
+            beforeImgs,
+            optionText,
+            optionImgs,
+            optionIds,
+            optionSvgs,
+            isMediaOption,
+            popup,
+          });
+          if (confirmed) {
+            // 轻等前一个弹层收起，避免连续操作多个下拉框时命中旧弹层
+            await this._waitPopupClosed(popup, signal);
+            continue;
+          }
         }
       }
 
-      // 真实点击失败 → React `onChange` 回落（只认 onChange，不认 DOM 改写）。
-      if (triggerReactChange(trigger, choice) && await this._pollSelected(trigger, choice, signal)) {
-        this.log(`  下拉空 ${index + 1} 通过 React onChange 同步`);
-        continue;
+      if (clickedMediaOption) {
+        this.log(`  下拉空 ${index + 1} 媒体选项未能确认与目标一致，保留未完成`);
+        return false;
+      }
+
+      // 真实点击失败 → React `onChange` 回落（必须确认触发器选中文本或图片状态真实变化，禁止假成功）。
+      if (triggerReactChange(trigger, choice)) {
+        const applied =
+          (await this._pollSelected(trigger, choice, signal)) ||
+          (await this._pollReactChangeApplied(trigger, initial, beforeImgs, signal));
+        if (applied) {
+          this.log(`  下拉空 ${index + 1} 通过 React onChange 同步`);
+          continue;
+        }
+        this.log(`  下拉空 ${index + 1} React onChange 未改变占位文本`);
       }
       this.log(`  下拉空 ${index + 1} 未能确认选中，保留未完成`);
       return false;
@@ -937,12 +1138,16 @@ export class V2AnswerExecutor {
     return true;
   }
 
-  private async _pollPopup(trigger: Element, signal?: AbortSignal): Promise<Element | null> {
+  private async _pollPopup(
+    trigger: Element,
+    signal?: AbortSignal,
+    exclude?: ReadonlySet<Element>,
+  ): Promise<Element | null> {
     const start = this._now();
     let attempts = 0;
     for (;;) {
       attempts += 1;
-      const popup = this._findDropdownPopup(trigger);
+      const popup = this._findDropdownPopup(trigger, exclude);
       if (popup) return popup;
       if (signal?.aborted) return null;
       if (attempts > 2000 || this._now() - start >= this._dropdownTimeout) return null;
@@ -954,24 +1159,158 @@ export class V2AnswerExecutor {
     }
   }
 
+  private async _waitPopupClosed(popup: Element, signal?: AbortSignal): Promise<void> {
+    const start = this._now();
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      if (signal?.aborted) return;
+      const hidden =
+        !popup.isConnected ||
+        popup.classList.contains('ant-dropdown-hidden') ||
+        popup.classList.contains('ant-select-dropdown-hidden') ||
+        !isReallyVisible(popup, this.win);
+      if (hidden) return;
+      if (this._now() - start >= 150) return;
+      try {
+        await this._sleepMs(40, signal);
+      } catch {
+        return;
+      }
+    }
+  }
+
+  private _hasImagesChanged(beforeImgs: readonly string[], afterImgs: readonly string[]): boolean {
+    if (afterImgs.length !== beforeImgs.length) return afterImgs.length > 0;
+    return afterImgs.some((src, idx) => !this._sameImageSrc(src, beforeImgs[idx] ?? ''));
+  }
+
+  private _optionIdentityTokens(el: Element): string[] {
+    const attrs = ['data-option-value', 'data-value', 'data-option-id', 'data-key', 'aria-label', 'title'];
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const push = (raw: string) => {
+      const token = normalizeComparable(raw);
+      if (!token || this._isDropdownPlaceholder(token) || seen.has(token)) return;
+      seen.add(token);
+      out.push(token);
+    };
+    const nodes: Element[] = [
+      el,
+      ...el.querySelectorAll(
+        'img, .user-answer-text, .ant-select-selection-item, [class*="selectValue"], [class*="selected"]',
+      ),
+    ];
+    for (const node of nodes) {
+      for (const name of attrs) {
+        push(String(node.getAttribute(name) ?? '').trim());
+      }
+      if (node.tagName === 'IMG') {
+        push(String(node.getAttribute('alt') ?? '').trim());
+      }
+    }
+    return out;
+  }
+
+  private _svgSignatures(el: Element): string[] {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const svg of el.querySelectorAll('svg')) {
+      const useEl = svg.querySelector('use');
+      const href = String(
+        useEl?.getAttribute('href') ?? useEl?.getAttribute('xlink:href') ?? '',
+      ).trim();
+      const signature = href || String(svg.outerHTML ?? '').replace(/\s+/g, '');
+      if (!signature || seen.has(signature)) continue;
+      seen.add(signature);
+      out.push(signature);
+    }
+    return out;
+  }
+
   private async _pollSelected(
     trigger: Element,
     choice: string,
     signal?: AbortSignal,
+    context?: {
+      beforeText: string;
+      beforeImgs: readonly string[];
+      optionText?: string;
+      optionImgs: readonly string[];
+      optionIds?: readonly string[];
+      optionSvgs?: readonly string[];
+      isMediaOption: boolean;
+      popup: Element;
+    },
   ): Promise<boolean> {
     const start = this._now();
     let attempts = 0;
+    const normalizedChoice = normalizeComparable(choice);
     for (;;) {
       attempts += 1;
       if (signal?.aborted) return false;
       const text = this._selectedText(trigger);
-      if (text && normalizeComparable(text) === normalizeComparable(choice)) return true;
-      if (
-        text &&
-        !this._isDropdownPlaceholder(text) &&
-        normalizeComparable(text).includes(normalizeComparable(choice))
-      ) {
-        return true;
+      const normalizedText = normalizeComparable(text);
+      if (!context?.isMediaOption) {
+        if (normalizedChoice && normalizedText === normalizedChoice) return true;
+        if (
+          normalizedChoice &&
+          text &&
+          !this._isDropdownPlaceholder(text) &&
+          normalizedText.includes(normalizedChoice)
+        ) {
+          return true;
+        }
+      } else {
+        const optionText = context.optionText ?? '';
+        if (
+          optionText &&
+          (normalizedText === optionText ||
+            (text && !this._isDropdownPlaceholder(text) && normalizedText.includes(optionText)))
+        ) {
+          return true;
+        }
+        if (!optionText && normalizedChoice && normalizedText === normalizedChoice) {
+          return true;
+        }
+        const afterImgs = this._imageSrcList(trigger);
+        const popupClosed =
+          !context.popup.isConnected ||
+          context.popup.classList.contains('ant-dropdown-hidden') ||
+          context.popup.classList.contains('ant-select-dropdown-hidden') ||
+          !isReallyVisible(context.popup, this.win);
+        if (context.optionImgs.length > 0) {
+          if (afterImgs.length > 0) {
+            const matchedOptionImg = context.optionImgs.some((optSrc) =>
+              afterImgs.some((curSrc) => this._sameImageSrc(curSrc, optSrc)),
+            );
+            if (matchedOptionImg) {
+              const triggerIds = this._optionIdentityTokens(trigger);
+              const idConflicts =
+                Boolean(context.optionIds?.length) &&
+                triggerIds.length > 0 &&
+                !context.optionIds!.some((id) => triggerIds.includes(id));
+              if (!idConflicts) {
+                const alreadyHadSameImg = context.optionImgs.some((optSrc) =>
+                  context.beforeImgs.some((prevSrc) => this._sameImageSrc(prevSrc, optSrc)),
+                );
+                if (!alreadyHadSameImg || popupClosed || !this._isDropdownPlaceholder(text)) {
+                  return true;
+                }
+              }
+            }
+          } else if (context.optionIds?.length) {
+            const triggerIds = this._optionIdentityTokens(trigger);
+            if (context.optionIds.some((id) => triggerIds.includes(id))) return true;
+          }
+        } else {
+          if (context.optionIds?.length) {
+            const triggerIds = this._optionIdentityTokens(trigger);
+            if (context.optionIds.some((id) => triggerIds.includes(id))) return true;
+          }
+          if (context.optionSvgs?.length) {
+            const afterSvgs = this._svgSignatures(trigger);
+            if (context.optionSvgs.some((sig) => afterSvgs.includes(sig))) return true;
+          }
+        }
       }
       if (attempts > 2000 || this._now() - start >= 1000) return false;
       try {
@@ -980,6 +1319,38 @@ export class V2AnswerExecutor {
         return false;
       }
     }
+  }
+
+  private async _pollReactChangeApplied(
+    trigger: Element,
+    beforeText: string,
+    beforeImgs: readonly string[],
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    const start = this._now();
+    const limit = Math.min(400, this._dropdownTimeout);
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      if (signal?.aborted) return false;
+      const text = this._selectedText(trigger);
+      if (text && !this._isDropdownPlaceholder(text)) return true;
+      const afterImgs = this._imageSrcList(trigger);
+      if (this._hasImagesChanged(beforeImgs, afterImgs)) return true;
+      if (
+        beforeText &&
+        this._isDropdownPlaceholder(beforeText) &&
+        text !== beforeText &&
+        Boolean(trigger.querySelector('img, svg, canvas'))
+      ) {
+        return true;
+      }
+      if (this._now() - start >= limit) return false;
+      try {
+        await this._sleepMs(40, signal);
+      } catch {
+        return false;
+      }
+    }
+    return false;
   }
 
   private _selectNativeOption(trigger: Element, choice: string): boolean {
@@ -998,8 +1369,17 @@ export class V2AnswerExecutor {
   private _findDropdownOption(popup: Element, choice: string): Element | null {
     const nodes = this._dropdownOptionNodes(popup);
     const normalized = normalizeComparable(choice);
+    if (!normalized) return null;
     for (const node of nodes) {
       if (normalizeComparable(textOf(node)) === normalized) return node;
+    }
+    for (const node of nodes) {
+      const attrVal =
+        attr(node, 'data-value') ||
+        attr(node, 'data-key') ||
+        attr(node, 'data-option-value') ||
+        attr(node.querySelector('img'), 'alt');
+      if (attrVal && normalizeComparable(attrVal) === normalized) return node;
     }
     for (const node of nodes) {
       const text = normalizeComparable(textOf(node));
