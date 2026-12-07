@@ -285,6 +285,27 @@ class SilentSuccessGuardTests(SolverHelpers, Quiet):
         solver._publish_recover_scope = lambda groups: []
         self.assertEqual(self._run(solver), 'blocked_scope')
 
+    def test_scope_empty_on_text_only_task_is_not_blocked(self):
+        # 实跑日志：Key facts about China / Vocabulary 的范围 0 属于纯正文/讨论任务，
+        # 页面其它分节的题组不应连坐判未确认
+        element = FakeElement()
+        parser = mock.MagicMock()
+        parser.collect_groups.return_value = [
+            {'element': element, 'type': 'single_choice_group', 'kind': 'choice'}
+        ]
+        parser.missing_group_type_count = 0
+        parser.group_type_unknown_count = 0
+        parser.group_container_total = 1
+        parser.unrecognized_containers = []
+        parser.collect_passages.return_value = []
+        solver = self._solver(parser)
+        solver._current_publish_task_name = 'Key facts about China'
+        solver._current_tab = {
+            '_leaf_nodes': [{'nodeId': 'u3g211', 'tabType': 'text'}]}
+        solver._publish_scoped_groups = lambda groups: []
+        solver._publish_recover_scope = lambda groups: []
+        self.assertEqual(self._run(solver), 'done')
+
     def test_scope_empty_after_reading_is_allowed(self):
         # 当前任务已完成正文/音视频时，隔壁小节的题组不能连坐判失败
         element = FakeElement()

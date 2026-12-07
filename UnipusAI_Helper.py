@@ -15684,6 +15684,20 @@ class AISolver:
         except Exception:
             return False
 
+    def _publish_task_leaf_types(self) -> Optional[set]:
+        """当前任务在目录扫描时读到的叶子类型；无快照时返回 None。"""
+        tab = getattr(self, '_current_tab', None) or {}
+        leaves = tab.get('_leaf_nodes') if isinstance(tab, dict) else None
+        if not isinstance(leaves, list) or not leaves:
+            return None
+        return {str(leaf.get('tabType') or '').strip()
+                for leaf in leaves if isinstance(leaf, dict)}
+
+    def _publish_task_allows_empty_scope(self) -> bool:
+        """纯正文/讨论任务不要求页面上存在可作答题组，范围为空是正常形态。"""
+        types = self._publish_task_leaf_types()
+        return bool(types) and types.issubset({'text', 'discussion'})
+
     def _publish_print_skip_diagnostics(self) -> None:
         diag = getattr(self, '_publish_diag', None) or {}
         for item in diag.get('unknown_type', []):
@@ -15809,7 +15823,8 @@ class AISolver:
                 # 只有既没有媒体/正文完成信号、范围内又无题组时才判范围异常。
                 task_done = bool(getattr(self, '_publish_task_media_done', False)
                                  or getattr(self, '_publish_task_reading_done', False))
-                if answerable and not task_done:
+                if (answerable and not task_done
+                        and not self._publish_task_allows_empty_scope()):
                     self._publish_diag_flag('scope_empty')
                     print(f"    [范围] 检测到 {len(groups)} 个题组，但当前任务范围内 0 个；"
                           f"为避免静默成功，本任务保持未确认")
