@@ -706,6 +706,24 @@ class TaskCompletionTests(QuietTests):
             self.assertFalse(m.AISolver._score_is_abnormal(solver, threshold))
             self.assertTrue(m.AISolver._score_is_abnormal(solver, threshold - 1))
 
+    def test_scoped_discussion_iframe_prefers_current_task_group(self):
+        solver = solver_stub()
+        group_iframe = object()
+        other_iframe = object()
+        group = MagicMock()
+        group.find_elements.return_value = [group_iframe]
+        solver.driver.find_elements.return_value = [other_iframe]
+        solver._publish_scoped_groups.return_value = [{'element': other_iframe}]
+        self.assertIs(
+            m.AISolver._publish_scoped_discussion_iframe(solver, [group]), group_iframe)
+
+    def test_post_discussion_without_scoped_group_skips_other_task_iframe(self):
+        solver = solver_stub()
+        solver._discussion_auto_comment_enabled.return_value = True
+        solver._publish_scoped_discussion_groups.return_value = []
+        self.assertEqual(m.AISolver._publish_post_discussion(solver), 'not_present')
+        solver.driver.switch_to.frame.assert_not_called()
+
 
 class QuestionIntegrityTests(QuietTests):
     def test_every_text_and_listening_input_must_be_filled(self):
