@@ -706,6 +706,32 @@ class TaskCompletionTests(QuietTests):
             self.assertFalse(m.AISolver._score_is_abnormal(solver, threshold))
             self.assertTrue(m.AISolver._score_is_abnormal(solver, threshold - 1))
 
+    def test_leaf_verdicts_confirmed_refreshes_status_text_and_display(self):
+        solver = solver_stub()
+        solver._mark_leaf_confirmed.side_effect = lambda tab: (
+            m.AISolver._mark_leaf_confirmed(solver, tab))
+        solver._refresh_tab_display.side_effect = lambda tab: (
+            m.AISolver._refresh_tab_display(solver, tab))
+        key = m.task_key('u1', 'Understanding China / Reading', 'Unlocking creativity')
+        tab = {
+            'l1_title': 'Unlocking creativity', 'section': 'Understanding China / Reading',
+            'unit_label': 'Unit 2', '_unit_id': 'u1', 'is_compulsory': True,
+            'status': 'todo', 'status_text': '未开始', 'is_scored': False, 'score': None,
+            'display': '[必修] · Unit 2 · Understanding China / Reading · '
+                       'Unlocking creativity · 未开始 · 不计分',
+            '_leaf_nodes': [{'nodeId': 'a', 'tabType': 'text', 'finishProgress': 100}],
+        }
+        solver._read_leaf_progress_from_platform.return_value = {key: {'a': 100}}
+        solver._read_row_statuses_from_platform.return_value = {key: 'done'}
+        verdicts = m.AISolver._leaf_verdicts(
+            solver, [tab], 'https://ucloud.unipus.cn/app/cmgt/resource-detail/1')
+        self.assertTrue(verdicts[0]['confirmed'])
+        self.assertEqual(tab['status'], 'done')
+        self.assertEqual(tab['status_text'], '已完成')
+        self.assertIn('· 已完成', tab['display'])
+        self.assertNotIn('· 未开始', tab['display'])
+        self.assertIn('· 不计分', tab['display'])
+
 
 class QuestionIntegrityTests(QuietTests):
     def test_every_text_and_listening_input_must_be_filled(self):

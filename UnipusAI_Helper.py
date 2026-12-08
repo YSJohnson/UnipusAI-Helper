@@ -78,12 +78,14 @@ from unipus_helper.answer_api import OfficialAnswerProvider
 from unipus_helper.audio_recognizer import AudioTranscriber
 from unipus_helper.browser import DEFAULT_BROWSER, driver_api, get_spec, normalize_browser, quit_driver
 from unipus_helper.environment_checker import EnvironmentChecker
-from unipus_helper.course_catalog import describe_directory_page_state, select_course_unit
+from unipus_helper.course_catalog import (CourseCatalogMixin, describe_directory_page_state,
+                                          select_course_unit)
 from unipus_helper.record_skip import (normalize_skip_record_mode,
                                        should_skip_publish_group_fast,
                                        should_skip_record_question)
 from unipus_helper.task_grading import (READ_GRADING_JS, build_leaf_index, leaf_detail_rows,
                                         leaf_excluded_text, leaf_pending_text, row_status_text,
+                                        grading_text, score_text,
                                         summarize_automatable_completion,
                                         summarize_leaf_completion, task_key)
 from openai import OpenAI
@@ -11449,6 +11451,7 @@ class AISolver:
                 else:
                     tab['status'] = 'done'
                     tab['status_text'] = '已完成'
+                    self._refresh_tab_display(tab)
                     tab['session_score'] = score
                     if score is not None:
                         tab['score'] = score
@@ -11591,10 +11594,33 @@ class AISolver:
                   f"（discussion/多媒体上传等，详见各任务叶子明细）")
         return confirmed
 
+    def _refresh_tab_display(self, tab):
+        """状态变化后同步刷新展示串，避免列表仍显示扫描时的旧状态。"""
+        try:
+            display = CourseCatalogMixin._format_task_display(
+                tab.get('is_compulsory'),
+                tab.get('unit_label', ''),
+                tab.get('section', ''),
+                tab.get('l1_title', ''),
+                tab.get('status_text', ''),
+            )
+            display += f" · {grading_text(tab.get('is_scored'))}"
+            if tab.get('score') is not None:
+                display += f" · 已有 {score_text(tab.get('score'))} 分"
+        except Exception:
+            return
+        tab['display'] = display
+
+    def _mark_leaf_confirmed(self, tab):
+        tab['status'] = 'done'
+        tab['status_text'] = '已完成'
+        self._refresh_tab_display(tab)
+
     def _mark_leaf_unconfirmed(self, tab, on_task_unconfirmed, failed_tasks, reason):
         """统一把待核对任务降级为“待确认”，并保留用户勾选。"""
         tab['status'] = 'unknown'
         tab['status_text'] = '待确认'
+        self._refresh_tab_display(tab)
         tab['skip_reason'] = 'unverified'
         tab['unverified_reason'] = reason
         failed_tasks.append(tab.get('display') or tab.get('l1_title', ''))
@@ -11701,6 +11727,8 @@ class AISolver:
                 tab['_leaf_summary'] = self._leaf_summary_payload(
                     rows, automatable['excluded'], confirmed, 'platform',
                     f'平台行状态：{row_status_text(row_status)}', row_status)
+                if confirmed:
+                    self._mark_leaf_confirmed(tab)
                 verdicts.append({'tab': tab, 'confirmed': confirmed})
                 continue
             if leaves is None:
@@ -11739,6 +11767,8 @@ class AISolver:
             tab['_leaf_summary'] = self._leaf_summary_payload(
                 rows, automatable['excluded'], confirmed, 'leaves',
                 '叶子进度（平台行状态未取到）')
+            if confirmed:
+                self._mark_leaf_confirmed(tab)
             verdicts.append({'tab': tab, 'confirmed': confirmed})
         return verdicts
 
