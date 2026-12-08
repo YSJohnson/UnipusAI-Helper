@@ -187,6 +187,8 @@ export function classifyPage(url?: string | null, doc?: Document | null): PageKi
   const host = parsed.hostname.toLowerCase();
   const target = safeDocument(doc);
 
+  if (host === 'sso.unipus.cn') return 'sso';
+
   // U 校园 AI 版（uai）与 U 云（ucloud）同域族：登录态首页 / 课程目录也可能在 uai 下，
   // 因此只有 `/sso`、`/login` 路径或真实登录表单才算登录页（优先级不可调换）。
   if (host === 'uai.unipus.cn' || host === 'ucloud.unipus.cn') {
