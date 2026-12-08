@@ -419,6 +419,18 @@ function isCssRecordIconVisible(row: Element, win: Window | null): boolean {
   return isReallyVisible(icon, win);
 }
 
+function isCssRoleButtonSelected(btn: Element): boolean {
+  const rawClass =
+    typeof (btn as HTMLElement).className === 'string'
+      ? (btn as HTMLElement).className
+      : (btn.getAttribute('class') ?? '');
+  return (
+    /active|selected|checked|current/i.test(rawClass) ||
+    btn.getAttribute('aria-selected') === 'true' ||
+    btn.getAttribute('aria-pressed') === 'true'
+  );
+}
+
 async function solveCssRolePlay(
   cssRoot: Element,
   deps: RolePlayDeps,
@@ -433,9 +445,48 @@ async function solveCssRolePlay(
     return false;
   }
 
-  const activeRole = textOf(cssRoot.querySelector('[class*="role-play--roleShow"]'));
-  const allRows = [...cssRoot.querySelectorAll('li[class*="role-play--item"]')];
+  let allRows = [...cssRoot.querySelectorAll('li[class*="role-play--item"]')];
   if (!allRows.length) return false;
+  let activeRole = textOf(cssRoot.querySelector('[class*="role-play--roleShow"]'));
+  if (!activeRole) {
+    const handleBox = cssRoot.querySelector('[class*="role-play--handle-box"]');
+    const inlineRoleBtns = handleBox
+      ? queryAll(handleBox, '.js-role, [class*="role-play--role-"]', win)
+      : [];
+    const preselectedBtn = inlineRoleBtns.find((btn) => isCssRoleButtonSelected(btn));
+    if (preselectedBtn) {
+      activeRole = textOf(preselectedBtn);
+    } else {
+      const hasHiddenOtherScore = allRows.some(
+        (row) =>
+          (row.querySelector('[class*="role-play--score"]') as HTMLElement | null)?.style
+            ?.visibility === 'hidden',
+      );
+      if (!hasHiddenOtherScore && inlineRoleBtns.length > 0) {
+        const chosenBtn = inlineRoleBtns[0];
+        const chosenName = textOf(chosenBtn);
+        if (chosenName) {
+          safeClick(chosenBtn, win) || jsMouseClick(chosenBtn, win);
+          activeRole = chosenName;
+          log(`   自动选择角色扮演角色：${chosenName}`);
+          await waitUntil(
+            deps,
+            () =>
+              Boolean(cssRoot.querySelector('[class*="role-play--roleShow"]')) ||
+              isCssRoleButtonSelected(chosenBtn) ||
+              [...cssRoot.querySelectorAll('li[class*="role-play--item"]')].some(
+                (row) =>
+                  (row.querySelector('[class*="role-play--score"]') as HTMLElement | null)
+                    ?.style?.visibility === 'hidden',
+              ),
+            Math.min(1500, deps.cardTimeoutMs ?? 1500),
+            50,
+          );
+          allRows = [...cssRoot.querySelectorAll('li[class*="role-play--item"]')];
+        }
+      }
+    }
+  }
   const targetRows = allRows.filter((row) => {
     const scoreEl = row.querySelector('[class*="role-play--score"]') as HTMLElement | null;
     const isMyTurn = !scoreEl || scoreEl.style?.visibility !== 'hidden';

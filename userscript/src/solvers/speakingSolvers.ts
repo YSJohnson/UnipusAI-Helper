@@ -467,7 +467,12 @@ function isVocabularyItem(question: Question): boolean {
 }
 
 function isRolePlayQuestion(question: Question): boolean {
-  if (question.element?.querySelector('.role-play-wrapper')) return true;
+  if (
+    question.element?.matches?.('[class*="role-play--role-play-container"]') ||
+    question.element?.querySelector('.role-play-wrapper, [class*="role-play--role-play-container"]')
+  ) {
+    return true;
+  }
   return recordItems(question).some((item) => item.role_play === true);
 }
 
