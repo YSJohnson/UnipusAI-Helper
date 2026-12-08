@@ -1247,6 +1247,21 @@ function textOf(element: Element): string {
 /**
  * v3 任务边界：支持题块锚点与标题区间锚点，越界时 `select` 返回 `null`。
  */
+function findFollowingPeerHeading(start: Element, doc: Document): Element | null {
+  if (!/^H[1-6]$/i.test(start.tagName)) return null;
+  const root = start.closest('.editor-content') ?? doc.body;
+  if (!root) return null;
+  const rank = headingLevel(start);
+  return (
+    [...root.querySelectorAll(HEADING_SELECTOR)].find(
+      (heading) =>
+        !heading.closest(GROUP_SELECTOR) &&
+        headingLevel(heading) <= rank &&
+        following(start, heading),
+    ) ?? null
+  );
+}
+
 export class PublishTaskScope {
   documentUrl: string;
   startAnchor: string;
@@ -1380,15 +1395,7 @@ export class PublishTaskScope {
       throw new Error('当前任务锚点不是可识别的章节标题或题块');
     }
 
-    const root = start.closest('.editor-content') ?? target.body;
-    const rank = headingLevel(start);
-    const headings = root ? [...root.querySelectorAll(HEADING_SELECTOR)] : [];
-    const end = headings.find(
-      (heading) =>
-        !heading.closest(GROUP_SELECTOR) &&
-        headingLevel(heading) <= rank &&
-        following(start, heading),
-    );
+    const end = findFollowingPeerHeading(start, target);
     const endAnchor = end ? anchorOf(end) : '';
     if (end && !endAnchor) throw new Error('下一任务标题缺少定位锚点');
     return new PublishTaskScope({
@@ -1420,8 +1427,13 @@ export class PublishTaskScope {
     if (this.documentUrl && currentUrl !== this.documentUrl) return null;
 
     const start = this.startAnchor ? findAnchor(target, this.startAnchor) : null;
-    const end = this.endAnchor ? findAnchor(target, this.endAnchor) : null;
+    let end = this.endAnchor ? findAnchor(target, this.endAnchor) : null;
     if ((this.startAnchor && !start) || (this.endAnchor && !end)) return null;
+    // 捕获范围时下一同级/上级标题尚未懒加载（endAnchor 为空），选择时动态补算上界，
+    // 防止滚动渲染出后续章节后跨节误触（如 Vocabulary 越界进入 Unit test）。
+    if (!end && start && !this.blockOnly) {
+      end = findFollowingPeerHeading(start, target);
+    }
     if (end && start && !following(start, end)) return null;
 
     const out: T[] = [];

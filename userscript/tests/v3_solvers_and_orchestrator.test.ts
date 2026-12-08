@@ -1437,6 +1437,62 @@ describe('TaskOrchestrator', () => {
     expect(result.outcome).toBe('done');
     expect(logs.join('\n')).toContain(`官方答案接口未命中：${reason}`);
   });
+
+  it('does not enter Unit test quiz when Unit test heading and quiz-paper-link mount lazily after capturing Vocabulary scope', async () => {
+    const { win, doc } = createWindow(`
+      <div class="editor-content">
+        <h2 data-lexical-node-type="heading" data-lexical-node-anchor="vocab" id="vocab">Vocabulary</h2>
+        <div data-lexical-node-type="insert-video"><video id="vocab-vid"></video></div>
+      </div>
+    `);
+    const vid = doc.getElementById('vocab-vid') as HTMLVideoElement;
+    let ended = false;
+    vid.play = (() => {
+      ended = true;
+      return Promise.resolve();
+    }) as HTMLVideoElement['play'];
+    vid.pause = (() => undefined) as HTMLVideoElement['pause'];
+    Object.defineProperty(vid, 'duration', { configurable: true, value: 5 });
+    Object.defineProperty(vid, 'ended', { configurable: true, get: () => ended });
+
+    // 捕获 Vocabulary 范围时 Unit test 尚未渲染（endAnchor 为空）
+    const scope = PublishTaskScope.capture(doc, 'vocab');
+    expect(scope.endAnchor).toBe('');
+
+    // 随后懒加载出同级标题 Unit test 与测验入口卡片
+    const editor = doc.querySelector('.editor-content')!;
+    const unitTest = doc.createElement('h2');
+    unitTest.setAttribute('data-lexical-node-type', 'heading');
+    unitTest.setAttribute('data-lexical-node-anchor', 'unit-test');
+    unitTest.textContent = 'Unit test';
+    const quizLink = doc.createElement('div');
+    quizLink.setAttribute('data-lexical-node-type', 'quiz-paper-link');
+    quizLink.textContent = '进入测试';
+    let quizClicked = false;
+    quizLink.addEventListener('click', () => {
+      quizClicked = true;
+    });
+    editor.append(unitTest, quizLink);
+
+    const clock = fakeClock();
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      doc,
+      aiClient: { enabled: true, ask: async () => 'A' },
+      sleepFn: (ms) => clock.sleepFn(ms),
+      now: clock.now,
+    });
+    const res = await orchestrator.solveV3InDocument({
+      doc,
+      win,
+      scope,
+      mediaTimeoutMs: 1000,
+      mediaPollMs: 50,
+    });
+    expect(res.outcome).toBe('done');
+    expect(quizClicked).toBe(false);
+  });
 });
 
 // --------------------------------------------------------------------------- //
