@@ -212,28 +212,39 @@ ApplicationWindow {
                 }
             }
             CourseOverview {
-                objectName: "courseOverview"; visible: window.currentPage === 0
+                objectName: "courseOverview"; visible: window.currentPage === 0 && !window.compactHeight
                 Layout.fillWidth: true; Layout.bottomMargin: window.compactHeight ? 12 : 16
                 counts: summary.counts
                 leafCounts: summary.leaves || ({ done: 0, pending: 0, total: 0, excluded: 0 })
                 compact: window.width < 1100 || window.compactHeight
             }
             Rectangle {
-                objectName: "uploadSummary"
-                visible: window.currentPage === 0 && window.uploadTasks.length > 0
+                id: uploadSummary; objectName: "uploadSummary"
+                readonly property int uploadCount: window.uploadTasks.length
+                readonly property bool inlineDetail: uploadCount > 0 && uploadCount <= 2
+                readonly property int detailMaxHeight: window.compactHeight ? 120 : 168
+                visible: window.currentPage === 0 && uploadCount > 0
                 Layout.fillWidth: true; Layout.bottomMargin: window.compactHeight ? 12 : 16
-                implicitHeight: uploadColumn.implicitHeight + 20
+                implicitHeight: 20 + uploadTitleRow.implicitHeight + (inlineDetail ? 4 + uploadDetail.height : 0)
                 color: Theme.surface; radius: 10; border.color: Theme.warning
-                ColumnLayout {
+                Column {
                     id: uploadColumn
-                    anchors.fill: parent; anchors.margins: 10; spacing: 4
+                    anchors.fill: parent; anchors.margins: 10
+                    spacing: uploadSummary.inlineDetail ? 4 : 0
                     RowLayout {
-                        Layout.fillWidth: true; spacing: 8
+                        id: uploadTitleRow
+                        width: uploadColumn.width; height: implicitHeight; spacing: 8
                         UiText {
                             objectName: "uploadSummaryTitle"
-                            text: "需你手动上传：" + window.uploadTasks.length + " 个任务"
+                            text: "需你手动上传：" + uploadSummary.uploadCount + " 个任务"
                             color: Theme.warning; font.pixelSize: 14; font.weight: Font.DemiBold
                             Layout.fillWidth: true
+                        }
+                        ActionButton {
+                            objectName: "toggleUploadSummary"; visible: uploadSummary.uploadCount > 2
+                            text: "展开"; quiet: true; implicitHeight: 28
+                            hint: "打开待上传任务明细，可滚动查看全部条目与上次检测时间"
+                            onClicked: uploadPopup.open()
                         }
                         ActionButton {
                             objectName: "clearPendingUploads"; text: "清除待上传标记"
@@ -242,15 +253,71 @@ ApplicationWindow {
                             onClicked: workbench.clearPendingUploads()
                         }
                     }
-                    Repeater {
-                        model: window.uploadTasks
-                        UiText {
-                            Layout.fillWidth: true; Layout.minimumWidth: 0
-                            text: modelData.unit + " / " + modelData.title + " / " + modelData.section
-                                  + (modelData.lastSeen ? "　上次检测：" + modelData.lastSeen : "")
-                                  + ((modelData.notes && modelData.notes.length > 0)
-                                     ? "　其他未完成：" + modelData.notes.join("；") : "")
-                            color: Theme.secondary; font.pixelSize: 12
+                    Flickable {
+                        id: uploadDetail; objectName: "uploadDetail"
+                        width: uploadColumn.width
+                        height: uploadSummary.inlineDetail
+                                ? Math.min(uploadSummary.uploadCount * 20 + 4, uploadSummary.detailMaxHeight) : 0
+                        visible: uploadSummary.inlineDetail
+                        contentWidth: width; contentHeight: uploadDetailContent.implicitHeight
+                        clip: true; boundsBehavior: Flickable.StopAtBounds
+                        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                        ColumnLayout {
+                            id: uploadDetailContent; objectName: "uploadDetailContent"
+                            width: uploadDetail.width; spacing: 4
+                            Repeater {
+                                model: window.uploadTasks
+                                UiText {
+                                    Layout.fillWidth: true; Layout.minimumWidth: 0
+                                    text: modelData.unit + " / " + modelData.title + " / " + modelData.section
+                                          + (modelData.lastSeen ? "　上次检测：" + modelData.lastSeen : "")
+                                          + ((modelData.notes && modelData.notes.length > 0)
+                                             ? "　其他未完成：" + modelData.notes.join("；") : "")
+                                    color: Theme.secondary; font.pixelSize: 12
+                                }
+                            }
+                        }
+                    }
+                }
+                Popup {
+                    id: uploadPopup; objectName: "uploadPopup"
+                    parent: window.contentItem
+                    anchors.centerIn: parent
+                    width: Math.min(760, window.width - 80)
+                    height: Math.min(420, window.height - 120)
+                    modal: false; closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+                    padding: 16
+                    background: Rectangle { color: Theme.surface; radius: 12; border.color: Theme.line }
+                    contentItem: ColumnLayout {
+                        spacing: 8
+                        RowLayout {
+                            Layout.fillWidth: true; spacing: 8
+                            UiText {
+                                objectName: "uploadPopupTitle"
+                                text: "待上传任务明细：" + uploadSummary.uploadCount + " 个"
+                                color: Theme.warning; font.pixelSize: 15; font.weight: Font.DemiBold
+                                Layout.fillWidth: true
+                            }
+                            ActionButton {
+                                objectName: "closeUploadPopup"; iconName: "close"; quiet: true
+                                hint: "关闭明细（Esc）"
+                                onClicked: uploadPopup.close()
+                            }
+                        }
+                        ListView {
+                            id: uploadPopupList; objectName: "uploadPopupList"
+                            Layout.fillWidth: true; Layout.fillHeight: true; Layout.minimumHeight: 0
+                            clip: true; model: window.uploadTasks; spacing: 6
+                            boundsBehavior: Flickable.StopAtBounds
+                            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                            delegate: UiText {
+                                width: uploadPopupList.width
+                                text: modelData.unit + " / " + modelData.title + " / " + modelData.section
+                                      + (modelData.lastSeen ? "　上次检测：" + modelData.lastSeen : "")
+                                      + ((modelData.notes && modelData.notes.length > 0)
+                                         ? "　其他未完成：" + modelData.notes.join("；") : "")
+                                color: Theme.secondary; font.pixelSize: 12
+                            }
                         }
                     }
                 }
@@ -307,7 +374,7 @@ ApplicationWindow {
             }
             Rectangle {
                 objectName: "taskSurface"; visible: window.currentPage === 0
-                Layout.fillWidth: true; Layout.fillHeight: true; Layout.minimumHeight: 0; Layout.minimumWidth: 0
+                Layout.fillWidth: true; Layout.fillHeight: true; Layout.minimumHeight: 180; Layout.minimumWidth: 0
                 color: Theme.surface; radius: 12; border.color: Theme.line
                 ColumnLayout {
                     anchors.fill: parent; anchors.margins: 1; spacing: 0
