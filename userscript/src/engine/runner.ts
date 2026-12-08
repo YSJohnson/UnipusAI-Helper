@@ -26,7 +26,7 @@ import {
 import { isAiConfigured, loadConfig, saveConfig, validateConfig } from '../core/config';
 import { gmRequestArrayBuffer } from '../core/gm';
 import { openIdFromToken, readLiveToken } from '../api/token';
-import { Logger } from '../core/logger';
+import { extractConfigSecrets, Logger } from '../core/logger';
 import { sleep } from '../core/py';
 import { installVirtualMicHook, setBackgroundGuardEventAllowance } from '../browser/bootstrap';
 import {
@@ -833,13 +833,6 @@ export class AppRunner {
         persist: options.persistLogs !== false,
         persistScope: this.tabId,
         now: sessionNow,
-        secrets: [
-          this._config.api_key,
-          this._config.token_full,
-          this._config.stt_api_key,
-          this._config.tts_api_key,
-          this._config.answer_api_secret,
-        ],
       });
     this._logger.setConfig(this._config);
     this._unsubscribeLogger = this._logger.subscribe(() => this.notify());
@@ -967,15 +960,7 @@ export class AppRunner {
   }
 
   private _snapshotSecrets(): string[] {
-    return [
-      this._config.api_key,
-      this._config.token_full,
-      this._config.stt_api_key,
-      this._config.tts_api_key,
-      this._config.answer_api_secret,
-    ]
-      .map((secret) => String(secret ?? '').trim())
-      .filter(Boolean);
+    return extractConfigSecrets(this._config);
   }
 
   private _officialAnswerSnapshot(): Record<string, unknown> | null {
@@ -3183,13 +3168,7 @@ export function attachIframeWorker(
       win: pageWin,
       pageKind: classifyPage(currentHref(pageWin), pageDoc),
       logs: logger.snapshot(),
-      secrets: [
-        workerConfig.api_key,
-        workerConfig.token_full,
-        workerConfig.stt_api_key,
-        workerConfig.tts_api_key,
-        workerConfig.answer_api_secret,
-      ].filter(Boolean),
+      secrets: extractConfigSecrets(workerConfig),
     }),
   );
 

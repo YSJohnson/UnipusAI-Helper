@@ -1151,6 +1151,48 @@ describe('WorkbenchUI', () => {
     ui.destroy();
   });
 
+  it('redacts URL query tokens, JWTs and secrets inside sanitizedHtml and snapshot text fields', () => {
+    const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyMTIzIn0.sigValueXYZ';
+    const apiSecret = 'sk-live-secret-123456';
+    ctx.doc.title = `Unit 7 https://ucloud.unipus.cn/app?ticket=ST-999 ${apiSecret}`;
+    const page = ctx.doc.createElement('div');
+    page.className = 'layout-container';
+    page.innerHTML =
+      `<iframe src="https://bbs.unipus.cn/embed?ticket=ST-abc&amp;token=${jwt}"></iframe>` +
+      `<a href="https://cdn.unipus.cn/a.mp3?sign=secret-sig" data-auth="${jwt}">audio</a>` +
+      `<div class="question-common-abs-directions">See https://ucloud.unipus.cn/doc?token=xyz and ${apiSecret}</div>` +
+      `<p>Bearer ${jwt} key=${apiSecret}</p>`;
+    ctx.doc.body.appendChild(page);
+
+    const snapshot = capturePageStructureSnapshot({
+      doc: ctx.doc,
+      win: ctx.win,
+      pageKind: 'player_v2',
+      secrets: [apiSecret],
+      logs: [
+        {
+          id: 1,
+          time: '10:00:00',
+          message: `request https://api.example.com/v1?key=${apiSecret} ${jwt}`,
+          level: 'info',
+        },
+      ],
+    });
+
+    const serialized = JSON.stringify(snapshot);
+    expect(serialized).not.toContain('ST-abc');
+    expect(serialized).not.toContain('ST-999');
+    expect(serialized).not.toContain('secret-sig');
+    expect(serialized).not.toContain(jwt);
+    expect(serialized).not.toContain(apiSecret);
+    expect(snapshot.sanitizedHtml).toContain('https://bbs.unipus.cn/embed?<redacted>');
+    expect(snapshot.sanitizedHtml).toContain('https://cdn.unipus.cn/a.mp3?<redacted>');
+    expect(snapshot.sanitizedHtml).toContain('<redacted-jwt>');
+    expect(snapshot.sanitizedHtml).toContain('<redacted>');
+    expect(snapshot.title).toContain('https://ucloud.unipus.cn/app?<redacted>');
+    expect(snapshot.recentLogs[0].message).toContain('https://api.example.com/v1?<redacted>');
+  });
+
   it('persists collapsed / position / hidden state and resets position', () => {
     expect(PANEL_STORAGE_KEY).toBe('unipus.panel.v1');
     const { ui, shadow } = mount();

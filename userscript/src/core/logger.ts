@@ -28,13 +28,24 @@ export function logLevel(message: string): LogLevel {
 }
 
 const SEPARATOR_RE = /^[\s=*\-–—_]+$/;
-const SECRET_KEYS = [
+export const CONFIG_SECRET_KEYS = [
   'api_key',
   'token_full',
+  'answer_api_secret',
   'stt_api_key',
+  'stt_tencent_secret_id',
   'stt_tencent_secret_key',
   'tts_api_key',
 ] as const;
+
+export function extractConfigSecrets(config: Partial<UserConfig> | null | undefined): string[] {
+  if (!config) return [];
+  return [
+    ...new Set(
+      CONFIG_SECRET_KEYS.map((key) => String(config[key] ?? '').trim()).filter(Boolean),
+    ),
+  ];
+}
 
 export interface LoggerOptions {
   maxEntries?: number;
@@ -120,6 +131,8 @@ export class Logger {
   private readonly _now: () => number;
   private _entries: LogEntry[] = [];
   private _id = 0;
+  private _configSecrets: string[] = [];
+  private _extraSecrets: string[] = [];
   private _secrets: string[] = [];
   private _subscribers = new Set<LogSubscriber>();
 
@@ -285,16 +298,23 @@ export class Logger {
     this._writePersistedStore(store);
   }
 
-  /** 用配置刷新脱敏 secrets 与 debug 开关。 */
+  private _rebuildSecrets(): void {
+    this._secrets = [...new Set([...this._configSecrets, ...this._extraSecrets])].sort(
+      (a, b) => b.length - a.length,
+    );
+  }
+
+  /** 用配置刷新脱敏 secrets 与 debug 开关（保留外部显式注入的额外 secrets）。 */
   setConfig(config: Partial<UserConfig> | null | undefined): void {
     if (!config) return;
     if (typeof config.debug_mode === 'boolean') this.debugMode = config.debug_mode;
-    const secrets = SECRET_KEYS.map((key) => String(config[key] ?? '').trim()).filter(Boolean);
-    this.setSecrets(secrets);
+    this._configSecrets = extractConfigSecrets(config);
+    this._rebuildSecrets();
   }
 
   setSecrets(secrets: readonly string[]): void {
-    this._secrets = [...new Set(secrets.map((secret) => String(secret ?? '')).filter(Boolean))];
+    this._extraSecrets = [...new Set(secrets.map((secret) => String(secret ?? '')).filter(Boolean))];
+    this._rebuildSecrets();
   }
 
   redact(message: string): string {
