@@ -9,7 +9,7 @@
 
 import type { BlankItem, LinkItem, OptionItem, Question, RecordItem } from '../types/models';
 import { QuestionType } from '../types/models';
-import { cleanText, elementText, isReallyVisible } from '../browser/domUtils';
+import { cleanText, isReallyVisible } from '../browser/domUtils';
 import { sleep } from '../core/py';
 import { isSelectedCssClasses } from './v2Parser';
 
@@ -172,8 +172,47 @@ function classOf(element: Element | null | undefined): string {
   return element?.getAttribute('class') ?? '';
 }
 
+function isExplicitlyHiddenNode(node: Element, win?: Window | null): boolean {
+  if (node.hasAttribute('hidden')) return true;
+  if (String(node.getAttribute('aria-hidden') ?? '').toLowerCase() === 'true') return true;
+  const tag = node.tagName.toUpperCase();
+  if (tag === 'SCRIPT' || tag === 'STYLE') return true;
+  const inlineDisplay = (node as HTMLElement).style?.display;
+  if (inlineDisplay === 'none') return true;
+  try {
+    const view = win ?? node.ownerDocument?.defaultView ?? null;
+    const cs = view?.getComputedStyle ? view.getComputedStyle(node) : null;
+    if (cs && cs.display === 'none') return true;
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
+function visibleSubtreeText(element: Element, win: Window | null): string {
+  const parts: string[] = [];
+  const walk = (node: Node): void => {
+    if (node.nodeType === 3) {
+      if (node.nodeValue) parts.push(node.nodeValue);
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    if (isExplicitlyHiddenNode(node as Element, win)) return;
+    for (const child of node.childNodes) walk(child);
+  };
+  walk(element);
+  return parts.join('');
+}
+
 export function textOf(element: Element | null | undefined): string {
-  return element ? cleanText(elementText(element) || element.textContent || '') : '';
+  if (!element) return '';
+  const win = element.ownerDocument?.defaultView ?? null;
+  for (let cur: Element | null = element; cur; cur = cur.parentElement) {
+    if (isExplicitlyHiddenNode(cur, win)) return '';
+  }
+  const direct = (element as HTMLElement).innerText;
+  if (typeof direct === 'string' && direct.trim()) return cleanText(direct);
+  return cleanText(visibleSubtreeText(element, win));
 }
 
 function queryAll(root: ParentNode, selector: string, win?: Window | null): Element[] {
