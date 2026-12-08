@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <img alt="Userscript" src="https://img.shields.io/badge/userscript-v0.1.6%20Beta-007AFF">
+  <img alt="Userscript" src="https://img.shields.io/badge/userscript-v0.1.7%20Beta-007AFF">
   <img alt="Desktop" src="https://img.shields.io/badge/desktop-v3.9.23-2561C7">
   <img alt="Manager" src="https://img.shields.io/badge/manager-Tampermonkey%20%7C%20ScriptCat-43B02A">
   <img alt="AI" src="https://img.shields.io/badge/api-OpenAI%20Compatible-111111">
@@ -28,9 +28,9 @@
 ## 版本选型
 
 > [!IMPORTANT]
-> **油猴脚本版（`v0.1.6`）** 是后续主线版本，零环境依赖、装好即用；目前仍处于早期迭代阶段，与 Python 桌面版同步维护，后期将全面转向油猴脚本版。欢迎提前使用并通过 Issue 反馈问题。
+> **油猴脚本版（`v0.1.7`）** 是后续主线版本，零环境依赖、装好即用；目前仍处于早期迭代阶段，与 Python 桌面版同步维护，后期将全面转向油猴脚本版。欢迎提前使用并通过 Issue 反馈问题。
 
-| 对比项 | 油猴脚本版（`v0.1.6`） | Python 桌面版（`v3.9.23`） |
+| 对比项 | 油猴脚本版（`v0.1.7`） | Python 桌面版（`v3.9.23`） |
 | --- | --- | --- |
 | **适用场景** | **推荐首选**，开箱即用 | 需要本地离线 Whisper 转写或本地 TTS |
 | **运行依赖** | 浏览器 + Tampermonkey / ScriptCat | Python 3.9+、Selenium、FFmpeg、浏览器驱动 |
@@ -369,11 +369,11 @@ UnipusAI-Helper/
 
 最新版本重点摘要（完整条目与历史版本详见 [CHANGELOG.md](CHANGELOG.md)）：
 
-### Userscript v0.1.6（2026-12-08）
+### Userscript v0.1.7（2026-12-08）
 
-- `[fix]` 补齐 v3 `PublishTaskScope` 懒加载标题上界动态补算，并修复阅读题组内嵌媒体漏播与 `idleReveals` 守卫失效问题
-- `[fix]` 放宽提交回执判定以兼容 `{ code: 200 }` / `{ success: true }` 与页面明确成功提示，补齐单元测试无「答题卡共计」文案时的题数核对回退
-- `[fix]` 修复目录占位「已锁定」误判、重做同分回执漏判与纯视频页滑块/页眉控件误杀，并清理重复签名逻辑
+- `[fix]` 统一 v3 普通作答路径小题数校验、单元测预扫描、`groupKey` 与结构快照统计改用 `topLevelQuestionNodes`，修复选词填空词库芯片触发「小题数不符」的问题（[#162](https://github.com/YSJohnson/UnipusAI-Helper/issues/162)）
+- `[fix]` 补齐 v2 `dialog-follow` 对话挖空口语题容器识别、Fiber 原声/参考句提取与录音态判定，修复停录误二次点击及原声缺失误判（[#161](https://github.com/YSJohnson/UnipusAI-Helper/issues/161)）
+- `[fix]` 优化目录切换单元的旧任务可见性过滤，并将单元列表等待上限提高至 20s、为切单元后的延迟任务渲染补充短轮询窗口（[#161](https://github.com/YSJohnson/UnipusAI-Helper/issues/161)）
 
 ### Python 桌面版 v3.9.23（2026-12-08）
 

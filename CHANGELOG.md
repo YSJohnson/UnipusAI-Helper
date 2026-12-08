@@ -4,6 +4,18 @@
 
 ---
 
+## Userscript v0.1.7（2026-12-08）
+
+修复 v3 选词填空词库芯片导致的小题数不符拦截、v2 `dialog-follow` 对话挖空口语题解析与录音停录误判，以及目录加载与切单元稳态问题。
+
+- `[fix]` `TaskOrchestrator.solveV3InDocument` 的小题数校验与单元测试预扫描、`PublishQuestionParser.groupKey` 及 `domSnapshot.captureV3` 统一改用 `topLevelQuestionNodes`，避免选词填空词库芯片（`[data-option-value]`）及嵌套 `[data-question-id]` 被误计为小题触发「小题数不符」（[#162](https://github.com/YSJohnson/UnipusAI-Helper/issues/162)）
+- `[fix]` `blankSpeaking` 新增 `extractFiberRecordAudioUrl` 提取 `contents[].relevance[].path` 中的待录角色原声并扩展 `extractFiberReferenceText` 支持 `recordConfig` 与 `rule` 参考句；`v2Parser` 将 `.dialog-follow-question-wrapper` 纳入录音题容器与单按钮对话上下文，在已有原声 URL 时不再误标 `needs_speech_script`（[#161](https://github.com/YSJohnson/UnipusAI-Helper/issues/161)）
+- `[fix]` `speakingSolvers` 新增 `recordActiveState`，优先读取 React Fiber `isRecording` 并排除空闲态 0 进度环（`stroke-dashoffset="0"`），修复录音结束时误触发二次点击的问题（[#161](https://github.com/YSJohnson/UnipusAI-Helper/issues/161)）
+- `[fix]` `courseCatalog.selectCourseUnit` 仅统计当前可见旧任务节点；`navigator.openCatalogTask` 将单元列表等待上限提高至 20s 并在切单元后为延迟渲染任务补充短轮询窗口，提升批量处理稳态（[#161](https://github.com/YSJohnson/UnipusAI-Helper/issues/161)）
+- **致谢**：感谢 [@canye1949](https://github.com/canye1949)（[#162](https://github.com/YSJohnson/UnipusAI-Helper/issues/162)）与 [@qqwe99176-art](https://github.com/qqwe99176-art)（[#161](https://github.com/YSJohnson/UnipusAI-Helper/issues/161)）。
+
+---
+
 ## Userscript v0.1.6（2026-12-08）
 
 修复近期合并后出现的 v3 任务作用域越界、提交回执与单元测试答题卡过严校验、目录占位锁定误判及 v2 纯视频边界干扰问题。
