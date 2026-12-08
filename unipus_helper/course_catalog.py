@@ -11,6 +11,7 @@ from .task_grading import (READ_GRADING_JS, assign_task_records, attach_task_lea
                            build_leaf_index, build_record_index, build_unit_names,
                            find_unlinked_study_records, format_unlinked_study_record_warnings,
                            grading_text, score_text)
+from .pending_uploads import merge_pending_uploads
 
 
 def describe_directory_page_state(driver) -> dict:
@@ -576,6 +577,16 @@ class CourseCatalogMixin:
             tab['display'] += f" · {grading_text(tab['is_scored'])}"
             if tab.get('score') is not None:
                 tab['display'] += f" · 已有 {score_text(tab['score'])} 分"
+        # 只合并本次扫描到的任务：平台已完成的行顺手清掉旧缓存，
+        # 其余未完成且缓存命中的行恢复为“待上传”，并带上上次检测时间。
+        try:
+            merged = merge_pending_uploads(tabs)
+        except Exception:
+            merged = {}
+        if merged.get('hit') or merged.get('removed'):
+            self.gui_log_queue.put(
+                f"待上传缓存：命中 {merged.get('hit', 0)} 个，"
+                f"清理已完成 {merged.get('removed', 0)} 个")
         ungraded = sum(t['is_scored'] is False for t in tabs)
         unknown = sum(t['is_scored'] is None for t in tabs)
         graded = sum(t.get('score') is not None for t in tabs)

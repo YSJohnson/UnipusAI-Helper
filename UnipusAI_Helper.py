@@ -79,6 +79,7 @@ from unipus_helper.audio_recognizer import AudioTranscriber
 from unipus_helper.browser import DEFAULT_BROWSER, driver_api, get_spec, normalize_browser, quit_driver
 from unipus_helper.environment_checker import EnvironmentChecker
 from unipus_helper.course_catalog import describe_directory_page_state, select_course_unit
+from unipus_helper.pending_uploads import forget_needs_upload, record_needs_upload
 from unipus_helper.record_skip import (normalize_skip_record_mode,
                                        should_skip_publish_group_fast,
                                        should_skip_record_question)
@@ -11505,6 +11506,10 @@ class AISolver:
                 notes = list(getattr(self, '_last_tab_upload_notes', None) or [])
                 if notes:
                     tab['upload_notes'] = notes
+                entry = record_needs_upload(tab, notes)
+                if entry:
+                    tab['upload_first_seen_text'] = entry.get('first_seen_text', '')
+                    tab['upload_last_seen_text'] = entry.get('last_seen_text', '')
                 upload_tasks.append(tab)
                 print(f"  待上传（助手无法完成，需你手动上传录音/文件）：{task_label}")
                 if notes:
@@ -11519,6 +11524,12 @@ class AISolver:
             elif status == 'error':
                 failed_tasks.append(task_label)
                 print("  该任务未确认完成，已保留勾选，继续处理剩余任务")
+
+            # 本次运行没有再产生“待上传”，说明上一次的上传组已消失/已完成：
+            # 成功、跳过或平台已确认的任务都清掉旧缓存；出错/停止时保留。
+            if (status != 'needs_upload' and status not in ('stopped', 'error')
+                    and tab.get('status') != 'error'):
+                forget_needs_upload(tab)
 
             if self.stop_requested.wait(0.5):
                 break

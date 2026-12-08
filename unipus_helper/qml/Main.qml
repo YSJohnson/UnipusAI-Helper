@@ -227,17 +227,27 @@ ApplicationWindow {
                 ColumnLayout {
                     id: uploadColumn
                     anchors.fill: parent; anchors.margins: 10; spacing: 4
-                    UiText {
-                        objectName: "uploadSummaryTitle"
-                        text: "需你手动上传：" + window.uploadTasks.length + " 个任务"
-                        color: Theme.warning; font.pixelSize: 14; font.weight: Font.DemiBold
-                        Layout.fillWidth: true
+                    RowLayout {
+                        Layout.fillWidth: true; spacing: 8
+                        UiText {
+                            objectName: "uploadSummaryTitle"
+                            text: "需你手动上传：" + window.uploadTasks.length + " 个任务"
+                            color: Theme.warning; font.pixelSize: 14; font.weight: Font.DemiBold
+                            Layout.fillWidth: true
+                        }
+                        ActionButton {
+                            objectName: "clearPendingUploads"; text: "清除待上传标记"
+                            quiet: true; implicitHeight: 28
+                            hint: "清空本机待上传缓存，并把列表里的待上传状态恢复为平台原状态"
+                            onClicked: workbench.clearPendingUploads()
+                        }
                     }
                     Repeater {
                         model: window.uploadTasks
                         UiText {
                             Layout.fillWidth: true; Layout.minimumWidth: 0
                             text: modelData.unit + " / " + modelData.title + " / " + modelData.section
+                                  + (modelData.lastSeen ? "　上次检测：" + modelData.lastSeen : "")
                                   + ((modelData.notes && modelData.notes.length > 0)
                                      ? "　其他未完成：" + modelData.notes.join("；") : "")
                             color: Theme.secondary; font.pixelSize: 12
