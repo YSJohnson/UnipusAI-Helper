@@ -189,27 +189,19 @@ ApplicationWindow {
                     onTestApiRequested: workbench.testApi()
                 }
             }
-            Rectangle {
+            UpdateBanner {
                 objectName: "updateBanner"
                 visible: !!window.appState.updateAvailable && !window.updateNoticeDismissed
                 Layout.fillWidth: true; Layout.bottomMargin: window.compactHeight ? 12 : 16
-                implicitHeight: updateBannerText.implicitHeight + 20
-                color: Theme.surface; radius: 8; border.color: Theme.accent
-                RowLayout {
-                    anchors.fill: parent; anchors.margins: 10; spacing: 12
-                    UiText {
-                        id: updateBannerText
-                        objectName: "updateBannerText"
-                        text: "发现新版本 v" + window.appState.latestVersion + "（当前 v" + window.appState.version
-                              + "），请 git pull 更新 · " + window.appState.updateUrl
-                        color: Theme.secondary; font.pixelSize: 13; wrapMode: Text.Wrap; Layout.fillWidth: true
-                    }
-                    ActionButton {
-                        objectName: "dismissUpdateBanner"; iconName: "close"; quiet: true
-                        Accessible.name: "关闭更新提示"
-                        onClicked: window.updateNoticeDismissed = true
-                    }
-                }
+                latestVersion: window.appState.latestVersion || ""
+                currentVersion: window.appState.version || ""
+                updateUrl: window.appState.updateUrl || ""
+                projectDir: window.appState.updateDir || ""
+                commandText: window.appState.updateCommandText || ""
+                hint: window.appState.updateHint || ""
+                manual: !!window.appState.updateManual
+                copyCommand: function() { return workbench.copyUpdateCommand() }
+                onDismissed: window.updateNoticeDismissed = true
             }
             CourseOverview {
                 objectName: "courseOverview"; visible: window.currentPage === 0

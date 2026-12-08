@@ -4,6 +4,9 @@ import QtQuick
 QtObject {
     readonly property bool dark: true
     readonly property string fontFamily: Qt.application.font.family
+    readonly property string monoFamily: Qt.platform.os === "windows" ? "Consolas"
+                                        : Qt.platform.os === "osx" ? "Menlo"
+                                        : "monospace"
     readonly property color canvas: "#151517"
     readonly property color surface: "#242426"
     readonly property color sidebar: "#222224"
