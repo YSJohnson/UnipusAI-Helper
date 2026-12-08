@@ -24,6 +24,9 @@ import {
   isReallyVisible,
   readAnswerAnalysis,
   readPageScore,
+  readPublishGroupScore,
+  readPublishGroupsAnalysis,
+  readPublishGroupsScore,
   setReactInputValue,
   waitForCondition,
 } from '../src/browser/domUtils';
@@ -705,6 +708,64 @@ describe('dom utilities', () => {
     const text = readAnswerAnalysis(doc);
     expect(text).toContain('正确答案：B');
     expect(text).not.toContain('正确答案：A');
+  });
+
+  it('readPublishGroupScore reads only the given group score', () => {
+    const { doc } = createWindow(`
+      <div id="group-a">
+        <div class="q-header_score"><span class="scoreTotal">100</span></div>
+        <div class="editor-content">得分：42.5 分 within the question body</div>
+      </div>
+      <div id="group-b">
+        <div class="q-header_score">最终得分：89.6 分</div>
+        <div class="q-answer-and-analysis_answersBlockView__x">得分：100 分</div>
+      </div>
+      <div id="group-c">
+        <div class="editor-content">得分：100 分</div>
+      </div>
+      <div id="group-d">
+        <div class="q-header_score">尚未评分</div>
+      </div>
+    `);
+    expect(readPublishGroupScore(doc.getElementById('group-a')!)).toBe(100);
+    expect(readPublishGroupScore(doc.getElementById('group-b')!)).toBe(89.6);
+    // 题组内没有得分（只有题目正文 / 答案解析里的“得分”）→ null
+    expect(readPublishGroupScore(doc.getElementById('group-c')!)).toBeNull();
+    expect(readPublishGroupScore(doc.getElementById('group-d')!)).toBeNull();
+  });
+
+  it('readPublishGroupsScore averages scored groups and ignores unscored ones', () => {
+    const { doc } = createWindow(`
+      <div id="g1"><div class="scoreTotal">100</div></div>
+      <div id="g2"><div class="q-header_score">得分：89.6 分</div></div>
+      <div id="g3"><div class="q-header_score">待评分</div></div>
+    `);
+    const all = [...doc.querySelectorAll('#g1, #g2, #g3')];
+    expect(readPublishGroupsScore(all)).toBe(94.8);
+    expect(readPublishGroupsScore([doc.getElementById('g2')!])).toBe(89.6);
+    expect(readPublishGroupsScore([])).toBeNull();
+    expect(readPublishGroupsScore([doc.getElementById('g3')!])).toBeNull();
+  });
+
+  it('readPublishGroupsAnalysis joins v3 answer/analysis containers', () => {
+    const { doc } = createWindow(`
+      <div id="ga">
+        <div class="q-answer-and-analysis_answersBlockView__x">答案：B</div>
+        <div class="q-answer-and-analysis_analysisBlock__y">整题解析：上下文提示</div>
+      </div>
+      <div id="gb"><div class="analysis">正确答案：C 因为语法</div></div>
+      <div id="gc"><div class="editor-content">不属于解析的正文</div></div>
+    `);
+    const text = readPublishGroupsAnalysis([
+      doc.getElementById('ga')!,
+      doc.getElementById('gb')!,
+      doc.getElementById('gc')!,
+    ]);
+    expect(text).toContain('答案：B');
+    expect(text).toContain('整题解析：上下文提示');
+    expect(text).toContain('正确答案：C');
+    expect(text).not.toContain('不属于解析的正文');
+    expect(readPublishGroupsAnalysis([])).toBe('');
   });
 
   it('extractImagesAsDataUrls uses fetcher and caps at 4', async () => {

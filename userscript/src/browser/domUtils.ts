@@ -861,8 +861,121 @@ export function readAnswerAnalysis(doc?: Document | null): string {
     .filter((node) => isReallyVisible(node))
     .map((node) => elementText(node))
     .join('\n');
-  const match = text.match(/(正确答案|参考答案|答案解析)[\s\S]{0,1500}/);
+  const match = text.match(/(正确答案|参考答案|答案解析|整题解析)[\s\S]{0,1500}/);
   return match ? match[0].slice(0, 1500).trim() : '';
+}
+
+// --------------------------------------------------------------------------- //
+// v3 作用域内的得分 / 答案解析（同一章节可能并列多个单元任务）
+// --------------------------------------------------------------------------- //
+
+const PUBLISH_TEXT_EXCLUDE_SELECTOR =
+  '.editor-content, [class*="q-answer-and-analysis"]';
+
+const PUBLISH_ANALYSIS_SELECTOR =
+  '[class*="q-answer-and-analysis"], [class*="answersBlockView"], [class*="analysis"], ' +
+  '[class*="answer-detail"], [class*="correct-answer"], .answer-content';
+
+/** 遍历 `root` 下可见文本节点，跳过 `excludeSelector` 子树（题目正文 / 答案解析）。 */
+function visibleTextExcluding(
+  root: Element,
+  excludeSelector: string,
+  win?: Window | null,
+): string {
+  const doc = root.ownerDocument;
+  const NodeFilterCtor =
+    doc?.defaultView?.NodeFilter ?? (typeof NodeFilter !== 'undefined' ? NodeFilter : null);
+  if (!doc || !NodeFilterCtor) {
+    return cleanText(elementText(root));
+  }
+  const walker = doc.createTreeWalker(root, NodeFilterCtor.SHOW_TEXT);
+  const texts: string[] = [];
+  let node: Node | null = walker.nextNode();
+  while (node) {
+    const parent = (node as Text).parentElement;
+    if (
+      parent &&
+      isReallyVisible(parent, win) &&
+      !parent.closest(excludeSelector)
+    ) {
+      const text = (node.nodeValue ?? '').trim();
+      if (text) texts.push(text);
+    }
+    node = walker.nextNode();
+  }
+  return cleanText(texts.join(' '));
+}
+
+function parseScopedScore(text: string): number | null {
+  const hit = text.match(/(-?\d{1,3}(?:\.\d+)?)/);
+  if (!hit) return null;
+  const value = Number.parseFloat(hit[1]);
+  if (!Number.isFinite(value) || value < 0 || value > 100) return null;
+  return pythonRound(value, 1);
+}
+
+/**
+ * 单个 v3 题组（单元任务）的得分：优先 `[class*="scoreTotal"]`，
+ * 回退到题头/标题文字里的「得分：xx」。找不到分返回 `null`。
+ */
+export function readPublishGroupScore(groupEl: Element): number | null {
+  if (!groupEl) return null;
+  const nodes = [...groupEl.querySelectorAll('[class*="scoreTotal"]')].filter(
+    (node) => !node.closest(PUBLISH_TEXT_EXCLUDE_SELECTOR),
+  );
+  const ordered = [
+    ...nodes.filter((node) => isReallyVisible(node)),
+    ...nodes.filter((node) => !isReallyVisible(node)),
+  ];
+  for (const node of ordered) {
+    const value = parseScopedScore(cleanText(elementText(node)));
+    if (value !== null) return value;
+  }
+
+  const text = visibleTextExcluding(groupEl, PUBLISH_TEXT_EXCLUDE_SELECTOR);
+  const summary = text.match(
+    /(?:最终得分|本次得分|得分|成绩|分数|总分)\s*[:：]?\s*(\d{1,3}(?:\.\d+)?)(?:\s*分)?(?![\u4e00-\u9fffA-Za-z0-9.])/,
+  );
+  if (!summary) return null;
+  const value = Number.parseFloat(summary[1]);
+  if (!Number.isFinite(value) || value < 0 || value > 100) return null;
+  return pythonRound(value, 1);
+}
+
+/** 作用域内多个题组的得分：无分 `null`，单个取原值，多个取均值（1 位小数）。 */
+export function readPublishGroupsScore(groups: readonly Element[]): number | null {
+  const scores: number[] = [];
+  for (const group of groups) {
+    const score = readPublishGroupScore(group);
+    if (score !== null) scores.push(score);
+  }
+  if (!scores.length) return null;
+  if (scores.length === 1) return scores[0];
+  return pythonRound(scores.reduce((sum, value) => sum + value, 0) / scores.length, 1);
+}
+
+/** 作用域内多个题组的答案解析（去重后拼接，≤1500 字）。 */
+export function readPublishGroupsAnalysis(groups: readonly Element[]): string {
+  const parts: string[] = [];
+  for (const group of groups) {
+    for (const node of group.querySelectorAll(PUBLISH_ANALYSIS_SELECTOR)) {
+      if (!isReallyVisible(node)) continue;
+      const raw = cleanText(elementText(node));
+      if (!raw) continue;
+      const v3Container = node.matches(
+        '[class*="q-answer-and-analysis"], [class*="answersBlockView"]',
+      );
+      const match = raw.match(
+        v3Container
+          ? /(正确答案|参考答案|答案解析|整题解析|答案)[\s\S]{0,1500}/
+          : /(正确答案|参考答案|答案解析|整题解析)[\s\S]{0,1500}/,
+      );
+      const text = (match ? match[0] : v3Container ? raw : '').trim();
+      if (!text || parts.includes(text)) continue;
+      parts.push(text);
+    }
+  }
+  return parts.join('\n').slice(0, 1500).trim();
 }
 
 // --------------------------------------------------------------------------- //

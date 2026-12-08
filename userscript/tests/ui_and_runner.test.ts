@@ -4589,3 +4589,129 @@ describe('AppRunner · v3 content iframe readiness', () => {
     runner.dispose();
   });
 });
+
+// --------------------------------------------------------------------------- //
+// Issue #175：v3 作用域得分不得回退到整页读分
+// --------------------------------------------------------------------------- //
+
+describe('Issue #175 · v3 scoped score preservation', () => {
+  const CHAPTER_WITH_OTHER_UNIT_SCORE =
+    '<div class="q-header_score"><span>得分：100 分</span></div>';
+
+  it('attachIframeWorker preserves the scoped score (including null) and analysis', async () => {
+    const host = createWindow(undefined, 'https://ucontent.unipus.cn/publishpc_default/pc.html');
+    const child = createWindow(
+      '<!doctype html><html><body>' +
+        CHAPTER_WITH_OTHER_UNIT_SCORE +
+        '<div class="analysis">正确答案：A</div>' +
+        '<div data-ipublish-question-group-type="single_choice_group"></div>' +
+        '</body></html>',
+      'https://ipub.unipus.cn/learner/course-v3/abc',
+    );
+    linkWindows(host, child);
+    const orchestrator = new FakeOrchestrator({
+      v3: [
+        { outcome: 'done', groups: 1, score: 89.6, analysis: '正确答案：B' },
+        { outcome: 'done', groups: 1, score: null },
+      ],
+    });
+    const worker = attachIframeWorker(child.win, child.doc, {
+      parent: host.win,
+      config: makeConfig(),
+      sleepFn: async () => undefined,
+      orchestratorFactory: () => orchestrator,
+    });
+    const bridge = new FrameBridgeHost({ win: host.win });
+
+    const scoped = await bridge.call<{ outcome: string; score: number | null; analysis: string }>(
+      child.win,
+      'solvePublishTask',
+      { autoSubmit: false },
+      2000,
+    );
+    expect(scoped.outcome).toBe('done');
+    expect(scoped.score).toBe(89.6);
+    expect(scoped.analysis).toBe('正确答案：B');
+
+    const unscored = await bridge.call<{ outcome: string; score: number | null }>(
+      child.win,
+      'solvePublishTask',
+      { autoSubmit: false },
+      2000,
+    );
+    expect(unscored.outcome).toBe('done');
+    expect(unscored.score).toBeNull();
+
+    bridge.dispose();
+    worker.dispose();
+  });
+
+  it('AppRunner keeps v3 scoped scores (89.6 / null) instead of whole-chapter readPageScore', async () => {
+    const runOnce = async (score: number | null): Promise<{
+      session_score: number | null | undefined;
+      status: string;
+    }> => {
+      const host = createWindow(
+        '<!doctype html><html><body></body></html>',
+        'https://ucontent.unipus.cn/publishpc_default/pc.html#/course-v3:abc/courseware/u1/6629e3aa',
+      );
+      const child = createWindow(
+        '<!doctype html><html><body>' +
+          CHAPTER_WITH_OTHER_UNIT_SCORE +
+          '<h2 id="u1">Unit 1</h2>' +
+          '<div id="g1" data-ipublish-question-group-type="single_choice_group"></div>' +
+          '</body></html>',
+        'https://ipub.unipus.cn/learner/course-v3/abc',
+      );
+      linkWindows(host, child);
+      const frame = host.doc.createElement('iframe');
+      frame.id = 'ipublish-pc-book-easy-iframe';
+      frame.setAttribute('src', 'https://ipub.unipus.cn/learner/course-v3/abc#u1');
+      Object.defineProperty(frame, 'contentDocument', {
+        configurable: true,
+        get: () => child.doc,
+      });
+      Object.defineProperty(frame, 'contentWindow', {
+        configurable: true,
+        get: () => child.win,
+      });
+      host.doc.body.appendChild(frame);
+
+      const session = new SessionStore({ now: () => 1000 });
+      session.setTasks([
+        makeTask({ id: 'task-0', l1_title: 'Unit 1', status: 'todo', is_scored: true }),
+      ]);
+      session.startBatch('https://ucloud.unipus.cn/app/cmgt/resource-detail/1');
+      session.setActiveTask('task-0', 0, '');
+      session.save();
+
+      const orchestrator = new FakeOrchestrator({
+        v3: [{ outcome: 'done', groups: 1, score }],
+      });
+      const runner = new AppRunner({
+        win: host.win,
+        doc: host.doc,
+        config: makeConfig(),
+        session,
+        tabId: 'tab-a',
+        navigate: () => undefined,
+        orchestratorFactory: () => orchestrator,
+        sleepFn: async () => undefined,
+        heartbeatMs: 0,
+        relayPollMs: 0,
+        playerReadyDelayMs: 0,
+        iframeWaitMs: 1000,
+        iframePollMs: 1,
+      });
+      await runner.onPageReady();
+      expect(orchestrator.v3Calls).toBe(1);
+      const task = runner.snapshot().tasks[0];
+      const result = { session_score: task.session_score, status: task.status };
+      runner.dispose();
+      return result;
+    };
+
+    expect(await runOnce(89.6)).toEqual({ session_score: 89.6, status: 'done' });
+    expect(await runOnce(null)).toEqual({ session_score: null, status: 'done' });
+  });
+});

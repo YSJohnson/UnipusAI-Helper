@@ -45,7 +45,16 @@ import {
   resetSubmitMonitor,
   waitForSubmitComplete,
 } from '../browser/navigator';
-import { isReallyVisible, isLayoutAvailable, readPageScore, readSubmittedAverageScore, resolveDocument, safeClick } from '../browser/domUtils';
+import {
+  isReallyVisible,
+  isLayoutAvailable,
+  readPageScore,
+  readPublishGroupsAnalysis,
+  readPublishGroupsScore,
+  readSubmittedAverageScore,
+  resolveDocument,
+  safeClick,
+} from '../browser/domUtils';
 import { dismissKnownPopups, withOpenCapture } from '../browser/bootstrap';
 import { findPublishIframe, findUnitTestIframe } from '../browser/playerDetect';
 import { isValidOpenId, openIdFromToken, readLiveToken } from '../api/token';
@@ -239,6 +248,10 @@ export interface SolveV3Result {
   groups?: number;
   reason?: string;
   rejected?: boolean;
+  /** 作用域内题组的得分（`null` 表示作用域内无分，不能回退到整页读分）。 */
+  score?: number | null;
+  /** 作用域内题组的答案解析。 */
+  analysis?: string;
 }
 
 export interface SolveQuizOptions {
@@ -2342,6 +2355,25 @@ export class TaskOrchestrator {
     }
   }
 
+  /** 按锚点字符串定位任务起始节点（id / `data-marker-id` / `data-lexical-node-anchor`）。 */
+  private _findScopeAnchor(doc: Document, anchor: string): Element | null {
+    const target = String(anchor ?? '').trim();
+    if (!target) return null;
+    try {
+      const byId = doc.getElementById(target);
+      if (byId) return byId;
+      for (const element of doc.querySelectorAll('[data-marker-id]')) {
+        if ((element.getAttribute('data-marker-id') ?? '') === target) return element;
+      }
+      for (const element of doc.querySelectorAll('[data-lexical-node-anchor]')) {
+        if ((element.getAttribute('data-lexical-node-anchor') ?? '') === target) return element;
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
   private async _revealGroup(
     element: Element,
     executor: PublishAnswerExecutor = this.v3Executor,
@@ -2915,12 +2947,30 @@ export class TaskOrchestrator {
     const passages = this.v3Parser.collectPassages(groups);
     for (const passage of passages) this.aiClient?.addPassageIfNew?.(passage);
 
+    // 作用域内的题组元素：用于只读当前单元任务的得分 / 解析（不读整页 / 其他单元）
+    let scopedGroupElements = groups
+      .filter((group) => group.kind !== 'skip')
+      .map((group) => group.element);
+    const scopedOutcome = (): { score: number | null; analysis: string } => {
+      const current = this.v3Parser.collectGroups(doc);
+      const inScope = scope.select<PublishGroupRef>(doc, current) ?? [];
+      const elements = inScope
+        .filter((group) => group.kind !== 'skip')
+        .map((group) => group.element);
+      if (elements.length) scopedGroupElements = elements;
+      return {
+        score: readPublishGroupsScore(scopedGroupElements),
+        analysis: readPublishGroupsAnalysis(scopedGroupElements),
+      };
+    };
+
     let groupsProcessed = 0;
     let sawRejected = false;
     let skippedGroups = 0;
     let recordSkippedGroups = 0;
     let unparsedGroups = 0;
     let idleReveals = 0;
+    const submittedKeys = new Set<string>();
     const maxGroups = Math.max(1, Math.min(80, options.maxGroups ?? 80));
 
     while (groupsProcessed < maxGroups && idleReveals < 25) {
@@ -2939,6 +2989,7 @@ export class TaskOrchestrator {
         if (declaredKind && ANSWER_API_ITEM_KINDS.has(declaredKind)) answerIndex += 1;
         if (group.kind === 'skip') continue;
         const key = this.v3Parser.groupKey(group.element, group.type);
+        if (this.v3Parser.groupSubmitted(group.element)) submittedKeys.add(key);
         if (this._processedGroups.has(key) || this.v3Parser.groupSubmitted(group.element)) {
           this._processedGroups.add(key);
           continue;
@@ -3288,6 +3339,15 @@ export class TaskOrchestrator {
 
       if (pending === 0) {
         const beforeCount = currentGroups.length;
+        // 作用域被滚动出视口后题组会整个消失：先滚回任务起始锚点再重扫
+        if (selected.length === 0 && idleReveals === 0 && scope.startAnchor) {
+          const anchorElement = this._findScopeAnchor(doc, scope.startAnchor);
+          try {
+            anchorElement?.scrollIntoView({ block: 'start' });
+          } catch {
+            // ignore
+          }
+        }
         const last = [...selected].at(-1);
         try {
           last?.element.scrollIntoView({ block: 'end' });
@@ -3327,7 +3387,14 @@ export class TaskOrchestrator {
     }
     if (groupsProcessed === 0) {
       // 纯媒体任务（视频/音频播放完毕）算完成；否则绝不返回 done
-      if (mediaCompleted && uncompleted === 0) return { outcome: 'done', groups: 0 };
+      if (mediaCompleted && uncompleted === 0) {
+        return { outcome: 'done', groups: 0, ...scopedOutcome() };
+      }
+      // 作用域内题组均已有提交回执（重新作答/已提交）：不能误报「未找到题目组」
+      if (submittedKeys.size > 0 && uncompleted === 0 && recordSkippedGroups === 0) {
+        this._log('当前任务题组均已提交，跳过重复作答', 'info');
+        return { outcome: 'already_done', groups: 0, ...scopedOutcome() };
+      }
       return {
         outcome: 'error',
         groups: 0,
@@ -3344,7 +3411,7 @@ export class TaskOrchestrator {
         reason: `另有 ${uncompleted} 个题目组未自动完成，保留未完成`,
       };
     }
-    return { outcome: 'done', groups: groupsProcessed };
+    return { outcome: 'done', groups: groupsProcessed, ...scopedOutcome() };
   }
 
   // ----------------------------------------------------------------------- //

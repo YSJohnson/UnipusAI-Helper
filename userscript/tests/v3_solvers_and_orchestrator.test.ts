@@ -4103,3 +4103,203 @@ describe('v3 batch-2 parity regressions', () => {
   });
 
 });
+
+// --------------------------------------------------------------------------- //
+// Issue #175：evaluation_group（自评）解析/作答与作用域得分
+// --------------------------------------------------------------------------- //
+
+function rateQuestionHtml(id: string, stem: string): string {
+  const stars = [1, 2, 3, 4, 5]
+    .map(
+      (value) => `
+        <li class="ant-rate-star ant-rate-star-zero">
+          <div role="radio" aria-posinset="${value}" aria-checked="false">
+            <span class="ant-rate-star-first">${value}</span>
+            <span class="ant-rate-star-second">${value}</span>
+          </div>
+        </li>`,
+    )
+    .join('');
+  return `
+    <div data-question-id="${id}" data-ipublish-question-type="evaluation">
+      <div class="editor-content">${stem}</div>
+      <ul class="ant-rate">${stars}</ul>
+      <span class="q-rates_title__low">Very poor</span>
+      <span class="q-rates_title__high">Very good</span>
+    </div>`;
+}
+
+const evaluationMultiGroup = `
+<div data-ipublish-question-group-type="evaluation_group" id="g-eval-multi">
+  ${[1, 2, 3, 4].map((value) => rateQuestionHtml(`qe${value}`, `Prompt ${value}`)).join('')}
+</div>`;
+
+describe('Issue #175 · evaluation_group 自评题', () => {
+  it('cleans AntD Rate duplicated star text and keeps endpoint labels', () => {
+    const { win, doc } = createWindow(evaluationMultiGroup);
+    const questions = parser(win).parseGroup(groupOf(doc, 'g-eval-multi'));
+    expect(questions).toHaveLength(4);
+    const options = questions[0].options ?? [];
+    expect(options.map((option) => option.letter)).toEqual(['A', 'B', 'C', 'D', 'E']);
+    expect(options.map((option) => option.text)).toEqual([
+      '1 (Very poor)',
+      '2',
+      '3',
+      '4',
+      '5 (Very good)',
+    ]);
+  });
+
+  it('keeps a single evaluation rating answer without a "1." question prefix', () => {
+    const { win, doc } = createWindow(evaluationMultiGroup);
+    const questions = parser(win).parseGroup(groupOf(doc, 'g-eval-multi'));
+    const prepared = preparePublishAnswers(questions, '1. 5\n2. A\n3. Very good\n4. 1');
+    expect(prepared.map(([, value]) => value)).toEqual(['5', 'A', 'Very good', '1']);
+  });
+
+  it('answers evaluation by rating number, letter and endpoint label', async () => {
+    const { win, doc } = createWindow(evaluationMultiGroup);
+    const questions = parser(win).parseGroup(groupOf(doc, 'g-eval-multi'));
+    for (const radio of doc.querySelectorAll('#g-eval-multi [role="radio"]')) {
+      radio.addEventListener('click', () => radio.setAttribute('aria-checked', 'true'));
+    }
+    const exec = new PublishAnswerExecutor({ win });
+    const group = groupOf(doc, 'g-eval-multi');
+
+    const cases: Array<[number, string, number]> = [
+      [0, '1. 5', 5],
+      [1, 'D', 4],
+      [2, 'Very good', 5],
+      [3, '5 (Very good)', 5],
+    ];
+    for (const [index, answer, posinset] of cases) {
+      expect(await exec.executeGroup(group, [questions[index]], [answer])).toBe(true);
+      const target = questions[index].options?.find(
+        (option) => option.letter === String.fromCharCode(64 + posinset),
+      );
+      expect(target?.element?.getAttribute('aria-checked')).toBe('true');
+    }
+  });
+
+  it('does not toggle off an already selected star and falls back to the star-second click', async () => {
+    const { win, doc } = createWindow(evaluationMultiGroup);
+    const questions = parser(win).parseGroup(groupOf(doc, 'g-eval-multi'));
+    const exec = new PublishAnswerExecutor({ win });
+    const group = groupOf(doc, 'g-eval-multi');
+
+    // 1) 已经是 5 星：重复点击会被 AntD Rate 的 allowClear 取消 → 必须直接成功
+    const fifth = questions[0].options![4];
+    const fifthRow = fifth.element!.closest('li')!;
+    fifthRow.className = 'ant-rate-star ant-rate-star-full';
+    let fifthClicks = 0;
+    fifth.element!.addEventListener('click', () => {
+      fifthClicks += 1;
+      fifthRow.className = 'ant-rate-star ant-rate-star-zero';
+    });
+    expect(await exec.executeGroup(group, [questions[0]], ['E'])).toBe(true);
+    expect(fifthClicks).toBe(0);
+    expect(fifthRow.className).toContain('ant-rate-star-full');
+
+    // 2) 首次点击未确认选中 → 回退点击 .ant-rate-star-second
+    const third = questions[1].options![2];
+    const thirdRow = third.element!.closest('li')!;
+    thirdRow.className = 'ant-rate-star ant-rate-star-zero';
+    third.element!.addEventListener('click', () => {
+      // 模拟点击 div 本身不生效
+    });
+    third.element!.querySelector('.ant-rate-star-second')!.addEventListener('click', () => {
+      thirdRow.className = 'ant-rate-star ant-rate-star-full';
+      third.element!.setAttribute('aria-checked', 'true');
+    });
+    expect(await exec.executeGroup(group, [questions[1]], ['3'])).toBe(true);
+    expect(thirdRow.className).toContain('ant-rate-star-full');
+  });
+});
+
+describe('Issue #175 · v3 作用域得分与已提交题组', () => {
+  const chapterHtml = (inScopeScore: string) => `
+    <div data-lexical-node-type="heading" data-lexical-node-anchor="unit-a" id="unit-a">Unit A</div>
+    <div data-ipublish-question-group-type="single_choice_group" id="g-other">
+      <div data-question-id="q-other" data-ipublish-question-type="single_choice">
+        <div class="editor-content">Pick one</div>
+        <div data-option-value="A" class="answer_option">Alpha</div>
+        <div data-option-value="B" class="answer_option">Beta</div>
+      </div>
+      <div class="q-header_score"><span>得分：100 分</span></div>
+    </div>
+    <div data-lexical-node-type="heading" data-lexical-node-anchor="unit-b" id="unit-b">Unit B</div>
+    <div data-ipublish-question-group-type="short_answer_group" id="g-scope">
+      <div data-question-id="q-scope" data-ipublish-question-type="short_answer">
+        <div class="editor-content">Write a sentence.</div>
+        <textarea></textarea>
+      </div>
+      <div class="q-header_score"><span>${inScopeScore}</span></div>
+    </div>`;
+
+  function scopedOrchestrator(win: Window & typeof globalThis): TaskOrchestrator {
+    return new TaskOrchestrator({
+      config: config(),
+      win,
+      aiClient: { enabled: true, ask: async () => 'Scope answer.' },
+      answerProvider: null,
+      sleepFn: async () => undefined,
+    });
+  }
+
+  it('reads the score of the in-scope group only', async () => {
+    const { win, doc } = createWindow(chapterHtml('得分：89.6 分'));
+    const result = await scopedOrchestrator(win).solveV3InDocument({
+      doc,
+      win,
+      scope: new PublishTaskScope({ startAnchor: 'unit-b' }),
+      autoSubmit: false,
+    });
+    expect(result.outcome).toBe('done');
+    expect(result.score).toBe(89.6);
+  });
+
+  it('returns null when the in-scope group has no score yet', async () => {
+    const { win, doc } = createWindow(chapterHtml('待评分'));
+    const result = await scopedOrchestrator(win).solveV3InDocument({
+      doc,
+      win,
+      scope: new PublishTaskScope({ startAnchor: 'unit-b' }),
+      autoSubmit: false,
+    });
+    expect(result.outcome).toBe('done');
+    expect(result.score).toBeNull();
+  });
+
+  it('reports already_done when every in-scope group is already submitted', async () => {
+    const { win, doc } = createWindow(`
+      <div data-lexical-node-type="heading" data-lexical-node-anchor="unit-x" id="unit-x">Unit X</div>
+      <div data-ipublish-question-group-type="single_choice_group" id="g-done">
+        <div data-question-id="q-done" data-ipublish-question-type="single_choice">
+          <div class="editor-content">Pick one</div>
+          <div data-option-value="A" class="answer_option">Alpha</div>
+          <div data-option-value="B" class="answer_option">Beta</div>
+        </div>
+        <div class="q-header_score"><span>得分：80 分</span></div>
+        <button class="redo-btn">重新作答</button>
+      </div>
+    `);
+    const logs: string[] = [];
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      aiClient: { enabled: true, ask: async () => 'A' },
+      answerProvider: null,
+      log: (message) => logs.push(message),
+      sleepFn: async () => undefined,
+    });
+    const result = await orchestrator.solveV3InDocument({
+      doc,
+      win,
+      scope: new PublishTaskScope({ startAnchor: 'unit-x' }),
+    });
+    expect(result.outcome).toBe('already_done');
+    expect(result.groups).toBe(0);
+    expect(result.score).toBe(80);
+    expect(logs.join('\n')).toContain('当前任务题组均已提交');
+  });
+});

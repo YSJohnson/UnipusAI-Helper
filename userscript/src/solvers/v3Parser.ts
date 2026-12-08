@@ -742,21 +742,36 @@ export class PublishQuestionParser {
         '[role="radio"][aria-posinset], [role="radio"]',
         this.win,
       );
-      const labels = queryAll(group.element, '[class*="q-rates_title__"]', this.win).map((label) =>
-        textOf(label),
-      );
+      // 端点标签可能渲染在小题节点内，也可能只在题组内，两处都要找
+      const labelNodes = queryAll(node, '[class*="q-rates_title__"]', this.win);
+      const labels = (
+        labelNodes.length
+          ? labelNodes
+          : queryAll(group.element, '[class*="q-rates_title__"]', this.win)
+      ).map((label) => textOf(label));
       const options: OptionItem[] = radios.map((radio, index) => {
         const posinset = Number(attr(radio, 'aria-posinset') || index + 1);
-        const text = textOf(radio);
+        const rawText = cleanText(textOf(radio));
+        // AntD Rate 的星星会渲染首/尾两个图标，读出 "5 5"/"55" 这类重复文本；
+        // 这种情况用 posinset 作为基础文本，其余保留原文本（兼容测试夹具的 poor/ok/great）。
+        const duplicated =
+          !rawText ||
+          rawText === String(posinset) ||
+          rawText.replace(/\s+/g, '') === `${posinset}${posinset}`;
+        const baseText = duplicated ? String(posinset) : rawText;
         const label =
           index === 0
             ? labels[0] ?? ''
             : index === radios.length - 1
               ? labels[labels.length - 1] ?? labels[0] ?? ''
               : '';
+        const withLabel =
+          (index === 0 || index === radios.length - 1) && label
+            ? `${baseText} (${label})`
+            : baseText;
         return {
           letter: String.fromCharCode(64 + posinset),
-          text: cleanText(`${index === 0 || index === radios.length - 1 ? `${text} (${label})` : text}`),
+          text: cleanText(withLabel),
           element: radio,
           is_selected: attr(radio, 'aria-checked') === 'true',
         };

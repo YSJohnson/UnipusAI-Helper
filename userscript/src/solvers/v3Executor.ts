@@ -164,6 +164,64 @@ function isSelectedElement(element: Element): boolean {
     !/unselected|deselected|not_selected|unchecked/i.test(cls);
 }
 
+/** evaluation_group 的星级/单选项是否已选（AntD Rate 选中星级会落在 `li` 上）。 */
+function isEvaluationOptionSelected(optionEl: Element): boolean {
+  if (attr(optionEl, 'aria-checked') === 'true') return true;
+  if (isSelectedElement(optionEl)) return true;
+  const row = optionEl.closest('li');
+  if (!row) return false;
+  const cls = row.getAttribute('class') ?? '';
+  return /ant-rate-star-full|rc-rate-star-full|star-full/i.test(cls) && !/star-zero/i.test(cls);
+}
+
+/** 去掉 evaluation 答案里误带的题号前缀（例如 `1. 5` / `1.5` → `5`）。 */
+function stripEvaluationQuestionPrefix(
+  answer: unknown,
+  validLetters: readonly string[],
+  question: PublishQuestion,
+): string {
+  const text = String(answer ?? '').trim();
+  const prefixed = /^\d+\s*[.)）、:：]\s*(.+)$/.exec(text);
+  if (!prefixed) return text;
+  const rest = prefixed[1].trim();
+  if (!rest) return text;
+  if (/^\d+$/.test(rest)) return rest;
+  if (validLetters.some((letter) => letter.toUpperCase() === rest.toUpperCase())) return rest;
+  const lowered = rest.toLowerCase().replace(/\s+/g, ' ');
+  const matchesOption = (question.options ?? []).some((option) => {
+    const body = String(option.text ?? '')
+      .trim()
+      .toLowerCase()
+      .replace(/\s+/g, ' ');
+    return Boolean(body) && (body === lowered || body.includes(lowered) || lowered.includes(body));
+  });
+  return matchesOption ? rest : text;
+}
+
+/** evaluation 答案写成选项正文 / 端点标签时反查字母（不限最短长度）。 */
+function evaluationTextLetters(
+  answer: unknown,
+  question: PublishQuestion,
+): string[] {
+  const text = String(answer ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ');
+  if (!text) return [];
+  const hits: string[] = [];
+  for (const option of question.options ?? []) {
+    const body = String(option.text ?? '')
+      .trim()
+      .toLowerCase()
+      .replace(/\s+/g, ' ');
+    if (!body) continue;
+    if (body === text || body.includes(text) || text.includes(body)) {
+      hits.push(String(option.letter).toUpperCase());
+    }
+  }
+  return [...new Set(hits)];
+}
+
 function nativeInput(element: Element): HTMLInputElement | HTMLTextAreaElement | null {
   if (element.tagName === 'INPUT' || element.tagName === 'TEXTAREA') {
     return element as HTMLInputElement | HTMLTextAreaElement;
@@ -275,8 +333,20 @@ export function preparePublishAnswers(
     const local = values.slice(offset, offset + count);
     offset += count;
     const capitalized = capitalizeSentenceStartIfNeeded(question.text, local);
-    if (questionTypeName(question) === 'TEXT') {
+    const typeName = questionTypeName(question);
+    if (typeName === 'TEXT') {
       out.push([question, cleanDirectTextAnswer(local.join(' '))]);
+      continue;
+    }
+    // 单选/多选/判断/评价题只有一个作答值，绝不能加 `1.` 前缀（`5` → `1.5` 会被误解析）
+    const singleValue =
+      count === 1 &&
+      (typeName === 'SINGLE_CHOICE' ||
+        typeName === 'MULTIPLE_CHOICE' ||
+        typeName === 'TRUE_FALSE' ||
+        question.is_evaluation === true);
+    if (singleValue) {
+      out.push([question, String(local[0] ?? '').trim()]);
       continue;
     }
     out.push([
@@ -761,13 +831,17 @@ export class PublishAnswerExecutor {
     const options = question.options ?? [];
     if (!options.length) return false;
     const valid = this._optionLetters(question);
-    let letters = parseChoiceLetters(answer, valid);
+    const evaluation = question.is_evaluation === true;
+    const rawAnswer = evaluation
+      ? stripEvaluationQuestionPrefix(answer, valid, question)
+      : String(answer ?? '');
+    let letters = parseChoiceLetters(rawAnswer, valid);
     if (!letters.length) {
       // C-15：答案写成了选项正文时反查字母
-      letters = lettersFromOptionText(answer, question);
+      letters = lettersFromOptionText(rawAnswer, question);
     }
     if (!letters.length) {
-      const exact = String(answer ?? '').trim().toUpperCase();
+      const exact = String(rawAnswer ?? '').trim().toUpperCase();
       if (/^\d+$/.test(exact)) {
         const index = Number(exact) - 1;
         if (index >= 0 && index < valid.length) letters = [valid[index]];
@@ -776,19 +850,49 @@ export class PublishAnswerExecutor {
         if (hit) letters = [hit];
       }
     }
+    // evaluation_group：星级/端点标签（`Very good` / `5 (Very good)`）也要能反查
+    if (!letters.length && evaluation) {
+      letters = evaluationTextLetters(rawAnswer, question);
+    }
     if (!letters.length) return false;
     const multiple = questionTypeName(question) === 'MULTIPLE_CHOICE';
     // C-15：单选题绝不静默地只点第一个字母（`AB` → false）
     if (!multiple && letters.length !== 1) return false;
 
     if (question.is_evaluation || options.some((option) => attr(option.element, 'role') === 'radio')) {
-      const target = options.find((option) => option.letter === letters[0]);
+      const targetIndex = options.findIndex((option) => option.letter === letters[0]);
+      const target = targetIndex >= 0 ? options[targetIndex] : undefined;
       const targetElement = target?.element;
       if (!targetElement) return false;
-      safeClick(targetElement, this.win) || jsMouseClick(targetElement, this.win);
+      // AntD Rate 默认 `allowClear`: 重复点已选星级会取消选择，此时直接算成功
+      const selected = options.map(
+        (option) => Boolean(option.element) && isEvaluationOptionSelected(option.element as Element),
+      );
+      if (
+        selected[targetIndex] &&
+        (targetIndex === options.length - 1 || !selected[targetIndex + 1])
+      ) {
+        return true;
+      }
+      try {
+        safeClick(targetElement, this.win);
+      } catch {
+        // 忽略点击异常，下面统一走确认/回退流程
+      }
+      if (
+        await this._waitUntil(() => isEvaluationOptionSelected(targetElement), 300, 50, signal)
+      ) {
+        return true;
+      }
+      const inner = targetElement.querySelector(
+        '.ant-rate-star-second, .rc-rate-star-second',
+      );
+      // 点击后 DOM 可能慢一拍才反映选中：回退点击前再确认一次，避免把已选星级取消
+      if (isEvaluationOptionSelected(targetElement)) return true;
+      jsMouseClick(inner ?? targetElement, this.win);
       return this._waitUntil(
-        () => attr(targetElement, 'aria-checked') === 'true' || isSelectedElement(targetElement),
-        1500,
+        () => isEvaluationOptionSelected(targetElement),
+        1200,
         50,
         signal,
       );

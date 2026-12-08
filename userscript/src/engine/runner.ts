@@ -1775,22 +1775,31 @@ export class AppRunner {
 
       if (result.outcome === 'done') {
         const types = result.question_types ?? [];
-        let score =
-          typeof result.score === 'number' && Number.isFinite(result.score)
-            ? result.score
-            : readPageScore(this._analysisDoc());
+        // v3 作用域读到分时（含 `null`）绝不回退到整页读分：同源文档可能并列多个单元任务
+        const v3Scoped = this._pageKind === 'player_v3_frame' || this._pageKind === 'player_v3_shell';
+        const scopedScore = v3Scoped && result.score !== undefined;
+        let score: number | null;
+        if (typeof result.score === 'number' && Number.isFinite(result.score)) {
+          score = result.score;
+        } else if (scopedScore) {
+          score = null;
+        } else {
+          score = readPageScore(this._analysisDoc());
+        }
         // P1-6：录音 / 朗读类题目首次读不到分时轮询最多 15 × 2s。
         const recordFromTypes = types.some((type) =>
           ['RECORD', 'ORAL_ALOUD', 'MY_VOICE_TEXT'].includes(String(type).toUpperCase()),
         );
         const recordFromPage =
           types.length === 0 && this._pageHasRecordQuestion(this._analysisDoc());
-        if (score === null && (recordFromTypes || recordFromPage)) {
+        if (score === null && !scopedScore && (recordFromTypes || recordFromPage)) {
           score = await this._pollRecordScore(signal);
         }
         // #9.2：已过截止期的单元顶部大字是 `0分`，但下方仍有 `提交平均分：100` /
         // `客观题正确 (10/10)`。只信 0 分会把 100% 正确率判成异常并触发无效重做。
-        score = this._effectiveScore(score, this._analysisDoc());
+        if (!(scopedScore && score === null)) {
+          score = this._effectiveScore(score, this._analysisDoc());
+        }
         const nonGradedTypes = new Set([
           'VIDEO',
           'AUDIO',
@@ -1847,7 +1856,14 @@ export class AppRunner {
       }
 
       if (result.outcome === 'already_done') {
-        const score = readPageScore(this._analysisDoc());
+        const v3Page =
+          this._pageKind === 'player_v3_frame' || this._pageKind === 'player_v3_shell';
+        // v3：只信作用域内得分（`null` 保持 `null`），不读整页以免取到其他单元任务的分
+        const score = v3Page
+          ? typeof result.score === 'number' && Number.isFinite(result.score)
+            ? result.score
+            : null
+          : readPageScore(this._analysisDoc());
         this._session.markTaskDone(taskId, score, false);
         this._logger.success(`已跳过已作答任务：${task.l1_title || task.display}`);
         this.notify();
@@ -2749,13 +2765,24 @@ export class AppRunner {
           : this._v3UrlCandidates(extra.frame ?? null),
       openId: extra.openId ?? liveOpenId(this._win),
     });
-    const score = result.outcome === 'done' ? readPageScore(doc) : null;
+    const score =
+      result.outcome === 'done'
+        ? result.score !== undefined
+          ? result.score
+          : readPageScore(doc)
+        : result.score ?? null;
+    const analysis =
+      result.analysis !== undefined
+        ? result.analysis
+        : result.outcome === 'done'
+          ? readAnswerAnalysis(doc)
+          : '';
     return {
       outcome: result.outcome,
       score,
       reason: result.reason,
       question_types: [],
-      analysis: result.outcome === 'done' ? readAnswerAnalysis(doc) : '',
+      analysis,
     };
   }
 
@@ -3149,11 +3176,21 @@ export function attachIframeWorker(
           : uniqueUrls([currentHref(pageWin)]),
         openId,
       });
+      const hasScore = 'score' in result && result.score !== undefined;
+      const hasAnalysis = 'analysis' in result && result.analysis !== undefined;
       return {
         outcome: result.outcome,
         reason: result.reason,
-        score: result.outcome === 'done' ? readPageScore(pageDoc) : null,
-        analysis: result.outcome === 'done' ? readAnswerAnalysis(pageDoc) : '',
+        score: hasScore
+          ? result.score
+          : result.outcome === 'done'
+            ? readPageScore(pageDoc)
+            : null,
+        analysis: hasAnalysis
+          ? result.analysis
+          : result.outcome === 'done'
+            ? readAnswerAnalysis(pageDoc)
+            : '',
       };
     } catch (error) {
       logger.error('子页面作答异常', error);
