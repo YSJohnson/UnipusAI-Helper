@@ -22,6 +22,7 @@ from PySide6.QtQuickControls2 import QQuickStyle
 from shiboken6 import delete as delete_qt_object
 
 from .accuracy_control import parse_target_accuracy
+from .app_restart import launch_error_message, relaunch
 from .paths import PROJECT_ROOT, QML_DIR
 from .record_skip import normalize_skip_record_mode
 from .task_grading import score_text
@@ -655,6 +656,22 @@ class NativeBridge(QObject):
     @Slot()
     def restartBrowser(self):
         self._result(self.controller.restart_browser())
+
+    @Slot(result=bool)
+    def restartApp(self):
+        """先拉起新实例，再退出当前实例；任务运行中或启动失败时留在原窗口。"""
+        if self.controller.snapshot().get("busy"):
+            self._notice = "任务正在运行，请等待结束或先停止。"
+            self.noticeChanged.emit()
+            return False
+        try:
+            relaunch()
+        except Exception as exc:  # noqa: BLE001
+            self._notice = launch_error_message(exc)
+            self.noticeChanged.emit()
+            return False
+        QTimer.singleShot(0, QGuiApplication.instance().quit)
+        return True
 
     @Slot()
     def testApi(self):

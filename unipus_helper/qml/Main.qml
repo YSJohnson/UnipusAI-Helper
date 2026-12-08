@@ -270,6 +270,12 @@ ApplicationWindow {
                     onClicked: window.reloader.reload()
                 }
                 ActionButton {
+                    objectName: "restartAppButton"; visible: window.currentPage === 0; text: "重启程序"; iconName: "refresh"; quiet: true
+                    implicitHeight: window.compactHeight ? 36 : 40
+                    hint: "重新启动程序以加载最新 Python 代码；当前窗口会关闭并自动重新打开"
+                    onClicked: restartAppDialog.open()
+                }
+                ActionButton {
                     objectName: "restartBrowser"; visible: window.currentPage === 0; text: "重启浏览器"; iconName: "refresh"; quiet: true
                     implicitHeight: window.compactHeight ? 36 : 40
                     enabled: !window.busy; onClicked: workbench.restartBrowser()
@@ -466,6 +472,33 @@ ApplicationWindow {
                 Item { Layout.fillWidth: true }
                 ActionButton { id: cancelQuick; objectName: "cancelQuick"; text: "取消"; onClicked: quickDialog.reject() }
                 ActionButton { objectName: "confirmQuick"; text: "处理当前页"; primary: true; enabled: window.appState.ready && !window.busy; onClicked: quickDialog.accept() }
+            }
+        }
+    }
+    Dialog {
+        id: restartAppDialog; objectName: "restartAppDialog"; modal: true
+        closePolicy: Popup.CloseOnEscape
+        onOpened: cancelRestart.forceActiveFocus()
+        anchors.centerIn: parent; width: 420; padding: 24
+        header: UiText { text: "重启程序"; font.pixelSize: 20; font.weight: Font.Medium; padding: 24; bottomPadding: 8 }
+        background: Rectangle { color: Theme.surface; radius: 16; border.color: Theme.line }
+        ColumnLayout {
+            width: parent.width; spacing: 24
+            UiText {
+                Layout.fillWidth: true; wrapMode: Text.Wrap; lineHeight: 1.5
+                color: window.busy ? Theme.warning : Theme.secondary
+                text: window.busy ? "任务正在运行，请等待结束或先停止。"
+                                  : "确定要重启程序吗？当前窗口会关闭并自动重新打开。"
+            }
+            RowLayout {
+                Layout.fillWidth: true; spacing: 8
+                Item { Layout.fillWidth: true }
+                ActionButton { id: cancelRestart; objectName: "cancelRestart"; text: "取消"; onClicked: restartAppDialog.reject() }
+                ActionButton {
+                    objectName: "confirmRestart"; text: "立即重启"; primary: true
+                    enabled: !window.busy
+                    onClicked: { if (workbench.restartApp()) restartAppDialog.accept(); else restartAppDialog.reject() }
+                }
             }
         }
     }
