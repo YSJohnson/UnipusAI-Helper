@@ -7,7 +7,7 @@
 
 import type { OptionItem, Question } from '../types/models';
 import { isReallyVisible, resolveDocument, safeClick, jsMouseClick, cleanText, elementText } from '../browser/domUtils';
-import { V2QuestionParser } from './v2Parser';
+import { RECORD_BUTTON_SELECTOR, V2QuestionParser } from './v2Parser';
 import { md5Hex, sleep } from '../core/py';
 
 export const STALL_ABORT_SECONDS = 90;
@@ -732,16 +732,6 @@ function extractAudioUrls(doc: Document): string[] {
   }
   return urls;
 }
-
-const RECORD_BUTTON_SELECTOR = [
-  '.record-icon.button-record',
-  '.button-record',
-  '.oral-record-btn',
-  '.record-btn',
-  '.record-button',
-  '[class*="record"][class*="btn"]',
-  '[class*="sentencesToRead--record-circle-player"]',
-].join(', ');
 
 function hasRecords(doc: Document, win?: Window | null): boolean {
   return queryAll(doc, RECORD_BUTTON_SELECTOR, win).length > 0;

@@ -530,6 +530,13 @@ describe('PromptBuilder', () => {
     expect(prompt).toContain('专注 = focus');
     expect(prompt).toContain('长度约 189-234 词');
     expect(prompt).toContain('只输出可以直接朗读的英文正文');
+
+    const compactPrompt = new PromptBuilder().buildSpeakingScript(
+      question({ q_type: QuestionType.RECORD, text: 'What do you think about Bestival?' }),
+      '',
+      18,
+    );
+    expect(compactPrompt).toContain('长度约 37-52 词');
   });
 
   it('builds v3 continuous blank numbering and dropdown candidates', () => {

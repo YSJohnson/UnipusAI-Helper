@@ -721,13 +721,14 @@ const FILL_TEXTAREA_SELECTOR = [
   'textarea',
 ].join(', ');
 
-const RECORD_BUTTON_SELECTOR = [
+export const RECORD_BUTTON_SELECTOR = [
   '.record-icon.button-record',
   '.button-record',
   '.oral-record-btn',
   '.record-btn',
   '.record-button',
   '[class*="record"][class*="btn"]',
+  '[class*="sentencesToRead--record-circle-player"]:not([class*="-right-"])',
 ].join(', ');
 
 const VIDEO_CONTROL_SELECTOR = [
@@ -1196,7 +1197,7 @@ export class V2QuestionParser {
       while (node && depth < 10) {
         const cls = classOf(node);
         if (
-          /oral-study-sentence|oral-paragraph-container|p-oral-personal-state|record-button-group|layoutBody-container|question-video-dub-pc/.test(
+          /oral-study-sentence|oral-paragraph-container|p-oral-personal-state|record-button-group|layoutBody-container|question-video-dub-pc|sentencesToRead--wrapper|individual-presentation--individual-presentation/.test(
             cls,
           ) ||
           cls.includes('question-')
@@ -1917,7 +1918,7 @@ export class V2QuestionParser {
     for (const [buttonIndex, button] of buttons.entries()) {
       const row =
         button.closest(
-          '.oral-study-sentence, .oral-paragraph-container, .question-video-dub-pc .question-common-abs-reply > .item',
+          '.oral-study-sentence, .oral-paragraph-container, .question-video-dub-pc .question-common-abs-reply > .item, [class*="sentencesToRead--item-"], [class*="individual-presentation--individual-presentation"]',
         ) ??
         button.closest('.record-button-group') ??
         button.parentElement ??
@@ -1926,7 +1927,13 @@ export class V2QuestionParser {
       seenRows.add(row);
       const scope = singleButtonScopeOf(button, row);
       const url = audioUrlOf(row);
-      const sentence = pickTargetLine(button, row, scope);
+      const isIndividualPresentation = /individual-presentation--individual-presentation/.test(
+        classOf(row),
+      );
+      const presentationPrompt = isIndividualPresentation
+        ? textOf(row.querySelector('[class*="individual-presentation--_text"], .html-view'))
+        : '';
+      const sentence = isIndividualPresentation ? '' : pickTargetLine(button, row, scope);
       const dialogueContext = stripScoreNoise(textOf(scope)).slice(0, 1200);
       const fallbackPrompt =
         stripScoreNoise(textOf(container.querySelector('.component-htmlview'))) || '';
@@ -1934,7 +1941,7 @@ export class V2QuestionParser {
         text: personalPrompt ? '' : sentence,
         url,
         lines: linesOf(scope).slice(0, 6),
-        prompt: personalPrompt ? textOf(personalPrompt) : sentence ? '' : fallbackPrompt,
+        prompt: personalPrompt ? textOf(personalPrompt) : sentence ? '' : (presentationPrompt || fallbackPrompt),
         context: dialogueContext,
         word_bank: wordBankText || undefined,
         group_type: vocabWrapper ? 'vocabulary_group' : undefined,
