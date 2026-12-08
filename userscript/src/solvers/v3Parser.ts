@@ -355,7 +355,7 @@ export class PublishQuestionParser {
   groupKey(element: Element, type?: string): string {
     const groupType = type ?? attr(element, 'data-ipublish-question-group-type');
     const id = element.id || attr(element, 'data-group-id');
-    const questionIds = [...element.querySelectorAll(QUESTION_NODE_SELECTOR)]
+    const questionIds = topLevelQuestionNodes(element)
       .map((node) => attr(node, 'data-question-id'))
       .filter(Boolean)
       .join(',');

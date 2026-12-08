@@ -3016,6 +3016,67 @@ describe('v3 batch-2 parity regressions', () => {
     expect(parsed[0].banked_options).toEqual(['foster', 'anchor']);
   });
 
+  it('C-10: fill_blanks_choice_group word-bank chips do not inflate 小题数 and the group still solves', async () => {
+    const chips = Array.from(
+      { length: 8 },
+      (_, index) =>
+        `<span data-question-id="q1" data-option-value="w${index + 1}">w${index + 1}</span>`,
+    ).join('');
+    const { win, doc } = createWindow(`
+      <div data-ipublish-question-group-type="fill_blanks_choice_group" id="g-real-chips">
+        <div class="word-bank">${chips}</div>
+        <div data-question-id="q1" data-ipublish-question-type="fill_blanks_choice">
+          <div class="editor-content">Policies to <span data-dig-empty-id="ch1"><input id="ch-in1" /></span> innovation.</div>
+        </div>
+      </div>
+    `);
+    const groupEl = doc.getElementById('g-real-chips')!;
+    // 原生查询把 8 个词库芯片也算进来（9），顶层小题只有 1 个
+    expect(groupEl.querySelectorAll('[data-question-id]')).toHaveLength(9);
+    expect(topLevelQuestionNodes(groupEl)).toHaveLength(1);
+
+    const executeGroup = vi.fn(
+      async (_group: unknown, questions: readonly PublishQuestion[]) => questions.length === 1,
+    );
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      aiClient: { enabled: true, ask: async () => 'w1' },
+      answerProvider: null,
+      v3Executor: { revealGroup: async () => 0, executeGroup } as never,
+      sleepFn: async () => undefined,
+      now: () => Date.now(),
+    });
+    const result = await orchestrator.solveV3InDocument({
+      doc,
+      win,
+      scope: new PublishTaskScope({}),
+      autoSubmit: false,
+    });
+    expect(String(result.reason ?? '')).not.toContain('小题数不符');
+    expect(result.outcome).toBe('done');
+    expect(executeGroup).toHaveBeenCalledTimes(1);
+    expect(executeGroup.mock.calls[0][1]).toHaveLength(1);
+    expect(executeGroup.mock.calls[0][1][0].q_type).toBe(QuestionType.FILL_IN);
+  });
+
+  it('groupKey keeps only top-level question ids when bank chips reuse data-question-id', () => {
+    const { win, doc } = createWindow(`
+      <div data-ipublish-question-group-type="fill_blanks_choice_group" id="g-key-chips">
+        <div class="word-bank">
+          <span data-question-id="q1" data-option-value="foster">foster</span>
+          <span data-question-id="q1" data-option-value="anchor">anchor</span>
+        </div>
+        <div data-question-id="q1" data-ipublish-question-type="fill_blanks_choice">
+          <div class="editor-content">Policies to <span data-dig-empty-id="kb1"><input id="kb-in1" /></span> innovation.</div>
+        </div>
+      </div>
+    `);
+    expect(parser(win).groupKey(doc.getElementById('g-key-chips')!)).toBe(
+      'fill_blanks_choice_group:g-key-chips:q1',
+    );
+  });
+
   it('_blankOwnText ignores (1) index badges inside empty fill/dropdown blanks when checking hasExistingAnswer', () => {
     const { win, doc } = createWindow(`
       <div data-ipublish-question-group-type="fill_blanks_group" id="g-badge-fill">

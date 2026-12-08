@@ -60,6 +60,7 @@ import { V2AnswerExecutor } from './v2Executor';
 import {
   GROUP_KINDS,
   PublishQuestionParser,
+  topLevelQuestionNodes,
   type PublishGroupKind,
   type PublishGroupRef,
   type PublishQuestion,
@@ -3003,7 +3004,7 @@ export class TaskOrchestrator {
         }
         // C-10：小题数不符（半解析）绝不提交
         if (group.kind !== 'link_match') {
-          const nodes = group.element.querySelectorAll('[data-question-id]');
+          const nodes = topLevelQuestionNodes(group.element);
           if (nodes.length && questions.length !== nodes.length) {
             this._log(
               `小题数不符：${group.type}（${questions.length}/${nodes.length}），不提交`,
@@ -4062,12 +4063,7 @@ export class TaskOrchestrator {
       }
       let questions = quizParser.parseGroup(group);
       if (group.kind !== 'link_match') {
-        const countNodes = (): number =>
-          [...group.element.querySelectorAll('[data-question-id]')].filter(
-            (node) =>
-              !node.hasAttribute('data-option-value') &&
-              !node.closest('[data-question-id]:not([data-option-value]) [data-question-id]'),
-          ).length;
+        const countNodes = (): number => topLevelQuestionNodes(group.element).length;
         let nodes = countNodes();
         if (nodes && questions.length !== nodes) {
           try {

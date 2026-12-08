@@ -18,7 +18,7 @@ import { cleanText, elementText, isReallyVisible } from './domUtils';
 import { findNextPageButton, findVisibleSubmitButton } from './navigator';
 import { classifyPage, findPublishIframe } from './playerDetect';
 import { redactErrorText } from '../core/py';
-import { PublishQuestionParser } from '../solvers/v3Parser';
+import { PublishQuestionParser, topLevelQuestionNodes } from '../solvers/v3Parser';
 import { extractDirectionsFromPage, V2QuestionParser } from '../solvers/v2Parser';
 import type { Question } from '../types/models';
 import type { LogEntry } from '../types/models';
@@ -202,7 +202,7 @@ function captureV3(doc: Document, win: Window | null, secrets: readonly string[]
       type: String(group.type ?? ''),
       kind: String(group.kind ?? ''),
       submitted: parser.groupSubmitted(group.element),
-      questionCount: queryAll(group.element, '[data-question-id]').length,
+      questionCount: topLevelQuestionNodes(group.element).length,
       key: parser.groupKey(group.element, group.type),
     }));
   } catch {
