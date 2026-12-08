@@ -5,12 +5,14 @@ import {
   applyToBlankList,
   applyToItems,
   effectiveScoreThreshold,
+  formatNumberedBlankAnswers,
   mutateWord,
   normalizeTrueFalse,
   parseTargetAccuracy,
   perturbFreeText,
   type AccuracyRng,
 } from '../src/core/accuracyControl';
+import { parseBankedAnswer } from '../src/core/answerParser';
 import {
   isFollowAloudQuestion,
   normalizeSkipRecordMode,
@@ -363,6 +365,35 @@ describe('AccuracyController', () => {
       ],
     });
     expect(applyToItems(controller, [[evaluation, 'A']])).toEqual([['A'], 0]);
+  });
+
+  it('keeps a space after index dot for digit-leading blanks so parseBankedAnswer avoids decimal collisions (#106)', () => {
+    const formatted = formatNumberedBlankAnswers([
+      '2.60%',
+      ' 60%',
+      '   ',
+      '4.13 billion',
+      'energy',
+      '2024',
+    ]);
+    expect(formatted).toBe('1. 2.60% 2. 60% 4. 4.13 billion 5.energy 6. 2024');
+
+    const roundTrip = formatNumberedBlankAnswers(['60%', '2.60%', '4.13 billion', '2024']);
+    expect(roundTrip).toBe('1. 60% 2. 2.60% 3. 4.13 billion 4. 2024');
+    expect(parseBankedAnswer(roundTrip, 4)).toEqual(['60%', '2.60%', '4.13 billion', '2024']);
+
+    // 控分扰动数字填空（如 100 -> 101）后，单行重拼仍可被 parseBankedAnswer 完整还原
+    const controller = new AccuracyController(50, 50, fixedRng([0]));
+    const fill = question({
+      q_type: QuestionType.FILL_IN,
+      inputs: [null, null],
+      banked_blanks: [{}, {}],
+    });
+    const [out, changed] = applyToItems(controller, [[fill, '1. 100\n2. 60%']]);
+    expect(changed).toBe(1);
+    const parsed = parseBankedAnswer(out[0], 2);
+    expect(parsed).toHaveLength(2);
+    expect(parsed.every((item) => Boolean(item) && !item.startsWith('1.') && !item.startsWith('2.'))).toBe(true);
   });
 });
 

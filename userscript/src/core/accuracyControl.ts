@@ -214,11 +214,24 @@ function optionLetters(question: Question): string[] {
   );
 }
 
+/**
+ * 单行编号重拼填空答案：数字开头项保留 `. ` 空格，避免 `2.60%` / `1.4.13 billion`
+ * 被后续解析器的 `\.(?!\d)` 误判为小数而丢空；与 Python `#106` / `9bd9d5f` 对齐。
+ */
+export function formatNumberedBlankAnswers(values: readonly string[]): string {
+  const parts: string[] = [];
+  for (let index = 0; index < values.length; index += 1) {
+    // 先 trim：既跳过纯空白项（不输出空题号），也避免前导空格让 " 60%" 绕过数字判断
+    const text = String(values[index] ?? '').trim();
+    if (!text) continue;
+    const sep = /^\d/.test(text) ? '. ' : '.';
+    parts.push(`${index + 1}${sep}${text}`);
+  }
+  return parts.join(' ');
+}
+
 function formatNumbered(values: readonly string[]): string {
-  return values
-    .map((value, index) => (value ? `${index + 1}.${value}` : ''))
-    .filter(Boolean)
-    .join(' ');
+  return formatNumberedBlankAnswers(values);
 }
 
 function parseNumberedLetters(answer: string, total: number, pool: string[]): string[] {

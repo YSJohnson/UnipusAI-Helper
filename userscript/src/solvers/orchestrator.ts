@@ -23,7 +23,12 @@ import {
 } from '../api/answerApi';
 import { OpenAICompatibleClient, PromptBuilder, VocabularyStore } from '../api/aiClient';
 import { AudioTranscriber, SpeechSynthesizer } from '../api/speechApi';
-import { effectiveScoreThreshold, parseTargetAccuracy, AccuracyController } from '../core/accuracyControl';
+import {
+  effectiveScoreThreshold,
+  formatNumberedBlankAnswers,
+  parseTargetAccuracy,
+  AccuracyController,
+} from '../core/accuracyControl';
 import {
   extractAnswerByNumber,
   extractSingleAnswer,
@@ -2169,9 +2174,7 @@ export class TaskOrchestrator {
           const count = this._questionAnswerCount(question);
           const local = global.slice(offset, offset + count);
           offset += count;
-          answers[allQuestions.indexOf(question)] = local
-            .map((value, index) => `${index + 1}.${value}`)
-            .join(' ');
+          answers[allQuestions.indexOf(question)] = formatNumberedBlankAnswers(local);
         }
         for (const question of batch) {
           if (fillLike.includes(question)) continue;
@@ -2253,7 +2256,7 @@ export class TaskOrchestrator {
       });
       values.push(...adjusted);
     }
-    return values.map((value, index) => `${index + 1}.${value}`).join(' ');
+    return formatNumberedBlankAnswers(values);
   }
 
   private async _fillChunkRange(

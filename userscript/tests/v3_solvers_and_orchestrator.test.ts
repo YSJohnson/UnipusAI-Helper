@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { QuestionType, type Question, type UserConfig } from '../src/types/models';
 import { ANSWER_API_ITEM_KINDS } from '../src/api/answerApi';
 import { AccuracyController } from '../src/core/accuracyControl';
+import { parseBankedAnswer } from '../src/core/answerParser';
 import { DEFAULT_CONFIG } from '../src/core/config';
 import { PublishTaskScope } from '../src/browser/navigator';
 import {
@@ -889,6 +890,48 @@ describe('PublishAnswerExecutor', () => {
       }),
     ).toBe('graded');
     void p;
+  });
+
+  it('preparePublishAnswers preserves space before digit-leading blanks in single-Q and multi-Q fill groups (#106)', () => {
+    const qSingle: PublishQuestion = {
+      number: 1,
+      text: 'The rate rose to 【空1】 and output reached 【空2】.',
+      q_type: QuestionType.FILL_IN,
+      group_kind: 'fill',
+      group_type: 'fill_blank_group',
+      blank_count: 2,
+      inputs: [null, null],
+    };
+    const singlePrepared = preparePublishAnswers([qSingle], '1. 60%\n2. 4.13 billion');
+    expect(singlePrepared[0][1]).toBe('1. 60% 2. 4.13 billion');
+    expect(parseBankedAnswer(singlePrepared[0][1], 2)).toEqual(['60%', '4.13 billion']);
+
+    const qMulti1: PublishQuestion = {
+      number: 1,
+      text: 'Share is 【空1】.',
+      q_type: QuestionType.FILL_IN,
+      group_kind: 'fill',
+      group_type: 'fill_blank_group',
+      blank_count: 1,
+      inputs: [null],
+    };
+    const qMulti2: PublishQuestion = {
+      number: 2,
+      text: 'Target is 【空1】 by 【空2】.',
+      q_type: QuestionType.FILL_IN,
+      group_kind: 'fill',
+      group_type: 'fill_blank_group',
+      blank_count: 2,
+      inputs: [null, null],
+    };
+    const multiPrepared = preparePublishAnswers(
+      [qMulti1, qMulti2],
+      '1. 2.60%\n2. 60%\n3. 2030',
+    );
+    expect(multiPrepared[0][1]).toBe('1. 2.60%');
+    expect(multiPrepared[1][1]).toBe('1. 60% 2. 2030');
+    expect(parseBankedAnswer(multiPrepared[0][1], 1)).toEqual(['2.60%']);
+    expect(parseBankedAnswer(multiPrepared[1][1], 2)).toEqual(['60%', '2030']);
   });
 });
 
