@@ -4539,4 +4539,53 @@ describe('AppRunner · v3 content iframe readiness', () => {
     expect(sleepCalls).toBe(countAtReturn);
     runner.dispose();
   });
+
+  it('verifies unit-test redo receipt when 最近提交时间 updates even with identical score', async () => {
+    const { win, doc } = createWindow(
+      `<!doctype html><html><body>
+        <div class="circleTabsBox"><a class="selected compelet">1</a></div>
+        <div class="submit-bar-pc--submit-info">首次提交时间：12-06 10:00:00 最近提交时间：12-06 10:05:00</div>
+        <div class="question-common-course-page"><span class="score">90分</span></div>
+        <div id="backlayer"><iframe id="iframe" src="https://uexercise.unipus.cn/uexercise/api/v2/enter_unit_test?exerciseId=453"></iframe></div>
+      </body></html>`,
+      'https://ucontent.unipus.cn/_pc_default/pc.html?cid=1#/course-v1:Unipus+nhce_3+2021_08/courseware/u1/u1g68',
+    );
+    let pollStep = 0;
+    const runner = new AppRunner({
+      win,
+      doc,
+      config: makeConfig(),
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+      sleepFn: async () => {
+        pollStep += 1;
+        if (pollStep === 1) {
+          doc.querySelector('.submit-bar-pc--submit-info')!.textContent =
+            '首次提交时间：12-06 10:00:00 最近提交时间：12-08 15:30:00';
+          doc.getElementById('backlayer')?.remove();
+        }
+      },
+    });
+    (
+      runner as unknown as {
+        _session: { state: { activeTaskRetryHint: string } };
+      }
+    )._session.state.activeTaskRetryHint = 'retry';
+    (runner as unknown as { _bridgeHost: unknown })._bridgeHost = {
+      call: vi.fn(async (_targetWin: Window, command: string) => {
+        if (command === 'ping') return { pong: true };
+        return await new Promise(() => {});
+      }),
+      dispose: () => {},
+    };
+    const res = await (
+      runner as unknown as {
+        _solveCurrentPage(): Promise<{ outcome: string; score?: number | null }>;
+      }
+    )._solveCurrentPage();
+    expect(res.outcome).toBe('done');
+    expect(res.score).toBe(90);
+    runner.dispose();
+  });
 });

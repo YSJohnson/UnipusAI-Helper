@@ -223,6 +223,9 @@ def _probe_api_worker(base, api_key, model, results):
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         results.put({"kind": "probe", "status": _network_reason(exc), "ok": False})
         return
+    except Exception as exc:  # noqa: BLE001 - 兜底 HTTPException/InvalidURL 等异常，避免卡死 busy 状态
+        results.put({"kind": "probe", "status": "检测失败：%s" % (str(exc)[:80] or type(exc).__name__), "ok": False})
+        return
     if not model:
         results.put({"kind": "probe", "ok": False,
                      "status": "接口不支持 /models 检测，请填写模型名后重试"})
@@ -239,6 +242,9 @@ def _probe_api_worker(base, api_key, model, results):
         return
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         results.put({"kind": "probe", "status": _network_reason(exc), "ok": False})
+        return
+    except Exception as exc:  # noqa: BLE001 - 兜底 HTTPException/InvalidURL 等异常，避免卡死 busy 状态
+        results.put({"kind": "probe", "status": "检测失败：%s" % (str(exc)[:80] or type(exc).__name__), "ok": False})
         return
     status = "连接正常 · %.1f s" % elapsed
     if model_count is not None:
@@ -268,6 +274,9 @@ def _fetch_models_worker(base, api_key, results):
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         results.put({"kind": "models", "ids": [],
                      "status": "拉取失败：%s，可手动填写模型名" % _network_reason(exc)})
+    except Exception as exc:  # noqa: BLE001 - 兜底 HTTPException/InvalidURL 等异常，避免卡死 busy 状态
+        results.put({"kind": "models", "ids": [],
+                     "status": "拉取失败：%s，可手动填写模型名" % (str(exc)[:80] or type(exc).__name__)})
     else:
         if not ids:
             results.put({"kind": "models", "ids": [],

@@ -307,6 +307,25 @@ class TaskCompletionTests(QuietTests):
         self.assertNotIn('task-0', controller._selected)
         self.assertIn('task-1', controller._selected)
         self.assertEqual(controller._completed, 1)
+
+    def test_workbench_task_unconfirmed_uses_reason_specific_log(self):
+        for reason, expected_substr in (
+            ('stopped', '已停止'),
+            ('error', '核对异常'),
+            ('platform', '平台未确认完成'),
+        ):
+            with self.subTest(reason=reason):
+                controller = object.__new__(WorkbenchController)
+                controller._lock = threading.RLock()
+                controller._selected = set()
+                controller._completed = 1
+                controller._add_log = MagicMock()
+                task = {'id': 'task-0', 'l1_title': 'Sample', 'status': 'done',
+                        'unverified_reason': reason}
+                controller._task_unconfirmed(task)
+                msg = controller._add_log.call_args[0][0]
+                self.assertIn(expected_substr, msg)
+                self.assertNotIn('叶子进度未全部达标', msg)
         self.assertEqual(task['status'], 'todo')
 
     def test_batch_marks_only_platform_confirmed_tasks_done(self):
@@ -696,6 +715,25 @@ class TaskCompletionTests(QuietTests):
         self.assertEqual(task['status_text'], '待确认')
         self.assertIn('task-0', controller._selected)
         self.assertEqual(controller._completed, 1)
+
+    def test_workbench_task_unconfirmed_uses_reason_specific_log(self):
+        for reason, expected_substr in (
+            ('stopped', '已停止'),
+            ('error', '核对异常'),
+            ('platform', '平台未确认完成'),
+        ):
+            with self.subTest(reason=reason):
+                controller = object.__new__(WorkbenchController)
+                controller._lock = threading.RLock()
+                controller._selected = set()
+                controller._completed = 1
+                controller._add_log = MagicMock()
+                task = {'id': 'task-0', 'l1_title': 'Sample', 'status': 'done',
+                        'unverified_reason': reason}
+                controller._task_unconfirmed(task)
+                msg = controller._add_log.call_args[0][0]
+                self.assertIn(expected_substr, msg)
+                self.assertNotIn('叶子进度未全部达标', msg)
 
     def test_high_scores_use_existing_retry_thresholds(self):
         solver = solver_stub()
@@ -1223,6 +1261,21 @@ class UnitSelectionTests(QuietTests):
             self.assertEqual(m.AISolver._process_selected_tab(solver, tab, 1, 2, 'Chapter', 'directory'), 'error')
         solver._process_tab_with_accumulation.assert_not_called()
 
+    def test_process_selected_tab_passes_settle_timeout_and_waits_for_placeholder_locked_status(self):
+        solver, container, tab = self.selected_solver()
+        tab['status'] = 'todo'
+        solver.driver.execute_script.side_effect = [
+            [{'index': 0, 'name': 'Practicing', 'section': 'Collocation', 'status': '已锁定'}],
+            [{'index': 0, 'name': 'Practicing', 'section': 'Collocation', 'status': '未开始'}],
+            None,
+        ]
+        with patch.object(m, 'WebDriverWait') as wait, \
+                patch.object(m, 'select_course_unit') as select_unit:
+            wait.return_value.until.return_value = container
+            status = m.AISolver._process_selected_tab(solver, tab, 1, 2, 'Chapter', 'directory')
+        self.assertEqual(status, 'done')
+        self.assertGreater(select_unit.call_args.kwargs.get('settle_timeout', 0), 0)
+
     def test_scan_does_not_label_old_tasks_as_locked_unit(self):
         catalog = CourseCatalogMixin()
         catalog.driver = MagicMock()
@@ -1391,6 +1444,22 @@ class PublishTaskNavigationTests(QuietTests):
         self.assertNotIn('audio, video', script)
         self.assertIn('.video-js', script)
         self.assertIn('data-question-id', script)
+
+    def test_task_page_marker_recognizes_course_v2_containers(self):
+        script = m.AISolver.TASK_PAGE_MARKER_JS
+        for selector in ('.question-common-course-page', '.pc-header-tabs-container',
+                         '.layout-container', '.layoutBody-container',
+                         '.question-common-abs-choice', '.itest-section'):
+            self.assertIn(selector, script)
+
+    def test_wait_task_page_opened_accepts_hash_route_change_with_marker(self):
+        driver = self._Driver(
+            [], 'https://ucontent.unipus.cn/_pc_default/pc.html#/courseware/u1/t1', marker=True)
+        solver = self._solver(driver)
+        with patch.object(m.PublishPlayer, 'find_frame', return_value=None):
+            self.assertTrue(m.AISolver._wait_task_page_opened(
+                solver, 'https://ucontent.unipus.cn/_pc_default/pc.html#/courseware/home',
+                task_name='Exercise 1'))
 
 
 class Issue73ReliabilityTests(QuietTests):

@@ -3963,4 +3963,82 @@ describe('v3 batch-2 parity regressions', () => {
     expect(groupEl.querySelectorAll('.react-flow__edge')).toHaveLength(1);
   });
 
+  it('falls back to executed question count in quiz when 答题卡 text is absent, plays read-group media, and finds DOM submit button', async () => {
+    // 1) 单元测试无「答题卡共计」文案时，只要执行题数 == 预扫描题数仍允许提交
+    const { win: shellWin, doc: shellDoc } = createWindow(
+      '<div data-lexical-node-type="quiz-paper-link" id="quiz-link"><div class="coverContainer">Quiz</div></div>',
+    );
+    const quizDom = createWindow(
+      `${choiceGroup}<span id="quiz-submit">提交</span>`,
+      'https://ipub.unipus.cn/quiz',
+    );
+    for (const option of quizDom.doc.querySelectorAll('#g-choice .answer_option')) {
+      option.addEventListener('click', () => option.classList.add('selected'));
+    }
+    let submitted = false;
+    quizDom.doc.getElementById('quiz-submit')!.addEventListener('click', () => {
+      submitted = true;
+      const score = quizDom.doc.createElement('div');
+      score.textContent = '最终得分 100';
+      quizDom.doc.body.appendChild(score);
+    });
+    const quizOrch = new TaskOrchestrator({
+      config: config({ api_key: 'k', base_url: 'https://api.test/v1', model: 'm' }),
+      win: shellWin,
+      aiClient: { enabled: true, ask: vi.fn(async () => 'A') },
+      sleepFn: async () => undefined,
+      now: () => Date.now(),
+    });
+    const quizRes = await quizOrch.solvePublishQuizInDocument({
+      doc: shellDoc,
+      win: shellWin,
+      quizDocument: quizDom.doc,
+    });
+    expect(quizRes).toBe(true);
+    expect(submitted).toBe(true);
+
+    // 2) rich_text_read_group 内的媒体不再被任务级跳过，可正常完成纯阅读+媒体任务
+    const mediaDom = createWindow(`
+      <div class="editor-content">
+        <h1 data-lexical-node-anchor="sec-read">Reading Video</h1>
+        <div data-ipublish-question-group-type="rich_text_read_group">
+          <div data-lexical-node-type="insert-video" data-lexical-node-anchor="vid-in-read">
+            <video src="https://cdn.unipus.cn/read.mp4"></video>
+          </div>
+        </div>
+      </div>
+    `);
+    const videoEl = mediaDom.doc.querySelector('video') as HTMLVideoElement;
+    Object.defineProperty(videoEl, 'duration', { configurable: true, value: 4 });
+    Object.defineProperty(videoEl, 'play', {
+      configurable: true,
+      value: () => {
+        Object.defineProperty(videoEl, 'ended', { configurable: true, value: true });
+        return Promise.resolve();
+      },
+    });
+    const mediaOrch = new TaskOrchestrator({
+      config: config(),
+      win: mediaDom.win,
+      doc: mediaDom.doc,
+      answerProvider: null,
+      sleepFn: async () => undefined,
+    });
+    const mediaRes = await mediaOrch.solveV3InDocument({
+      doc: mediaDom.doc,
+      win: mediaDom.win,
+      scope: PublishTaskScope.capture(mediaDom.doc, 'sec-read'),
+      mediaPollMs: 10,
+    });
+    expect(mediaRes.outcome).toBe('done');
+
+    // 3) findSubmitButton 在无可见矩形时回退到 DOM 节点
+    const btnDom = createWindow(`
+      <div id="grp"><button id="hidden-sub" style="display:none">提交</button></div>
+    `);
+    const exec = new PublishAnswerExecutor({ win: btnDom.win, doc: btnDom.doc });
+    const found = exec.findSubmitButton(btnDom.doc.getElementById('grp')!);
+    expect(found?.id).toBe('hidden-sub');
+  });
+
 });

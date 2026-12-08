@@ -837,6 +837,18 @@ describe('navigator submit safety', () => {
     expect(doc.body.textContent).toContain('提交平均分：50');
   });
 
+  it('accepts explicit success toast even when submit monitor observed non-zero/non-code JSON', async () => {
+    const { win, doc } = createWindow('<div>提交成功！</div>');
+    (win as unknown as { __unipusSubmitMonitor: object }).__unipusSubmitMonitor = {
+      reqCount: 1, inFlight: 0, gradingPending: false, submitSucceeded: false,
+      lastError: '', reset() {},
+    };
+    const clock = makeClock();
+    await expect(
+      waitForSubmitComplete({ doc, win, nowFn: clock.nowFn, sleepFn: clock.sleepFn }),
+    ).resolves.toBe(true);
+  });
+
   it('extends the timeout while iCorrect grading is pending without resubmitting', async () => {
     const { win, doc } = createWindow('<button class="submit-btn">提交</button><div>iCorrect 智能评测中</div>');
     const monitor = {
@@ -967,6 +979,21 @@ describe('navigator submit safety', () => {
     expect(generateContentHash('chapter', 'tab', 0, -1, '')).toContain(
       '|no_direction',
     );
+
+    const { doc: mediaDoc } = createWindow('<div id="v"><video src="https://cdn.unipus.cn/a.mp4"></video></div>');
+    const vidQ: Question = {
+      number: 1,
+      text: 'Watch',
+      q_type: QuestionType.VIDEO,
+      element: mediaDoc.getElementById('v')!,
+    };
+    const sigOnce = generateQuestionsSignature([vidQ]);
+    const sigManual = generateQuestionsSignature([{
+      ...vidQ,
+      text: 'Watch|https://cdn.unipus.cn/a.mp4',
+      element: undefined,
+    }]);
+    expect(sigOnce).toBe(sigManual);
   });
 
   it('checks the current lock state before opening a task', async () => {
@@ -980,6 +1007,26 @@ describe('navigator submit safety', () => {
     expect(click).not.toHaveBeenCalled();
     doc.querySelector('.taskPassStateTip')!.textContent = '未开始';
     await expect(openCatalogTask(task, options)).resolves.toBe('opened');
+    expect(click).toHaveBeenCalledOnce();
+  });
+
+  it('waits for transient placeholder locked status to settle when task was scanned as todo', async () => {
+    const { win, doc } = createWindow(`
+      <div class="taskItemInnerLayout"><span class="taskTypeName">Task A</span><span class="taskPassStateTip">已锁定</span></div>
+    `);
+    const task = makeTask({ l1_title: 'Task A', section: '', status: 'todo' });
+    const click = vi.fn();
+    let ticks = 0;
+    const nowFn = () => ticks * 200;
+    const sleepFn = async () => {
+      ticks += 1;
+      if (ticks === 2) {
+        doc.querySelector('.taskPassStateTip')!.textContent = '未开始';
+      }
+    };
+    await expect(
+      openCatalogTask(task, { doc, win, click, verifyOpenMs: 0, nowFn, sleepFn }),
+    ).resolves.toBe('opened');
     expect(click).toHaveBeenCalledOnce();
   });
 
@@ -1335,6 +1382,30 @@ describe('navigator submit safety', () => {
     expect(scope.title).toBe('');
     const g1 = doc.getElementById('g1') as Element;
     const g2 = doc.getElementById('g2') as Element;
+    expect(scope.select(doc, [g1, g2])).toEqual([g1]);
+  });
+
+  it('PublishTaskScope.select dynamically recomputes upper bound when next sibling heading is lazy-mounted', () => {
+    const { doc } = createWindow(
+      `<div class="editor-content">
+        <h1 data-lexical-node-anchor="h1-a">Task A</h1>
+        <div id="g1" data-ipublish-question-group-type="single_choice_group"></div>
+      </div>`,
+    );
+    const scope = PublishTaskScope.capture(doc, 'h1-a');
+    expect(scope.endAnchor).toBe('');
+
+    const editor = doc.querySelector('.editor-content')!;
+    const nextHeading = doc.createElement('h1');
+    nextHeading.setAttribute('data-lexical-node-anchor', 'h1-b');
+    nextHeading.textContent = 'Task B';
+    const g2 = doc.createElement('div');
+    g2.id = 'g2';
+    g2.setAttribute('data-ipublish-question-group-type', 'single_choice_group');
+    editor.appendChild(nextHeading);
+    editor.appendChild(g2);
+
+    const g1 = doc.getElementById('g1')!;
     expect(scope.select(doc, [g1, g2])).toEqual([g1]);
   });
 

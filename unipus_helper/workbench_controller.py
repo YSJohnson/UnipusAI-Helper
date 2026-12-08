@@ -436,8 +436,15 @@ class WorkbenchController(CourseCatalogMixin):
             task["status_text"] = "待确认"
             if task.get("id"):
                 self._selected.add(task["id"])
+        reason = task.get("unverified_reason")
+        if reason == "stopped":
+            detail = "已停止，未核对平台状态，已重新勾选"
+        elif reason == "error":
+            detail = "平台状态核对异常，已重新勾选"
+        else:
+            detail = "平台未确认完成，已重新勾选"
         self._add_log(
-            f"未确认完成（平台叶子进度未全部达标，已重新勾选）：{task.get('l1_title', '')}", "warning")
+            f"未确认完成（{detail}）：{task.get('l1_title', '')}", "warning")
 
     def stop(self):
         self._stop_requested.set()

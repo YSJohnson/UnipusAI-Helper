@@ -3,7 +3,7 @@
 把桌面版的核心能力搬进浏览器：**无需 Python、无需 Selenium、无需驱动与本机端口**，安装一个
 `.user.js` 即可在 U 校园 AI 版网页里使用磨砂悬浮工作台完成扫描、批量处理与控分。
 
-- 当前版本：`v0.1.5`（[更新日志](../CHANGELOG.md)）
+- 当前版本：`v0.1.6`（[更新日志](../CHANGELOG.md)）
 - 成品文件：`dist/unipus-ai-helper.user.js`（构建产物，直接安装这个文件）
 - 源码目录：`userscript/`（TypeScript + esbuild + vitest）
 

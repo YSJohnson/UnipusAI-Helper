@@ -6353,4 +6353,22 @@ describe('v2 multi-page pagination & choice stem extraction regressions', () => 
     expect(questions[0].record_items?.[0]?.text).toBe('');
     expect(questions[0].record_items?.[1]?.text).toBe('Real dubbing line');
   });
+
+  it('ignores player range sliders and headerbar inputs when detecting pure-video Tier 12 pages', () => {
+    const { win, doc } = createWindow(`
+      <header class="headerbar"><input type="checkbox" id="nav-toggle"></header>
+      <div class="layout-container">
+        <div class="layoutBody-container">
+          <div class="video-box">
+            <video src="https://cdn.unipus.cn/lecture.mp4"></video>
+            <div class="vjs-control-bar"><input type="range" min="0" max="100" value="50"></div>
+          </div>
+        </div>
+      </div>
+    `);
+    const parser = new V2QuestionParser({ win });
+    const questions = parser.parseAll(doc);
+    expect(questions).toHaveLength(1);
+    expect(questions[0].q_type).toBe(QuestionType.VIDEO);
+  });
 });

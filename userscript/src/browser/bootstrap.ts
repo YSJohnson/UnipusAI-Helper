@@ -942,13 +942,26 @@ function inspectSubmitResponse(
   }
   if (/\/submit(?:[/?#]|$)/i.test(target)) {
     try {
-      const result = JSON.parse(body) as { code?: unknown; msg?: unknown; message?: unknown };
+      const result = JSON.parse(body) as {
+        code?: unknown;
+        success?: unknown;
+        msg?: unknown;
+        message?: unknown;
+      };
       const code = Number(result.code);
       if (result.code !== undefined && Number.isFinite(code)) {
+        const okCode = code === 0 || (code === 200 && result.success !== false);
         state.gradingPending = false;
-        state.submitSucceeded = code === 0;
-        state.lastError = code === 0 ? ''
+        state.submitSucceeded = okCode;
+        state.lastError = okCode
+          ? ''
           : `提交失败（${code}）：${String(result.msg ?? result.message ?? '平台拒绝提交').slice(0, 160)}`;
+        return;
+      }
+      if (result.success === true) {
+        state.gradingPending = false;
+        state.submitSucceeded = true;
+        state.lastError = '';
         return;
       }
     } catch {

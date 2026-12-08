@@ -5,8 +5,8 @@
 </p>
 
 <p align="center">
-  <img alt="Userscript" src="https://img.shields.io/badge/userscript-v0.1.5%20Beta-007AFF">
-  <img alt="Desktop" src="https://img.shields.io/badge/desktop-v3.9.22-2561C7">
+  <img alt="Userscript" src="https://img.shields.io/badge/userscript-v0.1.6%20Beta-007AFF">
+  <img alt="Desktop" src="https://img.shields.io/badge/desktop-v3.9.23-2561C7">
   <img alt="Manager" src="https://img.shields.io/badge/manager-Tampermonkey%20%7C%20ScriptCat-43B02A">
   <img alt="AI" src="https://img.shields.io/badge/api-OpenAI%20Compatible-111111">
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-AGPLv3-blue.svg"></a>
@@ -28,9 +28,9 @@
 ## 版本选型
 
 > [!IMPORTANT]
-> **油猴脚本版（`v0.1.5`）** 是后续主线版本，零环境依赖、装好即用；目前仍处于早期迭代阶段，与 Python 桌面版同步维护，后期将全面转向油猴脚本版。欢迎提前使用并通过 Issue 反馈问题。
+> **油猴脚本版（`v0.1.6`）** 是后续主线版本，零环境依赖、装好即用；目前仍处于早期迭代阶段，与 Python 桌面版同步维护，后期将全面转向油猴脚本版。欢迎提前使用并通过 Issue 反馈问题。
 
-| 对比项 | 油猴脚本版（`v0.1.5`） | Python 桌面版（`v3.9.22`） |
+| 对比项 | 油猴脚本版（`v0.1.6`） | Python 桌面版（`v3.9.23`） |
 | --- | --- | --- |
 | **适用场景** | **推荐首选**，开箱即用 | 需要本地离线 Whisper 转写或本地 TTS |
 | **运行依赖** | 浏览器 + Tampermonkey / ScriptCat | Python 3.9+、Selenium、FFmpeg、浏览器驱动 |
@@ -125,7 +125,7 @@
 
 ## Python 桌面版
 
-Python 桌面版（`v3.9.22`）适合需要本地离线 Whisper 转写或本地 TTS 的场景，详细安装、配置与图文教程见下方折叠内容：
+Python 桌面版（`v3.9.23`）适合需要本地离线 Whisper 转写或本地 TTS 的场景，详细安装、配置与图文教程见下方折叠内容：
 
 <p align="center">
   <img src="docs/images/1.png" alt="UnipusAI-Helper Python 桌面工作台" width="860" />
@@ -369,17 +369,17 @@ UnipusAI-Helper/
 
 最新版本重点摘要（完整条目与历史版本详见 [CHANGELOG.md](CHANGELOG.md)）：
 
-### Userscript v0.1.5（2026-12-07）
+### Userscript v0.1.6（2026-12-08）
 
-- `[feat]` 「选择提供商」置顶配置并新增「拉取模型清单」（`GET /models`），支持 OpenAI 新版模型参数自适应降级与 403 地区受限识别（[#152](https://github.com/YSJohnson/UnipusAI-Helper/issues/152)）
-- `[fix]` 泛化旧版播放器多选题识别与复选框校验，防止纯视频容器误吞混合页多选题（[#154](https://github.com/YSJohnson/UnipusAI-Helper/pull/154)）
-- `[fix]` 修复 v3 多录音小题重渲染失效、题组长音频阻塞及 React Flow 连线事件 `view` 构造报错（[#141](https://github.com/YSJohnson/UnipusAI-Helper/issues/141)）
+- `[fix]` 补齐 v3 `PublishTaskScope` 懒加载标题上界动态补算，并修复阅读题组内嵌媒体漏播与 `idleReveals` 守卫失效问题
+- `[fix]` 放宽提交回执判定以兼容 `{ code: 200 }` / `{ success: true }` 与页面明确成功提示，补齐单元测试无「答题卡共计」文案时的题数核对回退
+- `[fix]` 修复目录占位「已锁定」误判、重做同分回执漏判与纯视频页滑块/页眉控件误杀，并清理重复签名逻辑
 
-### Python 桌面版 v3.9.22（2026-12-07）
+### Python 桌面版 v3.9.23（2026-12-08）
 
-- `[fix]` 支持 OpenAI 新一代模型参数自适应降级，并补充 403 地区受限与错误摘要展示（[#152](https://github.com/YSJohnson/UnipusAI-Helper/issues/152)）
-- `[fix]` 修复 v3 无文字题干听力选择题被丢题、多录音小题元素失效及只完成第一题的问题（[#141](https://github.com/YSJohnson/UnipusAI-Helper/issues/141)）
-- `[feat]` 课程目录扫描新增学习记录差集告警，提醒网页目录无入口的未完成必修/计分任务（[#87](https://github.com/YSJohnson/UnipusAI-Helper/issues/87)）
+- `[fix]` 补齐 `TASK_PAGE_MARKER_JS` 对旧版 `course-v2`（`ucontent.unipus.cn`）与 `iTest` 页面的识别并兼容 SPA hash 跳转，修复原有视听说/读写教材误判「任务页未打开」的问题
+- `[fix]` 恢复任务切换单元 `settle_timeout` 并对瞬间占位「已锁定」等待刷新，修复退回目录时误报「任务仍未解锁」的问题
+- `[fix]` 强化 v3 音视频 `ended` 事件捕获与懒加载防串节机制，细化未确认日志原因并为 API 检测与模型拉取补充兜底异常处理
 
 ---
 

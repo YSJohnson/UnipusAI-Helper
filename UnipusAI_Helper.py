@@ -101,7 +101,7 @@ gui_log_queue = queue.Queue()
 
 DEBUG_MODE = False
 
-APP_VERSION = "3.9.22"
+APP_VERSION = "3.9.23"
 
 DEFAULT_LOGIN_URL = "https://uai.unipus.cn/sso/index.html?service=https%3A%2F%2Fucloud.unipus.cn%2Fhome"
 UCLOUD_HOME_URL = "https://ucloud.unipus.cn/home"
@@ -11884,6 +11884,22 @@ class AISolver:
         if (document.querySelector('.editor-content')) {
             return true;
         }
+        if (document.querySelector(
+                '.question-common-course-page, .pc-header-tabs-container, '
+                + '.pc-header-tasks-container, .layout-container, '
+                + '.layoutBody-container, .layout-reply-container, '
+                + '.question-common-abs-reply, .question-common-abs-choice, '
+                + '.question-common-abs-fill, .question-common-abs-banked-cloze, '
+                + '.question-common-abs-dropdown, .p-oral-aloud, '
+                + '.oral-study-sentence, .oral-paragraph-container, '
+                + '.role-reply, .role-play-quiz, .question-video-dub-pc, '
+                + '.vocabulary-wrapper, .vocaluarContaner, .vocContainer, '
+                + '.ticket-view, [class*="questions--question"], '
+                + '[class*="MultipleChoice--"], [class*="pclayout--main-"], '
+                + '[class*="sequence-pc--"], [class*="utButtonStyle--toDoButton"], '
+                + '.itest-section, iframe[src*="uexercise.unipus.cn"]')) {
+            return true;
+        }
         const players = document.querySelectorAll(
             '.video-js, .video-box, .question-video-player');
         if (!players.length) {
@@ -11910,14 +11926,17 @@ class AISolver:
     def _wait_task_page_opened(self, course_home_url: str, timeout: float = 12.0,
                                task_name: str = '') -> bool:
         """等待任务页真正打开；仅 URL 离开目录可能是登录页/错误页，需有任务或播放器标记。"""
-        home = (course_home_url or '').split('#')[0].rstrip('/')
+        raw_home = (course_home_url or '').rstrip('/')
+        home = raw_home.split('#')[0].rstrip('/')
         deadline = time.monotonic() + timeout
         while not self._should_stop() and time.monotonic() < deadline:
             try:
-                url = (self.driver.current_url or '').split('#')[0].rstrip('/')
+                raw_url = (self.driver.current_url or '').rstrip('/')
             except Exception:
-                url = ''
-            if url and home and url != home and self._task_page_has_marker(task_name):
+                raw_url = ''
+            url = raw_url.split('#')[0].rstrip('/')
+            if (raw_url and raw_home and (url != home or raw_url != raw_home)
+                    and self._task_page_has_marker(task_name)):
                 return True
             if PublishPlayer.find_frame(self.driver) is not None:
                 return True
@@ -12068,7 +12087,8 @@ class AISolver:
                         return 'skipped'
                     if self._should_stop():
                         return 'stopped'
-                    select_course_unit(self.driver, unit_tabs[unit_index], self.stop_requested)
+                    select_course_unit(self.driver, unit_tabs[unit_index], self.stop_requested,
+                                       settle_timeout=3.0)
                 except Exception as e:
                     if (AISolver._is_window_closed_error(e)
                             or AISolver._is_fatal_driver_error(e)
@@ -12091,8 +12111,27 @@ class AISolver:
                 same_name = [row for row in task_rows if (row.get('name') or '').strip() == tab_name]
                 if 0 <= occurrence < len(same_name):
                     target = same_name[occurrence]
+                    target_status = str(target.get('status') or '').strip().lower()
                     if (target.get('index') in matching_rows
-                            and str(target.get('status') or '').strip().lower() in ('已锁定', 'locked')):
+                            and target_status in ('已锁定', 'locked')
+                            and tab.get('status') in ('todo', 'doing', 'done')):
+                        for _ in range(4):
+                            if self.stop_requested.wait(0.5):
+                                return 'stopped'
+                            task_rows = self.driver.execute_script(CourseCatalogMixin.READ_TASKS_JS) or []
+                            matching_rows = {row['index']: row for row in task_rows
+                                             if (row.get('name') or '').strip() == tab_name
+                                             and (row.get('section') or '').strip() == expected_section}
+                            same_name = [row for row in task_rows if (row.get('name') or '').strip() == tab_name]
+                            if not (0 <= occurrence < len(same_name)):
+                                break
+                            target = same_name[occurrence]
+                            target_status = str(target.get('status') or '').strip().lower()
+                            if target_status not in ('已锁定', 'locked'):
+                                break
+                    if (0 <= occurrence < len(same_name)
+                            and target.get('index') in matching_rows
+                            and target_status in ('已锁定', 'locked')):
                         print("    任务仍未解锁，请先完成前置学习任务")
                         return 'error'
                 chapter_clicked = self._click_publish_task_by_name(
@@ -14447,6 +14486,10 @@ class AISolver:
         return str(self.driver.execute_async_script(
             'const v=arguments[0], done=arguments[arguments.length-1];'
             'try{v.muted=true;'
+            'v.__ucEnded=false;'
+            'if(!v.__ucEndedBound&&typeof v.addEventListener==="function"){'
+            'v.__ucEndedBound=true;'
+            'v.addEventListener("ended",function(){v.__ucEnded=true;});}'
             'if(!v.playbackRate||v.playbackRate<2)v.playbackRate=2;'
             'if(v.readyState===0&&typeof v.load==="function")v.load();}catch(e){}'
             'v.play().then(function(){done("ok");})'
@@ -14552,15 +14595,26 @@ class AISolver:
                 media = WebDriverWait(self.driver, 8).until(
                     lambda d: wrapper.find_elements(By.TAG_NAME, tag) or False)[0]
             except TimeoutException:
-                # 有些视频节点只渲染封面图，点击后才在弹层里生成 <video>
+                # 有些视频节点只渲染封面图，点击后才在弹层里生成 <video>；仅认新挂载的节点，避免跨小节误抓
+                try:
+                    existing = list(self.driver.find_elements(By.TAG_NAME, tag) or ())
+                except Exception:
+                    existing = []
                 try:
                     self.driver.execute_script('arguments[0].click();', wrapper)
                 except Exception:
                     pass
+                def _find_mounted_media(d):
+                    in_wrapper = wrapper.find_elements(By.TAG_NAME, tag)
+                    if in_wrapper:
+                        return in_wrapper
+                    doc_nodes = d.find_elements(By.TAG_NAME, tag) or ()
+                    if not existing:
+                        return list(doc_nodes) or False
+                    fresh = [el for el in doc_nodes if el not in existing]
+                    return fresh or False
                 try:
-                    media = WebDriverWait(self.driver, 5).until(
-                        lambda d: (wrapper.find_elements(By.TAG_NAME, tag)
-                                   or d.find_elements(By.TAG_NAME, tag)) or False)[0]
+                    media = WebDriverWait(self.driver, 5).until(_find_mounted_media)[0]
                 except TimeoutException:
                     print(f'    [{label}] 第 {index}/{total} 个：页面内未找到 <{tag}>，'
                           f'本轮跳过（可能仍在加载）')
@@ -14605,6 +14659,7 @@ class AISolver:
             deadline = time.monotonic() + (duration if duration > 0 else 60) + 90
             last_time = -1.0
             last_move = time.monotonic()
+            popup_since = None
             stalled = 0
             while not self._should_stop() and time.monotonic() < deadline:
                 progress = self.driver.execute_script("""
@@ -14615,10 +14670,20 @@ class AISolver:
                         const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
                         return !!(r && r.width > 0 && r.height > 0);
                     };
+                    const isQuizPopup = el => {
+                        if (el.classList.contains('ant-modal-mask') || !vis(el)) return false;
+                        const cls = String(el.className || '');
+                        if (/(?:question-modal|video-question|popup-question|quiz-modal)/i.test(cls)) return true;
+                        return !!el.querySelector(
+                            '[data-question-id], [data-ipublish-question-group-type], '
+                            + 'input, textarea, [role="radio"], [role="checkbox"], '
+                            + '[class*="question" i], [class*="option" i]'
+                        );
+                    };
                     const hasPopup = [...document.querySelectorAll(
                         '[role="dialog"], .ant-modal, .ant-modal-confirm, [class*="question-modal" i], [class*="video-question" i], [class*="popup-question" i], [class*="quiz-modal" i]'
-                    )].some(el => !el.classList.contains('ant-modal-mask') && vis(el));
-                    return {ended: !!v.ended, error: !!v.error,
+                    )].some(isQuizPopup);
+                    return {ended: !!(v.ended || v.__ucEnded), error: !!v.error,
                             code: (v.error && v.error.code) || 0, t: Number(v.currentTime || 0),
                             paused: !!v.paused, ready: v.readyState, hasPopup};
                 """, media)
@@ -14638,9 +14703,18 @@ class AISolver:
                     return 0
                 current_time = float(progress.get('t') or progress.get('currentTime') or 0)
                 if progress.get('hasPopup'):
-                    # 视频弹窗题显示期间不强制恢复播放，也不计入无进度停滞
-                    last_move = time.monotonic()
-                elif current_time > last_time + 0.2:
+                    # 视频弹窗题显示期间不强制恢复播放，但最多宽限 90s，防止无关弹窗无限阻塞
+                    if popup_since is None:
+                        popup_since = last_move
+                    now = time.monotonic()
+                    if now - popup_since <= 90.0:
+                        last_move = now
+                        if self.stop_requested.wait(0.5):
+                            return 0
+                        continue
+                else:
+                    popup_since = None
+                if current_time > last_time + 0.2:
                     last_time = current_time
                     last_move = time.monotonic()
                 elif time.monotonic() - last_move > 8.0:

@@ -355,9 +355,9 @@ export function shouldRunPageReady(kind: PageKind): boolean {
 
 function defaultVersion(): string {
   try {
-    return typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '0.1.5';
+    return typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '0.1.6';
   } catch {
-    return '0.1.5';
+    return '0.1.6';
   }
 }
 
@@ -2334,7 +2334,7 @@ export class AppRunner {
           }
           if (cur.hasCompelet && !baseline.hasCompelet) return true;
           if (
-            /首次提交时间\s*[:：]/.test(cur.submitInfo) &&
+            /(?:首次提交时间|最近提交时间|最后提交|提交次数)\s*[:：]/.test(cur.submitInfo) &&
             cur.submitInfo !== baseline.submitInfo
           ) {
             return true;

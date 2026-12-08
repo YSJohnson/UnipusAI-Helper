@@ -580,6 +580,23 @@ class NativeConfigHelpersTests(unittest.TestCase):
         self.assertTrue(ok["ok"])
         self.assertIn("连接正常", ok["status"])
 
+    def test_api_probe_and_models_worker_catch_unexpected_http_exceptions(self):
+        import http.client
+        results = queue.Queue()
+        with patch.object(ui, "_get_models", side_effect=http.client.InvalidURL("bad url")):
+            ui._probe_api_worker("https://api.example.com/v1", "sk-1", "gpt-test", results)
+        probe_res = results.get_nowait()
+        self.assertEqual(probe_res["kind"], "probe")
+        self.assertFalse(probe_res["ok"])
+        self.assertIn("检测失败", probe_res["status"])
+
+        with patch.object(ui, "_get_models", side_effect=http.client.BadStatusLine("HTTP/0.9")):
+            ui._fetch_models_worker("https://api.example.com/v1", "sk-1", results)
+        models_res = results.get_nowait()
+        self.assertEqual(models_res["kind"], "models")
+        self.assertEqual(models_res["ids"], [])
+        self.assertIn("拉取失败", models_res["status"])
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

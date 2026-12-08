@@ -471,6 +471,7 @@ export async function openCatalogTask(
           signal: options.signal,
           nowFn: options.nowFn,
           sleepFn: options.sleepFn,
+          settleTimeoutMs: 3000,
           ...(options.selectUnitOptions ?? {}),
         });
       } catch (error) {
@@ -563,7 +564,27 @@ export async function openCatalogTask(
   }
 
   if (/^(已锁定|locked)$/i.test(target.status.trim())) {
-    return 'locked';
+    const scannedStatus = String(task.status ?? '').trim();
+    const maySettle =
+      (scannedStatus === 'todo' || scannedStatus === 'doing' || scannedStatus === 'done') &&
+      waitTasksMs > 0;
+    if (maySettle) {
+      const settled = await pollFor(
+        () => {
+          tasks = readVisibleTasks(doc, win);
+          const refreshed = pick();
+          if (!refreshed) return null;
+          return /^(已锁定|locked)$/i.test(refreshed.status.trim()) ? null : refreshed;
+        },
+        Math.min(2000, waitTasksMs),
+        poll,
+      );
+      if (options.signal?.aborted) return 'skipped';
+      if (!settled) return 'locked';
+      target = settled;
+    } else {
+      return 'locked';
+    }
   }
   const element = target.nameElement ?? target.element;
   // `<a target="_blank">` 的默认动作不经过 `window.open`，开新标签页后本页永远等不到跳转证据
@@ -989,15 +1010,13 @@ export async function waitForSubmitComplete(
         emitCatalogLog(logger, '平台已确认提交成功', 'success');
         return true;
       }
-      if (!monitor || monitor.reqCount === 0) {
-        if (!submitButton) {
-          emitCatalogLog(logger, '提交按钮已消失，提交完成', 'success');
-          return true;
-        }
-        if (SUBMIT_SUCCESS_RE.test(bodyText)) {
-          emitCatalogLog(logger, '检测到成功提示', 'success');
-          return true;
-        }
+      if (SUBMIT_SUCCESS_RE.test(bodyText)) {
+        emitCatalogLog(logger, '检测到成功提示', 'success');
+        return true;
+      }
+      if ((!monitor || monitor.reqCount === 0) && !submitButton) {
+        emitCatalogLog(logger, '提交按钮已消失，提交完成', 'success');
+        return true;
       }
     }
     if (gradingActive) {
@@ -1129,18 +1148,6 @@ export function generateQuestionsSignature(
         .map((item) => String(item.text || item.prompt || '').trim())
         .filter(Boolean);
       if (stable.length) textPreview = stable.join('|');
-    }
-    if (type === QuestionType.VIDEO || type === QuestionType.AUDIO) {
-      const mediaEl = question.element?.querySelector?.('video, audio') ??
-        (question.element?.matches?.('video, audio') ? question.element : null);
-      const mediaSrc = String(
-        mediaEl?.getAttribute('src') ??
-          (mediaEl as { currentSrc?: string } | null)?.currentSrc ??
-          '',
-      )
-        .split('#')[0]
-        .trim();
-      if (mediaSrc) textPreview = `${textPreview}|${mediaSrc}`;
     }
     if (type === QuestionType.VIDEO || type === QuestionType.AUDIO) {
       const mediaEl = question.element?.querySelector?.('video, audio') ??
@@ -1420,8 +1427,20 @@ export class PublishTaskScope {
     if (this.documentUrl && currentUrl !== this.documentUrl) return null;
 
     const start = this.startAnchor ? findAnchor(target, this.startAnchor) : null;
-    const end = this.endAnchor ? findAnchor(target, this.endAnchor) : null;
+    let end = this.endAnchor ? findAnchor(target, this.endAnchor) : null;
     if ((this.startAnchor && !start) || (this.endAnchor && !end)) return null;
+    // 若捕获范围时下一同级/上级标题尚未懒加载（endAnchor 为空），选择时动态补算上界，防止跨节越界
+    if (!end && start && !this.blockOnly && /^H[1-6]$/i.test(start.tagName)) {
+      const root = start.closest('.editor-content') ?? target.body ?? target;
+      const rank = headingLevel(start);
+      end =
+        [...root.querySelectorAll(HEADING_SELECTOR)].find(
+          (heading) =>
+            !heading.closest(GROUP_SELECTOR) &&
+            headingLevel(heading) <= rank &&
+            following(start, heading),
+        ) ?? null;
+    }
     if (end && start && !following(start, end)) return null;
 
     const out: T[] = [];

@@ -179,6 +179,61 @@ class PublishMediaTraversalTests(unittest.TestCase):
         self.assertIn('自动播放被拒绝', out.getvalue())
         self.assertIn('播放完成', out.getvalue())
 
+    def test_publish_try_play_binds_ended_listener_and_poll_reads_uc_ended(self):
+        solver = make_solver([])
+        media = FakeMedia(10)
+        async_calls = []
+        solver.driver.execute_async_script = lambda script, m: async_calls.append(script) or 'ok'
+        res = AISolver._publish_try_play(solver, media)
+        self.assertEqual(res, 'ok')
+        self.assertIn('addEventListener("ended"', async_calls[0])
+        self.assertIn('__ucEnded', async_calls[0])
+
+        wrapper = FakeWrapper('v1', 'insert-video', media)
+        solver2 = make_solver([wrapper])
+        poll_scripts = []
+        orig_exec = solver2.driver.execute_script
+        def capture_exec(script, *args):
+            if 'v.ended' in script:
+                poll_scripts.append(script)
+            return orig_exec(script, *args)
+        solver2.driver.execute_script = capture_exec
+        with patch.object(helper, 'PublishFrameContext', _FrameContext), \
+                contextlib.redirect_stdout(io.StringIO()):
+            played = AISolver._publish_play_task_media(solver2, reset_failed=True)
+        self.assertEqual(played, 1)
+        self.assertTrue(poll_scripts and '__ucEnded' in poll_scripts[0])
+
+    def test_lazy_cover_fallback_ignores_preexisting_out_of_wrapper_video(self):
+        unrelated_video = FakeMedia(30)
+        wrapper = FakeWrapper('v-missing', 'insert-video', None)
+        wrapper.find_elements = lambda _by, _val: []
+        solver = make_solver([wrapper])
+        solver.driver.find_elements = (
+            lambda by, selector: [wrapper]
+            if by == By.CSS_SELECTOR and 'insert-video' in selector
+            else ([unrelated_video] if by == By.TAG_NAME and selector == 'video' else [])
+        )
+        out = io.StringIO()
+        wait_calls = 0
+        def fake_wait(driver, timeout):
+            class _W:
+                def until(self_w, pred):
+                    nonlocal wait_calls
+                    wait_calls += 1
+                    res = pred(driver)
+                    if not res:
+                        raise helper.TimeoutException('not mounted')
+                    return res
+            return _W()
+        with patch.object(helper, 'PublishFrameContext', _FrameContext), \
+                patch.object(helper, 'WebDriverWait', side_effect=fake_wait), \
+                contextlib.redirect_stdout(out):
+            played = AISolver._publish_play_task_media(solver, reset_failed=True)
+        self.assertEqual(played, 0)
+        self.assertEqual(len(solver.driver.play_calls), 0)
+        self.assertIn('页面内未找到 <video>', out.getvalue())
+
 
 class PublishScopeRecoveryTests(unittest.TestCase):
     def _state(self, kind='skip'):

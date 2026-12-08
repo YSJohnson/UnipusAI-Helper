@@ -1822,13 +1822,24 @@ export class PublishAnswerExecutor {
   // ----------------------------------------------------------------------- //
 
   findSubmitButton(groupEl: Element): Element | null {
-    return (
+    const visible =
       first(groupEl, ['[data-ipublish-event-type="question-submit"]'], this.win) ??
       queryAll(groupEl, 'button, [role="button"]', this.win).find((button) =>
         /^(?:\s*提交|\s*submit)/i.test(textOf(button)),
       ) ??
-      null
-    );
+      null;
+    if (visible) return visible;
+    try {
+      return (
+        groupEl.querySelector('[data-ipublish-event-type="question-submit"]') ??
+        [...groupEl.querySelectorAll('button, [role="button"]')].find((button) =>
+          /^(?:\s*提交|\s*submit)/i.test(textOf(button)),
+        ) ??
+        null
+      );
+    } catch {
+      return null;
+    }
   }
 
   buttonIsSubmitted(btn: Element | null): boolean {

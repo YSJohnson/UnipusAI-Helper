@@ -732,7 +732,7 @@ const RECORD_BUTTON_SELECTOR = [
 
 const VIDEO_CONTROL_SELECTOR = [
   'textarea',
-  'input:not([type="hidden"])',
+  'input:not([type="hidden"]):not([type="range"])',
   'select',
   '[role="checkbox"]',
   '[role="radio"]',
@@ -1065,7 +1065,10 @@ export class V2QuestionParser {
     //     注意 `.video-js` / `.question-video-player` 内部控条节点不应误算作题目控件）
     const pageWidgets = queryAll(target, VIDEO_CONTROL_SELECTOR, this.win).filter(
       (widget) =>
-        !widget.closest('.popupBox, .questionReplyBox, .video-popup, .video-js, .question-video-player'),
+        !widget.closest(
+          '.popupBox, .questionReplyBox, .video-popup, .video-js, .vjs-control-bar, ' +
+            '.question-video-player, header, nav, .headerbar',
+        ),
     );
     const videoTier =
       pageWidgets.length > 0

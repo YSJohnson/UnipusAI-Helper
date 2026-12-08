@@ -2455,9 +2455,10 @@ export class TaskOrchestrator {
       if (isInlineWordAudio(wrapper)) continue;
       const isVideo = attrOf(wrapper, 'data-lexical-node-type') === 'insert-video';
       const group = wrapper.closest('[data-ipublish-question-group-type]');
-      if (group) {
-        // 题组内的媒体由 `_prepareGroupMedia` 在查答案后按短预播（3 秒）处理，
-        // 不在任务级前置播完，避免整段长音频/视频阻塞官方答案命中。
+      const groupType = attrOf(group, 'data-ipublish-question-group-type');
+      if (group && groupType !== 'rich_text_read_group' && groupType !== 'discussion_group') {
+        // 可作答题组内的媒体由 `_prepareGroupMedia` 在查答案后按短预播（3 秒）处理，
+        // 避免长音视频阻塞官方答案命中；但纯阅读/讨论题组内的媒体仍需由任务级预播完成。
         continue;
       }
       if (scope && (scope.select(doc, [wrapper]) ?? []).length === 0) {
@@ -3295,9 +3296,10 @@ export class TaskOrchestrator {
         await this.sleepFn(1200);
         const afterGroups = this.v3Parser.collectGroups(doc);
         if (afterGroups.length <= beforeCount) break;
-        idleReveals = 0;
+        idleReveals = madeProgress ? 0 : idleReveals + 1;
         continue;
       }
+      if (madeProgress) idleReveals = 0;
       if (!madeProgress) break;
       if (groupsProcessed >= maxGroups) break;
     }
@@ -4051,6 +4053,7 @@ export class TaskOrchestrator {
     }
     // ---- 预扫描：任何不支持/空位数不符 → 零 AI、零执行 ----
     const preScanPollMs = Math.max(80, Math.min(250, Math.trunc(options.quizPollMs ?? 200)));
+    let totalQuestions = 0;
     for (const group of groups) {
       if (group.kind === 'skip') continue;
       if (!ALLOWED_QUIZ_KINDS.has(group.kind)) {
@@ -4121,11 +4124,13 @@ export class TaskOrchestrator {
         this._log(`单元测试题组已有作答，停止：${group.type}`, 'warning');
         return false;
       }
+      totalQuestions += questions.length;
     }
 
     let activePassages: string[] = [];
     const maxGroups = Math.max(1, Math.min(80, options.maxGroups ?? 80));
     let processed = 0;
+    let executedQuestions = 0;
     for (const group of groups) {
       if (this._stop(signal)) return false;
       if (group.kind === 'skip') {
@@ -4192,6 +4197,7 @@ export class TaskOrchestrator {
       }
       const ok = await quizExecutor.executeGroup(group, questions, answers, { signal });
       if (!ok) return false;
+      executedQuestions += questions.length;
       processed += 1;
     }
 
@@ -4223,11 +4229,14 @@ export class TaskOrchestrator {
       }
     }
     if (!cardState) {
-      this._log('无法确认答题卡完成情况，不提交', 'error');
-      this.lastQuizOutcome = 'failed';
-      return false;
-    }
-    if (!isCardComplete(cardState)) {
+      if (processed > 0 && totalQuestions > 0 && executedQuestions >= totalQuestions) {
+        this._log(`未检测到答题卡汇总，已核对执行题数（${executedQuestions}/${totalQuestions}），继续提交`);
+      } else {
+        this._log('无法确认答题卡完成情况，不提交', 'error');
+        this.lastQuizOutcome = 'failed';
+        return false;
+      }
+    } else if (!isCardComplete(cardState)) {
       this._log(`答题卡未完成（${cardState.done}/${cardState.total}），不提交`, 'error');
       return false;
     }

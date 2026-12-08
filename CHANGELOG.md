@@ -4,6 +4,28 @@
 
 ---
 
+## Userscript v0.1.6（2026-12-08）
+
+修复近期合并后出现的 v3 任务作用域越界、提交回执与单元测试答题卡过严校验、目录占位锁定误判及 v2 纯视频边界干扰问题。
+
+- `[fix]` 为 v3 `PublishTaskScope.select()` 补齐懒加载同级/上级标题上界动态重算，防止后续未勾选小节题组与音视频被越界处理
+- `[fix]` `inspectSubmitResponse` 兼容 `{ code: 200 }` / `{ success: true }` 响应，且 `waitForSubmitComplete` 在无错误且非评测状态时识别页面明确「提交成功」提示，避免已提交任务误判失败
+- `[fix]` 修复 v3 单元测试页面缺少「答题卡共计」文案时拒绝提交的问题（回退核对 `executedQuestions >= totalQuestions`）、修复 `rich_text_read_group` / `discussion_group` 内嵌媒体被任务级跳过的问题，补齐提交按钮 DOM 节点兜底与 `idleReveals` 守卫递增
+- `[fix]` `openCatalogTask` 恢复 `settleTimeoutMs: 3000` 并对扫描非锁定任务的瞬间占位「已锁定」等待刷新，删除 `generateQuestionsSignature` 中重复的 `VIDEO/AUDIO` 签名代码，排除 `<input type="range">`、`.vjs-control-bar` 与页眉控件对纯视频页识别的干扰，并支持单元测试重做同分时按「最近提交时间/提交次数」确认回执
+
+---
+
+## v3.9.23（2026-12-08）
+
+修复旧版 `course-v2` 教材被误判未打开与占位锁定退出的严重回归，并加固 v3 音视频完成判定、工作台未确认提示与配置页接口探测异常处理。
+
+- `[fix]` `TASK_PAGE_MARKER_JS` 补齐 `course-v2`（`ucontent.unipus.cn`）与 `iTest` 页面容器标记，`_wait_task_page_opened` 兼容仅 hash 变化的 SPA 路由跳转，修复《新视野大学英语 视听说教程 2》等原有教材误报「任务页未打开」的问题
+- `[fix]` `_process_selected_tab` 恢复 `select_course_unit(..., settle_timeout=3.0)` 并对扫描期非锁定任务的瞬间占位「已锁定」轮询等待刷新，修复退回目录时误报「任务仍未解锁」的问题
+- `[fix]` `_publish_try_play` 绑定 `ended` 事件监听 `__ucEnded` 防止播完归零漏检，懒加载封面兜底仅匹配新挂载媒体防止跨小节误抓旧视频，并将 `hasPopup` 收窄为带作答控件/测验弹窗类名的弹窗且限制 90s 宽限上限
+- `[fix]` 细化 `WorkbenchController._task_unconfirmed` 日志原因（区分停止、核对异常与平台未确认），并为 `_probe_api_worker` / `_fetch_models_worker` 增加兜底异常捕获防止检测状态永久卡死
+
+---
+
 ## Userscript v0.1.5（2026-12-07）
 
 优化新版模型与服务商配置、日志作用域管理，并集中修复 v2 多选与 v3 口语录音、题组媒体及连线题作答问题。
