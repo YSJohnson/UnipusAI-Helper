@@ -19,6 +19,7 @@ import {
   safeClick,
 } from '../browser/domUtils';
 import { looksLikeGivenPrefix } from '../core/answerParser';
+import { extractFiberRecordAudioUrl } from './speaking/blankSpeaking';
 
 export interface SelectedCssOptions {
   /** 接受 `active` token（用于 tab 之类的 UI，不用于选项）。 */
@@ -1190,13 +1191,13 @@ export class V2QuestionParser {
     const seen = new Set<Element>();
     for (const button of queryAll(doc, RECORD_BUTTON_SELECTOR, this.win)) {
       let node: Element | null = button.closest(
-        '.oral-study-sentence, .oral-paragraph-container, .p-oral-personal-state, .question-video-dub-pc .question-common-abs-reply > .item',
+        '.oral-study-sentence, .oral-paragraph-container, .p-oral-personal-state, .dialog-follow-question-wrapper, .question-video-dub-pc .question-common-abs-reply > .item',
       ) ?? button;
       let depth = 0;
       while (node && depth < 10) {
         const cls = classOf(node);
         if (
-          /oral-study-sentence|oral-paragraph-container|p-oral-personal-state|record-button-group|layoutBody-container|question-video-dub-pc/.test(
+          /oral-study-sentence|oral-paragraph-container|p-oral-personal-state|record-button-group|dialog-follow-question-wrapper|layoutBody-container|question-video-dub-pc/.test(
             cls,
           ) ||
           cls.includes('question-')
@@ -1925,9 +1926,17 @@ export class V2QuestionParser {
       if (seenRows.has(row)) continue;
       seenRows.add(row);
       const scope = singleButtonScopeOf(button, row);
-      const url = audioUrlOf(row);
+      const url = audioUrlOf(row) || extractFiberRecordAudioUrl(button, row);
       const sentence = pickTargetLine(button, row, scope);
-      const dialogueContext = stripScoreNoise(textOf(scope)).slice(0, 1200);
+      // `dialog-follow`（Oral practice 2）：`singleButtonScopeOf` 常停在 `B: ____ .`，
+      // 会把同一题里的 `A:` 台词丢掉；整题只有 1 个录音按钮时直接用题目容器做上下文根，
+      // 保证 AI 补全能看到完整对话。
+      const dialogWrapper = button.closest('.dialog-follow-question-wrapper');
+      const contextRoot =
+        dialogWrapper && this._visible(dialogWrapper, RECORD_BUTTON_SELECTOR).length === 1
+          ? dialogWrapper
+          : scope;
+      const dialogueContext = stripScoreNoise(textOf(contextRoot)).slice(0, 1200);
       const fallbackPrompt =
         stripScoreNoise(textOf(container.querySelector('.component-htmlview'))) || '';
       items.push({
@@ -1943,7 +1952,10 @@ export class V2QuestionParser {
       });
     }
     if (!items.length) return null;
-    const hasBlankItem = items.some((item) => /_{2,}|\[\s*\]/.test(String(item.text ?? '')));
+    const hasBlankItem = items.some(
+      (item) =>
+        !String(item.url ?? '').trim() && /_{2,}|\[\s*\]/.test(String(item.text ?? '')),
+    );
     return {
       number: 0,
       text: textOf(container).slice(0, 900) || '跟读录音',

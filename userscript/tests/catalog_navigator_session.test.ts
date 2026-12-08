@@ -387,6 +387,79 @@ describe('courseCatalog', () => {
     }
   });
 
+  it('selectCourseUnit ignores hidden cached-unit task nodes when checking allGone', async () => {
+    // 从播放器返回 / 切单元后，文档里常残留上一单元的隐藏缓存节点（`display:none`）。
+    // 它们既不算「旧任务」，也不能让 `every(!visible)` 直接短路成切换成功。
+    const { win, doc } = createWindow(`
+      <div class="unitTabScrollContainer">
+        <div id="id-u1-tab" class="tab" aria-selected="true"><span class="unitName">Unit 1</span></div>
+        <div id="id-u2-tab" class="tab" aria-selected="false"><span class="unitName">Unit 2</span></div>
+      </div>
+      <div class="unitTitle">Unit 2</div>
+      <div class="taskItemInnerLayout" id="u1-task"><span class="taskTypeName">Unit 1 task</span><span class="taskPassStateTip">已完成</span></div>
+      <div class="taskItemInnerLayout" id="u2-cached" style="display:none"><span class="taskTypeName">Cached unit 2 task</span><span class="taskPassStateTip">未开始</span></div>
+    `);
+    const tab = doc.getElementById('id-u2-tab') as HTMLElement;
+    tab.addEventListener('click', () => {
+      tab.setAttribute('aria-selected', 'true');
+      doc.getElementById('id-u1-tab')!.setAttribute('aria-selected', 'false');
+      // 旧单元可见任务被新节点替换（签名不变），缓存节点继续隐藏
+      const previous = doc.getElementById('u1-task')!;
+      const fresh = previous.cloneNode(true) as Element;
+      fresh.id = 'u2-task';
+      previous.replaceWith(fresh);
+    });
+    const clock = makeClock();
+    await expect(
+      selectCourseUnit(tab, {
+        doc,
+        win,
+        nowFn: clock.nowFn,
+        sleepFn: clock.sleepFn,
+      }),
+    ).resolves.toBeUndefined();
+    // 隐藏缓存节点不会被当成可见任务
+    expect(readUnitTabState(tab, doc).taskCount).toBe(1);
+    expect(readUnitTabState(tab, doc).active).toBe(true);
+    const cached = doc.getElementById('u2-cached') as HTMLElement;
+    expect(cached.isConnected).toBe(true);
+    expect(cached.style.display).toBe('none');
+  });
+
+  it('waits for the delayed task DOM swap after a unit switch instead of skipping', async () => {
+    // 切单元后任务面板先在旧内容上停留一段时间才渲染目标任务；
+    // `openCatalogTask` 不能在这段窗口里直接返回 skipped。
+    const { win, doc } = createWindow(`
+      <div class="unitTabScrollContainer">
+        <div id="id-u1-tab" class="tab" aria-selected="true"><span class="unitName">Unit 1</span></div>
+      </div>
+      <div class="unitTitle">Unit 1</div>
+      <div class="taskItemInnerLayout"><span class="taskTypeName">Warm-up</span><span class="taskPassStateTip">已完成</span></div>
+    `);
+    const clicked: string[] = [];
+    setTimeout(() => {
+      doc.body.insertAdjacentHTML(
+        'beforeend',
+        '<div class="taskItemInnerLayout" id="late-task"><span class="taskTypeName">Quiz</span><span class="taskPassStateTip">未开始</span></div>',
+      );
+      doc.querySelector('#late-task .taskTypeName')!.addEventListener('click', () => {
+        clicked.push('Quiz');
+      });
+    }, 120);
+    const task = makeTask({ l1_title: 'Quiz', section: '', _unit_id: 'u1' });
+    await expect(
+      openCatalogTask(task, {
+        doc,
+        win,
+        verifyOpenMs: 0,
+        waitForTasksMs: 3000,
+        sleepFn: (ms) =>
+          new Promise((resolve) => setTimeout(resolve, Math.min(ms, 10))),
+      }),
+    ).resolves.toBe('opened');
+    expect(clicked).toEqual(['Quiz']);
+  });
+
   it('scans the course directory and enriches grading records', async () => {
     const { win, doc } = createWindow(`
       <div class="unitTabScrollContainer">

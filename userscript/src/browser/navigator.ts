@@ -50,7 +50,7 @@ import {
 export type OpenTaskResult = 'opened' | 'skipped' | 'not_ready' | 'not_opened' | 'locked';
 
 /** 对齐 Python `_wait_for_unit_container`。 */
-export const DEFAULT_WAIT_FOR_UNITS_MS = 12000;
+export const DEFAULT_WAIT_FOR_UNITS_MS = 20000;
 export const DEFAULT_WAIT_FOR_TASKS_MS = 6000;
 /**
  * 点击任务后验证「真的进去了」的等待窗口（真实浏览器）。
@@ -553,6 +553,36 @@ export async function openCatalogTask(
       tasks = readVisibleTasks(doc, win);
       target = pick();
     }
+  }
+  if (!target && waitTasksMs > 0) {
+    // 切单元 / 从播放器返回时任务 DOM 会延迟替换：再给一小段轮询窗口，
+    // 避免刚切完单元就把「同名任务暂未渲染」误判成 skipped。
+    let expandedInPoll = false;
+    target =
+      (await pollFor(
+        () => {
+          tasks = readVisibleTasks(doc, win);
+          const found = pick();
+          if (found) return found;
+          if (!expandedInPoll) {
+            expandedInPoll = true;
+            const expanded = expandCollapsedSections(doc, win, expectedSection);
+            if (expanded > 0) {
+              emitCatalogLog(
+                logger,
+                `展开 ${expanded} 个折叠章节后重试: ${expectedName}`,
+                'info',
+              );
+              tasks = readVisibleTasks(doc, win);
+              return pick();
+            }
+          }
+          return null;
+        },
+        Math.min(3000, waitTasksMs),
+        poll,
+      )) ?? null;
+    if (options.signal?.aborted) return 'skipped';
   }
   if (!target) {
     emitCatalogLog(

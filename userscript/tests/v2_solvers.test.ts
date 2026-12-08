@@ -22,6 +22,8 @@ import {
   solveRolePlay,
 } from '../src/solvers/speakingSolvers';
 import {
+  extractFiberRecordAudioUrl,
+  extractFiberReferenceText,
   fillRecordBlankTemplate,
   hasBlankPlaceholder,
   stripSpeakerAndScoreNoise,
@@ -4954,6 +4956,167 @@ describe('v2 blank speaking module & multiline dialogue regressions', () => {
       expect(askSpy).not.toHaveBeenCalled();
       expect(recordSpy).not.toHaveBeenCalled();
     }
+  });
+});
+
+describe('Everyday English · Oral practice 2 (dialog-follow) regressions', () => {
+  const DIALOG_FOLLOW_HTML = `
+    <div class="layout-direction-container">
+      <div class="component-htmlview">Directions: Listen to the conversation and follow the speakers.</div>
+    </div>
+    <div class="layoutBody-container">
+      <div class="dialog-follow-question-wrapper" id="df-wrapper">
+        <div class="dialog-follow-question" id="df-a">
+          <div class="dialog-follow-question-sentence">A: Would you like a cup of coffee?</div>
+          <div class="question-audio audio-origin" title="https://cdn.unipus.cn/a-line.mp3"></div>
+        </div>
+        <div class="dialog-follow-question" id="df-b">
+          <div class="dialog-follow-question-sentence">B: ____ .</div>
+          <div class="record-button-group"><button class="record-icon button-record" id="df-btn"></button></div>
+        </div>
+      </div>
+    </div>
+  `;
+  const B_LINE_URL = 'https://cdn.unipus.cn/b-line.mp3';
+
+  function attachDialogFiber(
+    button: Element,
+    extra: Record<string, unknown> = {},
+    url = B_LINE_URL,
+  ): void {
+    (button as unknown as Record<string, unknown>)['__reactFiber$dialog'] = {
+      memoizedProps: {
+        type: 'dialog-follow',
+        contents: [
+          { control: 'audio', relevance: [{ control: 'before_record', path: 'https://cdn.unipus.cn/a-line.mp3' }] },
+          {
+            control: 'record',
+            relevance: [
+              { control: 'before_record', path: 'https://cdn.unipus.cn/a-line.mp3' },
+              { control: 'after_record', path: url },
+            ],
+          },
+        ],
+        ...extra,
+      },
+    };
+  }
+
+  it('parses the dialog-follow wrapper with both speakers and the B-line Fiber audio', () => {
+    const { win, doc } = createWindow(DIALOG_FOLLOW_HTML);
+    const button = doc.getElementById('df-btn')!;
+    attachDialogFiber(button);
+    expect(extractFiberRecordAudioUrl(button, doc.getElementById('df-b')!)).toBe(B_LINE_URL);
+
+    const parsed = new V2QuestionParser({ win }).parseAll(doc);
+    expect(parsed).toHaveLength(1);
+    const question = parsed[0];
+    expect(question.q_type).toBe(QuestionType.RECORD);
+    // 容器必须是整题 wrapper，而不是单个 `.record-button-group`
+    expect(question.element?.getAttribute('id')).toBe('df-wrapper');
+    const item = question.record_items?.[0];
+    expect(item).toBeTruthy();
+    // 不能把 A 角色的 `.question-audio.audio-origin` 当成 B 行的原声
+    expect(item?.url).toBe(B_LINE_URL);
+    expect(String(item?.url ?? '')).not.toContain('a-line');
+    // 上下文必须同时包含 A / B 两句（B 行只剩挖空也要保留整段对话）
+    expect(String(item?.context ?? '')).toContain('A: Would you like a cup of coffee?');
+    expect(String(item?.context ?? '')).toContain('B:');
+    // 已有官方 Fiber 原声 → 不需要 AI 写稿
+    expect(question.needs_speech_script).toBe(false);
+  });
+
+  it('solves dialog-follow from the Fiber audio without TTS/AI and never re-clicks an idle mic', async () => {
+    // 变体 1：DOM 空闲麦克风图标（进度环 0 进度 + 麦克风 path）
+    // 变体 2：DOM 看起来仍在录音，但 Fiber 明确 isRecording: false
+    const variants: Array<{ label: string; extra: Record<string, unknown>; svg: string }> = [
+      {
+        label: 'idle-ring',
+        extra: {},
+        svg:
+          '<svg viewBox="0 0 24 24">' +
+          '<path d="M12 2a3 3 0 0 1 3 3v6a3 3 0 0 1-6 0V5a3 3 0 0 1 3-3z"></path>' +
+          '<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" ' +
+          'stroke-dasharray="2814.867,2814.867" stroke-dashoffset="0"></circle>' +
+          '</svg>',
+      },
+      {
+        label: 'fiber-not-recording',
+        extra: { isRecording: false },
+        svg: '<svg><circle stroke-dasharray="100" /></svg>',
+      },
+    ];
+    for (const variant of variants) {
+      const { win, doc } = createWindow(DIALOG_FOLLOW_HTML);
+      const button = doc.getElementById('df-btn')!;
+      attachDialogFiber(button, variant.extra);
+      const question = new V2QuestionParser({ win }).parseAll(doc)[0];
+      expect(question.record_items?.[0]?.url).toBe(B_LINE_URL);
+      expect(question.needs_speech_script).toBe(false);
+
+      (win as unknown as { __ucRec: unknown }).__ucRec = fakeVirtualMic(1.2);
+      let clicks = 0;
+      button.addEventListener('click', () => {
+        clicks += 1;
+        // 录音立即自动结束：UI 回到空闲麦克风，并出现已上传样音
+        button.innerHTML = variant.svg;
+        const audio = doc.createElement('audio');
+        audio.setAttribute('src', 'https://cdn.unipus.cn/uploaded-line.mp3');
+        button.parentElement!.appendChild(audio);
+      });
+      const fetched: string[] = [];
+      const clock = fakeClock();
+      const outcome = await solveRecordQuestion(question, {
+        win,
+        config: baseConfig(),
+        aiClient: null,
+        synthesizer: undefined,
+        now: clock.now,
+        sleepFn: (ms) => clock.sleepFn(ms),
+        recordFinishTimeoutMs: 2000,
+        fetchAudio: async (url) => {
+          fetched.push(url);
+          return new Uint8Array([1, 2, 3]).buffer;
+        },
+      });
+      expect(outcome, variant.label).toBe('done');
+      expect(fetched, variant.label).toEqual([B_LINE_URL]);
+      expect(clicks, variant.label).toBe(1);
+    }
+  });
+
+  it('extractFiberReferenceText reads dialog-follow recordConfig.text and rule.text', () => {
+    const configWindow = createWindow(`
+      <div class="dialog-follow-question-wrapper">
+        <div class="record-button-group"><button class="record-icon button-record" id="cfg-btn"></button></div>
+      </div>
+    `);
+    const configButton = configWindow.doc.getElementById('cfg-btn')!;
+    (configButton as unknown as Record<string, unknown>)['__reactFiber$cfg'] = {
+      memoizedProps: { recordConfig: { text: 'Could I have a flat white, please?' } },
+    };
+    expect(
+      extractFiberReferenceText(
+        configButton,
+        configWindow.doc.querySelector('.record-button-group')!,
+      ),
+    ).toBe('Could I have a flat white, please?');
+
+    const ruleWindow = createWindow(`
+      <div class="dialog-follow-question-wrapper">
+        <div class="record-button-group"><button class="record-icon button-record" id="rule-btn"></button></div>
+      </div>
+    `);
+    const ruleButton = ruleWindow.doc.getElementById('rule-btn')!;
+    (ruleButton as unknown as Record<string, unknown>)['__reactFiber$rule'] = {
+      memoizedProps: { rule: { text: "I'd like to book a table for two." } },
+    };
+    expect(
+      extractFiberReferenceText(
+        ruleButton,
+        ruleWindow.doc.querySelector('.record-button-group')!,
+      ),
+    ).toBe("I'd like to book a table for two.");
   });
 });
 

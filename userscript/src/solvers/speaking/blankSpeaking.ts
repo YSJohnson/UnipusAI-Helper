@@ -176,6 +176,8 @@ export function extractFiberReferenceText(
   template = '',
 ): string {
   const candidateKeys = [
+    'recordConfig',
+    'rule',
     'evalText',
     'refText',
     'referenceText',
@@ -201,7 +203,16 @@ export function extractFiberReferenceText(
     if (raw && typeof raw === 'object') {
       const rec = raw as Record<string, unknown>;
       const nested: string[] = [];
-      for (const key of ['text', 'content', 'value', 'answer', 'answers', 'refText', 'evalText']) {
+      for (const key of [
+        'text',
+        'words',
+        'content',
+        'value',
+        'answer',
+        'answers',
+        'refText',
+        'evalText',
+      ]) {
         if (key in rec) nested.push(...readStrings(rec[key]));
       }
       return nested;
@@ -236,6 +247,82 @@ export function extractFiberReferenceText(
         }
         const merged = cleanText(deduped.join(' '));
         if (merged && !hasBlankPlaceholder(merged)) return merged;
+      }
+    }
+  }
+  return '';
+}
+
+const FIBER_AUDIO_URL_RE = /^(?:https?:|data:)/i;
+
+/**
+ * 从录音按钮 / 句子行的 React Fiber props 中提取官方原声地址。
+ *
+ * `dialog-follow`（Oral practice 2）把每段台词的官方 MP3 挂在
+ * `props.contents[].relevance[].path`（`control` 为 `record` / `after_record`）上，
+ * DOM 里既没有 `<audio>` 也没有可读 src，只能走 Fiber。
+ */
+export function extractFiberRecordAudioUrl(button: Element, row: Element): string {
+  const asUrl = (value: unknown): string => {
+    if (typeof value !== 'string') return '';
+    const url = value.trim();
+    return url && FIBER_AUDIO_URL_RE.test(url) ? url : '';
+  };
+  const urlOfContentsEntry = (entry: Record<string, unknown>): string => {
+    const relevance = Array.isArray(entry.relevance) ? entry.relevance : [];
+    const items = relevance.filter(
+      (item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object',
+    );
+    // 优先 `after_record`（评测用标准音），其次任意带合法 path/url 的关联节点
+    const ordered = [
+      ...items.filter((item) => item.control === 'after_record'),
+      ...items.filter((item) => item.control !== 'after_record'),
+    ];
+    for (const item of ordered) {
+      const url = asUrl(item.path) || asUrl(item.url);
+      if (url) return url;
+    }
+    return '';
+  };
+
+  for (const host of [button, row]) {
+    for (const fiber of walkReactFibers(host)) {
+      const props = fiber.memoizedProps as Record<string, unknown> | undefined;
+      if (!props || typeof props !== 'object') continue;
+      if (Array.isArray(props.contents)) {
+        const records = props.contents.filter(
+          (entry): entry is Record<string, unknown> =>
+            Boolean(entry) &&
+            typeof entry === 'object' &&
+            (entry as Record<string, unknown>).control === 'record',
+        );
+        const preferred = records.find((entry) => {
+          const relevance = entry.relevance;
+          return (
+            Array.isArray(relevance) &&
+            relevance.some(
+              (item) =>
+                Boolean(item) &&
+                typeof item === 'object' &&
+                (item as Record<string, unknown>).control === 'after_record',
+            )
+          );
+        });
+        const ordered = preferred
+          ? [preferred, ...records.filter((entry) => entry !== preferred)]
+          : records;
+        for (const entry of ordered) {
+          const url = urlOfContentsEntry(entry);
+          if (url) return url;
+        }
+      }
+      if (props.type === 'dialog-follow' || props.recordConfig) {
+        const audio = props.audio;
+        if (audio && typeof audio === 'object') {
+          const record = audio as Record<string, unknown>;
+          const url = asUrl(record.path) || asUrl(record.url);
+          if (url) return url;
+        }
       }
     }
   }

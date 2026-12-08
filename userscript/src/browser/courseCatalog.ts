@@ -688,7 +688,11 @@ export async function selectCourseUnit(
     (options.nowFn ? async () => {} : (ms: number) => sleep(ms, options.signal));
 
   const before = readUnitTabState(target, doc);
-  const previousTasks = [...doc.querySelectorAll(TASK_ITEM_SELECTOR)];
+  // 只统计当前可见的任务：从播放器返回 / 切单元后文档里常残留隐藏的缓存单元节点，
+  // 把它们计入「旧任务是否已消失」会让 `every(!visible)` 直接为 true 而误判切换完成。
+  const previousTasks = [...doc.querySelectorAll(TASK_ITEM_SELECTOR)].filter((el) =>
+    visible(el, win),
+  );
   try {
     (target as HTMLElement).click();
   } catch {
@@ -716,7 +720,9 @@ export async function selectCourseUnit(
         succeeded = true;
         break;
       }
-      const allGone = previousTasks.every((element) => !visible(element, win));
+      const allGone =
+        previousTasks.length > 0 &&
+        previousTasks.every((element) => !visible(element, win));
       if (allGone) {
         succeeded = true;
         break;

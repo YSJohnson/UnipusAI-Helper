@@ -28,6 +28,7 @@ import { clamp, sleep } from '../core/py';
 import { shouldSkipRecordQuestion } from '../core/recordSkip';
 import {
   completeBlankSpeakingLines,
+  extractFiberRecordAudioUrl,
   extractFiberReferenceText,
   walkReactFibers,
   fillRecordBlankTemplate,
@@ -1084,7 +1085,7 @@ function rowState(row: Element): RecordRowState {
   const scoreText = scoreNode ? textOf(scoreNode) : '';
   const scoreMatch = /(\d{1,3})/.exec(scoreText);
   const icon = row.querySelector(RECORD_BUTTON_SELECTOR);
-  const stop = Boolean(icon?.querySelector('svg rect[fill="currentColor"], svg circle[stroke-dasharray]'));
+  const stop = recordActiveState(icon);
   const audios = [...scope.querySelectorAll('audio')].filter((audio) => {
     if (audio.closest('.paragraphPlayerContainer')) return false;
     if (audio.closest('.record-button-wrap') && !audio.closest('.audio-replay')) return false;
@@ -1097,6 +1098,36 @@ function rowState(row: Element): RecordRowState {
     uploaded: audios.length - blob,
     blob,
   };
+}
+
+/**
+ * 录音按钮是否处于「正在录音」状态。
+ *
+ * 空闲态 `.ucomp-recorder .record-icon.button-record` 的 SVG 里同时有
+ * `<path>`（麦克风图标）与 `<circle stroke-dasharray="2814.867..."
+ * stroke-dashoffset="0">`（进度环 0 进度），旧逻辑仅凭 `circle[stroke-dasharray]`
+ * 就判为录音中，会把空闲状态当成 `stop: true` 再点一次麦克风（重新开始录音）。
+ */
+function recordActiveState(icon: Element | null | undefined): boolean {
+  if (!icon) return false;
+  // 1) React Fiber 的 `isRecording` 是最权威的信号
+  for (const fiber of walkReactFibers(icon, 6)) {
+    const props = fiber.memoizedProps as Record<string, unknown> | undefined;
+    if (props && typeof props === 'object' && typeof props.isRecording === 'boolean') {
+      return props.isRecording;
+    }
+  }
+  // 2) 兜底 DOM 特征：方块停止图标 → 录音中
+  if (icon.querySelector('svg rect[fill="currentColor"]')) return true;
+  // 3) 进度环：只有非「空闲 0 进度环」才算录音中
+  for (const circle of icon.querySelectorAll('svg circle[stroke-dasharray]')) {
+    const dashOffset = circle.getAttribute('stroke-dashoffset');
+    const numeric = dashOffset === null ? null : Number.parseFloat(dashOffset);
+    const idleMicRing =
+      numeric === 0 && Boolean(circle.closest('svg')?.querySelector('path'));
+    if (!idleMicRing) return true;
+  }
+  return false;
 }
 
 function recordRowOf(button: Element): Element {
@@ -1170,7 +1201,11 @@ export async function solveRecordItems(
 
   const resolvedSources: ResolvedRecordLineSource[] = targets.map((target, index) => {
     const row = recordRowOf(target.button);
-    const mediaUrl = dub ? audioSrc(row.querySelector('.audio-origin')) : String(target.item.url ?? '') || audioSrc(row);
+    const mediaUrl = dub
+      ? audioSrc(row.querySelector('.audio-origin'))
+      : String(target.item.url ?? '') ||
+        audioSrc(row) ||
+        extractFiberRecordAudioUrl(target.button, row);
     const template = String(target.item.text ?? target.item.prompt ?? '').trim();
     const context = String(target.item.context ?? '');
     const wordBank = String(target.item.word_bank ?? '');
@@ -1534,6 +1569,7 @@ export function virtualMicState(win?: Window | null): {
 export { resolveDocument as resolveSpeakingDocument };
 export {
   completeBlankSpeakingLines,
+  extractFiberRecordAudioUrl,
   extractFiberReferenceText,
   fillRecordBlankTemplate,
   hasBlankPlaceholder,
