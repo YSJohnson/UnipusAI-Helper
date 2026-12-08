@@ -231,6 +231,11 @@ export interface SolveV3Options {
   confirmInParent?: () => Promise<boolean>;
   /** 低分重做时平台给出的答案解析。 */
   retryHint?: string;
+  /** 精读打开等待 / 阅读节点停留时长（ms，测试可覆写）。 */
+  jingduOpenWaitMs?: number;
+  jingduPollMs?: number;
+  jingduCloseWaitMs?: number;
+  readNodeDwellMs?: number;
 }
 
 export interface SolveV3Result {
@@ -2906,6 +2911,21 @@ export class TaskOrchestrator {
       mediaCompleted = played > 0;
     }
 
+    const reading =
+      typeof this.v3Executor.completeReadingTask === 'function'
+        ? await this.v3Executor.completeReadingTask(doc, scope, {
+            signal,
+            jingduOpenWaitMs: options.jingduOpenWaitMs,
+            jingduPollMs: options.jingduPollMs,
+            jingduCloseWaitMs: options.jingduCloseWaitMs,
+            readNodeDwellMs: options.readNodeDwellMs,
+          })
+        : 0;
+    if (reading === null) {
+      return { outcome: 'error', reason: '精读模式遮罩未能确认关闭或任务已停止' };
+    }
+    const readingCompleted = reading > 0;
+
     let groups = this.v3Parser.collectGroups(doc);
     const scoped = scope.select<PublishGroupRef>(doc, groups);
     if (scoped === null) return { outcome: 'error', reason: '任务范围越界' };
@@ -3323,8 +3343,10 @@ export class TaskOrchestrator {
       };
     }
     if (groupsProcessed === 0) {
-      // 纯媒体任务（视频/音频播放完毕）算完成；否则绝不返回 done
-      if (mediaCompleted && uncompleted === 0) return { outcome: 'done', groups: 0 };
+      // 纯媒体任务（视频/音频播放完毕）或纯阅读/精读任务（完成精读或正文阅读节点）算完成；否则绝不返回 done
+      if ((mediaCompleted || readingCompleted) && uncompleted === 0) {
+        return { outcome: 'done', groups: 0 };
+      }
       return {
         outcome: 'error',
         groups: 0,

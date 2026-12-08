@@ -11,6 +11,7 @@
 
 import type { Question, UserConfig } from '../types/models';
 import { questionAnswerCount, questionTypeName } from '../types/models';
+import type { PublishTaskScope } from '../browser/navigator';
 import {
   capitalizeSentenceStartIfNeeded,
   cleanDirectTextAnswer,
@@ -484,6 +485,37 @@ function centerOf(element: Element): { x: number; y: number } {
 
 function sleepDeps(deps: PublishExecutorOptions): (ms: number) => Promise<void> {
   return deps.sleepFn ?? ((ms: number) => (ms > 0 ? sleep(ms, deps.signal) : Promise.resolve()));
+}
+
+/** 正文阅读节点选择器（与已合入的 Python #115 对齐，补全 collapsible-block 与普通列表）。 */
+export const PUBLISH_READ_NODE_SELECTOR = [
+  '.editor-content [data-lexical-node-type="base-paragraph"]',
+  '.editor-content [data-lexical-node-type="highlight-block"]',
+  '.editor-content [data-lexical-node-type="collapsible-block"]',
+  '.editor-content ul.editor-unordered-list > li',
+  '.editor-content ol.editor-ordered-list > li',
+  '.editor-content > ul:not(.editor-unordered-list)',
+  '.editor-content > ol:not(.editor-ordered-list)',
+].join(', ');
+
+/** 静态阅读/讨论区内的文本节点允许计入已阅读，其余题组内部文案不计入纯阅读。 */
+export const PUBLISH_READ_SKIP_GROUP_TYPES: ReadonlySet<string> = new Set([
+  'rich_text_read_group',
+  'discussion_group',
+]);
+
+const JINGDU_CLOSE_TEXTS = ['关闭精读模式', '退出精读'] as const;
+const JINGDU_OVERLAY_SELECTOR =
+  '[role="dialog"], .ant-modal-wrap, .ant-drawer-open, .ipublish-modal';
+const JINGDU_FALLBACK_CLOSE_SELECTOR =
+  'button.ant-modal-close, button.ant-drawer-close, [aria-label="Close"], [aria-label="关闭"], [title="关闭"]';
+
+export interface CompleteReadingOptions {
+  signal?: AbortSignal;
+  jingduOpenWaitMs?: number;
+  jingduPollMs?: number;
+  jingduCloseWaitMs?: number;
+  readNodeDwellMs?: number;
 }
 
 export class PublishAnswerExecutor {
@@ -1891,6 +1923,232 @@ export class PublishAnswerExecutor {
       // ignore
     }
     return '';
+  }
+
+  // ----------------------------------------------------------------------- //
+  // 正文阅读与精读模式（Reading in detail / collapsible-block / 列表节点）
+  // ----------------------------------------------------------------------- //
+
+  private async _delay(ms: number, signal?: AbortSignal): Promise<boolean> {
+    if ((signal ?? this.signal)?.aborted) return false;
+    if (ms <= 0) return true;
+    try {
+      await this._sleep(ms);
+    } catch {
+      return false;
+    }
+    return !((signal ?? this.signal)?.aborted);
+  }
+
+  private _visibleJingduOverlays(doc: Document, win: Window | null): Element[] {
+    return [...doc.querySelectorAll(JINGDU_OVERLAY_SELECTOR)].filter((el) =>
+      isReallyVisible(el, win),
+    );
+  }
+
+  private _findJingduCloseText(doc: Document, win: Window | null): Element | null {
+    for (const selector of ['button, [role="button"]', 'a, span, div']) {
+      const hit = [...doc.querySelectorAll(selector)].find(
+        (el) =>
+          isReallyVisible(el, win) &&
+          (JINGDU_CLOSE_TEXTS as readonly string[]).includes(cleanText(elementText(el))),
+      );
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  private _findJingduFallbackClose(
+    doc: Document,
+    win: Window | null,
+    preOverlays: number,
+  ): Element | null {
+    const explicit = [...doc.querySelectorAll('button, [role="button"], a, span, div')].find(
+      (el) => {
+        if (!isReallyVisible(el, win)) return false;
+        const label = `${el.getAttribute('aria-label') ?? ''} ${el.getAttribute('title') ?? ''}`;
+        return label.includes('关闭精读') || label.includes('退出精读');
+      },
+    );
+    if (explicit) return explicit;
+    const overlays = this._visibleJingduOverlays(doc, win);
+    for (let index = overlays.length - 1; index >= preOverlays; index -= 1) {
+      const btn = [...overlays[index].querySelectorAll(JINGDU_FALLBACK_CLOSE_SELECTOR)].find(
+        (el) => isReallyVisible(el, win),
+      );
+      if (btn) return btn;
+    }
+    return null;
+  }
+
+  private _findJingduOpenButton(group: Element, win: Window | null): Element | null {
+    const byAttr = group.querySelector('[data-marker-progress-node="jingdukewen"]');
+    if (byAttr && isReallyVisible(byAttr, win)) return byAttr;
+    for (const selector of ['button, [role="button"]', 'div, span']) {
+      const hit = [...group.querySelectorAll(selector)].find(
+        (el) => isReallyVisible(el, win) && cleanText(elementText(el)) === '打开精读模式',
+      );
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  private _verifyJingduClosed(
+    doc: Document,
+    win: Window | null,
+    group: Element,
+    preOverlays: number,
+  ): boolean {
+    if (this._findJingduCloseText(doc, win)) return false;
+    if (this._visibleJingduOverlays(doc, win).length > preOverlays) return false;
+    const btn = this._findJingduOpenButton(group, win);
+    if (!btn) return false;
+    const text = cleanText(elementText(btn));
+    if (JINGDU_CLOSE_TEXTS.some((token) => text.includes(token))) return false;
+    try {
+      const rect = btn.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0 && typeof doc.elementFromPoint === 'function') {
+        const cx = rect.left + rect.width / 2;
+        const cy = rect.top + rect.height / 2;
+        const vw = win?.innerWidth ?? 0;
+        const vh = win?.innerHeight ?? 0;
+        if (cx < 0 || cy < 0 || (vw > 0 && cx > vw) || (vh > 0 && cy > vh)) {
+          return false;
+        }
+        const topEl = doc.elementFromPoint(cx, cy);
+        return Boolean(topEl && (topEl === btn || btn.contains(topEl) || topEl.contains(btn)));
+      }
+    } catch {
+      return false;
+    }
+    return true;
+  }
+
+  private async _closeJingduMode(
+    doc: Document,
+    win: Window | null,
+    group: Element,
+    preOverlays: number,
+    options: CompleteReadingOptions = {},
+  ): Promise<boolean | null> {
+    const signal = options.signal ?? this.signal;
+    const closeWaitMs = Math.max(0, options.jingduCloseWaitMs ?? 500);
+    let primaryClicked = false;
+    for (const step of ['find_text', 'find_fallback'] as const) {
+      if (signal?.aborted) return null;
+      const btn =
+        step === 'find_text'
+          ? this._findJingduCloseText(doc, win)
+          : this._findJingduFallbackClose(doc, win, preOverlays);
+      if (btn && safeClick(btn, win)) {
+        if (step === 'find_text') primaryClicked = true;
+        if (!(await this._delay(closeWaitMs, signal))) return null;
+      } else if (step === 'find_fallback') {
+        if (!primaryClicked) return false;
+        if (!(await this._delay(closeWaitMs, signal))) return null;
+      }
+      if (this._verifyJingduClosed(doc, win, group, preOverlays)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * 在 scoped `rich_text_read_group` 内完成「打开精读模式」→ 关闭并校验遮罩消失。
+   * 收到停止信号或关闭遮罩校验失败时返回 `null`（绝不虚报完成，阻断后续题组误操作）。
+   */
+  async completeJingduMode(
+    doc: Document,
+    scope: PublishTaskScope,
+    options: CompleteReadingOptions = {},
+  ): Promise<number | null> {
+    const win = resolveRealWindow(this.win, doc);
+    const signal = options.signal ?? this.signal;
+    const openWaitMs = Math.max(0, options.jingduOpenWaitMs ?? 2500);
+    const pollMs = Math.max(0, options.jingduPollMs ?? 400);
+    const rawGroups = [
+      ...doc.querySelectorAll('[data-ipublish-question-group-type="rich_text_read_group"]'),
+    ];
+    const scoped = scope.select(
+      doc,
+      rawGroups.map((element) => ({ element })),
+    );
+    if (!scoped?.length) return 0;
+
+    let completed = 0;
+    for (const { element: group } of scoped) {
+      if (signal?.aborted) return null;
+      try {
+        (group as HTMLElement).scrollIntoView?.({ block: 'center' });
+      } catch {
+        // ignore
+      }
+      let openBtn: Element | null = null;
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        if (signal?.aborted) return null;
+        openBtn = this._findJingduOpenButton(group, win);
+        if (openBtn) break;
+        if (attempt < 3 && !(await this._delay(pollMs, signal))) return null;
+      }
+      if (!openBtn) continue;
+
+      const preOverlays = this._visibleJingduOverlays(doc, win).length;
+      if (!safeClick(openBtn, win)) continue;
+      if (!(await this._delay(openWaitMs, signal))) return null;
+
+      const closed = await this._closeJingduMode(doc, win, group, preOverlays, options);
+      if (closed === null) return null;
+      if (!closed) {
+        this.log(
+          '警告：已点击「打开精读模式」，但未能确认精读遮罩已关闭，中止当前任务以避免误操作',
+        );
+        return null;
+      }
+      this.log('已点击「打开精读模式」完成精读课文');
+      completed += 1;
+    }
+    return completed;
+  }
+
+  /**
+   * 完成当前作用域内的精读模式与正文阅读节点（段落/高亮块/折叠块/列表）。
+   * 返回已完成的节点总数；若精读遮罩关闭失败或收到停止信号则返回 `null`。
+   */
+  async completeReadingTask(
+    doc: Document,
+    scope: PublishTaskScope,
+    options: CompleteReadingOptions = {},
+  ): Promise<number | null> {
+    const signal = options.signal ?? this.signal;
+    const jingduDone = await this.completeJingduMode(doc, scope, options);
+    if (jingduDone === null || signal?.aborted) return null;
+
+    const nodes = [...doc.querySelectorAll(PUBLISH_READ_NODE_SELECTOR)];
+    if (!nodes.length) return jingduDone;
+    const scoped = scope.select(
+      doc,
+      nodes.map((element) => ({ element })),
+    );
+    if (!scoped?.length) return jingduDone;
+
+    const dwellMs = Math.max(0, options.readNodeDwellMs ?? 3000);
+    let count = 0;
+    for (const { element: node } of scoped) {
+      if (signal?.aborted) return null;
+      if (cleanText(elementText(node)).length < 2) continue;
+      const group = node.closest('[data-ipublish-question-group-type]');
+      if (group) {
+        const groupType = (group.getAttribute('data-ipublish-question-group-type') ?? '').trim();
+        if (groupType && !PUBLISH_READ_SKIP_GROUP_TYPES.has(groupType)) continue;
+      }
+      try {
+        (node as HTMLElement).scrollIntoView?.({ block: 'center' });
+      } catch {
+        // ignore
+      }
+      if (!(await this._delay(dwellMs, signal))) return null;
+      count += 1;
+    }
+    return jingduDone + count;
   }
 
   async submitAndWaitGraded(

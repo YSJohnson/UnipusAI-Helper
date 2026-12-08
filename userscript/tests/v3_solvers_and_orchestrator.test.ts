@@ -3963,4 +3963,227 @@ describe('v3 batch-2 parity regressions', () => {
     expect(groupEl.querySelectorAll('.react-flow__edge')).toHaveLength(1);
   });
 
+  it('completes Reading in detail via jingdu mode button and verifies overlay closed (#115)', async () => {
+    const { win, doc } = createWindow(`
+      <div class="editor-content">
+        <h2 data-lexical-node-type="heading" data-lexical-node-anchor="read-in-detail">Reading in detail</h2>
+        <div data-ipublish-question-group-type="rich_text_read_group" id="g-jingdu">
+          <p>Information theory can help us search for life on alien worlds.</p>
+          <button data-marker-progress-node="jingdukewen" id="btn-jingdu">打开精读模式</button>
+        </div>
+      </div>
+    `);
+    const openBtn = doc.getElementById('btn-jingdu')!;
+    let modal: HTMLElement | null = null;
+    const events: string[] = [];
+    openBtn.addEventListener('click', () => {
+      events.push('open');
+      modal = doc.createElement('div');
+      modal.className = 'ant-modal-wrap';
+      const closeBtn = doc.createElement('button');
+      closeBtn.textContent = '关闭精读模式';
+      closeBtn.addEventListener('click', () => {
+        events.push('close');
+        modal?.remove();
+        modal = null;
+      });
+      modal.appendChild(closeBtn);
+      doc.body.appendChild(modal);
+    });
+
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      doc,
+      aiClient: { enabled: true, ask: async () => 'A' },
+      sleepFn: async () => undefined,
+    });
+    const res = await orchestrator.solveV3InDocument({
+      doc,
+      win,
+      scope: PublishTaskScope.capture(doc, 'read-in-detail'),
+      jingduOpenWaitMs: 0,
+      jingduCloseWaitMs: 0,
+      readNodeDwellMs: 0,
+    });
+    expect(res.outcome).toBe('done');
+    expect(events).toEqual(['open', 'close']);
+  });
+
+  it('uses fallback close only on newly opened overlay without touching pre-existing modal (#115)', async () => {
+    const { win, doc } = createWindow(`
+      <div class="editor-content">
+        <h2 data-lexical-node-type="heading" data-lexical-node-anchor="r-icon">Reading in detail</h2>
+        <div class="ant-modal-wrap" id="existing-modal">
+          <button class="ant-modal-close" id="existing-close" aria-label="Close">×</button>
+        </div>
+        <div data-ipublish-question-group-type="rich_text_read_group" id="g-jingdu">
+          <button data-marker-progress-node="jingdukewen" id="btn-jingdu">打开精读模式</button>
+        </div>
+      </div>
+    `);
+    let existingClicked = false;
+    doc.getElementById('existing-close')!.addEventListener('click', () => {
+      existingClicked = true;
+    });
+    let newCloseClicked = false;
+    doc.getElementById('btn-jingdu')!.addEventListener('click', () => {
+      const overlay = doc.createElement('div');
+      overlay.className = 'ant-drawer-open';
+      const iconClose = doc.createElement('button');
+      iconClose.className = 'ant-drawer-close';
+      iconClose.setAttribute('aria-label', 'Close');
+      iconClose.addEventListener('click', () => {
+        newCloseClicked = true;
+        overlay.remove();
+      });
+      overlay.appendChild(iconClose);
+      doc.body.appendChild(overlay);
+    });
+
+    const exec = new PublishAnswerExecutor({ win, doc, sleepFn: async () => undefined });
+    const done = await exec.completeJingduMode(doc, PublishTaskScope.capture(doc, 'r-icon'), {
+      jingduOpenWaitMs: 0,
+      jingduCloseWaitMs: 0,
+    });
+    expect(done).toBe(1);
+    expect(newCloseClicked).toBe(true);
+    expect(existingClicked).toBe(false);
+  });
+
+  it('aborts mixed page before subsequent question groups when jingdu close fails (#115)', async () => {
+    const { win, doc } = createWindow(`
+      <div class="editor-content">
+        <h2 data-lexical-node-type="heading" data-lexical-node-anchor="mixed">Reading</h2>
+        <div data-ipublish-question-group-type="rich_text_read_group" id="g-jingdu">
+          <button data-marker-progress-node="jingdukewen" id="btn-jingdu">打开精读模式</button>
+        </div>
+        <div data-ipublish-question-group-type="single_choice_group" id="g-next">
+          <div data-question-id="q1">
+            <div class="stem">Pick one</div>
+            <div class="option-item"><span>A</span><span>Option A</span></div>
+            <div class="option-item"><span>B</span><span>Option B</span></div>
+          </div>
+          <button data-ipublish-event-type="question-submit" id="btn-submit">提交</button>
+        </div>
+      </div>
+    `);
+    // 打开精读后残留无法关闭的遮罩
+    doc.getElementById('btn-jingdu')!.addEventListener('click', () => {
+      const stuck = doc.createElement('div');
+      stuck.className = 'ipublish-modal';
+      stuck.textContent = '精读内容（无关闭按钮）';
+      doc.body.appendChild(stuck);
+    });
+    let aiCalls = 0;
+    let submitClicked = false;
+    doc.getElementById('btn-submit')!.addEventListener('click', () => {
+      submitClicked = true;
+    });
+    const logs: string[] = [];
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      doc,
+      aiClient: {
+        enabled: true,
+        ask: async () => {
+          aiCalls += 1;
+          return 'A';
+        },
+      },
+      log: (msg: string) => logs.push(msg),
+      sleepFn: async () => undefined,
+    });
+    const res = await orchestrator.solveV3InDocument({
+      doc,
+      win,
+      scope: PublishTaskScope.capture(doc, 'mixed'),
+      jingduOpenWaitMs: 0,
+      jingduCloseWaitMs: 0,
+      readNodeDwellMs: 0,
+    });
+    expect(res.outcome).toBe('error');
+    expect(aiCalls).toBe(0);
+    expect(submitClicked).toBe(false);
+    expect(logs.some((line) => line.includes('未能确认精读遮罩已关闭'))).toBe(true);
+  });
+
+  it('completes pure collapsible-block / list reading tasks while still failing when an upload group remains (#115)', async () => {
+    const { win, doc } = createWindow(`
+      <div class="editor-content">
+        <h2 data-lexical-node-type="heading" data-lexical-node-anchor="read-only">Learning objectives</h2>
+        <div data-lexical-node-type="collapsible-block">Step 1 Choose a technology</div>
+        <ul><li>Identify key themes</li></ul>
+        <h2 data-lexical-node-type="heading" data-lexical-node-anchor="with-upload">Step-by-step guide</h2>
+        <div data-lexical-node-type="collapsible-block">Step 1 Prepare slides</div>
+        <div data-ipublish-question-group-type="file_upload_group" id="g-upload">
+          <div data-question-id="u1">Upload your work here</div>
+        </div>
+      </div>
+    `);
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      doc,
+      aiClient: { enabled: true, ask: async () => 'A' },
+      sleepFn: async () => undefined,
+    });
+    const pureRead = await orchestrator.solveV3InDocument({
+      doc,
+      win,
+      scope: PublishTaskScope.capture(doc, 'read-only'),
+      readNodeDwellMs: 0,
+    });
+    expect(pureRead.outcome).toBe('done');
+
+    const withUpload = await orchestrator.solveV3InDocument({
+      doc,
+      win,
+      scope: PublishTaskScope.capture(doc, 'with-upload'),
+      readNodeDwellMs: 0,
+    });
+    expect(withUpload.outcome).toBe('error');
+    expect(withUpload.reason).toContain('未自动完成');
+  });
+
+  it('rejects jingdu close verification when open button is occluded or scrolled off-screen (#115)', async () => {
+    const { win, doc } = createWindow(`
+      <div class="editor-content">
+        <h2 data-lexical-node-type="heading" data-lexical-node-anchor="r-geo">Reading</h2>
+        <div data-ipublish-question-group-type="rich_text_read_group" id="g-jingdu">
+          <button data-marker-progress-node="jingdukewen" id="btn-jingdu">打开精读模式</button>
+        </div>
+        <div id="custom-mask">mask</div>
+      </div>
+    `);
+    const btn = doc.getElementById('btn-jingdu')!;
+    const mask = doc.getElementById('custom-mask')!;
+    Object.defineProperty(win, 'innerWidth', { configurable: true, value: 1280 });
+    Object.defineProperty(win, 'innerHeight', { configurable: true, value: 800 });
+    // 场景 A：按钮被非标准自定义遮罩挡住（elementFromPoint 返回 mask）→ 必须返回 null
+    btn.getBoundingClientRect = () =>
+      ({ left: 100, top: 200, right: 220, bottom: 240, width: 120, height: 40, x: 100, y: 200, toJSON: () => ({}) }) as DOMRect;
+    (doc as Document & { elementFromPoint: (x: number, y: number) => Element | null }).elementFromPoint =
+      () => mask;
+
+    const exec = new PublishAnswerExecutor({ win, doc, sleepFn: async () => undefined });
+    const occluded = await exec.completeJingduMode(doc, PublishTaskScope.capture(doc, 'r-geo'), {
+      jingduOpenWaitMs: 0,
+      jingduCloseWaitMs: 0,
+    });
+    expect(occluded).toBeNull();
+
+    // 场景 B：按钮移出视口上方（cy < 0）→ 同样不得误判已关闭
+    btn.getBoundingClientRect = () =>
+      ({ left: 100, top: -120, right: 220, bottom: -80, width: 120, height: 40, x: 100, y: -120, toJSON: () => ({}) }) as DOMRect;
+    (doc as Document & { elementFromPoint: (x: number, y: number) => Element | null }).elementFromPoint =
+      () => btn;
+    const offscreen = await exec.completeJingduMode(doc, PublishTaskScope.capture(doc, 'r-geo'), {
+      jingduOpenWaitMs: 0,
+      jingduCloseWaitMs: 0,
+    });
+    expect(offscreen).toBeNull();
+  });
+
 });
