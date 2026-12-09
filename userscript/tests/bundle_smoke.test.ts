@@ -22,6 +22,7 @@ import path from 'node:path';
 import { Script } from 'node:vm';
 import { describe, expect, it, vi } from 'vitest';
 
+import { version } from '../package.json';
 import { AppRunner } from '../src/engine/runner';
 import { installRouteWatcher } from '../src/engine/routeWatcher';
 import { resetGmMemoryForTest, setGmAdapterForTest } from '../src/core/gm';
@@ -256,7 +257,7 @@ describe('dist/unipus-ai-helper.user.js · UserScript Header', () => {
     expect(BUNDLE_CODE.startsWith('// ==UserScript==')).toBe(true);
     expect(BUNDLE_CODE).toContain('// ==/UserScript==');
     expect(BUNDLE_CODE).toMatch(/^\/\/ @name\s+\S+/m);
-    expect(BUNDLE_CODE).toMatch(/^\/\/ @version\s+\d+\.\d+(?:\.\d+)?\s*$/m);
+    expect(BUNDLE_CODE.match(/^\/\/ @version\s+(\S+)\s*$/m)?.[1]).toBe(version.replace(/\.0$/, ''));
     expect(BUNDLE_CODE).toMatch(/^\/\/ @run-at\s+document-start\s*$/m);
   });
 

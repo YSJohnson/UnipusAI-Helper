@@ -515,7 +515,7 @@ describe('PublishAnswerExecutor', () => {
     expect(order).toEqual(['o3', 'o1', 'o2']);
   });
 
-  it('connects React Flow nodes with 12-step mousemove and pointer capture stub', async () => {
+  it.each(['v2', 'v3'])('connects %s React Flow nodes with 12-step mousemove and pointer capture stub', async (player) => {
     const { win, doc } = createWindow(linkGroup);
     const group = doc.getElementById('g-link')!;
     let moves = 0;
@@ -539,14 +539,68 @@ describe('PublishAnswerExecutor', () => {
     restore();
 
     const p = parser(win);
-    const exec = new PublishAnswerExecutor({ win });
     const question = p.parseGroup(groupOf(doc, 'g-link'))[0];
-    expect(
-      await exec.executeGroup(groupOf(doc, 'g-link'), [question], ['1.B 2.A']),
-    ).toBe(true);
+    const connected = player === 'v2'
+      ? await new V2AnswerExecutor({ win }).execute(question, '1.B 2.A')
+      : await new PublishAnswerExecutor({ win }).executeGroup(groupOf(doc, 'g-link'), [question], ['1.B 2.A']);
+    expect(connected).toBe(true);
     expect(edges).toBe(2);
     expect(moves).toBeGreaterThanOrEqual(24);
     expect(group.querySelectorAll('.react-flow__edge')).toHaveLength(2);
+  });
+
+  it('scrolls both React Flow handles into view before using their updated coordinates', async () => {
+    const { win, doc } = createWindow(linkGroup);
+    const root = doc.getElementById('g-link')!;
+    const source = root.querySelector<HTMLElement>('[data-id="p1"] .react-flow__handle')!;
+    const target = root.querySelector<HTMLElement>('[data-id="o2"] .react-flow__handle')!;
+    let sourceY = -40;
+    let targetY = win.innerHeight + 40;
+    source.getBoundingClientRect = () => new win.DOMRect(90, sourceY - 5, 10, 10);
+    target.getBoundingClientRect = () => new win.DOMRect(190, targetY - 5, 10, 10);
+    source.scrollIntoView = () => { sourceY = 150; };
+    target.scrollIntoView = () => { targetY = 350; };
+    const starts: number[] = [];
+    const releases: number[] = [];
+    source.addEventListener('mousedown', (event) => starts.push(event.clientY));
+    target.addEventListener('mouseup', (event) => {
+      releases.push(event.clientY);
+      if (starts.at(-1) === 150 && event.clientY === 350) {
+        root.insertAdjacentHTML('beforeend', '<div class="react-flow__edge" aria-label="Edge from p1 to o2"></div>');
+      }
+    });
+    root.insertAdjacentHTML('beforeend', '<div class="react-flow__edge" aria-label="Edge from p2 to o1"></div>');
+    const exec = new PublishAnswerExecutor({ win, ...fakeClock() });
+
+    await expect(exec.answerLinkMatch({ element: root }, '1.B 2.A')).resolves.toBe(true);
+    expect(starts).toEqual([150]);
+    expect(releases).toEqual([350]);
+  });
+
+  it.each([
+    { update: 'p1 to o2', result: true, drags: 1 },
+    { update: 'p2 to o2', result: false, drags: 2 },
+    { update: null, result: true, drags: 0 },
+  ])('confirms React Flow endpoint pairs with edge update $update', async ({ update, result, drags }) => {
+    const { win, doc } = createWindow(linkGroup);
+    const root = doc.getElementById('g-link')!;
+    const firstPair = update === null ? 'p1 to o2' : 'p1 to o1';
+    root.insertAdjacentHTML('beforeend', `
+      <div class="react-flow__edge" aria-label="Edge from ${firstPair}"></div>
+      <div class="react-flow__edge" aria-label="Edge from p2 to o1"></div>`);
+    const edge = root.querySelector('.react-flow__edge')!;
+    const target = root.querySelector('[data-id="o2"] .react-flow__handle')!;
+    const drag = vi.fn(() => {
+      if (update === 'p1 to o2') edge.setAttribute('aria-label', `Edge from ${update}`);
+      if (update === 'p2 to o2' && !root.querySelector('[aria-label="Edge from p2 to o2"]')) {
+        root.insertAdjacentHTML('beforeend', `<div class="react-flow__edge" aria-label="Edge from ${update}"></div>`);
+      }
+    });
+    target.addEventListener('mouseup', drag);
+    const exec = new PublishAnswerExecutor({ win, ...fakeClock() });
+
+    await expect(exec.answerLinkMatch({ element: root }, '1.B 2.A')).resolves.toBe(result);
+    expect(drag).toHaveBeenCalledTimes(drags);
   });
 
   it('records with sample audio, virtual mic and uploaded URL', async () => {
@@ -1321,6 +1375,49 @@ describe('TaskOrchestrator', () => {
     });
     expect(result.outcome).toBe('error');
     expect(result.reason).toContain('当前任务未找到可处理的题目组');
+  });
+
+  it.each([
+    { mountsInScope: true, otherGroups: 1, outcome: 'skipped_record', chapterCount: 1, rescans: 2 },
+    { mountsInScope: true, otherGroups: 2, outcome: 'skipped_record', chapterCount: 1, rescans: 2 },
+    { mountsInScope: false, otherGroups: 1, outcome: 'error', chapterCount: 2, rescans: 1 },
+  ])('rescans Critical thinking by task scope ($mountsInScope, $otherGroups)', async ({
+    mountsInScope, otherGroups, outcome, chapterCount, rescans,
+  }) => {
+    const { win, doc } = createWindow(`<div class="editor-content">
+      <h3 id="previous">Previous activity</h3>
+      <div id="previous-groups">${'<div data-ipublish-question-group-type="single_choice_group"></div>'.repeat(otherGroups)}</div>
+      <h3 id="critical">Critical thinking</h3>
+      <p>Discuss the topic.</p>
+      <h3 id="next">Next activity</h3>
+    </div>`);
+    const heading = doc.getElementById('critical')!;
+    const scope = PublishTaskScope.capture(doc, heading.id);
+    const scroll = vi.fn();
+    heading.scrollIntoView = scroll;
+    let scans = 0;
+    const orchestrator = new TaskOrchestrator({
+      config: config({ skip_record_mode: 'all' }),
+      win,
+      sleepFn: async (ms) => {
+        if (ms !== 1200 || ++scans !== 1) return;
+        expect(scroll).toHaveBeenCalledOnce();
+        if (mountsInScope) doc.getElementById('previous-groups')!.remove();
+        const anchor = mountsInScope ? heading : doc.getElementById('next')!;
+        anchor.insertAdjacentHTML('afterend', `
+          <div data-lexical-node-type="question-block">
+            <div data-ipublish-question-group-type="oral_personal_state_group" id="late-record">
+              <div data-question-id="q1">Describe your opinion.</div>
+              <button data-ipublish-event-type="question-submit">提交</button>
+            </div>
+          </div>`);
+      },
+    });
+
+    const result = await orchestrator.solveV3InDocument({ doc, win, scope, autoSubmit: false });
+    expect(result.outcome).toBe(outcome);
+    expect(parser(win).collectGroups(doc)).toHaveLength(chapterCount);
+    expect(scans).toBe(rescans);
   });
 
   it('never reports done when every group is an unknown type', async () => {

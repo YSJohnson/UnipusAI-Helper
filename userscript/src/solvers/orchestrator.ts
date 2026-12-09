@@ -3338,7 +3338,6 @@ export class TaskOrchestrator {
       }
 
       if (pending === 0) {
-        const beforeCount = currentGroups.length;
         // 作用域被滚动出视口后题组会整个消失：先滚回任务起始锚点再重扫
         if (selected.length === 0 && idleReveals === 0 && scope.startAnchor) {
           const anchorElement = this._findScopeAnchor(doc, scope.startAnchor);
@@ -3355,8 +3354,11 @@ export class TaskOrchestrator {
           // ignore
         }
         await this.sleepFn(1200);
-        const afterGroups = this.v3Parser.collectGroups(doc);
-        if (afterGroups.length <= beforeCount) break;
+        const afterGroups = scope.select(doc, this.v3Parser.collectGroups(doc));
+        if (afterGroups === null) return { outcome: 'error', reason: '任务范围越界' };
+        if (!afterGroups.some((group) =>
+          group.kind !== 'skip' && !this._processedGroups.has(this.v3Parser.groupKey(group.element, group.type)),
+        )) break;
         idleReveals = madeProgress ? 0 : idleReveals + 1;
         continue;
       }

@@ -4,6 +4,17 @@
 
 ---
 
+## Userscript v0.1.8（2026-12-09）
+
+修复 v3 任务得分与答案解析串读、自评量表作答、题组状态识别及长画布连线问题。
+
+- `[fix]` 按当前任务范围内的题组汇总得分并读取答案解析，避免混入同章其他任务的结果（[#175](https://github.com/YSJohnson/UnipusAI-Helper/issues/175)）
+- `[fix]` 修复 `evaluation_group` 自评量表的重复星级文本、多小题数字答案切分与选中状态确认（[#175](https://github.com/YSJohnson/UnipusAI-Helper/issues/175)）
+- `[fix]` 正确识别已提交的题组，并在滚回任务锚点后按当前任务范围重扫，识别 `Critical thinking` 等小节内延迟挂载的题组（[#175](https://github.com/YSJohnson/UnipusAI-Helper/issues/175)）
+- `[fix]` 长画布连线时分别滚动定位源端点与目标端点，并按实际配对确认新连线、等量换线和已有连线（[#175](https://github.com/YSJohnson/UnipusAI-Helper/issues/175)）
+
+---
+
 ## Userscript v0.1.7（2026-12-08）
 
 修复 v3 选词填空词库芯片导致的小题数不符拦截、v2 `dialog-follow` 对话挖空口语题解析与录音停录误判，以及目录加载与切单元稳态问题。

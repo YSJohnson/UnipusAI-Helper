@@ -552,6 +552,35 @@ function centerOf(element: Element): { x: number; y: number } {
   }
 }
 
+function linkHandlePoint(handle: Element, win: Window | null): { x: number; y: number } {
+  const point = centerOf(handle);
+  if (!win) return point;
+  const hit = handle.ownerDocument.elementFromPoint?.(point.x, point.y);
+  if (
+    point.x >= 0 && point.x < win.innerWidth &&
+    point.y >= 0 && point.y < win.innerHeight &&
+    (hit === undefined || handle.contains(hit))
+  ) {
+    return point;
+  }
+  try {
+    handle.scrollIntoView?.({ block: 'center', inline: 'nearest', behavior: 'instant' });
+  } catch {
+    // 某些环境不支持滚动选项，仍按当前坐标尝试。
+  }
+  return centerOf(handle);
+}
+
+function readLinkEdges(root: Element): Array<[string, string] | null> {
+  return [...root.querySelectorAll('.react-flow__edge')].map((edge) => {
+    const source = attr(edge, 'data-source');
+    const target = attr(edge, 'data-target');
+    if (source && target) return [source, target];
+    const label = /^Edge from (.+) to (.+)$/.exec(attr(edge, 'aria-label'));
+    return label ? [label[1], label[2]] : null;
+  });
+}
+
 function sleepDeps(deps: PublishExecutorOptions): (ms: number) => Promise<void> {
   return deps.sleepFn ?? ((ms: number) => (ms > 0 ? sleep(ms, deps.signal) : Promise.resolve()));
 }
@@ -1421,14 +1450,6 @@ export class PublishAnswerExecutor {
     });
   }
 
-  private _edgeCount(root: Element): number {
-    try {
-      return root.querySelectorAll('.react-flow__edge').length;
-    } catch {
-      return 0;
-    }
-  }
-
   /** React Flow 连线作答（v2 / v3 共用；`question` 只需带 `element`）。 */
   async answerLinkMatch(
     question: { element?: Element | null },
@@ -1452,9 +1473,10 @@ export class PublishAnswerExecutor {
     // 避免 Tampermonkey 沙箱 window 与页面 realm 不同导致 React Flow 仍抛 NotFoundError。
     const win = resolveRealWindow(this.win, doc);
     const restore = installPointerCaptureStub(win, doc);
+    const confirmedPairs: Array<(edges: ReturnType<typeof readLinkEdges>) => boolean> = [];
     try {
       for (const [promptIndex, letter] of pairs) {
-        if (signal?.aborted) return false;
+        if ((signal ?? this.signal)?.aborted) return false;
         const source = prompts[promptIndex];
         const target = options[letter.charCodeAt(0) - 65];
         if (!source || !target) return false;
@@ -1466,67 +1488,57 @@ export class PublishAnswerExecutor {
           target.querySelector('.react-flow__handle-left, .react-flow__handle[data-handlepos="left"]') ??
           target.querySelector('.react-flow__handle') ??
           target;
-        const beforeEdges = this._edgeCount(root);
-        let added = false;
-        for (let attempt = 0; attempt < 2; attempt += 1) {
-          if (signal?.aborted) return false;
-          if (attempt > 0) {
-            await this._sleep(250);
-            try {
-              (sourceHandle as HTMLElement).scrollIntoView?.({
-                block: 'center',
-                inline: 'nearest',
-              });
-            } catch {
-              // ignore
-            }
-          }
-          const from = centerOf(sourceHandle);
-          const to = centerOf(targetHandle);
-          if (attempt === 0) {
-            dispatchMouseAt(sourceHandle, win, 'mousedown', from, 1);
-            for (let step = 1; step <= 12; step += 1) {
-              const ratio = step / 12;
-              const point = {
-                x: from.x + (to.x - from.x) * ratio,
-                y: from.y + (to.y - from.y) * ratio,
-              };
-              dispatchMouseAt(sourceHandle, win, 'mousemove', point, 1);
-            }
-            dispatchMouseAt(targetHandle, win, 'mousemove', to, 1);
-            dispatchMouseAt(targetHandle, win, 'mouseup', to, 0);
-          } else {
-            dispatchPointerAt(sourceHandle, win, 'pointerdown', from, 1);
-            dispatchMouseAt(sourceHandle, win, 'mousedown', from, 1);
-            const moveTarget = (doc ?? sourceHandle) as EventTarget;
-            for (let step = 1; step <= 12; step += 1) {
-              const ratio = step / 12;
-              const point = {
-                x: from.x + (to.x - from.x) * ratio,
-                y: from.y + (to.y - from.y) * ratio,
-              };
-              dispatchPointerAt(moveTarget, win, 'pointermove', point, 1);
-              dispatchMouseAt(sourceHandle, win, 'mousemove', point, 1);
-            }
-            dispatchPointerAt(targetHandle, win, 'pointermove', to, 1);
-            dispatchMouseAt(targetHandle, win, 'mousemove', to, 1);
-            dispatchPointerAt(targetHandle, win, 'pointerup', to, 0);
-            dispatchMouseAt(targetHandle, win, 'mouseup', to, 0);
-          }
-          added = await this._waitUntil(
-            () => this._edgeCount(root) > beforeEdges,
-            1500,
-            50,
-            signal,
-          );
-          if (added) break;
+        const sourceId = attr(source, 'data-id') || attr(sourceHandle, 'data-nodeid');
+        const targetId = attr(target, 'data-id') || attr(targetHandle, 'data-nodeid');
+        const matchesPair = (edges: ReturnType<typeof readLinkEdges>): boolean =>
+          edges.some((edge) => edge?.[0] === sourceId && edge[1] === targetId);
+        const before = readLinkEdges(root);
+        if (matchesPair(before)) {
+          confirmedPairs.push(matchesPair);
+          continue;
         }
-        if (!added) {
-          this.log('  v3 连线未产生新的 edge');
+        // 旧播放器的边可能不暴露端点，保留这类画布的数量兜底。
+        const unidentifiableCount = (edges: ReturnType<typeof readLinkEdges>): number =>
+          sourceId && targetId ? edges.filter((edge) => edge === null).length : edges.length;
+        const beforeUnidentifiable = unidentifiableCount(before);
+        let connected = false;
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          const retry = attempt > 0;
+          if (retry) await this._sleep(250);
+          if ((signal ?? this.signal)?.aborted) return false;
+          const from = linkHandlePoint(sourceHandle, win);
+          const targetBeforeScroll = centerOf(targetHandle);
+          if (retry) dispatchPointerAt(sourceHandle, win, 'pointerdown', from, 1);
+          dispatchMouseAt(sourceHandle, win, 'mousedown', from, 1);
+          for (let step = 1; step <= 12; step += 1) {
+            const ratio = step / 12;
+            const point = {
+              x: from.x + (targetBeforeScroll.x - from.x) * ratio,
+              y: from.y + (targetBeforeScroll.y - from.y) * ratio,
+            };
+            if (retry) dispatchPointerAt(doc, win, 'pointermove', point, 1);
+            dispatchMouseAt(sourceHandle, win, 'mousemove', point, 1);
+          }
+          const to = linkHandlePoint(targetHandle, win);
+          if (retry) dispatchPointerAt(targetHandle, win, 'pointermove', to, 1);
+          dispatchMouseAt(targetHandle, win, 'mousemove', to, 1);
+          if (retry) dispatchPointerAt(targetHandle, win, 'pointerup', to, 0);
+          dispatchMouseAt(targetHandle, win, 'mouseup', to, 0);
+
+          connected = await this._waitUntil(() => {
+            const edges = readLinkEdges(root);
+            return matchesPair(edges) || unidentifiableCount(edges) > beforeUnidentifiable;
+          }, 1500, 50, signal);
+          if (connected) break;
+        }
+        if (!connected) {
+          this.log('  v3 连线未确认目标配对');
           return false;
         }
+        if (matchesPair(readLinkEdges(root))) confirmedPairs.push(matchesPair);
       }
-      return this._edgeCount(root) >= prompts.length;
+      const edges = readLinkEdges(root);
+      return edges.length >= prompts.length && confirmedPairs.every((matches) => matches(edges));
     } finally {
       restore();
     }
