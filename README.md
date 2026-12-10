@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <img alt="Userscript" src="https://img.shields.io/badge/userscript-v0.1.8%20Beta-007AFF">
+  <img alt="Userscript" src="https://img.shields.io/badge/userscript-v0.1.9%20Beta-007AFF">
   <img alt="Desktop" src="https://img.shields.io/badge/desktop-v3.9.23-2561C7">
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-AGPLv3-blue.svg"></a>
   <img alt="Release 下载量" src="https://img.shields.io/github/downloads/YSJohnson/UnipusAI-Helper/total?label=Release%20%E4%B8%8B%E8%BD%BD%E9%87%8F&color=brightgreen">
@@ -28,9 +28,9 @@
 ## 版本选型
 
 > [!IMPORTANT]
-> **油猴脚本版（`v0.1.8`）** 是后续主线版本，零环境依赖、装好即用；目前仍处于早期迭代阶段，与 Python 桌面版同步维护，后期将全面转向油猴脚本版。欢迎提前使用并通过 Issue 反馈问题。
+> **油猴脚本版（`v0.1.9`）** 是后续主线版本，零环境依赖、装好即用；目前仍处于早期迭代阶段，与 Python 桌面版同步维护，后期将全面转向油猴脚本版。欢迎提前使用并通过 Issue 反馈问题。
 
-| 对比项 | 油猴脚本版（`v0.1.8`） | Python 桌面版（`v3.9.23`） |
+| 对比项 | 油猴脚本版（`v0.1.9`） | Python 桌面版（`v3.9.23`） |
 | --- | --- | --- |
 | **适用场景** | **推荐首选**，开箱即用 | 需要本地离线 Whisper 转写或本地 TTS |
 | **运行依赖** | 浏览器 + Tampermonkey / ScriptCat | Python 3.9+、Selenium、FFmpeg、浏览器驱动 |
@@ -48,9 +48,9 @@
 
 > 网页版内置了完整的交互演示，可直接点进 [**在线交互体验**](https://ysjohnson.github.io/UnipusAI-Helper/)。
 
-| 任务页 | 日志页 | 设置页 |
-| :---: | :---: | :---: |
-| <img src="docs/images/js1.png" alt="油猴脚本版任务页" width="240" /> | <img src="docs/images/js2.png" alt="油猴脚本版日志页" width="240" /> | <img src="docs/images/js3.png" alt="油猴脚本版设置页" width="240" /> |
+| 任务页 | 日志页 | 设置页 | 学习时长 |
+| :---: | :---: | :---: | :---: |
+| <img src="docs/images/js1.png" alt="油猴脚本版任务页" width="210" /> | <img src="docs/images/js2.png" alt="油猴脚本版日志页" width="210" /> | <img src="docs/images/js3.png" alt="油猴脚本版设置页" width="210" /> | <img src="docs/images/js4.png" alt="油猴脚本版学习时长" width="210" /> |
 
 ### 核心特性
 
@@ -59,6 +59,7 @@
 - **双代播放器适配**：兼容旧版 `course-v2`（`ucontent.unipus.cn`）与新版 `course-v3`（`ipub.unipus.cn` 跨域 iframe 桥接）。
 - **官方答案优先 + AI 兜底**：客观题优先拉取官方答案（按天缓存），主观题及未命中题目自动回落 OpenAI 兼容大模型；支持目标正确率控分与词汇跟读开关。
 - **纯浏览器虚拟麦克风**：通过 Web Audio API 将原声或在线 TTS 音频注入网页录音器，无需真实麦克风或虚拟声卡。
+- **学习时长模式**：支持工作台内切换「自动作答 / 学习时长」双模式，按预设或自定义时长进行自然波动分段、多轮轮播与抽样护栏、仅挂当前页、跳过重分摊、断点续挂、自动静音播放及温和保活。
 - **一键诊断导出**：日志页内置「导出」日志与「导出结构」脱敏快照，便于快速定位未适配页面。
 
 ### 快速安装
@@ -103,6 +104,7 @@
 1. **配置**：在工作台 **「设置」** 填写接口地址、API Key 与模型名称，点「测试接口」确认连通后 **「保存配置」**（仅做官方答案覆盖的客观题可留空）。
 2. **批量处理**：在课程目录页点 **「扫描全部」** 或 **「扫描本单元」** → 勾选任务（支持筛选未完成必修 / 排除不计分）→ 点 **「批量处理勾选」**。
 3. **单页处理**：已打开具体题目页时，直接点击 **「处理当前页」**。
+4. **学习时长**：在任务页顶部切换至 **「学习时长」** 模式 → 选择预设或自定义总时长 → 勾选题目后点击开始（或在题目播放器页点击 **「仅挂当前页」**）。
 
 ---
 
@@ -369,11 +371,11 @@ UnipusAI-Helper/
 
 最新版本重点摘要（完整条目与历史版本详见 [CHANGELOG.md](CHANGELOG.md)）：
 
-### Userscript v0.1.8（2026-12-09）
+### Userscript v0.1.9（2026-12-10）
 
-- `[fix]` 按当前 v3 任务的题组读取得分和答案解析，并正确识别已提交与延迟挂载的题组（[#175](https://github.com/YSJohnson/UnipusAI-Helper/issues/175)）
-- `[fix]` 修复 v3 自评量表的星级选项解析、多小题答案切分与选中确认（[#175](https://github.com/YSJohnson/UnipusAI-Helper/issues/175)）
-- `[fix]` 改善长画布连线题的端点滚动定位，按实际配对确认连线并复用已有配对（[#175](https://github.com/YSJohnson/UnipusAI-Helper/issues/175)）
+- `[feat]` 新增学习时长模式，支持「自动作答 / 学习时长」双模式切换、目标时长预设与自定义输入、自然波动分段与护栏抽样/轮播、仅挂当前页、跳过重分摊、断点续挂、静音媒体播放及温和保活
+- `[fix]` 新增长时间未操作继续使用提示与学习截止期非计分提示的安全自动关闭，保留提交/交卷/重做等危险确认弹窗拦截；修复 `*.unipus.cn` 下显式 SSO/登录页识别及目录跳转中断误报（[#177](https://github.com/YSJohnson/UnipusAI-Helper/issues/177)）
+- `[refactor]` 整理悬浮工作台顶栏与进度展示，移除被挤压的页面类型胶囊并统一活动横幅与顶栏的时间制进度显示
 
 ### Python 桌面版 v3.9.23（2026-12-08）
 

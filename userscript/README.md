@@ -3,7 +3,7 @@
 把桌面版的核心能力搬进浏览器：**无需 Python、无需 Selenium、无需驱动与本机端口**，安装一个
 `.user.js` 即可在 U 校园 AI 版网页里使用磨砂悬浮工作台完成扫描、批量处理与控分。
 
-- 当前版本：`v0.1.7`（[更新日志](../CHANGELOG.md)）
+- 当前版本：`v0.1.9`（[更新日志](../CHANGELOG.md)）
 - 成品文件：`dist/unipus-ai-helper.user.js`（构建产物，直接安装这个文件）
 - 源码目录：`userscript/`（TypeScript + esbuild + vitest）
 
@@ -74,6 +74,7 @@ Chrome / Edge 需先在扩展详情页打开「允许访问文件 URL」，然�
 - **SPA 路由感知**：`ucloud.unipus.cn` 是 React 单页应用，从 `/home` 点卡片进入
   `/app/cmgt/resource-detail/{id}` 不会整页刷新；脚本监听 `popstate` / `hashchange`
   并轻量包装 `history.pushState` / `replaceState`，实时刷新页面类型判断。
+- **学习时长模式**：工作台顶部支持切换「自动作答 / 学习时长」双模式，提供预设与自定义总时长、自然波动分段与护栏抽样/轮播、仅挂当前页、跳过本题动态重分摊、断点续挂、静音自动播放与温和保活。
 - **配置导入导出**：设置页可一键导出 / 导入 JSON（含 API、STT/TTS、控分、跳过策略等），
   方便多设备同步与备份。
 
