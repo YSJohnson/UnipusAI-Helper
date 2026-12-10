@@ -229,6 +229,27 @@ describe('v2 parser helpers', () => {
 // --------------------------------------------------------------------------- //
 
 describe('V2QuestionParser', () => {
+  it.each([
+    '<div hidden class="discussion-title">A discussion on another tab</div>',
+    '<div hidden class="discussion-view"><div class="discussion-title">Another topic</div><div class="discussion-course-page-sdk"><textarea placeholder="我来评论"></textarea></div></div>',
+  ])('keeps a visible single-choice question when hidden discussion markup is mounted', (hiddenDiscussion) => {
+    const { win, doc } = createWindow(`
+      ${hiddenDiscussion}
+      <div class="layoutBody-container"><div class="question-common-abs-reply">
+        <div class="question-common-abs-choice">
+          <div class="ques-title">1. Pick one</div>
+          <div class="option-wrap">
+            <div class="option"><span class="caption">A</span><div class="component-htmlview content">Alpha</div></div>
+            <div class="option"><span class="caption">B</span><div class="component-htmlview content">Beta</div></div>
+          </div>
+        </div>
+      </div></div>
+    `);
+    const parser = new V2QuestionParser({ win });
+    expect(parser.parseAll(doc).map(question => question.q_type)).toEqual([QuestionType.SINGLE_CHOICE]);
+    expect(parser.pageNeedsAnswer(doc).needsAnswer).toBe(true);
+  });
+
   it('parses single choice and multiple choice', async () => {
     const single = await parsedQuestion(`
       <div class="layout-direction-container"><div class="component-htmlview">Choose the best answer.</div></div>
@@ -1657,6 +1678,7 @@ describe('v2 orchestration regressions', () => {
 
   it('waits for the editor when the v2 discussion shell appears first', async () => {
     const { win, doc } = createWindow(`
+      <div hidden class="discussion-view"><textarea placeholder="我来评论">Old draft</textarea></div>
       <div class="layout-container discussion-view">
         <div class="discussion-title">Discuss the topic</div>
         <div class="layoutBody-container">A visible discussion prompt</div>
@@ -1667,7 +1689,7 @@ describe('v2 orchestration regressions', () => {
       now: () => clock,
       sleepFn: async (ms: number) => {
         clock += ms;
-        doc.querySelector('.discussion-view')!.insertAdjacentHTML('beforeend', `
+        doc.querySelector('.discussion-view:not([hidden])')!.insertAdjacentHTML('beforeend', `
           <div class="discussion-course-page-sdk">
             <div class="ds-discussion-bottom"><textarea placeholder="我来评论"></textarea></div>
           </div>
