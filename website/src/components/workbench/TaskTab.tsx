@@ -10,6 +10,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { RoundCheckbox } from './controls';
+import { ActivityBanner } from './ActivityBanner';
 import type { DemoTileState } from './demoData';
 import type { VisibleUnit, WorkbenchDemo } from './useWorkbenchDemo';
 
@@ -201,10 +202,119 @@ interface TaskTabProps {
 }
 
 export function TaskTab({ demo }: TaskTabProps) {
+  const studyMinutesValue = Number(demo.studyMinutesDraft);
+  const studyMinutesValid =
+    demo.studyMinutesDraft.trim().length > 0 &&
+    Number.isFinite(studyMinutesValue) &&
+    studyMinutesValue > 0;
+
   return (
     <div className="wb-panel-pad" aria-busy={demo.running}>
       <div className="wb-hero-card">
-        <div className="wb-actions">
+        <div className="wb-mode-switch" role="tablist" aria-label="工作模式">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={demo.workMode === 'solve'}
+            className={demo.workMode === 'solve' ? 'is-active' : ''}
+            disabled={demo.running}
+            onClick={() => demo.setWorkMode('solve')}
+          >
+            自动作答
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={demo.workMode === 'study'}
+            className={demo.workMode === 'study' ? 'is-active' : ''}
+            disabled={demo.running}
+            onClick={() => demo.setWorkMode('study')}
+          >
+            学习时长
+          </button>
+        </div>
+        {demo.workMode === 'study' ? (
+          <div className="wb-study-panel">
+            <div className="wb-study-presets" aria-label="学习时长预设">
+              {[15, 30, 60, 120].map((minutes) => (
+                <button
+                  key={minutes}
+                  type="button"
+                  className={demo.studyMinutes === minutes ? 'is-active' : ''}
+                  disabled={demo.running}
+                  onClick={() => demo.selectStudyMinutes(minutes)}
+                >
+                  {minutes} 分
+                </button>
+              ))}
+              <label>
+                <input
+                  type="number"
+                  min={1}
+                  max={1440}
+                  value={demo.studyMinutesDraft}
+                  aria-label="学习时长（分钟）"
+                  disabled={demo.running}
+                  onChange={(event) => demo.updateStudyMinutesDraft(event.target.value)}
+                  onBlur={demo.normalizeStudyMinutesDraft}
+                />
+                分钟
+              </label>
+            </div>
+            <div className="wb-study-meta">
+              <span>{demo.studyPreview}</span>
+              {demo.selectedCount === 0 && demo.tasks.length > 0 ? (
+                <button type="button" className="wb-btn wb-btn--small" onClick={demo.selectAll}>
+                  一键全选（{demo.tasks.length} 题）
+                </button>
+              ) : null}
+              <label>
+                <input
+                  type="checkbox"
+                  checked={demo.studyMuteMedia}
+                  disabled={demo.running}
+                  onChange={() => demo.setStudyMuteMedia((value) => !value)}
+                />
+                自动静音
+              </label>
+            </div>
+            {demo.studyResumeElapsed !== null ? (
+              <div className="wb-study-resume">
+                <span>上次进度已保留，可继续学习</span>
+                <button type="button" className="wb-btn wb-btn--small wb-btn--primary" onClick={demo.resumeStudy}>
+                  继续上次
+                </button>
+                <button type="button" className="wb-icon-btn" onClick={demo.clearStudyResume} aria-label="清除上次学习进度" title="清除上次学习进度">
+                  ×
+                </button>
+              </div>
+            ) : null}
+            <div className="wb-actions">
+              {demo.studyRunning ? (
+                <>
+                  <button type="button" className="wb-btn wb-btn--tinted" onClick={demo.toggleStudyPause}>
+                    {demo.studyPaused ? '继续计时' : '暂停计时'}
+                  </button>
+                  {!demo.studyCurrentOnly ? (
+                    <button type="button" className="wb-btn" onClick={demo.skipStudyTask}>跳过本题</button>
+                  ) : null}
+                  <button type="button" className="wb-btn wb-btn--soft-danger" onClick={demo.stopRun}>停止处理</button>
+                </>
+              ) : (
+                <>
+                  <button type="button" className="wb-btn wb-btn--hero" onClick={() => demo.startStudy()} disabled={demo.selectedCount === 0 || !studyMinutesValid}>
+                    开始学习时长（{demo.studyMinutes} 分钟 · {demo.selectedCount} 题）
+                  </button>
+                  <button type="button" className="wb-btn wb-btn--tinted" onClick={demo.runStudyCurrentPage}>
+                    仅挂当前页
+                  </button>
+                  <button type="button" className="wb-btn" onClick={demo.scanAll} disabled={demo.running}>扫描全部</button>
+                  <button type="button" className="wb-btn" onClick={demo.scanUnit} disabled={demo.running}>扫描本单元</button>
+                </>
+              )}
+            </div>
+          </div>
+        ) : <div className="wb-actions">
           <button
             type="button"
             className={cx(
@@ -271,7 +381,7 @@ export function TaskTab({ demo }: TaskTabProps) {
             />
             扫描本单元
           </button>
-        </div>
+        </div>}
 
         <div className="wb-stats" aria-live="polite">
           <div
@@ -307,8 +417,11 @@ export function TaskTab({ demo }: TaskTabProps) {
         </div>
       </div>
 
+      <ActivityBanner activity={demo.activity} />
+
       <div className="wb-filter-card">
-        <div className="wb-search-wrap">
+        <div className="wb-filters">
+          <div className="wb-search-wrap">
           <Search
             className="wb-search-icon"
             strokeWidth={1.8}
@@ -319,10 +432,23 @@ export function TaskTab({ demo }: TaskTabProps) {
             type="search"
             value={demo.query}
             onChange={(event) => demo.setQuery(event.target.value)}
-            placeholder="搜索任务 / 单元"
-            aria-label="搜索任务或单元"
+            placeholder="搜索任务 / 单元 / 章节"
+            aria-label="搜索任务、单元或章节"
             spellCheck={false}
           />
+          </div>
+          <select
+            className="wb-select"
+            value={demo.statusFilter}
+            onChange={(event) => demo.setStatusFilter(event.target.value as typeof demo.statusFilter)}
+            aria-label="任务状态筛选"
+          >
+            <option value="all">全部状态</option>
+            <option value="pending">未完成</option>
+            <option value="doing">进行中</option>
+            <option value="done">已完成</option>
+            <option value="unknown">未知</option>
+          </select>
         </div>
 
         <div className="wb-quick-select">
@@ -333,6 +459,14 @@ export function TaskTab({ demo }: TaskTabProps) {
             disabled={demo.running}
           >
             未完成必修
+          </button>
+          <button
+            type="button"
+            className="wb-btn"
+            onClick={demo.selectRequired}
+            disabled={demo.running}
+          >
+            全部必修
           </button>
           <button
             type="button"

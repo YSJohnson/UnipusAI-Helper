@@ -4,6 +4,7 @@ import {
   EyeOff,
   LoaderCircle,
 } from 'lucide-react';
+import { useState, type ReactNode } from 'react';
 import { ToggleSwitch } from './controls';
 import type { WorkbenchDemo } from './useWorkbenchDemo';
 
@@ -28,13 +29,94 @@ function SwitchRow({ label, checked, onChange }: SwitchRowProps) {
   );
 }
 
+interface TextFieldProps {
+  id: string;
+  label: string;
+  value: string | number;
+  onChange: (value: string) => void;
+  type?: 'text' | 'url' | 'number' | 'password';
+  placeholder?: string;
+}
+
+function TextField({ id, label, value, onChange, type = 'text', placeholder }: TextFieldProps) {
+  return (
+    <div className="wb-field">
+      <label className="wb-field-label" htmlFor={id}>{label}</label>
+      <div className="wb-field-control">
+        <input
+          id={id}
+          className="wb-input wb-input--mono"
+          type={type}
+          value={value}
+          placeholder={placeholder}
+          spellCheck={false}
+          autoComplete="off"
+          onChange={(event) => onChange(event.target.value)}
+        />
+      </div>
+    </div>
+  );
+}
+
+interface SelectFieldProps {
+  id: string;
+  label: string;
+  value: string;
+  options: ReadonlyArray<readonly [string, string]>;
+  onChange: (value: string) => void;
+}
+
+function SelectField({ id, label, value, options, onChange }: SelectFieldProps) {
+  return (
+    <div className="wb-field">
+      <label className="wb-field-label" htmlFor={id}>{label}</label>
+      <div className="wb-field-control">
+        <select id={id} className="wb-select" value={value} onChange={(event) => onChange(event.target.value)}>
+          {options.map(([optionValue, optionLabel]) => <option key={optionValue} value={optionValue}>{optionLabel}</option>)}
+        </select>
+      </div>
+    </div>
+  );
+}
+
+function FoldGroup({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <details className="wb-settings-fold wb-group">
+      <summary>{title}</summary>
+      <div className="wb-settings-fold-body">{children}</div>
+    </details>
+  );
+}
+
 export function SettingsTab({ demo }: SettingsTabProps) {
+  const [importText, setImportText] = useState('');
+  const [showImport, setShowImport] = useState(false);
   const statusClass =
     demo.apiStatus === 'ok'
       ? 'wb-api-status--ok'
       : demo.apiStatus === 'testing'
         ? 'wb-api-status--testing'
         : '';
+  const sttPreset = !demo.settings.sttEnabled
+    ? 'off'
+    : demo.settings.sttEngine === 'tencent'
+      ? 'cloud_tencent'
+      : demo.settings.sttBaseUrl.includes('siliconflow.cn')
+        ? 'cloud_siliconflow'
+        : demo.settings.sttBaseUrl.includes('api.openai.com')
+          ? 'cloud_openai'
+          : demo.settings.sttBaseUrl.includes('api.groq.com')
+            ? 'cloud_groq'
+            : '';
+  const ttsPreset = demo.settings.ttsEngine === 'off'
+    ? 'off'
+    : demo.settings.ttsEngine === 'custom'
+      ? 'cloud_custom'
+      : demo.settings.ttsBaseUrl.includes('siliconflow.cn')
+        ? 'cloud_siliconflow'
+        : demo.settings.ttsBaseUrl.includes('api.openai.com')
+          ? 'cloud_openai'
+          : '';
 
   return (
     <div className="wb-settings-shell">
@@ -42,24 +124,28 @@ export function SettingsTab({ demo }: SettingsTabProps) {
         <div className="wb-settings">
           <div className="wb-section-cap">大模型 API</div>
           <div className="wb-group">
-            <div className="wb-field">
-              <label className="wb-field-label" htmlFor="wb-api-base">
-                接口地址
-              </label>
-              <div className="wb-field-control">
-                <input
-                  id="wb-api-base"
-                  className="wb-input wb-input--mono"
-                  type="url"
-                  value={demo.apiBaseUrl}
-                  spellCheck={false}
-                  onChange={(event) => {
-                    demo.setApiBaseUrl(event.target.value);
-                    demo.resetApiStatus();
-                  }}
-                />
-              </div>
-            </div>
+            <SelectField
+              id="wb-api-provider"
+              label="选择提供商"
+              value={demo.apiProvider}
+              onChange={demo.updateApiProvider}
+              options={[
+                ['custom', '自定义 OpenAI 兼容接口'],
+                ['deepseek', 'DeepSeek'],
+                ['openai', 'OpenAI'],
+                ['openrouter', 'OpenRouter'],
+                ['aliyun', '阿里云百炼 DashScope'],
+                ['siliconflow', '硅基流动 SiliconFlow'],
+              ]}
+            />
+            <TextField
+              id="wb-api-base"
+              label="接口地址"
+              type="url"
+              value={demo.apiBaseUrl}
+              placeholder="https://api.openai.com/v1"
+              onChange={(value) => { demo.setApiBaseUrl(value); demo.resetApiStatus(); }}
+            />
 
             <div className="wb-field">
               <label className="wb-field-label" htmlFor="wb-api-key">
@@ -97,24 +183,22 @@ export function SettingsTab({ demo }: SettingsTabProps) {
               </div>
             </div>
 
-            <div className="wb-field">
-              <label className="wb-field-label" htmlFor="wb-api-model">
-                模型名称
-              </label>
-              <div className="wb-field-control">
-                <input
-                  id="wb-api-model"
-                  className="wb-input wb-input--mono"
-                  type="text"
-                  value={demo.apiModel}
-                  spellCheck={false}
-                  onChange={(event) => {
-                    demo.setApiModel(event.target.value);
-                    demo.resetApiStatus();
-                  }}
-                />
-              </div>
-            </div>
+            <TextField
+              id="wb-api-model"
+              label="模型名称"
+              value={demo.apiModel}
+              placeholder="填写模型 ID，或拉取模型清单选择"
+              onChange={(value) => { demo.setApiModel(value); demo.resetApiStatus(); }}
+            />
+            {demo.modelsFetched ? (
+              <SelectField
+                id="wb-api-model-list"
+                label="可选模型"
+                value={demo.apiModel}
+                onChange={demo.setApiModel}
+                options={[[demo.apiModel, demo.apiModel], ['deepseek-chat', 'deepseek-chat'], ['deepseek-reasoner', 'deepseek-reasoner']]}
+              />
+            ) : null}
 
             <div className="wb-field">
               <span className="wb-field-label">接口状态</span>
@@ -148,8 +232,17 @@ export function SettingsTab({ demo }: SettingsTabProps) {
                 >
                   测试接口
                 </button>
+                <button type="button" className="wb-btn wb-btn--small" onClick={demo.fetchModels} disabled={demo.apiStatus === 'testing'}>
+                  拉取模型清单
+                </button>
               </div>
             </div>
+
+            <FoldGroup title="更多模型参数">
+              <TextField id="wb-max-tokens" label="最大 Token" type="number" value={demo.settings.maxTokens} onChange={(value) => demo.updateSetting('maxTokens', Number(value))} />
+              <TextField id="wb-temperature" label="采样温度" type="number" value={demo.settings.temperature} onChange={(value) => demo.updateSetting('temperature', Number(value))} />
+              <SwitchRow label="题目截图答题" checked={demo.settings.screenshot} onChange={() => demo.updateSetting('screenshot', !demo.settings.screenshot)} />
+            </FoldGroup>
           </div>
 
           <div className="wb-section-cap">常用作答策略</div>
@@ -196,6 +289,77 @@ export function SettingsTab({ demo }: SettingsTabProps) {
                 </select>
               </div>
             </div>
+            <TextField id="wb-target-accuracy" label="目标正确率" value={demo.settings.targetAccuracy} placeholder="100 或 80-90" onChange={(value) => demo.updateSetting('targetAccuracy', value)} />
+          </div>
+
+          <div className="wb-section-cap">进阶选项</div>
+          <div className="wb-group wb-group-stack">
+            <FoldGroup title="官方答案进阶">
+              <SwitchRow label="答案缓存" checked={demo.settings.answerApiCache} onChange={() => demo.updateSetting('answerApiCache', !demo.settings.answerApiCache)} />
+              <TextField id="wb-answer-host" label="接口 Host" value={demo.settings.answerApiHost} placeholder="留空使用官方地址" onChange={(value) => demo.updateSetting('answerApiHost', value)} />
+              <TextField id="wb-answer-secret" label="签名 Secret" type="password" value={demo.settings.answerApiSecret} onChange={(value) => demo.updateSetting('answerApiSecret', value)} />
+              <TextField id="wb-answer-open-id" label="自定义 open_id" value={demo.settings.answerApiOpenId} placeholder="留空自动读取登录态" onChange={(value) => demo.updateSetting('answerApiOpenId', value)} />
+              <TextField id="wb-answer-timeout" label="请求超时（秒）" type="number" value={demo.settings.answerApiTimeout} onChange={(value) => demo.updateSetting('answerApiTimeout', Number(value))} />
+              <div className="wb-group-actions"><button type="button" className="wb-btn wb-btn--small wb-btn--soft-danger" onClick={() => demo.showToast('演示答案缓存已清除', 'success')}>清除答案缓存</button></div>
+            </FoldGroup>
+
+            <FoldGroup title="重做阈值与视频倍速">
+              <TextField id="wb-score-threshold" label="目标分数阈值" type="number" value={demo.settings.scoreThreshold} onChange={(value) => demo.updateSetting('scoreThreshold', Number(value))} />
+              <TextField id="wb-record-threshold" label="录音分数阈值" type="number" value={demo.settings.recordScoreThreshold} onChange={(value) => demo.updateSetting('recordScoreThreshold', Number(value))} />
+              <TextField id="wb-video-rate" label="视频播放倍速" type="number" value={demo.settings.videoPlaybackRate} onChange={(value) => demo.updateSetting('videoPlaybackRate', Number(value))} />
+            </FoldGroup>
+
+            <FoldGroup title="语音识别与合成（STT / TTS）">
+              <SelectField id="wb-stt-preset" label="STT 预设" value={sttPreset} onChange={demo.applySttPreset} options={[
+                ['', '选择 STT 方案…'], ['cloud_tencent', '腾讯云 ASR（推荐，支持防盗链音频）'], ['cloud_siliconflow', '硅基流动 SiliconFlow'], ['cloud_openai', 'OpenAI'], ['cloud_groq', 'Groq'], ['off', '关闭 STT'],
+              ]} />
+              <SwitchRow label="启用 STT" checked={demo.settings.sttEnabled} onChange={() => demo.updateSetting('sttEnabled', !demo.settings.sttEnabled)} />
+              <SelectField id="wb-stt-engine" label="STT 引擎" value={demo.settings.sttEngine} onChange={(value) => demo.updateSetting('sttEngine', value)} options={ [['openai', 'OpenAI 兼容（Whisper）'], ['tencent', '腾讯云语音识别（ASR）']] } />
+              {demo.settings.sttEngine === 'tencent' ? (
+                <>
+                  <TextField id="wb-stt-app-id" label="腾讯云 AppID" value={demo.settings.sttTencentAppId} onChange={(value) => demo.updateSetting('sttTencentAppId', value)} />
+                  <TextField id="wb-stt-secret-id" label="腾讯云 SecretId" value={demo.settings.sttTencentSecretId} onChange={(value) => demo.updateSetting('sttTencentSecretId', value)} />
+                  <TextField id="wb-stt-secret-key" label="腾讯云 SecretKey" type="password" value={demo.settings.sttTencentSecretKey} onChange={(value) => demo.updateSetting('sttTencentSecretKey', value)} />
+                  <TextField id="wb-stt-engine-type" label="腾讯云引擎" value={demo.settings.sttTencentEngineType} onChange={(value) => demo.updateSetting('sttTencentEngineType', value)} />
+                </>
+              ) : (
+                <>
+                  <TextField id="wb-stt-url" label="STT 地址" value={demo.settings.sttBaseUrl} placeholder="https://api.example.com/v1" onChange={(value) => demo.updateSetting('sttBaseUrl', value)} />
+                  <TextField id="wb-stt-key" label="STT Key" type="password" value={demo.settings.sttApiKey} onChange={(value) => demo.updateSetting('sttApiKey', value)} />
+                  <TextField id="wb-stt-model" label="STT 模型" value={demo.settings.sttModel} onChange={(value) => demo.updateSetting('sttModel', value)} />
+                </>
+              )}
+              <SelectField id="wb-tts-preset" label="TTS 预设" value={ttsPreset} onChange={demo.applyTtsPreset} options={ [['', '选择 TTS 方案…'], ['cloud_siliconflow', '硅基流动 SiliconFlow'], ['cloud_openai', 'OpenAI'], ['cloud_custom', '自定义 HTTP 网关'], ['off', '关闭 TTS']] } />
+              <SelectField id="wb-tts-engine" label="TTS 引擎" value={demo.settings.ttsEngine} onChange={(value) => demo.updateSetting('ttsEngine', value)} options={ [['off', '关闭'], ['openai', 'OpenAI 兼容'], ['custom', '自定义 HTTP']] } />
+              {demo.settings.ttsEngine === 'openai' ? (
+                <>
+                  <TextField id="wb-tts-url" label="TTS 地址" value={demo.settings.ttsBaseUrl} placeholder="https://api.example.com/v1" onChange={(value) => demo.updateSetting('ttsBaseUrl', value)} />
+                  <TextField id="wb-tts-key" label="TTS Key" type="password" value={demo.settings.ttsApiKey} onChange={(value) => demo.updateSetting('ttsApiKey', value)} />
+                  <TextField id="wb-tts-model" label="TTS 模型" value={demo.settings.ttsModel} onChange={(value) => demo.updateSetting('ttsModel', value)} />
+                  <TextField id="wb-tts-voice" label="TTS 音色" value={demo.settings.ttsVoice} onChange={(value) => demo.updateSetting('ttsVoice', value)} />
+                </>
+              ) : demo.settings.ttsEngine === 'custom' ? (
+                <TextField id="wb-tts-custom-url" label="自定义 TTS 地址" value={demo.settings.ttsCustomUrl} onChange={(value) => demo.updateSetting('ttsCustomUrl', value)} />
+              ) : null}
+            </FoldGroup>
+
+            <FoldGroup title="调试与配置导入导出">
+              <SwitchRow label="调试日志" checked={demo.settings.debugMode} onChange={() => demo.updateSetting('debugMode', !demo.settings.debugMode)} />
+              <div className="wb-group-actions">
+                <button type="button" className="wb-btn wb-btn--small" onClick={demo.exportConfig}>导出 JSON</button>
+                <button type="button" className="wb-btn wb-btn--small" onClick={() => setShowImport(true)}>导入 JSON</button>
+                <button type="button" className="wb-btn wb-btn--small wb-btn--soft-danger" onClick={demo.resetDemoConfig}>恢复默认</button>
+              </div>
+              {showImport ? (
+                <div className="wb-import-box">
+                  <textarea className="wb-input" value={importText} onChange={(event) => setImportText(event.target.value)} placeholder="粘贴配置 JSON" aria-label="配置 JSON" />
+                  <div className="wb-group-actions">
+                    <button type="button" className="wb-btn wb-btn--small wb-btn--primary" onClick={() => { if (demo.importConfig(importText)) setShowImport(false); }}>应用导入</button>
+                    <button type="button" className="wb-btn wb-btn--small" onClick={() => setShowImport(false)}>取消</button>
+                  </div>
+                </div>
+              ) : null}
+            </FoldGroup>
           </div>
         </div>
       </div>

@@ -4,6 +4,7 @@ export type WorkbenchTab = 'tasks' | 'logs' | 'settings';
 export type LogLevel = 'info' | 'success' | 'warning' | 'error' | 'debug';
 export type ApiStatus = 'idle' | 'testing' | 'ok';
 export type SkipRecordMode = 'off' | 'follow_aloud' | 'all';
+export type TaskStatusFilter = 'all' | 'pending' | 'doing' | 'done' | 'unknown';
 
 export interface DemoUnit {
   id: string;
@@ -40,6 +41,8 @@ export interface ActivityState {
   title: string;
   progress: number;
   total: number;
+  countLabel?: string;
+  paused?: boolean;
 }
 
 export interface ToastState {

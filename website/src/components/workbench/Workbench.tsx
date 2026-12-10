@@ -129,6 +129,16 @@ export function Workbench() {
                         <GitHubIcon />
                         <span className="wb-github-text">GitHub仓库</span>
                       </a>
+                      {demo.running ? (
+                        <>
+                          <span className={`wb-status-dot wb-status-dot--busy${demo.studyPaused ? ' is-paused' : ''}`} aria-hidden="true" />
+                          <span className="wb-status-text">{demo.studyPaused ? '已暂停' : '处理中'}</span>
+                          <span className="wb-brand-sep" aria-hidden="true">·</span>
+                          <span className="wb-mini-progress">
+                            {demo.activity?.countLabel ?? `${demo.activity?.progress ?? 0}/${demo.activity?.total ?? 0}`}
+                          </span>
+                        </>
+                      ) : null}
                       <div className="wb-head-actions">
                         <button
                           type="button"
@@ -151,29 +161,6 @@ export function Workbench() {
                       </div>
                     </div>
 
-                    <div className="wb-header-meta-row">
-                      <span
-                        className={`wb-status-dot ${
-                          demo.running ? 'wb-status-dot--busy' : ''
-                        }`}
-                        aria-hidden="true"
-                      />
-                      <span className="wb-status-text">
-                        {demo.running ? '处理中' : '就绪'}
-                      </span>
-                      <span className="wb-pill">
-                        {demo.running ? '播放器页' : '课程目录'}
-                      </span>
-                      <span className="wb-pill wb-pill--player">
-                        {demo.running ? 'v3 子框架' : 'v2 播放器'}
-                      </span>
-                      <span className="wb-meta-spacer" />
-                      {demo.running && demo.activity ? (
-                        <span className="wb-mini-progress">
-                          {demo.activity.progress}/{demo.activity.total}
-                        </span>
-                      ) : null}
-                    </div>
                   </header>
 
                   <div className="wb-body">

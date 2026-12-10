@@ -6,6 +6,7 @@ import {
   Square,
   Trash2,
 } from 'lucide-react';
+import { ActivityBanner } from './ActivityBanner';
 import type { WorkbenchDemo } from './useWorkbenchDemo';
 
 interface LogTabProps {
@@ -22,42 +23,9 @@ export function LogTab({ demo }: LogTabProps) {
     node.scrollTop = node.scrollHeight;
   }, [logCount, demo.activity?.progress, demo.running]);
 
-  const progress =
-    demo.activity && demo.activity.total > 0
-      ? Math.min(
-          100,
-          Math.round(
-            (demo.activity.progress / demo.activity.total) * 100,
-          ),
-        )
-      : 0;
-
   return (
     <div className="wb-panel-pad">
-      {demo.activity ? (
-        <div className="wb-activity" aria-live="polite">
-          <div className="wb-activity-title">
-            <span className="wb-activity-dot" aria-hidden="true" />
-            <span className="wb-activity-label">{demo.activity.title}</span>
-            <span className="wb-activity-count">
-              {demo.activity.progress}/{demo.activity.total}
-            </span>
-          </div>
-          <div
-            className="wb-progress"
-            role="progressbar"
-            aria-valuemin={0}
-            aria-valuemax={demo.activity.total}
-            aria-valuenow={demo.activity.progress}
-            aria-label="任务处理进度"
-          >
-            <div
-              className="wb-progress-bar"
-              style={{ width: `${progress}%` }}
-            />
-          </div>
-        </div>
-      ) : null}
+      <ActivityBanner activity={demo.activity} />
 
       <div className="wb-log-toolbar">
         <select
@@ -70,9 +38,10 @@ export function LogTab({ demo }: LogTabProps) {
           }
           aria-label="日志等级筛选"
         >
-          <option value="all">全部日志</option>
-          <option value="success">仅成功</option>
-          <option value="warning">异常 / 警告</option>
+          <option value="all">全部级别</option>
+          <option value="success">成功</option>
+          <option value="warning">警告</option>
+          <option value="error">错误</option>
         </select>
         {demo.running ? (
           <button

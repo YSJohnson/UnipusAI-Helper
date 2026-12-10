@@ -17,6 +17,7 @@ import {
   type LogLevel,
   type SkipRecordMode,
   type TaskKind,
+  type TaskStatusFilter,
   type ToastState,
   type WorkbenchTab,
 } from './demoData';
@@ -28,7 +29,38 @@ export interface VisibleUnit extends DemoUnit {
   doneCount: number;
 }
 
-export type LogFilter = 'all' | 'success' | 'warning';
+export type LogFilter = 'all' | 'success' | 'warning' | 'error';
+
+export interface DemoSettings {
+  maxTokens: number;
+  temperature: number;
+  screenshot: boolean;
+  targetAccuracy: string;
+  answerApiCache: boolean;
+  answerApiHost: string;
+  answerApiSecret: string;
+  answerApiOpenId: string;
+  answerApiTimeout: number;
+  scoreThreshold: number;
+  recordScoreThreshold: number;
+  videoPlaybackRate: number;
+  sttEnabled: boolean;
+  sttEngine: string;
+  sttBaseUrl: string;
+  sttApiKey: string;
+  sttModel: string;
+  sttTencentAppId: string;
+  sttTencentSecretId: string;
+  sttTencentSecretKey: string;
+  sttTencentEngineType: string;
+  ttsEngine: string;
+  ttsBaseUrl: string;
+  ttsApiKey: string;
+  ttsModel: string;
+  ttsVoice: string;
+  ttsCustomUrl: string;
+  debugMode: boolean;
+}
 
 function formatLogTime(date = new Date()) {
   return date.toLocaleTimeString('zh-CN', {
@@ -39,20 +71,23 @@ function formatLogTime(date = new Date()) {
   });
 }
 
+function formatStudyClock(totalSeconds: number) {
+  const seconds = Math.max(0, Math.floor(totalSeconds));
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  const remainder = seconds % 60;
+  return hours > 0
+    ? `${hours}:${String(minutes).padStart(2, '0')}:${String(remainder).padStart(2, '0')}`
+    : `${String(minutes).padStart(2, '0')}:${String(remainder).padStart(2, '0')}`;
+}
+
 function createInitialLogs(): LogEntry[] {
-  const now = Date.now();
   return [
     {
       id: 1,
-      time: formatLogTime(new Date(now)),
+      time: formatLogTime(),
       level: 'info',
-      message: '磨砂工作台已就绪 · Shadow DOM 隔离生效',
-    },
-    {
-      id: 2,
-      time: formatLogTime(new Date(now + 800)),
-      level: 'success',
-      message: '双代播放器桥接通道已建立（course-v2 / course-v3）',
+      message: `UnipusAI-Helper ${site.version} 工作台已就绪`,
     },
   ];
 }
@@ -72,6 +107,17 @@ function fallbackCopy(text: string) {
 const isFinished = (status: string) => status === 'done';
 
 export function useWorkbenchDemo() {
+  const [workMode, setWorkMode] = useState<'solve' | 'study'>('solve');
+  const [studyMinutes, setStudyMinutes] = useState(30);
+  const [studyMinutesDraft, setStudyMinutesDraft] = useState('30');
+  const [studyMuteMedia, setStudyMuteMedia] = useState(true);
+  const [studyRunning, setStudyRunning] = useState(false);
+  const [studyPaused, setStudyPaused] = useState(false);
+  const [studyCurrentOnly, setStudyCurrentOnly] = useState(false);
+  const [studyResumeElapsed, setStudyResumeElapsed] = useState<number | null>(null);
+  const studyPausedRef = useRef(false);
+  const studyIndexRef = useRef(0);
+  const studyTimerRef = useRef<number | null>(null);
   const [tasks, setTasks] = useState<DemoTileState[]>(() =>
     DEMO_TILES.map(({ initialStatus, initialScore, ...task }) => ({
       ...task,
@@ -84,6 +130,7 @@ export function useWorkbenchDemo() {
   );
   const [tab, setTab] = useState<WorkbenchTab>('tasks');
   const [query, setQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState<TaskStatusFilter>('all');
   const [excludeUngraded, setExcludeUngraded] = useState(false);
   const [collapsedUnits, setCollapsedUnits] = useState<Set<string>>(
     () => new Set(),
@@ -91,7 +138,7 @@ export function useWorkbenchDemo() {
 
   const [logs, setLogs] = useState<LogEntry[]>(createInitialLogs);
   const [logFilter, setLogFilter] = useState<LogFilter>('all');
-  const logIdRef = useRef(3);
+  const logIdRef = useRef(2);
 
   const [running, setRunning] = useState(false);
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
@@ -99,10 +146,42 @@ export function useWorkbenchDemo() {
   const [toast, setToast] = useState<ToastState | null>(null);
 
   const [apiBaseUrl, setApiBaseUrl] = useState('https://api.deepseek.com');
+  const [apiProvider, setApiProvider] = useState('deepseek');
   const [apiKey, setApiKey] = useState('sk-unipus-sandbox-demo-key');
   const [apiModel, setApiModel] = useState('deepseek-chat');
   const [showApiKey, setShowApiKey] = useState(false);
   const [apiStatus, setApiStatus] = useState<ApiStatus>('idle');
+  const [modelsFetched, setModelsFetched] = useState(false);
+  const [settings, setSettings] = useState<DemoSettings>({
+    maxTokens: 2048,
+    temperature: 0.7,
+    screenshot: false,
+    targetAccuracy: '100',
+    answerApiCache: true,
+    answerApiHost: '',
+    answerApiSecret: '',
+    answerApiOpenId: '',
+    answerApiTimeout: 30,
+    scoreThreshold: 60,
+    recordScoreThreshold: 60,
+    videoPlaybackRate: 1,
+    sttEnabled: false,
+    sttEngine: 'openai',
+    sttBaseUrl: '',
+    sttApiKey: '',
+    sttModel: 'whisper-1',
+    sttTencentAppId: '',
+    sttTencentSecretId: '',
+    sttTencentSecretKey: '',
+    sttTencentEngineType: '16k_en',
+    ttsEngine: 'off',
+    ttsBaseUrl: '',
+    ttsApiKey: '',
+    ttsModel: 'tts-1',
+    ttsVoice: 'alloy',
+    ttsCustomUrl: '',
+    debugMode: false,
+  });
   const [answerApiEnabled, setAnswerApiEnabled] = useState(true);
   const [autoSubmit, setAutoSubmit] = useState(true);
   const [vocabRecord, setVocabRecord] = useState(true);
@@ -161,6 +240,7 @@ export function useWorkbenchDemo() {
       timersRef.current.clear();
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
       if (testTimerRef.current) window.clearTimeout(testTimerRef.current);
+      if (studyTimerRef.current) window.clearInterval(studyTimerRef.current);
     };
   }, []);
 
@@ -173,6 +253,39 @@ export function useWorkbenchDemo() {
     [tasks],
   );
 
+  const studyPreview = useMemo(() => {
+    if (selected.size === 0) {
+      return tasks.length
+        ? '还没选择题目，可一键全选后开始学习时长'
+        : '先扫描课程目录，再选择要挂时长的题目';
+    }
+    const totalSeconds = studyMinutes * 60;
+    const maxSegmentSeconds = 12 * 60;
+    let selectedForPlan = selected.size;
+    if (selectedForPlan > 1 && totalSeconds / selectedForPlan < 45) {
+      selectedForPlan = Math.max(1, Math.floor(totalSeconds / 45));
+    }
+    let segmentCount = selectedForPlan;
+    if (selectedForPlan > 0 && totalSeconds / selectedForPlan > maxSegmentSeconds) {
+      const rounds = Math.min(
+        Math.ceil(totalSeconds / (selectedForPlan * maxSegmentSeconds)),
+        Math.max(1, Math.floor(200 / selectedForPlan)),
+      );
+      segmentCount *= rounds;
+    }
+    const perSegment = Math.max(1, Math.round(totalSeconds / Math.max(1, segmentCount)));
+    const minutes = Math.floor(perSegment / 60);
+    const seconds = perSegment % 60;
+    const estimate = minutes > 0 ? `${minutes} 分 ${seconds} 秒` : `${seconds} 秒`;
+    if (segmentCount > selected.size) {
+      return `时长较长，将分 ${Math.round(segmentCount / selectedForPlan)} 轮轮播（每段约 ${estimate}）`;
+    }
+    if (segmentCount < selected.size) {
+      return `题目较多，将均匀抽取 ${selectedForPlan} 题（每题约 ${estimate}）`;
+    }
+    return `已选 ${selected.size} 题 · 每题约 ${estimate}（自然波动）`;
+  }, [selected.size, studyMinutes, tasks.length]);
+
   const visibleUnits = useMemo<VisibleUnit[]>(() => {
     const needle = query.trim().toLowerCase();
     return DEMO_UNITS.map((unit) => {
@@ -182,6 +295,8 @@ export function useWorkbenchDemo() {
       const unitTasks = tasks.filter((task) => {
         if (task.unitId !== unit.id) return false;
         if (excludeUngraded && !task.scored) return false;
+        if (statusFilter === 'pending' && isFinished(task.status)) return false;
+        if (statusFilter !== 'all' && statusFilter !== 'pending' && task.status !== statusFilter) return false;
         if (!needle || unitMatches) return true;
         return `${task.title} ${task.subtitle}`
           .toLowerCase()
@@ -194,7 +309,7 @@ export function useWorkbenchDemo() {
         doneCount: unitTasks.filter((task) => isFinished(task.status)).length,
       };
     }).filter((unit) => unit.tasks.length > 0);
-  }, [tasks, query, excludeUngraded, selected]);
+  }, [tasks, query, excludeUngraded, selected, statusFilter]);
 
   const toggleTask = useCallback(
     (id: string) => {
@@ -216,10 +331,7 @@ export function useWorkbenchDemo() {
   const toggleUnit = useCallback(
     (unitId: string) => {
       if (runningRef.current) return;
-      const selectable = tasks.filter(
-        (task) =>
-          task.unitId === unitId && (!excludeUngraded || task.scored),
-      );
+      const selectable = visibleUnits.find((unit) => unit.id === unitId)?.tasks ?? [];
       if (selectable.length === 0) return;
       setSelected((current) => {
         const next = new Set(current);
@@ -231,35 +343,54 @@ export function useWorkbenchDemo() {
         return next;
       });
     },
-    [excludeUngraded, tasks],
+    [visibleUnits],
   );
 
   const selectAll = useCallback(() => {
     if (runningRef.current) return;
     setSelected(
       new Set(
-        tasks
-          .filter((task) => !excludeUngraded || task.scored)
+        visibleUnits
+          .flatMap((unit) => unit.tasks)
           .map((task) => task.id),
       ),
     );
-  }, [excludeUngraded, tasks]);
+  }, [visibleUnits]);
 
   const selectIncompleteCompulsory = useCallback(() => {
     if (runningRef.current) return;
     setSelected(
       new Set(
-        tasks
+        visibleUnits
+          .flatMap((unit) => unit.tasks)
           .filter(
             (task) =>
               task.compulsory &&
-              !isFinished(task.status) &&
-              (!excludeUngraded || task.scored),
+              !isFinished(task.status),
           )
           .map((task) => task.id),
       ),
     );
-  }, [excludeUngraded, tasks]);
+  }, [visibleUnits]);
+
+  const selectRequired = useCallback(() => {
+    if (runningRef.current) return;
+    setSelected(
+      new Set(
+        visibleUnits
+          .flatMap((unit) => unit.tasks)
+          .filter((task) => task.compulsory)
+          .map((task) => task.id),
+      ),
+    );
+  }, [visibleUnits]);
+
+  const selectTasks = (mode: 'all' | 'required' | 'pending' | 'none') => {
+    if (mode === 'all') return selectAll();
+    if (mode === 'required') return selectRequired();
+    if (mode === 'pending') return selectIncompleteCompulsory();
+    clearSelection();
+  };
 
   const clearSelection = useCallback(() => {
     if (runningRef.current) return;
@@ -495,6 +626,83 @@ export function useWorkbenchDemo() {
     );
   };
 
+  const startStudy = (currentPage = false, resume = false) => {
+    if (runningRef.current) return;
+    const requestedMinutes = Number(studyMinutesDraft);
+    if (!resume && (!Number.isFinite(requestedMinutes) || requestedMinutes <= 0)) {
+      showToast('请填写有效的学习时长', 'error');
+      return;
+    }
+    const queue = currentPage
+      ? [tasks.find((task) => task.status !== 'done')].filter(
+          (task): task is DemoTileState => Boolean(task),
+        )
+      : tasks.filter((task) => selected.has(task.id));
+    if (queue.length === 0) {
+      showToast('请先勾选学习任务', 'error');
+      return;
+    }
+    runningRef.current = true;
+    setRunning(true);
+    setStudyRunning(true);
+    setStudyCurrentOnly(currentPage);
+    setStudyPaused(false);
+    studyPausedRef.current = false;
+    setStudyResumeElapsed(null);
+    studyIndexRef.current = 0;
+    if (resume && studyResumeElapsed !== null) {
+      studyIndexRef.current = studyResumeElapsed;
+    }
+    setTab('logs');
+    setActivity({ title: `学习时长 · ${studyMinutes} 分钟`, progress: 0, total: 3, countLabel: `00:00 / ${formatStudyClock(studyMinutes * 60)}` });
+    appendLog(
+      `${resume ? '继续上次学习' : currentPage ? '仅挂当前页' : '开始学习时长'} · 计划 ${studyMinutes} 分钟 · ${queue.length} 个任务`,
+      'info',
+    );
+    appendLog(`媒体自动静音${studyMuteMedia ? '已开启' : '已关闭'} · 学习计划已生成`, 'success');
+    studyTimerRef.current = window.setInterval(() => {
+      if (studyPausedRef.current) return;
+      studyIndexRef.current += 1;
+      const task = queue[(studyIndexRef.current - 1) % queue.length];
+      const totalSeconds = studyMinutes * 60;
+      const elapsedSeconds = Math.round((totalSeconds * Math.min(studyIndexRef.current, 3)) / 3);
+      const segmentSeconds = Math.ceil(totalSeconds / queue.length);
+      const segmentOffset = elapsedSeconds % segmentSeconds;
+      const remainingSeconds = segmentOffset === 0 ? segmentSeconds : segmentSeconds - segmentOffset;
+      setActivity({
+        title: `正在停留：${task.title}`,
+        progress: Math.min(studyIndexRef.current, 3),
+        total: 3,
+        countLabel: `${formatStudyClock(elapsedSeconds)} / ${formatStudyClock(totalSeconds)} · 本题剩 ${formatStudyClock(remainingSeconds)} · ${Math.min(studyIndexRef.current, 3)}/3`,
+      });
+      appendLog(`学习中：${task.title} · 播放状态正常`, 'info');
+      if (studyIndexRef.current >= 3) {
+        if (studyTimerRef.current) window.clearInterval(studyTimerRef.current);
+        studyTimerRef.current = null;
+        runningRef.current = false;
+        setRunning(false);
+        setStudyRunning(false);
+        setStudyResumeElapsed(null);
+        setActivity(null);
+        appendLog('学习时长演示已结束 · 进度可继续查看', 'success');
+        showToast('学习时长演示完成', 'success');
+      }
+    }, 1200);
+  };
+
+  const toggleStudyPause = () => {
+    const paused = !studyPausedRef.current;
+    studyPausedRef.current = paused;
+    setStudyPaused(paused);
+    setActivity((current) => current ? { ...current, paused } : current);
+    appendLog(paused ? '学习计时已暂停' : '学习计时已继续', 'info');
+  };
+
+  const skipStudyTask = () => {
+    studyIndexRef.current += 1;
+    appendLog('已跳过当前题目 · 学习时间已重新分配', 'warning');
+  };
+
   const runBatch = () => {
     void startRun('batch');
   };
@@ -503,12 +711,51 @@ export function useWorkbenchDemo() {
     void startRun('current');
   };
 
+  const runStudyCurrentPage = () => {
+    startStudy(true);
+  };
+
+  const selectStudyMinutes = (minutes: number) => {
+    const value = Math.min(1440, Math.max(1, Math.round(minutes)));
+    setStudyMinutes(value);
+    setStudyMinutesDraft(String(value));
+  };
+
+  const updateStudyMinutesDraft = (raw: string) => {
+    setStudyMinutesDraft(raw);
+    const value = Number(raw);
+    if (raw.trim() && Number.isFinite(value) && value > 0) {
+      setStudyMinutes(Math.min(1440, Math.max(1, Math.round(value))));
+    }
+  };
+
+  const normalizeStudyMinutesDraft = () => {
+    const value = Number(studyMinutesDraft);
+    if (!Number.isFinite(value) || value <= 0) {
+      setStudyMinutesDraft(String(studyMinutes));
+      return;
+    }
+    selectStudyMinutes(value);
+  };
+
+  const resumeStudy = () => startStudy(studyCurrentOnly, true);
+
+  const clearStudyResume = () => setStudyResumeElapsed(null);
+
   const stopRun = useCallback(() => {
     if (!runningRef.current) return;
+    if (studyTimerRef.current) window.clearInterval(studyTimerRef.current);
+    studyTimerRef.current = null;
     const activeId = activeTaskRef.current;
     runTokenRef.current += 1;
     runningRef.current = false;
     setRunning(false);
+    if (studyRunning && studyIndexRef.current > 0) {
+      setStudyResumeElapsed(studyIndexRef.current);
+    }
+    setStudyRunning(false);
+    setStudyPaused(false);
+    studyPausedRef.current = false;
     setActiveTaskId(null);
     activeTaskRef.current = null;
     setActivity(null);
@@ -526,7 +773,7 @@ export function useWorkbenchDemo() {
       'warning',
     );
     showToast('已停止处理 · 剩余勾选已保留', 'default');
-  }, [appendLog, selected.size, showToast]);
+  }, [appendLog, selected.size, showToast, studyRunning]);
 
   const copyLogs = async () => {
     if (logs.length === 0) {
@@ -607,14 +854,160 @@ export function useWorkbenchDemo() {
   const testApi = () => {
     if (apiStatus === 'testing') return;
     setApiStatus('testing');
+    setModelsFetched(false);
     if (testTimerRef.current) window.clearTimeout(testTimerRef.current);
     testTimerRef.current = window.setTimeout(() => {
       setApiStatus('ok');
     }, 1050);
   };
 
+  const fetchModels = () => {
+    setModelsFetched(false);
+    setApiStatus('testing');
+    if (testTimerRef.current) window.clearTimeout(testTimerRef.current);
+    testTimerRef.current = window.setTimeout(() => {
+      setModelsFetched(true);
+      setApiStatus('ok');
+    }, 750);
+  };
+
+  const updateSetting = <Key extends keyof DemoSettings>(key: Key, value: DemoSettings[Key]) => {
+    setSettings((current) => ({ ...current, [key]: value }));
+  };
+
+  const updateApiProvider = (provider: string) => {
+    setApiProvider(provider);
+    const baseUrls: Record<string, string> = {
+      deepseek: 'https://api.deepseek.com/v1',
+      openai: 'https://api.openai.com/v1',
+      openrouter: 'https://openrouter.ai/api/v1',
+      aliyun: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+      siliconflow: 'https://api.siliconflow.cn/v1',
+    };
+    if (provider === 'custom') {
+      setApiBaseUrl('');
+      setApiKey('');
+      setApiModel('');
+      setModelsFetched(false);
+    } else if (baseUrls[provider] && apiBaseUrl !== baseUrls[provider]) {
+      setApiBaseUrl(baseUrls[provider]);
+      setApiKey('');
+      setApiModel('');
+      setModelsFetched(false);
+    }
+    setApiStatus('idle');
+  };
+
+  const applySttPreset = (preset: string) => {
+    const presets: Record<string, Partial<DemoSettings>> = {
+      cloud_tencent: { sttEnabled: true, sttEngine: 'tencent', sttTencentEngineType: '16k_en' },
+      cloud_siliconflow: { sttEnabled: true, sttEngine: 'openai', sttBaseUrl: 'https://api.siliconflow.cn/v1', sttModel: 'FunAudioLLM/SenseVoiceSmall' },
+      cloud_openai: { sttEnabled: true, sttEngine: 'openai', sttBaseUrl: 'https://api.openai.com/v1', sttModel: 'gpt-4o-mini-transcribe' },
+      cloud_groq: { sttEnabled: true, sttEngine: 'openai', sttBaseUrl: 'https://api.groq.com/openai/v1', sttModel: 'whisper-large-v3-turbo' },
+      off: { sttEnabled: false },
+    };
+    const patch = presets[preset];
+    if (patch) {
+      setSettings((current) => ({
+        ...current,
+        ...patch,
+        ...(patch.sttBaseUrl && patch.sttBaseUrl !== current.sttBaseUrl
+          ? { sttApiKey: '' }
+          : {}),
+      }));
+    }
+  };
+
+  const applyTtsPreset = (preset: string) => {
+    const presets: Record<string, Partial<DemoSettings>> = {
+      cloud_openai: { ttsEngine: 'openai', ttsBaseUrl: 'https://api.openai.com/v1', ttsModel: 'gpt-4o-mini-tts', ttsVoice: 'coral' },
+      cloud_siliconflow: { ttsEngine: 'openai', ttsBaseUrl: 'https://api.siliconflow.cn/v1', ttsModel: 'FunAudioLLM/CosyVoice2-0.5B', ttsVoice: 'FunAudioLLM/CosyVoice2-0.5B:alex' },
+      cloud_custom: { ttsEngine: 'custom' },
+      off: { ttsEngine: 'off' },
+    };
+    const patch = presets[preset];
+    if (patch) {
+      setSettings((current) => ({
+        ...current,
+        ...patch,
+        ...(patch.ttsBaseUrl && patch.ttsBaseUrl !== current.ttsBaseUrl
+          ? { ttsApiKey: '' }
+          : {}),
+      }));
+    }
+  };
+
   const saveConfig = () => {
-    showToast('配置已保存至 GM 存储', 'success');
+    showToast('演示配置已保存', 'success');
+  };
+
+  const exportConfig = () => {
+    const blob = new Blob(
+      [JSON.stringify({ apiBaseUrl, apiKey, apiModel, settings }, null, 2)],
+      { type: 'application/json;charset=utf-8' },
+    );
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = 'unipus-ai-helper-demo-config.json';
+    anchor.click();
+    URL.revokeObjectURL(url);
+    showToast('演示配置已导出', 'success');
+  };
+
+  const importConfig = (raw: string) => {
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (typeof parsed.apiBaseUrl === 'string') setApiBaseUrl(parsed.apiBaseUrl);
+      if (typeof parsed.apiKey === 'string') setApiKey(parsed.apiKey);
+      if (typeof parsed.apiModel === 'string') setApiModel(parsed.apiModel);
+      if (parsed.settings && typeof parsed.settings === 'object') {
+        setSettings((current) => ({ ...current, ...parsed.settings as Partial<DemoSettings> }));
+      }
+      showToast('配置已载入演示工作台', 'success');
+      return true;
+    } catch {
+      showToast('配置 JSON 格式无效', 'error');
+      return false;
+    }
+  };
+
+  const resetDemoConfig = () => {
+    setApiProvider('deepseek');
+    setApiBaseUrl('https://api.deepseek.com');
+    setApiKey('sk-unipus-sandbox-demo-key');
+    setApiModel('deepseek-chat');
+    setSettings({
+      maxTokens: 2048,
+      temperature: 0.7,
+      screenshot: false,
+      targetAccuracy: '100',
+      answerApiCache: true,
+      answerApiHost: '',
+      answerApiSecret: '',
+      answerApiOpenId: '',
+      answerApiTimeout: 30,
+      scoreThreshold: 60,
+      recordScoreThreshold: 60,
+      videoPlaybackRate: 1,
+      sttEnabled: false,
+      sttEngine: 'openai',
+      sttBaseUrl: '',
+      sttApiKey: '',
+      sttModel: 'whisper-1',
+      sttTencentAppId: '',
+      sttTencentSecretId: '',
+      sttTencentSecretKey: '',
+      sttTencentEngineType: '16k_en',
+      ttsEngine: 'off',
+      ttsBaseUrl: '',
+      ttsApiKey: '',
+      ttsModel: 'tts-1',
+      ttsVoice: 'alloy',
+      ttsCustomUrl: '',
+      debugMode: false,
+    });
+    showToast('演示配置已恢复默认', 'success');
   };
 
   const resetApiStatus = useCallback(() => {
@@ -630,13 +1023,30 @@ export function useWorkbenchDemo() {
     if (logFilter === 'success') {
       return logs.filter((entry) => entry.level === 'success');
     }
-    return logs.filter(
-      (entry) =>
-        entry.level === 'warning' || entry.level === 'error',
-    );
+    return logs.filter((entry) => entry.level === logFilter);
   }, [logFilter, logs]);
 
   return {
+    workMode,
+    setWorkMode,
+    studyMinutes,
+    studyMinutesDraft,
+    selectStudyMinutes,
+    updateStudyMinutesDraft,
+    normalizeStudyMinutesDraft,
+    studyPreview,
+    studyMuteMedia,
+    setStudyMuteMedia,
+    startStudy,
+    studyRunning,
+    studyCurrentOnly,
+    studyPaused,
+    studyResumeElapsed,
+    resumeStudy,
+    clearStudyResume,
+    toggleStudyPause,
+    skipStudyTask,
+    runStudyCurrentPage,
     tasks,
     selected,
     selectedCount: selected.size,
@@ -647,6 +1057,8 @@ export function useWorkbenchDemo() {
     setTab,
     query,
     setQuery,
+    statusFilter,
+    setStatusFilter,
     excludeUngraded,
     toggleExcludeUngraded,
     collapsedUnits,
@@ -655,6 +1067,8 @@ export function useWorkbenchDemo() {
     toggleUnit,
     selectAll,
     selectIncompleteCompulsory,
+    selectRequired,
+    selectTasks,
     clearSelection,
     scanAll,
     scanUnit,
@@ -676,6 +1090,10 @@ export function useWorkbenchDemo() {
     showToast,
     apiBaseUrl,
     setApiBaseUrl,
+    apiProvider,
+    updateApiProvider,
+    applySttPreset,
+    applyTtsPreset,
     apiKey,
     setApiKey,
     apiModel,
@@ -684,6 +1102,10 @@ export function useWorkbenchDemo() {
     setShowApiKey,
     apiStatus,
     testApi,
+    fetchModels,
+    modelsFetched,
+    settings,
+    updateSetting,
     resetApiStatus,
     answerApiEnabled,
     setAnswerApiEnabled,
@@ -694,6 +1116,9 @@ export function useWorkbenchDemo() {
     skipRecordMode,
     setSkipRecordMode,
     saveConfig,
+    exportConfig,
+    importConfig,
+    resetDemoConfig,
   } as const;
 }
 
