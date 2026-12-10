@@ -239,7 +239,6 @@ export const WORKBENCH_STYLES = String.raw`
 }
 
 .uph-panel.is-collapsed .uph-brand-sep,
-.uph-panel.is-collapsed .uph-page-kind,
 .uph-panel.is-collapsed .uph-status-text {
   display: none;
 }
@@ -278,28 +277,6 @@ export const WORKBENCH_STYLES = String.raw`
 @keyframes uph-pulse {
   0%, 100% { opacity: 1; transform: scale(1); }
   50% { opacity: 0.55; transform: scale(0.84); }
-}
-
-/* 页面类型：单行内嵌的紧凑胶囊 */
-.uph-page-kind {
-  flex: 0 1 auto;
-  height: 19px;
-  padding: 0 6px;
-  border: 0;
-  border-radius: 999px;
-  background: rgba(118, 118, 128, 0.09);
-  color: rgba(60, 60, 67, 0.68);
-  font-size: 10.5px;
-  font-weight: 500;
-  line-height: 19px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.uph-page-kind.is-player {
-  color: #007aff;
-  font-weight: 550;
 }
 
 .uph-progress-text {
@@ -356,6 +333,8 @@ export const WORKBENCH_STYLES = String.raw`
 .uph-icon-btn:focus-visible,
 .uph-btn:focus-visible,
 .uph-tab:focus-visible,
+.uph-mode-btn:focus-visible,
+.uph-study-chip:focus-visible,
 .uph-input:focus-visible,
 .uph-select:focus-visible,
 .uph-textarea:focus-visible,
@@ -563,6 +542,250 @@ export const WORKBENCH_STYLES = String.raw`
   box-shadow:
     0 1px 2px rgba(0, 0, 0, 0.04),
     0 0 0 0.5px rgba(60, 60, 67, 0.10);
+}
+
+/* ------------------------------------------------- 双模式分段控件（hero） */
+
+.uph-mode-switch {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 2px;
+  flex: 0 0 auto;
+  margin: 9px 10px 0;
+  padding: 2px;
+  border-radius: 9px;
+  border: 0;
+  background: rgba(118, 118, 128, 0.12);
+}
+
+.uph-mode-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: rgba(60, 60, 67, 0.78);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.uph-mode-btn:hover {
+  color: #1d1d1f;
+}
+
+.uph-mode-btn.is-active {
+  background: #ffffff;
+  color: #1d1d1f;
+  font-weight: 600;
+  box-shadow:
+    0 1px 3px rgba(0, 0, 0, 0.11),
+    0 0.5px 1px rgba(0, 0, 0, 0.05);
+}
+
+.uph-mode-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* ------------------------------------------------------------ 学习时长面板 */
+
+.uph-study-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: 0 0 auto;
+  padding: 10px;
+}
+
+.uph-study-presets {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.uph-study-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 46px;
+  height: 26px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(118, 118, 128, 0.10);
+  color: rgba(60, 60, 67, 0.82);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.uph-study-chip:hover {
+  background: rgba(118, 118, 128, 0.17);
+  color: #1d1d1f;
+}
+
+.uph-study-chip.is-active {
+  background: #007aff;
+  color: #ffffff;
+  font-weight: 600;
+  box-shadow: 0 2px 6px rgba(0, 122, 255, 0.24);
+}
+
+.uph-study-input-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  color: rgba(60, 60, 67, 0.62);
+  font-size: 10.5px;
+}
+
+.uph-study-input-wrap .uph-input {
+  width: 66px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 8px;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.uph-study-unit {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.uph-study-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.uph-study-meta-text {
+  flex: 1 1 140px;
+  min-width: 0;
+  color: rgba(60, 60, 67, 0.68);
+  font-size: 10.5px;
+  line-height: 1.35;
+}
+
+.uph-study-mute {
+  flex: 0 0 auto;
+  margin-left: auto;
+  color: rgba(60, 60, 67, 0.72);
+  font-size: 10.5px;
+}
+
+.uph-study-resume {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 6px 8px;
+  border-radius: 9px;
+  background: rgba(255, 149, 0, 0.10);
+  color: #a05a00;
+  font-size: 10.5px;
+}
+
+.uph-study-resume-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.uph-study-resume .uph-btn {
+  flex: 0 0 auto;
+}
+
+.uph-study-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.uph-study-actions .uph-btn.is-hero {
+  width: 100%;
+  height: 36px;
+  min-height: 36px;
+  padding: 0 12px;
+  border-radius: 10px;
+  background: #007aff;
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  box-shadow: 0 2px 8px rgba(0, 122, 255, 0.25);
+}
+
+.uph-study-actions .uph-btn.is-hero:hover:not(:disabled) {
+  background: #007aff;
+  filter: brightness(0.95);
+  color: #ffffff;
+}
+
+.uph-study-actions .uph-btn.is-hero:disabled {
+  background: rgba(118, 118, 128, 0.14);
+  color: rgba(60, 60, 67, 0.45);
+  box-shadow: none;
+  opacity: 1;
+}
+
+.uph-study-secondary {
+  display: grid;
+  /* 只给可见按钮均分宽度：2 枚各 50%，3 枚各 1/3，不会留尾部空格 */
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 6px;
+}
+
+.uph-study-secondary .uph-btn {
+  height: 28px;
+  min-height: 28px;
+  padding: 0 6px;
+  font-size: 11px;
+}
+
+.uph-study-secondary .uph-btn[hidden] {
+  display: none;
+}
+
+.uph-study-run-actions {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 6px;
+}
+
+.uph-study-run-actions .uph-btn {
+  height: 30px;
+  min-height: 30px;
+  padding: 0 6px;
+  font-size: 11.5px;
+}
+
+.uph-study-run-actions .uph-btn[hidden] {
+  display: none;
+}
+
+.uph-activity-dot.is-paused {
+  background: #ff9500;
+  box-shadow: 0 0 0 3px rgba(255, 149, 0, 0.18);
+  animation: none;
 }
 
 .uph-actions {

@@ -32,8 +32,16 @@ import {
   waitForSubmitComplete,
 } from '../src/browser/navigator';
 import { isPublishPage, classifyPage, findPublishIframe, playerDirectoryTarget } from '../src/browser/playerDetect';
-import { SessionStore, SESSION_STORAGE_KEY } from '../src/engine/sessionStore';
-import { resetGmMemoryForTest } from '../src/core/gm';
+import {
+  SessionStore,
+  SESSION_STORAGE_KEY,
+  buildStudyPlan,
+  studyBoundary,
+  studyCurrentSegment,
+  studyRemainingSegmentMs,
+  STUDY_CURRENT_TASK_ID,
+} from '../src/engine/sessionStore';
+import { gmSetValue, resetGmMemoryForTest } from '../src/core/gm';
 import type { CatalogTask, Question } from '../src/types/models';
 import { QuestionType } from '../src/types/models';
 
@@ -226,7 +234,42 @@ describe('courseCatalog', () => {
 
   it('classifies pages and detects publish frames', () => {
     expect(classifyPage('https://uai.unipus.cn/sso/index.html?service=x')).toBe('sso');
+    expect(classifyPage('https://sso.unipus.cn/sso/login?service=x')).toBe('sso');
+    expect(classifyPage('https://ucontent.unipus.cn/cas-auth/login?next=x')).toBe('sso');
     expect(classifyPage('https://ucloud.unipus.cn/home')).toBe('ucloud_home');
+    expect(classifyPage('https://unipus.cn/sso/login?service=x')).toBe('sso');
+    // 隐藏登录表单不能盖过目录 DOM 铁证（同域族与旧版 menuBox 都一样）
+    expect(
+      classifyPage(
+        'https://ucloud.unipus.cn/app/cmgt/resource-detail/123',
+        createWindow(
+          '<div class="unitTabScrollContainer"></div><form><input id="username"><input id="password"></form>',
+        ).doc,
+      ),
+    ).toBe('ucloud_directory');
+    expect(
+      classifyPage(
+        'https://uai.unipus.cn/course/123',
+        createWindow(
+          '<div class="taskItemInnerLayout"></div><input id="username"><input id="password">',
+        ).doc,
+      ),
+    ).toBe('ucloud_directory');
+    expect(
+      classifyPage(
+        'https://u.unipus.cn/user/student/mycourse/courseCatalog',
+        createWindow(
+          '<div id="menuBox" class="student-menu-ucontent"></div><input id="username"><input id="password">',
+        ).doc,
+      ),
+    ).toBe('ucloud_directory');
+    // 其他 *.unipus.cn 页面：只要真实渲染登录表单仍算登录页
+    expect(
+      classifyPage(
+        'https://other.unipus.cn/whatever',
+        createWindow('<form><input id="username"><input id="password"></form>').doc,
+      ),
+    ).toBe('sso');
     expect(
       classifyPage('https://ucloud.unipus.cn/app/cmgt/resource-detail/123'),
     ).toBe('ucloud_directory');
@@ -1548,6 +1591,272 @@ describe('SessionStore', () => {
 
     store.setExcludeUngraded(true);
     expect(store.selectedIds).toEqual(['task-0']);
+  });
+
+  it('splits ten minutes across three selected pages and excludes paused / foreign-tab time', () => {
+    const store = new SessionStore();
+    store.setTasks(buildTasks());
+    const ids = ['task-0', 'task-2', 'task-3'];
+    const original = store.tasks.map((task) => [task.status, task.score]);
+    const plan = buildStudyPlan({ kind: 'batch', ids, totalMs: 600_000, rng: () => 0.5 });
+    store.startBatch('directory', plan);
+    store.claimOwnership('tab');
+    expect(store.state.totalCount).toBe(3);
+    expect(store.state.completedCount).toBe(0);
+    for (const segment of plan.segments) {
+      store.setActiveTask(segment.taskId);
+      store.recordStudyTime(segment.taskId, 'tab', 100_000);
+      store.setStudyPaused(true);
+      store.recordStudyTime(segment.taskId, 'tab', 60_000);
+      store.setStudyPaused(false);
+      store.recordStudyTime(segment.taskId, 'other', 60_000);
+      expect(store.state.activeTaskId).toBe(segment.taskId);
+      const flushed = store.recordStudyTime(segment.taskId, 'tab', segment.targetMs);
+      expect(flushed.segmentDone).toBe(true);
+      expect(store.state.activeTaskId).toBe('');
+    }
+    expect(store.load().study?.elapsedMs).toBe(600_000);
+    expect(store.state.completedCount).toBe(3);
+    expect(store.tasks.map((task) => [task.status, task.score])).toEqual(original);
+  });
+
+  it('buildStudyPlan keeps the jittered segment total strictly equal to totalMs', () => {
+    const values = [0.9, 0.1, 0.7, 0.35, 0.62];
+    let cursor = 0;
+    const plan = buildStudyPlan({
+      kind: 'batch',
+      ids: ['a', 'b', 'c', 'd', 'e'],
+      totalMs: 1_800_000,
+      rng: () => values[cursor++ % values.length],
+    });
+    expect(plan.kind).toBe('batch');
+    expect(plan.ids).toEqual(['a', 'b', 'c', 'd', 'e']);
+    expect(plan.segments.map((segment) => segment.taskId)).toEqual(['a', 'b', 'c', 'd', 'e']);
+    expect(plan.segments.reduce((sum, segment) => sum + segment.targetMs, 0)).toBe(1_800_000);
+    expect(studyBoundary(plan, 5)).toBe(1_800_000);
+    expect(new Set(plan.segments.map((segment) => segment.targetMs)).size).toBeGreaterThan(1);
+    for (const segment of plan.segments) {
+      expect(segment.targetMs).toBeGreaterThan(0);
+      expect(segment.elapsedMs).toBe(0);
+    }
+    expect(plan.currentIndex).toBe(0);
+    expect(plan.elapsedMs).toBe(0);
+    expect(plan.paused).toBe(false);
+    expect(plan.muteMedia).toBe(true);
+    // 去重 + 过滤空 id
+    expect(
+      buildStudyPlan({ kind: 'batch', ids: ['a', 'a', '', 'b'], totalMs: 600_000, rng: () => 0.5 })
+        .ids,
+    ).toEqual(['a', 'b']);
+  });
+
+  it('buildStudyPlan samples evenly when short durations would starve every task', () => {
+    const ids = Array.from({ length: 40 }, (_, index) => `t${index}`);
+    // 40 题 × 45s 最短停留 = 30min，10min 只够 13 段
+    const plan = buildStudyPlan({ kind: 'batch', ids, totalMs: 600_000, rng: () => 0.5 });
+    expect(plan.segments.length).toBe(13);
+    expect(plan.ids.length).toBe(13);
+    expect(new Set(plan.ids).size).toBe(13);
+    expect(plan.ids[0]).toBe('t0');
+    const indexes = plan.ids.map((id) => Number(id.slice(1)));
+    for (let index = 1; index < indexes.length; index += 1) {
+      expect(indexes[index]).toBeGreaterThan(indexes[index - 1]);
+    }
+    for (const segment of plan.segments) expect(segment.targetMs).toBeGreaterThanOrEqual(40_000);
+    expect(plan.segments.reduce((sum, segment) => sum + segment.targetMs, 0)).toBe(600_000);
+  });
+
+  it('buildStudyPlan repeats round-robin segments when one task would exceed the cap', () => {
+    const plan = buildStudyPlan({
+      kind: 'batch',
+      ids: ['only'],
+      totalMs: 3_600_000,
+      rng: () => 0.5,
+    });
+    expect(plan.segments.length).toBe(5);
+    expect(plan.segments.every((segment) => segment.taskId === 'only')).toBe(true);
+    expect(plan.ids).toEqual(['only']);
+    for (const segment of plan.segments) expect(segment.targetMs).toBeLessThanOrEqual(720_000);
+    expect(plan.segments.reduce((sum, segment) => sum + segment.targetMs, 0)).toBe(3_600_000);
+
+    // 两题 60min：每轮 2 段、每段 ≤ 12min → 至少 3 轮
+    const pair = buildStudyPlan({
+      kind: 'batch',
+      ids: ['a', 'b'],
+      totalMs: 3_600_000,
+      rng: () => 0.5,
+    });
+    expect(pair.segments.length).toBeGreaterThan(2);
+    expect(pair.segments.map((segment) => segment.taskId).slice(0, 4)).toEqual([
+      'a',
+      'b',
+      'a',
+      'b',
+    ]);
+    expect(pair.segments.reduce((sum, segment) => sum + segment.targetMs, 0)).toBe(3_600_000);
+  });
+
+  it('buildStudyPlan builds a single current-page segment', () => {
+    const plan = buildStudyPlan({
+      kind: 'current',
+      ids: ['__current__'],
+      totalMs: 90_000,
+      muteMedia: false,
+      currentTitle: 'Unit 1 · Reading',
+    });
+    expect(plan.kind).toBe('current');
+    expect(plan.ids).toEqual([STUDY_CURRENT_TASK_ID]);
+    expect(plan.segments).toEqual([
+      { taskId: STUDY_CURRENT_TASK_ID, targetMs: 90_000, elapsedMs: 0 },
+    ]);
+    expect(plan.currentIndex).toBe(0);
+    expect(plan.totalMs).toBe(90_000);
+    expect(plan.elapsedMs).toBe(0);
+    expect(plan.paused).toBe(false);
+    expect(plan.muteMedia).toBe(false);
+    expect(plan.currentTitle).toBe('Unit 1 · Reading');
+    expect(studyCurrentSegment(plan)?.taskId).toBe(STUDY_CURRENT_TASK_ID);
+    expect(studyRemainingSegmentMs(plan)).toBe(90_000);
+    expect(studyCurrentSegment(null)).toBeNull();
+    expect(studyRemainingSegmentMs(null)).toBe(0);
+  });
+
+  it('skipCurrentStudySegment redistributes unspent time and drops duplicate rounds', () => {
+    const store = new SessionStore();
+    store.setTasks(buildTasks());
+    const plan = buildStudyPlan({
+      kind: 'batch',
+      ids: ['task-0', 'task-2', 'task-3'],
+      totalMs: 600_000,
+      rng: () => 0.5,
+    });
+    store.startBatch('directory', plan);
+    store.claimOwnership('tab');
+    store.setActiveTask('task-0');
+    store.recordStudyTime('task-0', 'tab', 50_000);
+    const result = store.skipCurrentStudySegment();
+    const after = store.load().study!;
+    expect(result).toEqual({ hasNext: true, remainingSegments: 2, redistributedMs: 150_000 });
+    expect(after.segments[0].targetMs).toBe(50_000);
+    expect(after.segments[0].skipped).toBe(true);
+    expect(after.currentIndex).toBe(1);
+    expect(after.segments[1].targetMs).toBe(275_000);
+    expect(after.segments[2].targetMs).toBe(275_000);
+    expect(after.segments.reduce((sum, segment) => sum + segment.targetMs, 0)).toBe(600_000);
+    expect(after.elapsedMs).toBe(50_000);
+    expect(store.state.activeTaskId).toBe('');
+    expect(store.state.completedCount).toBe(1);
+
+    // 轮播计划：跳过时把同 id 的后续轮次一起剔除，避免死循环重开同一个任务
+    const rotated = new SessionStore();
+    rotated.setTasks(buildTasks());
+    rotated.startBatch(
+      'directory',
+      buildStudyPlan({ kind: 'batch', ids: ['task-0'], totalMs: 3_600_000, rng: () => 0.5 }),
+    );
+    rotated.claimOwnership('tab');
+    rotated.setActiveTask('task-0');
+    rotated.recordStudyTime('task-0', 'tab', 120_000);
+    const dropped = rotated.skipCurrentStudySegment('task-0');
+    const rotatedState = rotated.load().study!;
+    expect(dropped.hasNext).toBe(false);
+    expect(dropped.remainingSegments).toBe(0);
+    expect(rotatedState.segments).toHaveLength(1);
+    expect(rotatedState.segments[0].targetMs).toBe(120_000);
+    expect(rotatedState.currentIndex).toBe(1);
+    expect(rotatedState.elapsedMs).toBe(120_000);
+  });
+
+  it('resumeStudyPlan restores a stopped plan and refuses finished ones', () => {
+    const store = new SessionStore();
+    store.setTasks(buildTasks());
+    const plan = buildStudyPlan({
+      kind: 'batch',
+      ids: ['task-0', 'task-2'],
+      totalMs: 600_000,
+      rng: () => 0.5,
+    });
+    store.startBatch('directory', plan);
+    store.claimOwnership('tab');
+    store.setActiveTask('task-0');
+    store.recordStudyTime('task-0', 'tab', 100_000);
+    store.stop();
+    expect(store.running).toBe(false);
+    expect(store.state.study?.elapsedMs).toBe(100_000);
+
+    expect(
+      store.resumeStudyPlan('https://ucloud.unipus.cn/app/cmgt/resource-detail/9'),
+    ).toBe(true);
+    expect(store.running).toBe(true);
+    expect(store.mode).toBe('batch');
+    expect(store.state.study?.paused).toBe(false);
+    expect(store.state.activeTaskId).toBe('');
+    expect(store.state.completedCount).toBe(0);
+    expect(store.state.totalCount).toBe(2);
+    expect(store.state.directoryUrl).toBe(
+      'https://ucloud.unipus.cn/app/cmgt/resource-detail/9',
+    );
+
+    // 当前页计划恢复后 activeTaskId 回到占位 id
+    const quick = new SessionStore();
+    quick.startCurrentStudy(buildStudyPlan({ kind: 'current', ids: [], totalMs: 60_000 }));
+    quick.setActiveTask('');
+    quick.stop();
+    expect(quick.resumeStudyPlan()).toBe(true);
+    expect(quick.mode).toBe('quick');
+    expect(quick.state.activeTaskId).toBe(STUDY_CURRENT_TASK_ID);
+
+    // 已完成的计划不能恢复
+    const finished = new SessionStore();
+    finished.startCurrentStudy(buildStudyPlan({ kind: 'current', ids: [], totalMs: 60_000 }));
+    finished.claimOwnership('tab');
+    finished.recordStudyTime(STUDY_CURRENT_TASK_ID, 'tab', 60_000);
+    finished.stop();
+    expect(finished.resumeStudyPlan()).toBe(false);
+  });
+
+  it('migrates a legacy plain-id study plan on load without crashing', () => {
+    gmSetValue(SESSION_STORAGE_KEY, {
+      tasks: buildTasks(),
+      selectedIds: ['task-0', 'task-2'],
+      running: false,
+      mode: 'batch',
+      study: { ids: ['task-0', 'task-2'], totalMs: 600_000, elapsedMs: 350_000, paused: false },
+    });
+    const store = new SessionStore();
+    const plan = store.state.study!;
+    expect(plan.kind).toBe('batch');
+    expect(plan.muteMedia).toBe(true);
+    expect(plan.segments.map((segment) => segment.taskId)).toEqual(['task-0', 'task-2']);
+    expect(plan.segments.map((segment) => segment.targetMs)).toEqual([300_000, 300_000]);
+    expect(plan.segments.map((segment) => segment.elapsedMs)).toEqual([300_000, 50_000]);
+    expect(plan.currentIndex).toBe(1);
+    expect(studyCurrentSegment(plan)?.taskId).toBe('task-2');
+    expect(studyRemainingSegmentMs(plan)).toBe(250_000);
+    expect(plan.totalMs).toBe(600_000);
+    expect(plan.elapsedMs).toBe(350_000);
+
+    // 新结构重新读盘后保持原样
+    const reloaded = new SessionStore();
+    expect(reloaded.state.study?.segments).toEqual(plan.segments);
+    expect(reloaded.state.study?.currentIndex).toBe(1);
+
+    // 脏数据不该让 normalize 崩掉
+    gmSetValue(SESSION_STORAGE_KEY, { study: { ids: 'nope', totalMs: -1 } });
+    expect(new SessionStore().state.study).toBeNull();
+    gmSetValue(SESSION_STORAGE_KEY, { study: { ids: ['x'], totalMs: 1000, segments: 'bad' } });
+    expect(new SessionStore().state.study?.segments).toHaveLength(1);
+  });
+
+  it('clearStudyPlan only wipes the plan when the session is idle', () => {
+    const store = new SessionStore();
+    store.setTasks(buildTasks());
+    store.startCurrentStudy(buildStudyPlan({ kind: 'current', ids: [], totalMs: 60_000 }));
+    store.clearStudyPlan();
+    expect(store.state.study).not.toBeNull();
+    store.stop();
+    store.clearStudyPlan();
+    expect(store.state.study).toBeNull();
   });
 
   it('validates setSelection against selectableTask', () => {

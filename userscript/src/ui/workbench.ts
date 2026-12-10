@@ -22,6 +22,7 @@ import type {
   SnapshotListener,
 } from '../engine/runner';
 import type { SelectTasksMode } from '../engine/sessionStore';
+import { buildStudyPlan } from '../engine/sessionStore';
 import type { PageStructureSnapshot } from '../browser/domSnapshot';
 import type {
   CatalogTask,
@@ -32,6 +33,8 @@ import type {
 import { WORKBENCH_STYLES } from './styles';
 
 export type WorkbenchTab = 'tasks' | 'logs' | 'settings';
+/** 英雄卡的工作模式：自动作答 / 学习时长。 */
+export type WorkMode = 'solve' | 'study';
 
 export interface PanelLayoutState {
   x: number;
@@ -39,6 +42,37 @@ export interface PanelLayoutState {
   collapsed: boolean;
   hidden: boolean;
   activeTab: WorkbenchTab;
+  /** 当前工作模式（默认自动作答）。 */
+  workMode: WorkMode;
+  /** 学习时长预设分钟数（默认 30）。 */
+  studyMinutes: number;
+  /** 学习时长模式是否自动静音（默认 true）。 */
+  studyMuteMedia: boolean;
+}
+
+/** 「学习时长」预设芯片（分钟）。 */
+const STUDY_PRESETS = [15, 30, 60, 120] as const;
+const STUDY_MINUTES_MIN = 1;
+const STUDY_MINUTES_MAX = 24 * 60;
+const DEFAULT_STUDY_MINUTES = 30;
+
+/** `MM:SS` / `H:MM:SS`（学习时长计时用）。 */
+export function formatStudyClock(ms: number): string {
+  const totalSeconds = Math.max(0, Math.round((Number(ms) || 0) / 1000));
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  const mm = String(minutes).padStart(2, '0');
+  const ss = String(seconds).padStart(2, '0');
+  return hours > 0 ? `${hours}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+/** `X分Y秒` / `Y秒`（时长预览用）。 */
+export function formatStudyChinese(ms: number): string {
+  const totalSeconds = Math.max(0, Math.round((Number(ms) || 0) / 1000));
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return minutes > 0 ? `${minutes}分${seconds}秒` : `${seconds}秒`;
 }
 
 /** UI 只依赖 runner 的这些能力，测试可注入轻量假实现。 */
@@ -48,6 +82,15 @@ export interface WorkbenchRunner {
   scan(currentUnitOnly?: boolean): Promise<RunnerActionResult>;
   quickSolve(): Promise<RunnerActionResult>;
   startBatch(): Promise<RunnerActionResult>;
+  startStudy?(
+    minutes: number,
+    ids?: string[],
+    options?: { muteMedia?: boolean; currentPageOnly?: boolean },
+  ): Promise<RunnerActionResult>;
+  resumeStudy?(): Promise<RunnerActionResult>;
+  pauseStudy?(paused: boolean): void;
+  skipStudyTask?(): RunnerActionResult;
+  clearStudyPlan?(): void;
   stop(): RunnerActionResult;
   setSelection(ids: string[], selected: boolean): RunnerActionResult;
   selectTasks(mode: SelectTasksMode, ids: string[]): RunnerActionResult;
@@ -65,6 +108,7 @@ export interface WorkbenchRunner {
 /** 活动横幅（任务页 / 日志页共用同一套结构与渲染逻辑）。 */
 interface ActivityBannerRefs {
   root: HTMLElement;
+  dot: HTMLElement;
   title: HTMLElement;
   count: HTMLElement;
   track: HTMLElement;
@@ -98,18 +142,6 @@ const TAB_LABELS: Record<WorkbenchTab, string> = {
   tasks: '任务',
   logs: '日志',
   settings: '设置',
-};
-
-/** 头部实时页面类型胶囊文案（`data-role="page-kind"`）。 */
-const PAGE_KIND_LABELS: Record<string, string> = {
-  sso: '登录页',
-  ucloud_home: 'U 校园',
-  ucloud_directory: '课程目录',
-  player_v2: 'v2 播放器',
-  player_v3_shell: 'v3 播放器',
-  player_v3_frame: 'v3 播放器',
-  player_v3_quiz_frame: 'v3 测验',
-  other: 'U 校园',
 };
 
 /** 单页可直接作答的播放器页面类型。 */
@@ -354,10 +386,9 @@ export class WorkbenchUI {
 
   private _statusDot: HTMLElement | null = null;
   private _statusText: HTMLElement | null = null;
-  /** 状态与页面类型之间的 `·` 分隔符（空闲时随状态一起隐藏）。 */
+  /** 状态与进度之间的 `·` 分隔符（两者任一隐藏时一起隐藏）。 */
   private _statusSep: HTMLElement | null = null;
   private _progressText: HTMLElement | null = null;
-  private _pageKindPill: HTMLElement | null = null;
   private _brandTitle: HTMLElement | null = null;
   /** 标题旁的版本微标签（`v0.1`），收起时隐藏以保持胶囊紧凑。 */
   private _versionBadge: HTMLElement | null = null;
@@ -380,6 +411,25 @@ export class WorkbenchUI {
   private _logActivity: ActivityBannerRefs | null = null;
   private _taskList: HTMLElement | null = null;
   private _countLabel: HTMLElement | null = null;
+  /** 英雄卡的「自动作答 / 学习时长」分段控件。 */
+  private readonly _modeButtons: HTMLButtonElement[] = [];
+  private _actions: HTMLElement | null = null;
+  private _studyPanel: HTMLElement | null = null;
+  private _studyPresets: HTMLElement | null = null;
+  private _studyMinutesInput: HTMLInputElement | null = null;
+  private _studyMeta: HTMLElement | null = null;
+  private _studyMetaText: HTMLElement | null = null;
+  private _studySelectAll: HTMLButtonElement | null = null;
+  private _studyMute: HTMLInputElement | null = null;
+  private _studyResume: HTMLElement | null = null;
+  private _studyResumeText: HTMLElement | null = null;
+  private _studyStart: HTMLButtonElement | null = null;
+  private _studyStartLabel: HTMLElement | null = null;
+  private _studyCurrent: HTMLButtonElement | null = null;
+  private _studyActions: HTMLElement | null = null;
+  private _studyRunActions: HTMLElement | null = null;
+  private _studyPause: HTMLButtonElement | null = null;
+  private _studySkip: HTMLButtonElement | null = null;
   private _logView: HTMLElement | null = null;
   private _apiStatus: HTMLElement | null = null;
   /** 「拉取模型清单」成功后出现的动态模型下拉框及其整行容器。 */
@@ -654,7 +704,7 @@ export class WorkbenchUI {
     const header = this._el('header', 'uph-header');
     header.dataset.role = 'drag-handle';
 
-    // 单行头部：品牌图标 + 标题 + GitHub 徽标 + 状态/页面类型/进度全部横向排布
+    // 单行头部：品牌图标 + 标题 + GitHub 徽标 + 状态/进度全部横向排布
     const brand = this._el('div', 'uph-brand');
     brand.appendChild(this._brandIcon());
     this._brandTitle = this._el('span', 'uph-brand-title', 'UnipusAI-Helper');
@@ -671,15 +721,12 @@ export class WorkbenchUI {
     this._statusText.hidden = true;
     this._statusSep = this._el('span', 'uph-brand-sep', '·');
     this._statusSep.hidden = true;
-    this._pageKindPill = this._el('span', 'uph-page-kind', 'U 校园');
-    this._pageKindPill.dataset.role = 'page-kind';
     this._progressText = this._el('span', 'uph-progress-text', '');
     this._progressText.hidden = true;
     brand.append(
       this._statusDot,
       this._statusText,
       this._statusSep,
-      this._pageKindPill,
       this._progressText,
     );
     header.appendChild(brand);
@@ -919,9 +966,11 @@ export class WorkbenchUI {
     const panel = this._el('div', 'uph-tab-panel');
     panel.dataset.panel = 'tasks';
 
-    // ---- 英雄卡：1 枚整行主按钮 + 3 枚并排次级按钮 + 细线三指标条 ---------- //
+    // ---- 英雄卡：模式分段控件 + 整行主按钮 + 并排次级按钮 + 三指标条 ------ //
     const hero = this._el('div', 'uph-hero-card');
+    hero.appendChild(this._buildModeSwitch());
     const actions = this._el('div', 'uph-actions');
+    this._actions = actions;
     const batch = this._el('button', 'uph-btn');
     batch.type = 'button';
     batch.dataset.action = 'batch';
@@ -937,7 +986,7 @@ export class WorkbenchUI {
       this._iconButton('扫描全部', 'scan', 'uph-btn', this._iconScan()),
       this._iconButton('扫描本单元', 'scan-unit', 'uph-btn', this._iconLayers()),
     );
-    hero.append(actions, this._buildStatsStrip());
+    hero.append(actions, this._buildStudyPanel(), this._buildStatsStrip());
     panel.appendChild(hero);
 
     // ---- 活动横幅 ---------------------------------------------------------- //
@@ -996,6 +1045,206 @@ export class WorkbenchUI {
     return panel;
   }
 
+  /** 英雄卡顶部的双模式分段控件（Apple Segmented Control）。 */
+  private _buildModeSwitch(): HTMLElement {
+    const bar = this._el('div', 'uph-mode-switch');
+    bar.setAttribute('role', 'tablist');
+    bar.setAttribute('aria-label', '工作模式');
+    for (const [mode, label] of [
+      ['solve', '自动作答'],
+      ['study', '学习时长'],
+    ] as const) {
+      const button = this._el('button', 'uph-mode-btn', label);
+      button.type = 'button';
+      button.dataset.workMode = mode;
+      button.setAttribute('role', 'tab');
+      button.classList.toggle('is-active', this._layout.workMode === mode);
+      button.setAttribute('aria-selected', this._layout.workMode === mode ? 'true' : 'false');
+      this._modeButtons.push(button);
+      bar.appendChild(button);
+    }
+    return bar;
+  }
+
+  /** 学习时长面板：预设芯片 + 分钟输入 + 预览 + 上次进度 + 主/次按钮 + 运行中控制行。 */
+  private _buildStudyPanel(): HTMLElement {
+    const root = this._el('div', 'uph-study-panel');
+    root.hidden = this._layout.workMode !== 'study';
+    this._studyPanel = root;
+
+    // ---- 预设芯片 + 自定义分钟数 ------------------------------------------ //
+    const presets = this._el('div', 'uph-study-presets');
+    this._studyPresets = presets;
+    for (const minutes of STUDY_PRESETS) {
+      const chip = this._el('button', 'uph-study-chip', `${minutes}分`);
+      chip.type = 'button';
+      chip.dataset.studyPreset = String(minutes);
+      chip.classList.toggle('is-active', this._layout.studyMinutes === minutes);
+      presets.appendChild(chip);
+    }
+    const inputWrap = this._el('label', 'uph-study-input-wrap');
+    const minutes = this._el('input', 'uph-input');
+    this._studyMinutesInput = minutes;
+    minutes.type = 'number';
+    minutes.min = String(STUDY_MINUTES_MIN);
+    minutes.max = String(STUDY_MINUTES_MAX);
+    minutes.step = '1';
+    minutes.value = String(this._layout.studyMinutes);
+    minutes.setAttribute('aria-label', '学习时长（分钟）');
+    minutes.dataset.role = 'study-minutes';
+    minutes.addEventListener('input', () => {
+      const value = Math.round(minutes.valueAsNumber);
+      if (Number.isFinite(value) && value > 0) {
+        this._layout.studyMinutes = Math.min(
+          STUDY_MINUTES_MAX,
+          Math.max(STUDY_MINUTES_MIN, value),
+        );
+        this._saveLayout();
+      }
+      this._syncStudyPreview();
+    });
+    minutes.addEventListener('blur', () => {
+      const clamped = this._liveStudyMinutes();
+      if (clamped === null) return;
+      // 失焦时把越界 / 小数输入回写成夹紧后的整数值（空 / 0 保持原样，交给校验提示）
+      if (minutes.value.trim() !== String(clamped)) minutes.value = String(clamped);
+    });
+    inputWrap.append(minutes, this._el('span', 'uph-study-unit', '分钟'));
+    presets.appendChild(inputWrap);
+    root.appendChild(presets);
+
+    // ---- 预览文案 + 一键全选 + 自动静音 ---------------------------------- //
+    const meta = this._el('div', 'uph-study-meta');
+    this._studyMeta = meta;
+    this._studyMetaText = this._el('span', 'uph-study-meta-text', '');
+    const selectAll = this._el('button', 'uph-btn is-ghost is-small', '一键全选');
+    selectAll.type = 'button';
+    selectAll.dataset.action = 'study-select-all';
+    selectAll.hidden = true;
+    this._studySelectAll = selectAll;
+    const muteLabel = this._el('label', 'uph-check uph-study-mute');
+    const mute = this._el('input');
+    this._studyMute = mute;
+    mute.type = 'checkbox';
+    mute.dataset.role = 'study-mute';
+    mute.checked = this._layout.studyMuteMedia;
+    mute.addEventListener('change', () => {
+      this._layout.studyMuteMedia = mute.checked;
+      this._saveLayout();
+    });
+    muteLabel.append(mute, this._el('span', undefined, '自动静音'));
+    meta.append(this._studyMetaText, selectAll, muteLabel);
+    root.appendChild(meta);
+
+    // ---- 上次进度 --------------------------------------------------------- //
+    const resume = this._el('div', 'uph-study-resume');
+    resume.hidden = true;
+    this._studyResume = resume;
+    this._studyResumeText = this._el('span', 'uph-study-resume-text', '');
+    const resumeBtn = this._button('继续上次', 'study-resume', 'uph-btn is-small is-primary');
+    const clearBtn = this._button('×', 'study-clear', 'uph-btn is-small is-ghost');
+    clearBtn.setAttribute('aria-label', '清除上次学习时长进度');
+    resume.append(this._studyResumeText, resumeBtn, clearBtn);
+    root.appendChild(resume);
+
+    // ---- 主按钮 + 次级按钮 ------------------------------------------------ //
+    const actions = this._el('div', 'uph-study-actions');
+    this._studyActions = actions;
+    const start = this._el('button', 'uph-btn is-primary is-hero');
+    start.type = 'button';
+    start.dataset.action = 'study-start';
+    this._studyStartLabel = this._el('span', 'uph-btn-label', '开始学习时长');
+    start.append(this._studyStartLabel);
+    this._studyStart = start;
+    const secondary = this._el('div', 'uph-study-secondary');
+    const current = this._iconButton(
+      '仅挂当前页',
+      'study-current',
+      'uph-btn',
+      this._iconZap(),
+    );
+    current.hidden = true;
+    this._studyCurrent = current;
+    secondary.append(
+      current,
+      this._iconButton('扫描全部', 'scan', 'uph-btn', this._iconScan()),
+      this._iconButton('扫描本单元', 'scan-unit', 'uph-btn', this._iconLayers()),
+    );
+    actions.append(start, secondary);
+    root.appendChild(actions);
+
+    // ---- 运行中控制行 ----------------------------------------------------- //
+    const run = this._el('div', 'uph-study-run-actions');
+    run.hidden = true;
+    this._studyRunActions = run;
+    const pause = this._el('button', 'uph-btn is-tinted', '暂停计时');
+    pause.type = 'button';
+    pause.dataset.action = 'study-pause';
+    this._studyPause = pause;
+    const skip = this._el('button', 'uph-btn', '跳过本题');
+    skip.type = 'button';
+    skip.dataset.action = 'study-skip';
+    this._studySkip = skip;
+    const stop = this._el('button', 'uph-btn is-danger', '停止处理');
+    stop.type = 'button';
+    stop.dataset.action = 'stop-running';
+    run.append(pause, skip, stop);
+    root.appendChild(run);
+
+    return root;
+  }
+
+  /**
+   * 分钟输入框的实时值：空 / 0 / 非数字都返回 `null`（不再回退到上次保存的分钟数），
+   * 这样清空输入框时预览会提示无效、开始按钮同步禁用。
+   * 输入框尚未创建（面板首次渲染前）时返回已持久化的分钟数。
+   */
+  private _liveStudyMinutes(): number | null {
+    if (!this._studyMinutesInput) return this._layout.studyMinutes;
+    const raw = this._studyMinutesInput.value.trim();
+    if (!raw) return null;
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n <= 0) return null;
+    return Math.min(STUDY_MINUTES_MAX, Math.max(STUDY_MINUTES_MIN, Math.round(n)));
+  }
+
+  /** 预览文字（按 `buildStudyPlan` 的真实护栏结果计算）。 */
+  private _studyPreviewText(snapshot: AppSnapshot, minutes: number): string {
+    const selected = snapshot.selectedIds.length;
+    if (!selected) {
+      return snapshot.tasks.length
+        ? '还没选择题目，可一键全选后开始学习时长'
+        : '先扫描课程目录，再选择要挂时长的题目';
+    }
+    if (!(minutes > 0)) return '请填写有效的学习时长';
+    const plan = buildStudyPlan({
+      kind: 'batch',
+      ids: snapshot.selectedIds,
+      totalMs: Math.round(minutes * 60_000),
+      // 预览用均分（rng 固定），避免每次渲染数字乱跳
+      jitterRatio: 0,
+      rng: () => 0.5,
+    });
+    const segments = plan.segments.length;
+    if (!segments) return '请选择要挂时长的题目';
+    const unique = new Set(plan.segments.map((segment) => segment.taskId)).size;
+    const per = formatStudyChinese(Math.round(plan.totalMs / segments));
+    if (segments > selected) {
+      const rounds = unique ? Math.max(1, Math.round(segments / unique)) : 1;
+      return `时长较长，将分 ${rounds} 轮轮播（每段约 ${per}）`;
+    }
+    if (segments < selected) {
+      return `题目较多，将均匀抽取 ${unique} 题（每题约 ${per}）`;
+    }
+    return `已选 ${selected} 题 · 每题约 ${per}（自然波动）`;
+  }
+
+  /** 输入变化时只重算预览文案（不重建列表）。 */
+  private _syncStudyPreview(): void {
+    const snapshot = this._snapshot ?? this._runner.snapshot();
+    this._renderStudy(snapshot);
+  }
+
   /**
    * 创建一枚活动横幅：标题 + 计数头部行、进度轨道。
    *
@@ -1007,7 +1256,8 @@ export class WorkbenchUI {
     if (role) root.dataset.role = role;
     const head = this._el('div', 'uph-activity-head');
     const title = this._el('div', 'uph-activity-title');
-    title.appendChild(this._el('span', 'uph-activity-dot'));
+    const dot = this._el('span', 'uph-activity-dot');
+    title.appendChild(dot);
     const text = this._el('span', 'uph-activity-text', '');
     title.appendChild(text);
     const count = this._el('span', 'uph-activity-count', '');
@@ -1017,19 +1267,39 @@ export class WorkbenchUI {
     const bar = this._el('div', 'uph-progress-bar');
     track.appendChild(bar);
     root.append(head, track);
-    return { root, title: text, count, track, bar };
+    return { root, dot, title: text, count, track, bar };
   }
 
   /** 把同一份快照同步到任务页与日志页两枚横幅。 */
   private _renderActivity(snapshot: AppSnapshot): void {
-    const active = Boolean(snapshot.activeTaskTitle) || snapshot.busy;
-    const text = snapshot.activeTaskTitle
+    const plan = snapshot.study ?? null;
+    const studyRunning = Boolean(snapshot.studyRunning && plan);
+    const active = studyRunning || Boolean(snapshot.activeTaskTitle) || snapshot.busy;
+    let text = snapshot.activeTaskTitle
       ? `正在处理：${snapshot.activeTaskTitle}`
       : `${snapshot.status}…`;
     const { completed, total } = snapshot.progress;
-    const indeterminate = total <= 0 && snapshot.busy;
-    const percent = total > 0 ? Math.min(100, (completed / total) * 100) : 0;
-    const countText = total > 0 ? `${completed}/${total}` : '';
+    let indeterminate = total <= 0 && snapshot.busy;
+    let percent = total > 0 ? Math.min(100, (completed / total) * 100) : 0;
+    let countText = total > 0 ? `${completed}/${total}` : '';
+    if (studyRunning && plan) {
+      const segment = plan.segments[plan.currentIndex] ?? null;
+      const segmentRemaining = segment
+        ? Math.max(0, segment.targetMs - segment.elapsedMs)
+        : 0;
+      text =
+        (plan.paused ? '已暂停：' : '正在停留：') +
+        (snapshot.activeTaskTitle || plan.currentTitle || '正在切换题目');
+      countText =
+        `${formatStudyClock(plan.elapsedMs)} / ${formatStudyClock(plan.totalMs)}` +
+        ` · 本题剩 ${formatStudyClock(segmentRemaining)}` +
+        (plan.kind === 'batch'
+          ? ` · ${Math.min(plan.currentIndex + 1, plan.segments.length)}/${plan.segments.length}`
+          : '');
+      indeterminate = false;
+      percent = Math.min(100, (plan.elapsedMs / Math.max(1, plan.totalMs)) * 100);
+    }
+    const paused = Boolean(studyRunning && plan?.paused);
     for (const banner of [this._activity, this._logActivity]) {
       if (!banner) continue;
       banner.root.hidden = !active;
@@ -1039,6 +1309,7 @@ export class WorkbenchUI {
       banner.count.hidden = !countText;
       banner.track.classList.toggle('is-indeterminate', indeterminate);
       banner.bar.style.width = indeterminate ? '35%' : `${percent}%`;
+      banner.dot.classList.toggle('is-paused', paused);
     }
   }
 
@@ -1681,7 +1952,7 @@ export class WorkbenchUI {
    * 两处跳转都不持久化，避免刷新 / 回课程目录后卡在日志页。
    */
   private _syncAutoTab(snapshot: AppSnapshot): void {
-    const executing = this._isExecutingTask(snapshot);
+    const executing = !snapshot.studyRunning && this._isExecutingTask(snapshot);
     if (!this._wasExecutingTask && executing) {
       if (this._layout.activeTab !== 'logs') {
         this._setTab('logs', false);
@@ -1703,6 +1974,7 @@ export class WorkbenchUI {
     this._renderHeader(snapshot);
     this._renderActions(snapshot);
     this._renderTasks(snapshot);
+    this._renderStudy(snapshot);
     this._renderActivity(snapshot);
     this._renderLogs(snapshot);
     if (!this._settingsPopulated) {
@@ -1713,6 +1985,113 @@ export class WorkbenchUI {
       this._populateSettings(snapshot.config);
     }
     this._renderApiStatus(snapshot);
+  }
+
+  /**
+   * 英雄卡的双模式渲染：分段控件高亮 + `.uph-actions` / `.uph-study-panel` 互斥。
+   *
+   * 学习时长运行中强制切到「学习时长」视图（不受持久化模式影响），否则用户会
+   * 在作答按钮里找不到「停止计时」。
+   */
+  private _renderStudy(snapshot: AppSnapshot): void {
+    const plan = snapshot.study ?? null;
+    const running = Boolean(snapshot.studyRunning);
+    const effective: WorkMode =
+      this._layout.workMode === 'study' || running ? 'study' : 'solve';
+
+    for (const button of this._modeButtons) {
+      const active = button.dataset.workMode === effective;
+      button.classList.toggle('is-active', active);
+      button.setAttribute('aria-selected', active ? 'true' : 'false');
+      // 运行中（含学习时长暂停）锁定模式切换：中途换模式会丢掉「停止计时」入口
+      button.disabled = Boolean(snapshot.busy || snapshot.studyRunning);
+    }
+    if (this._actions) this._actions.hidden = effective === 'study';
+    if (!this._studyPanel) return;
+    this._studyPanel.hidden = effective === 'solve';
+    if (effective === 'solve') return;
+
+    const minutes = this._liveStudyMinutes();
+    const kind = String(snapshot.pageKind ?? '');
+    const onPlayer = PLAYER_PAGE_KINDS.has(kind);
+    const selected = snapshot.selectedIds.length;
+
+    // 预设芯片高亮（自定义分钟数 / 无效输入时全部不高亮）
+    if (this._studyPresets) {
+      for (const chip of this._studyPresets.querySelectorAll<HTMLElement>('[data-study-preset]')) {
+        chip.classList.toggle(
+          'is-active',
+          minutes !== null && Number(chip.dataset.studyPreset) === minutes,
+        );
+      }
+    }
+    if (this._studyMute) this._studyMute.checked = this._layout.studyMuteMedia;
+
+    // 运行中只留一行紧凑控制
+    const idle = !running;
+    if (this._studyPresets) this._studyPresets.hidden = !idle;
+    if (this._studyMeta) this._studyMeta.hidden = !idle;
+    if (this._studyActions) this._studyActions.hidden = !idle;
+    if (this._studyResume) this._studyResume.hidden = !idle || !snapshot.studyCanResume;
+    if (this._studyRunActions) this._studyRunActions.hidden = idle;
+
+    if (!idle) {
+      if (this._studyPause) {
+        this._studyPause.textContent = plan?.paused ? '继续计时' : '暂停计时';
+      }
+      if (this._studySkip) this._studySkip.hidden = plan?.kind === 'current';
+      return;
+    }
+
+    // 预览文案 / 一键全选
+    if (this._studyMetaText) {
+      this._studyMetaText.textContent = this._studyPreviewText(snapshot, minutes ?? 0);
+    }
+    if (this._studySelectAll) {
+      const showSelectAll = selected === 0 && snapshot.tasks.length > 0;
+      this._studySelectAll.hidden = !showSelectAll;
+      if (showSelectAll) {
+        this._studySelectAll.textContent = `一键全选（${snapshot.tasks.length} 题）`;
+      }
+    }
+
+    // 上次进度
+    if (this._studyResumeText && snapshot.studyCanResume && plan) {
+      const remaining = Math.max(0, plan.totalMs - plan.elapsedMs);
+      this._studyResumeText.textContent =
+        `上次进度 ${formatStudyClock(plan.elapsedMs)} / ${formatStudyClock(plan.totalMs)}` +
+        `（剩 ${formatStudyClock(remaining)}）`;
+    }
+
+    // 主按钮：目录里勾了题就批量挂题，否则在播放器页上只能「仅挂当前页」
+    // 分钟数无效（空 / 0）时禁用主按钮，不再静默回退到旧分钟数
+    if (this._studyStart && this._studyStartLabel) {
+      if (selected > 0) {
+        this._studyStartLabel.textContent =
+          minutes === null
+            ? '开始学习时长'
+            : `开始学习时长（${minutes} 分钟 · ${selected} 题）`;
+        this._studyStart.disabled =
+          minutes === null ||
+          snapshot.busy ||
+          (kind !== 'ucloud_directory' && !onPlayer);
+      } else if (onPlayer) {
+        this._studyStartLabel.textContent =
+          minutes === null ? '开始学习时长' : `仅挂当前页（${minutes} 分钟）`;
+        this._studyStart.disabled = minutes === null || snapshot.busy;
+      } else {
+        this._studyStartLabel.textContent = '开始学习时长';
+        this._studyStart.disabled = true;
+      }
+    }
+    if (this._studyCurrent) this._studyCurrent.hidden = !(onPlayer && selected > 0);
+    for (const button of this._studyPanel.querySelectorAll<HTMLButtonElement>(
+      '[data-action="scan"], [data-action="scan-unit"], [data-action="study-current"]',
+    )) {
+      button.disabled =
+        snapshot.busy ||
+        (button.dataset.action === 'study-current' && minutes === null);
+    }
   }
 
   private _renderHeader(snapshot: AppSnapshot): void {
@@ -1728,9 +2107,6 @@ export class WorkbenchUI {
       this._statusText.title = showStatus ? text : '';
       this._statusText.hidden = !showStatus;
     }
-    if (this._statusSep) {
-      this._statusSep.hidden = !showStatus;
-    }
     if (this._statusDot) {
       this._statusDot.className = 'uph-status-dot';
       this._statusDot.hidden = !showStatus;
@@ -1744,11 +2120,23 @@ export class WorkbenchUI {
         this._statusDot.classList.add('is-busy');
       }
     }
+    let progressLabel = '';
     if (this._progressText) {
-      const { completed, total } = snapshot.progress;
-      const text = total > 0 ? `${completed}/${total}` : snapshot.busy ? '处理中' : '';
-      this._progressText.textContent = text;
-      this._progressText.hidden = !text;
+      const plan = snapshot.study;
+      if (snapshot.studyRunning && plan) {
+        // 学习时长的头部进度只显示时间（折叠 / 收起时也看得到）
+        progressLabel =
+          `${formatStudyClock(plan.elapsedMs)}/${formatStudyClock(plan.totalMs)}`;
+      } else {
+        const { completed, total } = snapshot.progress;
+        progressLabel = total > 0 ? `${completed}/${total}` : snapshot.busy ? '处理中' : '';
+      }
+      this._progressText.textContent = progressLabel;
+      this._progressText.hidden = !progressLabel;
+    }
+    // 分隔符只在「状态」与「进度」同时可见时保留，避免尾部挂一个孤零零的 `·`
+    if (this._statusSep) {
+      this._statusSep.hidden = !(showStatus && Boolean(progressLabel));
     }
     if (this._brandTitle) {
       const version = String(snapshot.version ?? '').trim().replace(/^v/i, '');
@@ -1760,21 +2148,20 @@ export class WorkbenchUI {
         ? `UnipusAI-Helper v${version}`
         : 'UnipusAI-Helper';
     }
-    if (this._pageKindPill) {
-      const kind = String(snapshot.pageKind ?? '');
-      this._pageKindPill.textContent = PAGE_KIND_LABELS[kind] ?? 'U 校园';
-      this._pageKindPill.classList.toggle('is-player', PLAYER_PAGE_KINDS.has(kind));
-    }
   }
 
   private _renderActions(snapshot: AppSnapshot): void {
     const panel = this._panel;
     if (!panel) return;
-    const scanAll = panel.querySelector<HTMLButtonElement>('[data-action="scan"]');
-    const scanUnit = panel.querySelector<HTMLButtonElement>('[data-action="scan-unit"]');
-    const quick = panel.querySelector<HTMLButtonElement>('[data-action="quick"]');
-    for (const button of [scanAll, scanUnit, quick]) {
-      if (button) button.disabled = snapshot.busy;
+    // `.uph-actions` 与学习时长面板各有一份扫描按钮，两处都要同步禁用态 / 英雄态
+    const actionsRoot = panel.querySelector<HTMLElement>('.uph-actions') ?? panel;
+    const scanAll = actionsRoot.querySelector<HTMLButtonElement>('[data-action="scan"]');
+    const scanUnit = actionsRoot.querySelector<HTMLButtonElement>('[data-action="scan-unit"]');
+    const quick = actionsRoot.querySelector<HTMLButtonElement>('[data-action="quick"]');
+    for (const button of panel.querySelectorAll<HTMLButtonElement>(
+      '[data-action="scan"], [data-action="scan-unit"], [data-action="quick"]',
+    )) {
+      button.disabled = snapshot.busy;
     }
 
     // 英雄按钮只允许一个：忙时无主按钮（batch 变成红色停止），空闲时按页面 / 任务态选择
@@ -1827,7 +2214,15 @@ export class WorkbenchUI {
       if (button) button.classList.toggle('is-tinted', action === tintedAction);
     }
 
-    if (this._stopRunningBtn) this._stopRunningBtn.hidden = !snapshot.busy;
+    // 日志页工具栏与学习时长运行控制行的「停止处理」都随忙碌态 / 学习时长显隐
+    // （学习时长（含暂停）运行中必须始终能一键停下，即使 `busy` 已回落）。
+    const stopVisible = Boolean(snapshot.busy || snapshot.studyRunning);
+    if (this._stopRunningBtn) this._stopRunningBtn.hidden = !stopVisible;
+    for (const button of panel.querySelectorAll<HTMLButtonElement>(
+      '[data-action="stop-running"]',
+    )) {
+      if (button !== this._stopRunningBtn) button.hidden = !stopVisible;
+    }
 
     panel
       .querySelectorAll<HTMLButtonElement>('[data-select]')
@@ -2607,6 +3002,44 @@ export class WorkbenchUI {
       return;
     }
 
+    // 双模式分段控件
+    const modeButton = target.closest<HTMLElement>('[data-work-mode]');
+    if (modeButton) {
+      // 运行中（含学习时长暂停）锁定切换：既看快照也看按钮实际的 disabled 态
+      if (
+        this._snapshot?.busy ||
+        this._snapshot?.studyRunning ||
+        (modeButton as HTMLButtonElement).disabled
+      ) {
+        return;
+      }
+      const mode = modeButton.dataset.workMode;
+      if (mode === 'solve' || mode === 'study') {
+        this._layout.workMode = mode;
+        this._saveLayout();
+        this._render(this._runner.snapshot());
+      }
+      return;
+    }
+
+    // 学习时长预设芯片
+    const preset = target.closest<HTMLElement>('[data-study-preset]');
+    if (preset) {
+      const minutes = Number(preset.dataset.studyPreset);
+      if (Number.isFinite(minutes) && minutes > 0) {
+        this._layout.studyMinutes = Math.min(
+          STUDY_MINUTES_MAX,
+          Math.max(STUDY_MINUTES_MIN, Math.round(minutes)),
+        );
+        if (this._studyMinutesInput) {
+          this._studyMinutesInput.value = String(this._layout.studyMinutes);
+        }
+        this._saveLayout();
+        this._render(this._runner.snapshot());
+      }
+      return;
+    }
+
     const actionEl = target.closest<HTMLElement>('[data-action]');
     if (!actionEl) return;
     const action = actionEl.dataset.action;
@@ -2644,6 +3077,62 @@ export class WorkbenchUI {
       case 'stop-running':
         this._runSync(() => this._runner.stop());
         break;
+      case 'study-start': {
+        const snapshot = this._snapshot;
+        const runner = this._runner;
+        if (!snapshot || !runner.startStudy) break;
+        const minutes = this._liveStudyMinutes();
+        if (minutes === null) break;
+        const muteMedia = this._layout.studyMuteMedia;
+        if (snapshot.selectedIds.length > 0) {
+          const ids = [...snapshot.selectedIds];
+          void this._runAsync(() => runner.startStudy!(minutes, ids, { muteMedia }));
+        } else if (PLAYER_PAGE_KINDS.has(String(snapshot.pageKind ?? ''))) {
+          void this._runAsync(() =>
+            runner.startStudy!(minutes, [], { muteMedia, currentPageOnly: true }),
+          );
+        }
+        break;
+      }
+      case 'study-current': {
+        const runner = this._runner;
+        if (!runner.startStudy) break;
+        const minutes = this._liveStudyMinutes();
+        if (minutes === null) break;
+        const muteMedia = this._layout.studyMuteMedia;
+        void this._runAsync(() =>
+          runner.startStudy!(minutes, [], { muteMedia, currentPageOnly: true }),
+        );
+        break;
+      }
+      case 'study-resume':
+        if (this._runner.resumeStudy) {
+          void this._runAsync(() => this._runner.resumeStudy!());
+        }
+        break;
+      case 'study-clear':
+        this._runner.clearStudyPlan?.();
+        this._render(this._runner.snapshot());
+        break;
+      case 'study-pause': {
+        const plan = this._snapshot?.study;
+        this._runner.pauseStudy?.(!plan?.paused);
+        this._render(this._runner.snapshot());
+        break;
+      }
+      case 'study-skip': {
+        const runner = this._runner;
+        if (!runner.skipStudyTask) break;
+        this._runSync(() => runner.skipStudyTask!());
+        break;
+      }
+      case 'study-select-all': {
+        const snapshot = this._snapshot;
+        if (!snapshot) break;
+        const ids = snapshot.tasks.map((task) => String(task.id));
+        this._runSync(() => this._runner.selectTasks('all', ids));
+        break;
+      }
       case 'copy-logs':
         void this._copyLogs();
         break;
@@ -3063,12 +3552,21 @@ export class WorkbenchUI {
     const tab = record?.activeTab;
     const activeTab: WorkbenchTab =
       tab === 'logs' || tab === 'settings' || tab === 'tasks' ? tab : 'tasks';
+    const workMode: WorkMode = record?.workMode === 'study' ? 'study' : 'solve';
+    const minutes = number(record?.studyMinutes, DEFAULT_STUDY_MINUTES);
+    const studyMinutes = Math.min(
+      STUDY_MINUTES_MAX,
+      Math.max(STUDY_MINUTES_MIN, Math.round(minutes)),
+    );
     return {
       x: number(record?.x, fallback.x),
       y: number(record?.y, fallback.y),
       collapsed: record?.collapsed === true,
       hidden: record?.hidden === true,
       activeTab,
+      workMode,
+      studyMinutes,
+      studyMuteMedia: record?.studyMuteMedia !== false,
     };
   }
 
@@ -3079,6 +3577,9 @@ export class WorkbenchUI {
       collapsed: this._layout.collapsed,
       hidden: this._layout.hidden,
       activeTab: this._layout.activeTab,
+      workMode: this._layout.workMode,
+      studyMinutes: this._layout.studyMinutes,
+      studyMuteMedia: this._layout.studyMuteMedia,
     });
   }
 

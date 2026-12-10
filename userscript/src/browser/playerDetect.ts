@@ -179,20 +179,37 @@ function documentUrl(doc?: Document | null): string {
   }
 }
 
-/** 精准判定当前文档所在页面类型。 */
+/**
+ * 精准判定当前文档所在页面类型。
+ *
+ * 优先级约定：
+ * 1. 显式 SSO / 登录路径（`/sso…`、`/login…`）一律算登录页；
+ * 2. 目录页的 DOM 铁证优先于「隐藏的登录表单」——U 校园的目录页常驻一份
+ *    隐藏的 `#username` / `#password`，先判表单会把目录误判成登录页；
+ * 3. 其余 `*.unipus.cn` 页面只有在没有任何目录 / 播放器特征时才按登录表单判登录页。
+ */
 export function classifyPage(url?: string | null, doc?: Document | null): PageKind {
   const route = String(url ?? documentUrl(doc));
   const parsed = parseUrl(route);
   if (!parsed) return 'other';
   const host = parsed.hostname.toLowerCase();
   const target = safeDocument(doc);
+  const unipusHost = host === 'unipus.cn' || host.endsWith('.unipus.cn');
+
+  // 显式登录路径：不受目录容器影响（`sso.unipus.cn/sso/login`、`ucontent…/cas-auth/login`）。
+  if (
+    unipusHost &&
+    (SSO_PATH_RE.test(parsed.pathname) || /\/login(?:\/|$)/i.test(parsed.pathname))
+  ) {
+    return 'sso';
+  }
 
   // U 校园 AI 版（uai）与 U 云（ucloud）同域族：登录态首页 / 课程目录也可能在 uai 下，
-  // 因此只有 `/sso`、`/login` 路径或真实登录表单才算登录页（优先级不可调换）。
+  // 因此只有真实登录表单才算登录页，且必须排在目录容器判断之后（优先级不可调换）。
   if (host === 'uai.unipus.cn' || host === 'ucloud.unipus.cn') {
     // Python 完全不看 URL：DOM 里出现目录容器即目录页，URL 仅作提示
     if (hasDirectoryContainers(target)) return 'ucloud_directory';
-    if (SSO_PATH_RE.test(parsed.pathname) || hasLoginForm(target)) return 'sso';
+    if (hasLoginForm(target)) return 'sso';
     if (DIRECTORY_ROUTE_RE.test(parsed.pathname)) return 'ucloud_directory';
     return 'ucloud_home';
   }
@@ -201,7 +218,7 @@ export function classifyPage(url?: string | null, doc?: Document | null): PageKi
     if (hasLegacyMenuCatalog(target) || /\/courseCatalog\b/i.test(parsed.pathname)) {
       return 'ucloud_directory';
     }
-    if (SSO_PATH_RE.test(parsed.pathname) || hasLoginForm(target)) return 'sso';
+    if (hasLoginForm(target)) return 'sso';
     return 'other';
   }
 
@@ -235,8 +252,10 @@ export function classifyPage(url?: string | null, doc?: Document | null): PageKi
     ) {
       return 'player_v2';
     }
-    return 'other';
   }
+
+  // 兜底：其余 `*.unipus.cn` 页面只要真实渲染了登录表单就仍算登录页。
+  if (unipusHost && hasLoginForm(target)) return 'sso';
 
   return 'other';
 }

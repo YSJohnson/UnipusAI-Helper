@@ -1157,16 +1157,32 @@ function dismissRulesPopup(doc: Document, win: Window | null): number {
 /**
  * 确认型主按钮的安全过滤（P1-2）：所在弹窗正文命中提交/交卷/放弃/字数不足时
  * 绝不自动点击，即使它长得和其他提示框里的「确定」一模一样。
+ *
+ * `SAFE_MODAL_TEXT_RE` 只放过「提交已经发生」的回执类文案（含截止期提示里的
+ * “本次提交得分不计入学习成绩”）；只要弹窗里同时出现重新 / 重做 / 放弃 / 离开，
+ * 仍然按危险处理。
  */
 const CONFIRM_PRIMARY_SELECTOR = '.ant-modal-confirm-btns .ant-btn-primary';
-const DANGEROUS_MODAL_TEXT_RE = /提交|交卷|放弃|离开|确定要|字数不足|未作答|没有作答/;
-const SAFE_MODAL_TEXT_RE = /提交成功|已提交/;
+const DANGEROUS_MODAL_TEXT_RE = /提交|交卷|重做|重新作答|重新答题|放弃|离开|确定要|字数不足|未作答|没有作答/;
+const SAFE_MODAL_TEXT_RE = /提交成功|已提交|本次提交得分不计入|得分不计入学习成绩/;
+/** 「长时间未操作」确认框：只有它允许自动点「确定」。 */
+const IDLE_CONFIRM_TEXT_RE =
+  /由于你长时间未操作\s*，?\s*请点确定继续使用|长时间未操作.*确定|学习时长已暂停/;
+/** 可以安全点掉的信息型弹窗正文关键词。 */
+const SAFE_INFO_MODAL_TEXT_RE = /学习|浏览|播放|停留|继续使用|规则/;
+/** 弹窗「继续」按钮允许的文案。 */
+const CONFIRM_LABEL_RE = /^(我知道了|确定|确认|继续学习)$/;
+const STUDY_MODAL_SELECTOR = '.ant-modal, [role="dialog"], .know-box, .session-dialog';
+const STUDY_BUTTON_SELECTOR = 'button, [role="button"], .iKnow, a.btn, .btn, a';
+const STUDY_MASK_SELECTOR = '.ant-spin-spinning, .el-loading-mask, [class*="loading-mask"]';
 
 function isDangerousConfirmPrimary(button: Element): boolean {
-  const modal = button.closest('.ant-modal-confirm, .ant-modal, [role="dialog"]');
+  const modal = button.closest(
+    '.ant-modal-confirm, .ant-modal, [role="dialog"], .know-box, .session-dialog',
+  );
   if (!modal) return false;
   const body = compactText(modal);
-  if (SAFE_MODAL_TEXT_RE.test(body)) return false;
+  if (SAFE_MODAL_TEXT_RE.test(body) && !/重新|重做|放弃|离开/.test(body)) return false;
   return DANGEROUS_MODAL_TEXT_RE.test(body);
 }
 
@@ -1175,11 +1191,25 @@ function isDangerousConfirmPrimary(button: Element): boolean {
  *
  * 与 Python `_click_known_buttons` 对齐：每个 selector 只取第一个可见命中，
  * 命中即 `return 1`（每 1.5s 最多点一个），绝不一口气点掉全部确认弹窗。
+ * 「由于你长时间未操作，请点确定继续使用」是唯一的例外，它按容器文案精确放行。
  */
 export function dismissKnownPopups(doc?: Document | null): number {
   const target = doc ?? (typeof document !== 'undefined' ? document : null);
   if (!target) return 0;
   const win = target.defaultView ?? null;
+  // 长时间未操作确认框：容器文案命中且不是危险确认才点。
+  for (const button of target.querySelectorAll('button, [role="button"], a.btn, .btn, a')) {
+    if (!isReallyVisible(button, win) || compactText(button) !== '确定') continue;
+    if (isDangerousConfirmPrimary(button)) continue;
+    let container: Element | null = button.parentElement;
+    while (container && container !== target.body) {
+      if (IDLE_CONFIRM_TEXT_RE.test(compactText(container)) && isReallyVisible(container, win)) {
+        if (clickIfVisible(button, win)) return 1;
+        break;
+      }
+      container = container.parentElement;
+    }
+  }
   for (const selector of [
     '.know-box .iKnow',
     CONFIRM_PRIMARY_SELECTOR,
@@ -1187,13 +1217,150 @@ export function dismissKnownPopups(doc?: Document | null): number {
   ]) {
     for (const button of target.querySelectorAll(selector)) {
       if (!isReallyVisible(button, win)) continue;
-      if (selector === CONFIRM_PRIMARY_SELECTOR && isDangerousConfirmPrimary(button)) {
+      if (isDangerousConfirmPrimary(button)) {
         continue;
       }
       if (clickIfVisible(button, win)) return 1;
     }
   }
   return dismissRulesPopup(target, win) ? 1 : 0;
+}
+
+export type StudyPageStatus = 'waiting' | 'ready' | 'confirm';
+
+export interface StudyPageStatusOptions {
+  /** 强制静音媒体，避免「学习时长」模式外放。 */
+  muteMedia?: boolean;
+  /** 温和保活：只派发 mousemove / 轻微滚动，绝不点击任何元素。 */
+  keepAlive?: boolean;
+}
+
+/** 保活滚动方向（±48px 交替，避免页面被单向推走）。 */
+let studyKeepAliveScrollFlip = false;
+
+/** 找一个可见的、文案命中的弹窗按钮。 */
+function findStudyModalButton(modal: Element, win: Window | null): Element | null {
+  for (const element of modal.querySelectorAll(STUDY_BUTTON_SELECTOR)) {
+    if (!CONFIRM_LABEL_RE.test(compactText(element))) continue;
+    if (!isReallyVisible(element, win)) continue;
+    return element;
+  }
+  return null;
+}
+
+/** 让视频 / 音频自动播放；被浏览器拒绝时先静音再重试一次。 */
+function resumeMediaPlayback(element: HTMLMediaElement, muteMedia: boolean): void {
+  try {
+    if (muteMedia) element.muted = true;
+  } catch {
+    // 某些伪元素不允许写 muted
+  }
+  if (!element.paused || element.ended) return;
+  try {
+    const promise = element.play();
+    if (promise && typeof promise.catch === 'function') {
+      void promise.catch(() => {
+        try {
+          element.muted = true;
+          const retry = element.play();
+          if (retry && typeof retry.catch === 'function') retry.catch(() => {});
+        } catch {
+          // 忽略二次失败
+        }
+      });
+    }
+  } catch {
+    try {
+      element.muted = true;
+    } catch {
+      // ignore
+    }
+  }
+}
+
+/** 温和保活：只派发鼠标移动 + 轻微滚动，不产生任何点击。 */
+function nudgeStudyDocument(doc: Document): void {
+  try {
+    const win = doc.defaultView ?? null;
+    const body = doc.body;
+    if (!body) return;
+    try {
+      const MouseCtor =
+        win?.MouseEvent ?? (typeof MouseEvent !== 'undefined' ? MouseEvent : null);
+      if (MouseCtor) {
+        body.dispatchEvent(
+          new MouseCtor('mousemove', { bubbles: true, clientX: 120, clientY: 160 }),
+        );
+      } else {
+        body.dispatchEvent(new Event('mousemove', { bubbles: true }));
+      }
+    } catch {
+      body.dispatchEvent(new Event('mousemove', { bubbles: true }));
+    }
+    const scrolling = doc.scrollingElement ?? doc.documentElement;
+    const scrollHeight = Number(scrolling?.scrollHeight ?? 0);
+    const viewHeight = Number(win?.innerHeight ?? 0);
+    if (scrollHeight > viewHeight + 4 && win && typeof win.scrollBy === 'function') {
+      studyKeepAliveScrollFlip = !studyKeepAliveScrollFlip;
+      win.scrollBy(0, studyKeepAliveScrollFlip ? 48 : -48);
+    }
+  } catch {
+    // 保活失败绝不能中断计时
+  }
+}
+
+/**
+ * 学习时长模式的页面状态探测。
+ *
+ * - `waiting`：文档仍在加载 / SPA 全屏遮罩未消失；
+ * - `confirm`：出现需要人工确认的弹窗（提交、放弃、重做…），必须暂停计时；
+ * - `ready`：可以正常计时（顺手把安全的提示框点掉并让媒体自动播放）。
+ */
+export function studyPageStatus(
+  doc: Document | null,
+  options: StudyPageStatusOptions = {},
+): StudyPageStatus {
+  if (!doc?.body || doc.readyState === 'loading') return 'waiting';
+  const win = doc.defaultView ?? null;
+
+  // 1) SPA 全屏加载遮罩（最小测试 DOM 没有遮罩，不会误判）
+  for (const mask of doc.querySelectorAll(STUDY_MASK_SELECTOR)) {
+    if (isReallyVisible(mask, win)) return 'waiting';
+  }
+
+  // 2) 可见弹窗：安全提示框顺手点掉，危险确认框交回人工
+  for (const modal of doc.querySelectorAll(STUDY_MODAL_SELECTOR)) {
+    if (!isReallyVisible(modal, win)) continue;
+    const body = compactText(modal);
+    const button = findStudyModalButton(modal, win);
+    const dangerous = isDangerousConfirmPrimary(button ?? modal);
+    if (button && IDLE_CONFIRM_TEXT_RE.test(body) && !dangerous) {
+      clickIfVisible(button, win);
+      continue;
+    }
+    if (dangerous) return 'confirm';
+    if (button && SAFE_INFO_MODAL_TEXT_RE.test(body) && clickIfVisible(button, win)) {
+      continue;
+    }
+  }
+
+  // 3) 媒体自动播放（只处理第一枚可播放的 video / audio）
+  for (const element of doc.querySelectorAll('video, audio')) {
+    const media = element as HTMLMediaElement;
+    // `<video>` 必须真实可见（隐藏的视频不计入学习时长，也不该被唤醒）；
+    // `<audio>` 常被播放器以 `display:none` 挂在后台只出声，只要它有可播放源就算合格。
+    const playableAudio =
+      element.tagName === 'AUDIO' &&
+      Boolean(media.currentSrc || media.src || element.querySelector('source[src]'));
+    if (!isReallyVisible(element, win) && !playableAudio) continue;
+    resumeMediaPlayback(media, options.muteMedia === true);
+    break;
+  }
+
+  // 4) 温和保活（绝不点击）
+  if (options.keepAlive === true) nudgeStudyDocument(doc);
+
+  return 'ready';
 }
 
 /**

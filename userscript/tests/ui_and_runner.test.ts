@@ -31,10 +31,14 @@ import type {
   RunnerOrchestratorLike,
 } from '../src/engine/runner';
 import { AppRunner, attachIframeWorker } from '../src/engine/runner';
+import { installBackgroundGuard } from '../src/browser/bootstrap';
 import {
   SESSION_STORAGE_KEY,
   SessionStore,
+  buildStudyPlan,
+  STUDY_CURRENT_TASK_ID,
   type SelectTasksMode,
+  type StudyPlan,
 } from '../src/engine/sessionStore';
 import { PANEL_HOST_ID, PANEL_STORAGE_KEY, WorkbenchUI } from '../src/ui/workbench';
 import type { WorkbenchRunner } from '../src/ui/workbench';
@@ -167,6 +171,28 @@ function makeSnapshot(partial: Partial<AppSnapshot> = {}): AppSnapshot {
   };
 }
 
+function makeStudyPlan(partial: Partial<StudyPlan> = {}): StudyPlan {
+  return {
+    kind: 'batch',
+    ids: ['task-0', 'task-1'],
+    segments: [
+      { taskId: 'task-0', targetMs: 600_000, elapsedMs: 240_000 },
+      { taskId: 'task-1', targetMs: 600_000, elapsedMs: 0 },
+    ],
+    currentIndex: 0,
+    totalMs: 1_200_000,
+    elapsedMs: 240_000,
+    paused: false,
+    muteMedia: true,
+    ...partial,
+  };
+}
+
+/** JSDOM 构造后 `readyState` 是 `loading`，学习时长探测需要显式宣告「已就绪」。 */
+function markDocumentReady(doc: Document): void {
+  Object.defineProperty(doc, 'readyState', { configurable: true, value: 'complete' });
+}
+
 function linkWindows(host: TestWindow, child: TestWindow): void {
   const dispatch = (
     target: TestWindow,
@@ -269,6 +295,15 @@ class FakeRunner implements WorkbenchRunner {
     clearCache: 0,
     fetchModels: [] as Array<{ base_url?: string; api_key?: string }>,
     clearLogs: 0,
+    startStudy: [] as Array<{
+      minutes: number;
+      ids: string[];
+      options?: { muteMedia?: boolean; currentPageOnly?: boolean };
+    }>,
+    resumeStudy: 0,
+    pauseStudy: [] as boolean[],
+    skipStudy: 0,
+    clearStudy: 0,
   };
   private _apiResolve: ((result: ApiTestResult) => void) | null = null;
   failNextUpdate = '';
@@ -313,6 +348,42 @@ class FakeRunner implements WorkbenchRunner {
     this.state.operation = 'run';
     this.emit();
     return { ok: true };
+  }
+
+  async startStudy(
+    minutes: number,
+    ids: string[] = [],
+    options?: { muteMedia?: boolean; currentPageOnly?: boolean },
+  ): Promise<RunnerActionResult> {
+    this.calls.startStudy.push({
+      minutes,
+      ids: [...ids],
+      ...(options ? { options: { ...options } } : {}),
+    });
+    return { ok: true };
+  }
+
+  async resumeStudy(): Promise<RunnerActionResult> {
+    this.calls.resumeStudy += 1;
+    return { ok: true };
+  }
+
+  pauseStudy(paused: boolean): void {
+    this.calls.pauseStudy.push(paused);
+    if (this.state.study) this.state.study = { ...this.state.study, paused };
+    this.emit();
+  }
+
+  skipStudyTask(): RunnerActionResult {
+    this.calls.skipStudy += 1;
+    return { ok: true };
+  }
+
+  clearStudyPlan(): void {
+    this.calls.clearStudy += 1;
+    this.state.study = null;
+    this.state.studyCanResume = false;
+    this.emit();
   }
 
   stop(): RunnerActionResult {
@@ -560,8 +631,375 @@ describe('WorkbenchUI', () => {
     expect(ctx.doc.body.textContent).not.toContain('UnipusAI-Helper');
     expect(ctx.doc.querySelector('#unipus-ai-helper-host')).toBe(host);
     expect(runner.listeners.size).toBe(1);
+    // 双模式分段控件取代了旧的 <details class="uph-study"> 折叠卡
+    expect(shadow.querySelector('.uph-study')).toBeNull();
+    const modeSwitch = shadow.querySelector<HTMLElement>('.uph-mode-switch')!;
+    expect(modeSwitch).toBeTruthy();
+    expect(modeSwitch.closest('.uph-hero-card')).toBeTruthy();
+    expect(modeSwitch.getAttribute('role')).toBe('tablist');
+    const solveMode = shadow.querySelector<HTMLButtonElement>('[data-work-mode="solve"]')!;
+    const studyMode = shadow.querySelector<HTMLButtonElement>('[data-work-mode="study"]')!;
+    expect(solveMode.textContent).toBe('自动作答');
+    expect(studyMode.textContent).toBe('学习时长');
+    expect(solveMode.classList.contains('is-active')).toBe(true);
+    expect(shadow.querySelector<HTMLElement>('.uph-actions')!.hidden).toBe(false);
+    expect(shadow.querySelector<HTMLElement>('.uph-study-panel')!.hidden).toBe(true);
+    const minutes = shadow.querySelector<HTMLInputElement>('[data-role="study-minutes"]')!;
+    expect(minutes).toBeTruthy();
+    expect(minutes.value).toBe('30');
+    expect(minutes.closest('.uph-hero-card')).toBeTruthy();
+    expect(
+      [...shadow.querySelectorAll<HTMLElement>('[data-study-preset]')].map(
+        (chip) => chip.dataset.studyPreset,
+      ),
+    ).toEqual(['15', '30', '60', '120']);
+    // 旧的 <select data-role="study-scope"> 已彻底移除
+    expect(shadow.querySelector('[data-role="study-scope"]')).toBeNull();
     ui.destroy();
     expect(ctx.doc.getElementById(PANEL_HOST_ID)).toBeNull();
+  });
+
+  it('switches the hero card between 自动作答 and 学习时长 modes', () => {
+    const adapter = new FakeGmAdapter();
+    setGmAdapterForTest(adapter);
+    const { ui, shadow } = mount();
+    const actions = shadow.querySelector<HTMLElement>('.uph-actions')!;
+    const panel = shadow.querySelector<HTMLElement>('.uph-study-panel')!;
+    const solveMode = shadow.querySelector<HTMLButtonElement>('[data-work-mode="solve"]')!;
+    const studyMode = shadow.querySelector<HTMLButtonElement>('[data-work-mode="study"]')!;
+
+    expect(actions.hidden).toBe(false);
+    expect(panel.hidden).toBe(true);
+    expect(solveMode.getAttribute('aria-selected')).toBe('true');
+
+    studyMode.click();
+    expect(ui.layout.workMode).toBe('study');
+    expect(solveMode.classList.contains('is-active')).toBe(false);
+    expect(studyMode.classList.contains('is-active')).toBe(true);
+    expect(studyMode.getAttribute('aria-selected')).toBe('true');
+    expect(actions.hidden).toBe(true);
+    expect(panel.hidden).toBe(false);
+    // 三指标条在两种模式下都保留
+    expect(shadow.querySelector('.uph-stats')).toBeTruthy();
+    expect((adapter.store.get(PANEL_STORAGE_KEY) as { workMode?: string }).workMode).toBe('study');
+
+    solveMode.click();
+    expect(ui.layout.workMode).toBe('solve');
+    expect(actions.hidden).toBe(false);
+    expect(panel.hidden).toBe(true);
+    ui.destroy();
+  });
+
+  it('applies study presets and keeps a compact custom minute input', () => {
+    const adapter = new FakeGmAdapter();
+    setGmAdapterForTest(adapter);
+    const { ui, shadow } = mount();
+    shadow.querySelector<HTMLButtonElement>('[data-work-mode="study"]')!.click();
+    const minutes = shadow.querySelector<HTMLInputElement>('[data-role="study-minutes"]')!;
+    expect(minutes.value).toBe('30');
+    const chips = [...shadow.querySelectorAll<HTMLButtonElement>('[data-study-preset]')];
+    expect(chips.map((chip) => chip.textContent)).toEqual(['15分', '30分', '60分', '120分']);
+    expect(chips.find((chip) => chip.dataset.studyPreset === '30')!.classList.contains('is-active'))
+      .toBe(true);
+
+    chips.find((chip) => chip.dataset.studyPreset === '60')!.click();
+    expect(ui.layout.studyMinutes).toBe(60);
+    expect(minutes.value).toBe('60');
+    expect(chips.find((chip) => chip.dataset.studyPreset === '60')!.classList.contains('is-active'))
+      .toBe(true);
+
+    minutes.value = '45';
+    minutes.dispatchEvent(new ctx.win.Event('input', { bubbles: true }));
+    expect(ui.layout.studyMinutes).toBe(45);
+    expect(chips.every((chip) => !chip.classList.contains('is-active'))).toBe(true);
+
+    const stored = adapter.store.get(PANEL_STORAGE_KEY) as {
+      studyMinutes?: number;
+      studyMuteMedia?: boolean;
+    };
+    expect(stored.studyMinutes).toBe(45);
+    expect(stored.studyMuteMedia).toBe(true);
+
+    const mute = shadow.querySelector<HTMLInputElement>('[data-role="study-mute"]')!;
+    mute.checked = false;
+    mute.dispatchEvent(new ctx.win.Event('change', { bubbles: true }));
+    expect(ui.layout.studyMuteMedia).toBe(false);
+    ui.destroy();
+  });
+
+  it('offers 一键全选 plus an exact per-task preview in study mode', () => {
+    const { ui, runner, shadow } = mount();
+    runner.state.selectedIds = [];
+    runner.emit();
+    shadow.querySelector<HTMLButtonElement>('[data-work-mode="study"]')!.click();
+
+    const selectAll = shadow.querySelector<HTMLButtonElement>('[data-action="study-select-all"]')!;
+    expect(selectAll.hidden).toBe(false);
+    expect(selectAll.textContent).toBe(`一键全选（${runner.state.tasks.length} 题）`);
+    expect(shadow.querySelector<HTMLElement>('.uph-study-meta-text')!.textContent).toBe(
+      '还没选择题目，可一键全选后开始学习时长',
+    );
+
+    selectAll.click();
+    expect(runner.calls.selectTasks.at(-1)?.mode).toBe('all');
+    expect(runner.state.selectedIds).toHaveLength(runner.state.tasks.length);
+    expect(shadow.querySelector<HTMLButtonElement>('[data-action="study-select-all"]')!.hidden)
+      .toBe(true);
+    expect(shadow.querySelector<HTMLElement>('.uph-study-meta-text')!.textContent).toBe(
+      '已选 3 题 · 每题约 10分0秒（自然波动）',
+    );
+
+    const primary = shadow.querySelector<HTMLButtonElement>('[data-action="study-start"]')!;
+    expect(primary.querySelector('.uph-btn-label')!.textContent).toBe(
+      '开始学习时长（30 分钟 · 3 题）',
+    );
+    expect(primary.disabled).toBe(false);
+    primary.click();
+    expect(runner.calls.startStudy.at(-1)?.minutes).toBe(30);
+    expect(runner.calls.startStudy.at(-1)?.ids).toEqual(['task-0', 'task-1', 'task-2']);
+    expect(runner.calls.startStudy.at(-1)?.options).toEqual({ muteMedia: true });
+    ui.destroy();
+  });
+
+  it('renders the study banner with clock progress and an amber paused dot', () => {
+    const { ui, runner, shadow } = mount();
+    const plan = makeStudyPlan();
+    runner.state.study = plan;
+    runner.state.studyRunning = true;
+    runner.state.busy = true;
+    runner.state.operation = 'run';
+    runner.state.activeTaskTitle = 'Unit 1 Reading';
+    runner.emit();
+
+    const banner = shadow.querySelector<HTMLElement>('[data-panel="tasks"] .uph-activity')!;
+    expect(banner.hidden).toBe(false);
+    expect(banner.querySelector('.uph-activity-text')!.textContent).toBe(
+      '正在停留：Unit 1 Reading',
+    );
+    expect(banner.querySelector('.uph-activity-count')!.textContent).toBe(
+      '04:00 / 20:00 · 本题剩 06:00 · 1/2',
+    );
+    expect(banner.querySelector<HTMLElement>('.uph-progress-bar')!.style.width).toBe('20%');
+    expect(banner.querySelector('.uph-activity-dot')!.classList.contains('is-paused')).toBe(false);
+
+    // 头部只看时间（折叠也能看到）
+    const headerProgress = shadow.querySelector<HTMLElement>('.uph-progress-text')!;
+    expect(headerProgress.hidden).toBe(false);
+    expect(headerProgress.textContent).toBe('04:00/20:00');
+
+    // 运行态强制显示学习时长面板，并隐藏空闲设置
+    expect(shadow.querySelector<HTMLElement>('.uph-actions')!.hidden).toBe(true);
+    expect(shadow.querySelector<HTMLElement>('.uph-study-panel')!.hidden).toBe(false);
+    expect(shadow.querySelector<HTMLElement>('.uph-study-presets')!.hidden).toBe(true);
+    expect(shadow.querySelector<HTMLElement>('.uph-study-actions')!.hidden).toBe(true);
+    expect(shadow.querySelector<HTMLElement>('.uph-study-run-actions')!.hidden).toBe(false);
+    expect(
+      shadow.querySelector<HTMLButtonElement>('[data-action="study-pause"]')!.textContent,
+    ).toBe('暂停计时');
+
+    // 暂停：琥珀点 + 前缀 + 按钮文案
+    plan.paused = true;
+    runner.emit();
+    expect(banner.querySelector('.uph-activity-text')!.textContent).toBe(
+      '已暂停：Unit 1 Reading',
+    );
+    expect(banner.querySelector('.uph-activity-dot')!.classList.contains('is-paused')).toBe(true);
+    expect(
+      shadow.querySelector<HTMLButtonElement>('[data-action="study-pause"]')!.textContent,
+    ).toBe('继续计时');
+
+    shadow.querySelector<HTMLButtonElement>('[data-action="study-pause"]')!.click();
+    expect(runner.calls.pauseStudy).toEqual([false]);
+    shadow.querySelector<HTMLButtonElement>('[data-action="study-skip"]')!.click();
+    expect(runner.calls.skipStudy).toBe(1);
+    ui.destroy();
+  });
+
+  it('shows the resume strip only when a stopped plan has remaining time', () => {
+    const { ui, runner, shadow } = mount();
+    shadow.querySelector<HTMLButtonElement>('[data-work-mode="study"]')!.click();
+    const strip = shadow.querySelector<HTMLElement>('.uph-study-resume')!;
+    expect(strip.hidden).toBe(true);
+
+    runner.state.study = makeStudyPlan({
+      segments: [
+        { taskId: 'task-0', targetMs: 600_000, elapsedMs: 240_000 },
+        { taskId: 'task-1', targetMs: 600_000, elapsedMs: 0 },
+      ],
+      elapsedMs: 240_000,
+    });
+    runner.state.studyRunning = false;
+    runner.state.studyCanResume = true;
+    runner.emit();
+
+    expect(strip.hidden).toBe(false);
+    expect(strip.querySelector('.uph-study-resume-text')!.textContent).toBe(
+      '上次进度 04:00 / 20:00（剩 16:00）',
+    );
+    strip.querySelector<HTMLButtonElement>('[data-action="study-resume"]')!.click();
+    expect(runner.calls.resumeStudy).toBe(1);
+
+    runner.state.studyCanResume = true;
+    strip.querySelector<HTMLButtonElement>('[data-action="study-clear"]')!.click();
+    expect(runner.calls.clearStudy).toBe(1);
+    expect(strip.hidden).toBe(true);
+    ui.destroy();
+  });
+
+  it('starts a current-page-only study plan from a player page without selection', () => {
+    const { ui, runner, shadow } = mount();
+    runner.state.pageKind = 'player_v2';
+    runner.state.selectedIds = [];
+    runner.emit();
+    shadow.querySelector<HTMLButtonElement>('[data-work-mode="study"]')!.click();
+
+    const primary = shadow.querySelector<HTMLButtonElement>('[data-action="study-start"]')!;
+    expect(primary.querySelector('.uph-btn-label')!.textContent).toBe('仅挂当前页（30 分钟）');
+    expect(primary.disabled).toBe(false);
+    primary.click();
+    expect(runner.calls.startStudy.at(-1)).toEqual({
+      minutes: 30,
+      ids: [],
+      options: { muteMedia: true, currentPageOnly: true },
+    });
+
+    // 播放器页 + 有勾选：主按钮批量、次级多出「仅挂当前页」
+    runner.state.selectedIds = ['task-0', 'task-1'];
+    runner.emit();
+    expect(primary.querySelector('.uph-btn-label')!.textContent).toBe(
+      '开始学习时长（30 分钟 · 2 题）',
+    );
+    const current = shadow.querySelector<HTMLButtonElement>('[data-action="study-current"]')!;
+    expect(current.hidden).toBe(false);
+    current.click();
+    expect(runner.calls.startStudy.at(-1)).toEqual({
+      minutes: 30,
+      ids: [],
+      options: { muteMedia: true, currentPageOnly: true },
+    });
+
+    // 目录页 + 无勾选：主按钮不可用
+    runner.state.pageKind = 'ucloud_directory';
+    runner.state.selectedIds = [];
+    runner.emit();
+    expect(primary.querySelector('.uph-btn-label')!.textContent).toBe('开始学习时长');
+    expect(primary.disabled).toBe(true);
+    expect(shadow.querySelector<HTMLButtonElement>('[data-action="study-current"]')!.hidden).toBe(
+      true,
+    );
+    ui.destroy();
+  });
+
+  it('locks the dual-mode switch while busy or while a study session runs', () => {
+    const { ui, runner, shadow } = mount();
+    const solveMode = shadow.querySelector<HTMLButtonElement>('[data-work-mode="solve"]')!;
+    const studyMode = shadow.querySelector<HTMLButtonElement>('[data-work-mode="study"]')!;
+    expect(solveMode.disabled).toBe(false);
+    expect(studyMode.disabled).toBe(false);
+
+    // 作答 / 扫描忙碌期间锁定
+    runner.state.busy = true;
+    runner.emit();
+    expect(solveMode.disabled).toBe(true);
+    expect(studyMode.disabled).toBe(true);
+    // 绕过 disabled 直接派发点击也必须被忽略
+    studyMode.dispatchEvent(new ctx.win.MouseEvent('click', { bubbles: true }));
+    expect(ui.layout.workMode).toBe('solve');
+    expect(shadow.querySelector<HTMLElement>('.uph-study-panel')!.hidden).toBe(true);
+
+    // 学习时长运行中（`busy` 已回落）同样锁定
+    runner.state.busy = false;
+    runner.state.operation = null;
+    runner.state.study = makeStudyPlan();
+    runner.state.studyRunning = true;
+    runner.emit();
+    expect(studyMode.disabled).toBe(true);
+    expect(solveMode.disabled).toBe(true);
+    solveMode.dispatchEvent(new ctx.win.MouseEvent('click', { bubbles: true }));
+    expect(ui.layout.workMode).toBe('solve');
+
+    // 会话结束后恢复可切换
+    runner.state.studyRunning = false;
+    runner.emit();
+    expect(solveMode.disabled).toBe(false);
+    expect(studyMode.disabled).toBe(false);
+    studyMode.click();
+    expect(ui.layout.workMode).toBe('study');
+    ui.destroy();
+  });
+
+  it('disables the study start button when the minutes input is cleared or zeroed', () => {
+    const { ui, runner, shadow } = mount();
+    shadow.querySelector<HTMLButtonElement>('[data-work-mode="study"]')!.click();
+    const minutes = shadow.querySelector<HTMLInputElement>('[data-role="study-minutes"]')!;
+    const primary = shadow.querySelector<HTMLButtonElement>('[data-action="study-start"]')!;
+    const meta = shadow.querySelector<HTMLElement>('.uph-study-meta-text')!;
+    expect(primary.disabled).toBe(false);
+
+    const type = (value: string): void => {
+      minutes.value = value;
+      minutes.dispatchEvent(new ctx.win.Event('input', { bubbles: true }));
+      runner.emit();
+    };
+
+    // 清空：不回退到上次保存的 30 分钟，而是判定无效
+    type('');
+    expect(primary.disabled).toBe(true);
+    expect(meta.textContent).toBe('请填写有效的学习时长');
+    expect(primary.querySelector('.uph-btn-label')!.textContent).toBe('开始学习时长');
+    expect(
+      [...shadow.querySelectorAll<HTMLElement>('[data-study-preset]')].every(
+        (chip) => !chip.classList.contains('is-active'),
+      ),
+    ).toBe(true);
+    const callsBefore = runner.calls.startStudy.length;
+    primary.click();
+    expect(runner.calls.startStudy).toHaveLength(callsBefore);
+
+    // 0 同样无效
+    type('0');
+    expect(primary.disabled).toBe(true);
+    expect(meta.textContent).toBe('请填写有效的学习时长');
+
+    // 恢复合法值后重新可用
+    type('45');
+    expect(primary.disabled).toBe(false);
+    expect(meta.textContent).not.toBe('请填写有效的学习时长');
+    expect(meta.textContent).toContain('轮播');
+    expect(primary.querySelector('.uph-btn-label')!.textContent).toBe(
+      '开始学习时长（45 分钟 · 1 题）',
+    );
+
+    // 失焦时把越界输入回写成夹紧后的整数（24 小时 = 1440 分）
+    type('5000');
+    minutes.dispatchEvent(new ctx.win.Event('blur', { bubbles: true }));
+    expect(minutes.value).toBe('1440');
+    ui.destroy();
+  });
+
+  it('keeps the stop button visible while a paused study session is active', () => {
+    const { ui, runner, shadow } = mount();
+    const run = shadow.querySelector<HTMLElement>('.uph-study-run-actions')!;
+    const stop = run.querySelector<HTMLButtonElement>('[data-action="stop-running"]')!;
+    expect(run.hidden).toBe(true);
+    expect(stop.hidden).toBe(true);
+
+    // 学习时长暂停中、`busy` 已回落：停止入口仍然要在
+    runner.state.study = makeStudyPlan({ paused: true });
+    runner.state.studyRunning = true;
+    runner.state.busy = false;
+    runner.emit();
+    expect(run.hidden).toBe(false);
+    expect(stop.hidden).toBe(false);
+    stop.click();
+    expect(runner.calls.stop).toBe(1);
+
+    // 会话结束（无 busy）后隐藏停止入口，并回到自动作答视图
+    runner.state.studyRunning = false;
+    runner.emit();
+    expect(stop.hidden).toBe(true);
+    expect(shadow.querySelector<HTMLElement>('.uph-study-panel')!.hidden).toBe(true);
+    ui.destroy();
   });
 
   it('shows repo title + GitHub link and hides the idle 就绪 status', () => {
@@ -569,7 +1007,7 @@ describe('WorkbenchUI', () => {
     // 1. 旧的「U」字母 logo 已移除
     expect(shadow.querySelector('.uph-logo')).toBeNull();
 
-    // 2. 头部单行：标题、GitHub 徽标、页面类型同处 .uph-brand，没有第二行
+    // 2. 头部单行：标题、GitHub 徽标同处 .uph-brand，没有第二行
     const brand = shadow.querySelector<HTMLElement>('.uph-brand')!;
     expect(brand).toBeTruthy();
     expect(shadow.querySelector('.uph-brand-sub')).toBeNull();
@@ -591,8 +1029,8 @@ describe('WorkbenchUI', () => {
     // 徽标同时带图标与「Github仓库」文案
     expect(link.textContent).toBe('Github仓库');
     expect(link.querySelector('.uph-github-text')?.textContent).toBe('Github仓库');
-    const pageKind = shadow.querySelector<HTMLElement>('[data-role="page-kind"]')!;
-    expect(pageKind.parentElement).toBe(brand);
+    // 拥挤的页面类型胶囊已移除（页面类型仅由页面自身提示）
+    expect(shadow.querySelector('[data-role="page-kind"]')).toBeNull();
 
     // 2b. 版本微标签：贴着标题、同一行、显示 v0.1；版本为空时隐藏
     const versionBadge = shadow.querySelector<HTMLElement>('[data-role="version-badge"]')!;
@@ -614,9 +1052,6 @@ describe('WorkbenchUI', () => {
     expect(statusDot.hidden).toBe(true);
     expect(sep.hidden).toBe(true);
     expect(statusText.textContent).toBe('');
-    // 页面类型始终可见
-    expect(pageKind.hidden).toBe(false);
-    expect(pageKind.textContent).toBeTruthy();
 
     // 4. 非空闲状态重新显示圆点 / 文本 / 分隔符
     runner.state.status = '正在处理';
@@ -1764,10 +2199,8 @@ describe('WorkbenchUI', () => {
         .filter((button) => button.classList.contains('is-primary'))
         .map((button) => String(button.dataset.action));
 
-    // 头部实时页面类型胶囊 + 任务 Tab 数量徽标
-    expect(shadow.querySelector<HTMLElement>('[data-role="page-kind"]')!.textContent).toBe(
-      '课程目录',
-    );
+    // 头部不再渲染页面类型胶囊（拥挤）+ 任务 Tab 数量徽标
+    expect(shadow.querySelector('[data-role="page-kind"]')).toBeNull();
     expect(shadow.querySelector<HTMLElement>('[data-tab="tasks"]')!.textContent).toContain('3');
 
     // 3 个 KPI 指标：已选 1 / 待完成 2 / 已完成 1
@@ -1790,9 +2223,7 @@ describe('WorkbenchUI', () => {
     runner.state.pageKind = 'player_v2';
     runner.emit();
     expect(primaryActions()).toEqual(['quick']);
-    expect(shadow.querySelector<HTMLElement>('[data-role="page-kind"]')!.textContent).toBe(
-      'v2 播放器',
-    );
+    expect(shadow.querySelector('[data-role="page-kind"]')).toBeNull();
 
     // 忙碌时没有任何主按钮：batch 变红并承担「停止处理」
     runner.state.busy = true;
@@ -2085,6 +2516,563 @@ describe('AppRunner', () => {
     win.localStorage.setItem('__token', JSON.stringify({ jwt: 'jwt-live' }));
     runner.refreshPageKind();
     expect(runner.snapshot().status).toBe('就绪');
+    runner.dispose();
+    dom.window.close();
+  });
+
+  it('keeps the login screen in 等待登录 even when an old token remains in storage', async () => {
+    const { win, doc, dom } = createWindow(
+      '<!doctype html><html><body><form><input id="username"><input id="password"></form></body></html>',
+      'https://sso.unipus.cn/sso/login?service=x',
+    );
+    win.localStorage.setItem('__token', JSON.stringify({ jwt: 'stale-token' }));
+    const runner = new AppRunner({
+      win,
+      doc,
+      config: makeConfig(),
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+    });
+
+    await runner.onPageReady();
+    runner.refreshPageKind();
+
+    expect(runner.snapshot().pageKind).toBe('sso');
+    expect(runner.snapshot().status).toBe('等待登录');
+    runner.dispose();
+    dom.window.close();
+  });
+
+  it('keeps the active batch task while an SSO redirect is open', async () => {
+    const { win, doc, dom } = createWindow(
+      '<!doctype html><html><body><form><input id="username"><input id="password"></form></body></html>',
+      'https://sso.unipus.cn/sso/login?service=x',
+    );
+    const session = new SessionStore();
+    session.setTasks([makeTask({ id: 'task-0', is_compulsory: true, status: 'todo' })]);
+    session.startBatch('https://ucloud.unipus.cn/app/cmgt/resource-detail/123');
+    session.setActiveTask('task-0');
+    const runner = new AppRunner({
+      win,
+      doc,
+      session,
+      config: makeConfig(),
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+    });
+
+    await runner.onPageReady();
+
+    expect(runner.snapshot().pageKind).toBe('sso');
+    expect(runner.snapshot().status).toBe('等待登录');
+    expect(session.state.running).toBe(true);
+    expect(session.state.activeTaskId).toBe('task-0');
+    runner.dispose();
+    dom.window.close();
+  });
+
+  it('toggles the background guard while a current-page study session runs', async () => {
+    const { win, doc, dom } = createWindow(
+      '<!doctype html><html><body></body></html>',
+      'https://ucontent.unipus.cn/pc.html?courseResourceId=555#/course-v2:abc',
+    );
+    markDocumentReady(doc);
+    const guard = installBackgroundGuard(win)!;
+    expect(guard).toBeTruthy();
+    guard.allowEvents = true;
+    let clock = 1_000_000;
+    const runner = new AppRunner({
+      win,
+      doc,
+      config: makeConfig(),
+      now: () => clock,
+      sleepFn: async () => {
+        clock += 1000;
+      },
+      studyTickMs: 1,
+      studyFlushMs: 0,
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+    });
+
+    const pending = runner.startStudy(1, [], { currentPageOnly: true });
+    // 进入计时循环前就必须屏蔽后台事件（否则 Tab 切后台会被节流）
+    expect(guard.allowEvents).toBe(false);
+    const result = await pending;
+    expect(result.ok).toBe(true);
+    expect(guard.allowEvents).toBe(true);
+    const snapshot = runner.snapshot();
+    expect(snapshot.study?.kind).toBe('current');
+    expect(snapshot.study?.elapsedMs).toBe(60_000);
+    expect(snapshot.studyRunning).toBe(false);
+    expect(snapshot.studyCanResume).toBe(false);
+    expect(snapshot.logs.some((entry) => entry.message.includes('仅挂当前页'))).toBe(true);
+    runner.dispose();
+    dom.window.close();
+  });
+
+  it('ignores the credit of a sleep / freeze gap in study mode', async () => {
+    const { win, doc, dom } = createWindow(
+      '<!doctype html><html><body></body></html>',
+      'https://ucontent.unipus.cn/pc.html?courseResourceId=555#/course-v2:abc',
+    );
+    markDocumentReady(doc);
+    let clock = 5_000_000;
+    let ticks = 0;
+    const runner = new AppRunner({
+      win,
+      doc,
+      config: makeConfig(),
+      now: () => clock,
+      sleepFn: async () => {
+        ticks += 1;
+        clock += ticks === 5 ? 200_000 : 1000;
+      },
+      studyTickMs: 1,
+      studyFlushMs: 0,
+      studyMaxDeltaMs: 5000,
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+    });
+
+    const result = await runner.startStudy(1, [], { currentPageOnly: true });
+    expect(result.ok).toBe(true);
+    // 要有 60 次 1s 的有效停留；若 200s 跳变被计入只需 6 次
+    expect(ticks).toBeGreaterThanOrEqual(60);
+    expect(runner.snapshot().study?.elapsedMs).toBe(60_000);
+    expect(
+      runner
+        .snapshot()
+        .logs.some((entry) => entry.message.includes('检测到系统休眠或页面冻结')),
+    ).toBe(true);
+    runner.dispose();
+    dom.window.close();
+  });
+
+  it('keeps study time in memory and flushes it on pause / stop', async () => {
+    const { win, doc, dom } = createWindow(
+      '<!doctype html><html><body></body></html>',
+      'https://ucontent.unipus.cn/pc.html?courseResourceId=555#/course-v2:abc',
+    );
+    markDocumentReady(doc);
+    let clock = 9_000_000;
+    const runner = new AppRunner({
+      win,
+      doc,
+      config: makeConfig(),
+      now: () => clock,
+      // 让出一整个宏任务，否则计时循环会在同一个微任务链里直接跑完
+      sleepFn: () => new Promise<void>((resolve) => setTimeout(() => { clock += 1000; resolve(); }, 0)),
+      studyTickMs: 1,
+      // 大到永不自动落盘：只能靠暂停 / 停止 / 卸载触发的显式 flush
+      studyFlushMs: 600_000,
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+    });
+
+    const pending = runner.startStudy(10, [], { currentPageOnly: true });
+    await waitForCondition(() => (runner.snapshot().study?.elapsedMs ?? 0) >= 3000);
+    expect(runner.snapshot().study?.elapsedMs).toBeGreaterThan(0);
+    expect(new SessionStore().state.study?.elapsedMs ?? 0).toBe(0);
+
+    runner.pauseStudy(true);
+    const paused = new SessionStore().state.study!;
+    expect(paused.paused).toBe(true);
+    expect(paused.elapsedMs).toBeGreaterThan(0);
+
+    runner.pauseStudy(false);
+    await waitForCondition(() => (runner.snapshot().study?.elapsedMs ?? 0) > paused.elapsedMs);
+    runner.stop();
+    const stopped = new SessionStore().state.study!;
+    expect(stopped.elapsedMs).toBeGreaterThan(paused.elapsedMs);
+    expect(new SessionStore().running).toBe(false);
+    expect(runner.snapshot().studyCanResume).toBe(true);
+    await pending;
+    runner.dispose();
+    dom.window.close();
+  });
+
+  it('flushes pending study time before dispose', async () => {
+    const { win, doc, dom } = createWindow(
+      '<!doctype html><html><body></body></html>',
+      'https://ucontent.unipus.cn/pc.html?courseResourceId=555#/course-v2:abc',
+    );
+    markDocumentReady(doc);
+    let clock = 12_000_000;
+    const runner = new AppRunner({
+      win,
+      doc,
+      config: makeConfig(),
+      now: () => clock,
+      // 让出一整个宏任务，否则计时循环会在同一个微任务链里直接跑完
+      sleepFn: () => new Promise<void>((resolve) => setTimeout(() => { clock += 1000; resolve(); }, 0)),
+      studyTickMs: 1,
+      studyFlushMs: 600_000,
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+    });
+
+    const pending = runner.startStudy(10, [], { currentPageOnly: true });
+    await waitForCondition(() => (runner.snapshot().study?.elapsedMs ?? 0) >= 3000);
+    expect(new SessionStore().state.study?.elapsedMs ?? 0).toBe(0);
+
+    runner.dispose();
+    const persisted = new SessionStore();
+    expect(persisted.state.study?.elapsedMs).toBeGreaterThan(0);
+    expect(persisted.state.study?.kind).toBe('current');
+    // 当前页计划会在页面重载 / 关闭后保留，可以点「继续上次」
+    expect(persisted.running).toBe(true);
+    await pending;
+    dom.window.close();
+  });
+
+  it('skips an unopenable task in study mode and redistributes its time', async () => {
+    const { win, doc, dom } = createWindow();
+    const session = new SessionStore();
+    session.setTasks([
+      makeTask({ id: 'task-0', l1_title: 'Locked', status: 'todo' }),
+      makeTask({ id: 'task-1', l1_title: 'Openable', status: 'todo' }),
+    ]);
+    const opened: string[] = [];
+    const runner = new AppRunner({
+      win,
+      doc,
+      session,
+      tabId: 'tab-a',
+      config: makeConfig(),
+      openTaskFn: async (task): Promise<OpenTaskResult> => {
+        opened.push(String(task.id));
+        return String(task.id) === 'task-0' ? 'locked' : 'opened';
+      },
+      studyRng: () => 0.5,
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+    });
+
+    const result = await runner.startStudy(3, ['task-0', 'task-1'], { muteMedia: false });
+    expect(result.ok).toBe(true);
+    expect(opened).toEqual(['task-0', 'task-1']);
+    const plan = session.load().study!;
+    expect(plan.currentIndex).toBe(1);
+    expect(plan.segments).toHaveLength(2);
+    expect(plan.segments[0].skipped).toBe(true);
+    expect(plan.segments[0].targetMs).toBe(0);
+    expect(plan.segments[1].targetMs).toBe(180_000);
+    expect(plan.muteMedia).toBe(false);
+    expect(session.state.activeTaskId).toBe('task-1');
+    expect(session.state.failedIds).toEqual([]);
+    expect(
+      runner
+        .snapshot()
+        .logs.some((entry) => entry.message.includes('学习时长模式无法打开任务')),
+    ).toBe(true);
+    runner.stop();
+    runner.dispose();
+    dom.window.close();
+  });
+
+  it('skipStudyTask redistributes the current segment and opens the next task', async () => {
+    const { win, doc, dom } = createWindow();
+    const session = new SessionStore();
+    session.setTasks([
+      makeTask({ id: 'task-0', l1_title: 'First', status: 'todo' }),
+      makeTask({ id: 'task-1', l1_title: 'Second', status: 'todo' }),
+    ]);
+    const opened: string[] = [];
+    const runner = new AppRunner({
+      win,
+      doc,
+      session,
+      tabId: 'tab-a',
+      config: makeConfig(),
+      openTaskFn: async (task): Promise<OpenTaskResult> => {
+        opened.push(String(task.id));
+        return 'opened';
+      },
+      studyRng: () => 0.5,
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+    });
+
+    await runner.startStudy(3, ['task-0', 'task-1']);
+    expect(opened).toEqual(['task-0']);
+    expect(session.load().study?.segments[0].targetMs).toBe(90_000);
+
+    const skipped = runner.skipStudyTask();
+    expect(skipped.ok).toBe(true);
+    await waitForCondition(() => opened.includes('task-1'));
+    expect(opened).toEqual(['task-0', 'task-1']);
+    const after = session.load().study!;
+    expect(after.currentIndex).toBe(1);
+    expect(after.segments[0].targetMs).toBe(0);
+    expect(after.segments[1].targetMs).toBe(180_000);
+    expect(session.state.activeTaskId).toBe('task-1');
+    runner.stop();
+    runner.dispose();
+    dom.window.close();
+  });
+
+  it('resumes a stopped current-page plan from the player page', async () => {
+    const { win, doc, dom } = createWindow(
+      '<!doctype html><html><body></body></html>',
+      'https://ucontent.unipus.cn/pc.html?courseResourceId=555#/course-v2:abc',
+    );
+    markDocumentReady(doc);
+    const session = new SessionStore();
+    session.startCurrentStudy(
+      buildStudyPlan({ kind: 'current', ids: [], totalMs: 60_000 }),
+    );
+    session.claimOwnership('tab-a');
+    session.recordStudyTime(STUDY_CURRENT_TASK_ID, 'tab-a', 30_000);
+    session.stop();
+    expect(session.state.study?.elapsedMs).toBe(30_000);
+
+    let clock = 20_000_000;
+    const runner = new AppRunner({
+      win,
+      doc,
+      session,
+      tabId: 'tab-a',
+      config: makeConfig(),
+      now: () => clock,
+      sleepFn: async () => {
+        clock += 1000;
+      },
+      studyTickMs: 1,
+      studyFlushMs: 0,
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+    });
+
+    const result = await runner.resumeStudy();
+    expect(result.ok).toBe(true);
+    expect(session.state.study?.elapsedMs).toBe(60_000);
+    expect(session.running).toBe(false);
+    runner.dispose();
+    dom.window.close();
+  });
+
+  it('refuses current-page-only study outside player pages', async () => {
+    const { win, doc, dom } = createWindow();
+    const runner = new AppRunner({
+      win,
+      doc,
+      config: makeConfig(),
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+    });
+    const result = await runner.startStudy(5, [], { currentPageOnly: true });
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain('仅挂当前页');
+    expect(runner.session.running).toBe(false);
+    runner.dispose();
+    dom.window.close();
+  });
+
+  it('auto-pauses a study plan on the SSO page and keeps its progress', async () => {
+    const { win, doc, dom } = createWindow(
+      '<!doctype html><html><body><form><input id="username"><input id="password"></form></body></html>',
+      'https://sso.unipus.cn/sso/login?service=x',
+    );
+    const session = new SessionStore();
+    session.setTasks([
+      makeTask({ id: 'task-0', status: 'todo' }),
+      makeTask({ id: 'task-1', status: 'todo' }),
+    ]);
+    session.startBatch(
+      'https://ucloud.unipus.cn/app/cmgt/resource-detail/123',
+      buildStudyPlan({ kind: 'batch', ids: ['task-0', 'task-1'], totalMs: 180_000 }),
+    );
+    session.setActiveTask('task-0');
+    session.claimOwnership('tab-a');
+    session.recordStudyTime('task-0', 'tab-a', 30_000);
+
+    const runner = new AppRunner({
+      win,
+      doc,
+      session,
+      tabId: 'tab-a',
+      config: makeConfig(),
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+    });
+    await runner.onPageReady();
+
+    const state = session.load();
+    expect(runner.snapshot().pageKind).toBe('sso');
+    expect(runner.snapshot().status).toBe('等待登录');
+    expect(state.running).toBe(true);
+    expect(state.study?.paused).toBe(true);
+    expect(state.activeTaskId).toBe('task-0');
+    expect(state.study?.elapsedMs).toBe(30_000);
+    expect(
+      runner
+        .snapshot()
+        .logs.some((entry) => entry.message.includes('学习时长已自动暂停')),
+    ).toBe(true);
+    runner.dispose();
+    dom.window.close();
+  });
+
+  it('keeps an SSO-paused current-page plan paused after a player reload and resumes on unpause', async () => {
+    const { win, doc, dom } = createWindow(
+      '<!doctype html><html><body></body></html>',
+      'https://ucontent.unipus.cn/pc.html?courseResourceId=555#/course-v2:abc',
+    );
+    markDocumentReady(doc);
+    const session = new SessionStore();
+    session.startCurrentStudy(
+      buildStudyPlan({ kind: 'current', ids: [], totalMs: 60_000 }),
+    );
+    session.claimOwnership('tab-a');
+    session.recordStudyTime(STUDY_CURRENT_TASK_ID, 'tab-a', 30_000);
+    session.setStudyPaused(true);
+    let clock = 40_000_000;
+    const runner = new AppRunner({
+      win,
+      doc,
+      session,
+      tabId: 'tab-a',
+      config: makeConfig(),
+      now: () => clock,
+      // 让出一整个宏任务，否则暂停循环会卡在微任务链里饿死测试的定时器
+      sleepFn: () =>
+        new Promise<void>((resolve) =>
+          setTimeout(() => {
+            clock += 1000;
+            resolve();
+          }, 0),
+        ),
+      studyTickMs: 1,
+      studyFlushMs: 600_000,
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+    });
+
+    // 暂停态：页面就绪只接管执行权，不计时也不推进进度
+    void runner.onPageReady();
+    await waitForCondition(() => runner.snapshot().status === '正在处理');
+    await flushMicrotasks();
+    expect(runner.snapshot().study?.paused).toBe(true);
+    expect(runner.snapshot().study?.elapsedMs).toBe(30_000);
+    expect(session.load().study?.elapsedMs).toBe(30_000);
+
+    // 点「继续计时」后无缝接上，直到计划完成
+    runner.pauseStudy(false);
+    await waitForCondition(
+      () => (runner.snapshot().study?.elapsedMs ?? 0) >= 60_000,
+      5000,
+    );
+    expect(session.load().study?.elapsedMs).toBe(60_000);
+    expect(session.load().running).toBe(false);
+    runner.dispose();
+    dom.window.close();
+  });
+
+  it('waits on the directory page while the batch study plan is paused', async () => {
+    const { win, doc, dom } = createWindow();
+    const session = new SessionStore();
+    session.setTasks([
+      makeTask({ id: 'task-0', status: 'todo' }),
+      makeTask({ id: 'task-1', status: 'todo' }),
+    ]);
+    session.startBatch(
+      'https://ucloud.unipus.cn/app/cmgt/resource-detail/20000980824',
+      buildStudyPlan({
+        kind: 'batch',
+        ids: ['task-0', 'task-1'],
+        totalMs: 180_000,
+        jitterRatio: 0,
+      }),
+    );
+    session.setActiveTask('task-0');
+    session.claimOwnership('tab-a');
+    // 第一段记满 → 切片推进，activeTaskId 清空（等待打开 task-1）
+    session.recordStudyTime('task-0', 'tab-a', 200_000);
+    session.setStudyPaused(true);
+
+    const opened: string[] = [];
+    const runner = new AppRunner({
+      win,
+      doc,
+      session,
+      tabId: 'tab-a',
+      config: makeConfig(),
+      openTaskFn: async (task): Promise<OpenTaskResult> => {
+        opened.push(String(task.id));
+        return 'opened';
+      },
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+    });
+
+    await runner.onPageReady();
+    // 暂停中没有自动打开下一题
+    expect(opened).toEqual([]);
+    expect(session.load().study?.paused).toBe(true);
+    expect(session.load().running).toBe(true);
+    expect(runner.snapshot().status).toBe('正在处理');
+    expect(
+      runner
+        .snapshot()
+        .logs.some((entry) => entry.message.includes('学习时长当前处于暂停状态')),
+    ).toBe(true);
+
+    // 点「继续计时」后从目录接力打开下一题
+    runner.pauseStudy(false);
+    await waitForCondition(() => opened.includes('task-1'));
+    expect(opened).toEqual(['task-1']);
+    expect(session.load().study?.paused).toBe(false);
+    runner.dispose();
+    dom.window.close();
+  });
+
+  it('does not keep-alive on the first study tick before the random delay elapses', async () => {
+    const { win, doc, dom } = createWindow(
+      '<!doctype html><html><body></body></html>',
+      'https://ucontent.unipus.cn/pc.html?courseResourceId=555#/course-v2:abc',
+    );
+    markDocumentReady(doc);
+    const start = 50_000_000;
+    let clock = start;
+    const movedAt: number[] = [];
+    doc.body.addEventListener('mousemove', () => movedAt.push(clock));
+    const runner = new AppRunner({
+      win,
+      doc,
+      config: makeConfig(),
+      now: () => clock,
+      sleepFn: async () => {
+        clock += 1000;
+      },
+      studyTickMs: 1,
+      studyFlushMs: 0,
+      studyKeepAliveMinMs: 5000,
+      studyKeepAliveMaxMs: 5000,
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+    });
+
+    const result = await runner.startStudy(1, [], { currentPageOnly: true });
+    expect(result.ok).toBe(true);
+    // 第一轮不能就推动页面：首次保活必须满 5s 之后
+    expect(movedAt.length).toBeGreaterThan(0);
+    expect(movedAt).not.toContain(start);
+    expect(Math.min(...movedAt) - start).toBeGreaterThanOrEqual(5000);
     runner.dispose();
     dom.window.close();
   });

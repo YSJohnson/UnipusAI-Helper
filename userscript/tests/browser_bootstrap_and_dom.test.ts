@@ -12,6 +12,7 @@ import {
   installVirtualMicHook,
   setBackgroundGuardEventAllowance,
   startPopupWatcher,
+  studyPageStatus,
   type SubmitMonitor,
   type VirtualMicController,
 } from '../src/browser/bootstrap';
@@ -51,6 +52,16 @@ function createWindow(html = '<!doctype html><html><body></body></html>', url = 
   const dom = new JSDOM(html, { url });
   const win = dom.window as unknown as Window & typeof globalThis;
   return { win, doc: win.document };
+}
+
+/**
+ * JSDOM 刚构造时 `document.readyState === 'loading'`，而 `studyPageStatus` 会
+ * 如实返回 `waiting`。需要「页面已就绪」语义的用例显式覆写 readyState。
+ */
+function createReadyWindow(html: string, url?: string): TestWindow {
+  const ctx = createWindow(html, url);
+  Object.defineProperty(ctx.doc, 'readyState', { configurable: true, value: 'complete' });
+  return ctx;
 }
 
 function installFakeAudioContext(win: Window & typeof globalThis): {
@@ -535,6 +546,75 @@ describe('popup cleanup', () => {
     expect(doc.getElementById('submit')).toBeTruthy();
   });
 
+  it('auto-closes a learning-deadline notice that mentions a non-scoring submission', () => {
+    const { doc } = createWindow(`
+      <div class="know-box">
+        <div>学习截止时间已过，你可以继续学习，但本次提交得分不计入学习成绩</div>
+        <button class="iKnow">我知道了</button>
+      </div>
+    `);
+    const button = doc.querySelector('button');
+    button?.addEventListener('click', () => button.remove());
+    expect(dismissKnownPopups(doc)).toBe(1);
+    expect(button?.isConnected).toBe(false);
+  });
+
+  it('clicks the idle timeout confirmation whenever its dialog is found', () => {
+    const { doc } = createWindow(`
+      <section class="session-dialog">
+        <header>提示</header>
+        <p>由于你长时间未操作，请点确定继续使用。</p>
+        <button>确定</button>
+      </section>
+    `);
+    const button = doc.querySelector('button');
+    const clicked = vi.fn();
+    button?.addEventListener('click', clicked);
+
+    expect(dismissKnownPopups(doc)).toBe(1);
+    expect(clicked).toHaveBeenCalledOnce();
+  });
+
+  it('does not click a different confirmation dialog that only says 确定', () => {
+    const { doc } = createWindow(`
+      <section class="session-dialog">
+        <p>确定要提交本次作业吗？</p>
+        <button>确定</button>
+      </section>
+    `);
+    const clicked = vi.fn();
+    doc.querySelector('button')?.addEventListener('click', clicked);
+
+    expect(dismissKnownPopups(doc)).toBe(0);
+    expect(clicked).not.toHaveBeenCalled();
+  });
+
+  it('never auto-clicks 是否提交 / 提交后不可修改 confirmations', () => {
+    const first = createWindow(`
+      <div class="ant-modal-confirm" role="dialog">
+        <div class="ant-modal-body">是否提交本次作业？</div>
+        <div class="ant-modal-confirm-btns">
+          <button class="ant-btn-primary">确定</button>
+        </div>
+      </div>
+    `);
+    const firstClick = vi.fn();
+    first.doc.querySelector('button')?.addEventListener('click', firstClick);
+    expect(dismissKnownPopups(first.doc)).toBe(0);
+    expect(firstClick).not.toHaveBeenCalled();
+
+    const second = createWindow(`
+      <div class="ant-modal" role="dialog">
+        <div>提交后不可修改，是否继续？</div>
+        <button>提交</button>
+      </div>
+    `);
+    const secondClick = vi.fn();
+    second.doc.querySelector('button')?.addEventListener('click', secondClick);
+    expect(dismissKnownPopups(second.doc)).toBe(0);
+    expect(secondClick).not.toHaveBeenCalled();
+  });
+
   it('starts and stops the watcher', async () => {
     vi.useFakeTimers();
     try {
@@ -583,6 +663,158 @@ describe('popup cleanup', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+// --------------------------------------------------------------------------- //
+// 学习时长页面状态
+// ---------------------------------------------------------------------------
+
+describe('studyPageStatus', () => {
+  it('waits while the document is still loading or shows a full-page spinner', () => {
+    const { doc } = createReadyWindow('<div>content</div>');
+    expect(studyPageStatus(null)).toBe('waiting');
+    expect(studyPageStatus(doc)).toBe('ready');
+
+    const spinner = createReadyWindow(
+      '<div class="ant-spin ant-spin-spinning"></div><div>content</div>',
+    );
+    expect(studyPageStatus(spinner.doc)).toBe('waiting');
+
+    const mask = createReadyWindow('<div class="el-loading-mask"></div>');
+    expect(studyPageStatus(mask.doc)).toBe('waiting');
+
+    // 隐藏的遮罩不算
+    const hiddenMask = createReadyWindow(
+      '<div class="el-loading-mask" style="display:none"></div>',
+    );
+    expect(studyPageStatus(hiddenMask.doc)).toBe('ready');
+  });
+
+  it('returns confirm for a dangerous dialog and never clicks it', () => {
+    const { doc } = createReadyWindow(`
+      <div class="ant-modal-confirm" role="dialog">
+        <div class="ant-modal-body">确定要提交本次作业吗？还有 2 题未作答</div>
+        <div class="ant-modal-confirm-btns">
+          <button class="ant-btn-primary">确定</button>
+        </div>
+      </div>
+    `);
+    const clicked = vi.fn();
+    doc.querySelector('button')?.addEventListener('click', clicked);
+    expect(studyPageStatus(doc)).toBe('confirm');
+    expect(clicked).not.toHaveBeenCalled();
+  });
+
+  it('dismisses the idle-timeout dialog and the safe learning notice', () => {
+    const idle = createReadyWindow(`
+      <section class="session-dialog">
+        <p>由于你长时间未操作，请点确定继续使用。</p>
+        <button>确定</button>
+      </section>
+    `);
+    const continueStudy = vi.fn();
+    idle.doc.querySelector('button')?.addEventListener('click', continueStudy);
+    expect(studyPageStatus(idle.doc)).toBe('ready');
+    expect(continueStudy).toHaveBeenCalledOnce();
+
+    const notice = createReadyWindow(`
+      <div class="know-box">
+        <div>学习截止时间已过，你可以继续学习，但本次提交得分不计入学习成绩</div>
+        <button class="iKnow">我知道了</button>
+      </div>
+    `);
+    const dismissed = vi.fn();
+    notice.doc.querySelector('button')?.addEventListener('click', dismissed);
+    expect(studyPageStatus(notice.doc)).toBe('ready');
+    expect(dismissed).toHaveBeenCalledOnce();
+  });
+
+  it('auto-plays media and falls back to muted playback when rejected', async () => {
+    const { doc } = createReadyWindow('<video id="clip" src="https://cdn.test/a.mp4"></video>');
+    const video = doc.querySelector('video')!;
+    let attempts = 0;
+    (video as unknown as { play: () => Promise<void> }).play = () => {
+      attempts += 1;
+      return attempts === 1
+        ? Promise.reject(new Error('NotAllowedError'))
+        : Promise.resolve();
+    };
+    Object.defineProperty(video, 'paused', { configurable: true, value: true });
+    Object.defineProperty(video, 'ended', { configurable: true, value: false });
+
+    expect(studyPageStatus(doc, { muteMedia: true })).toBe('ready');
+    expect(video.muted).toBe(true);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(attempts).toBe(2);
+    expect(video.muted).toBe(true);
+  });
+
+  it('auto-plays a hidden <audio> source but never a hidden <video>', async () => {
+    const { doc } = createReadyWindow(`
+      <video id="hidden-video" style="display:none" src="https://cdn.test/a.mp4"></video>
+      <audio id="hidden-audio" style="display:none">
+        <source src="https://cdn.test/a.mp3" />
+      </audio>
+    `);
+    const video = doc.getElementById('hidden-video') as HTMLVideoElement;
+    const audio = doc.getElementById('hidden-audio') as HTMLAudioElement;
+    const play = (element: HTMLMediaElement) => {
+      const spy = vi.fn(() =>
+        Promise.reject(new Error('NotAllowedError')) as Promise<void>,
+      );
+      Object.defineProperty(element, 'paused', { configurable: true, value: true });
+      Object.defineProperty(element, 'ended', { configurable: true, value: false });
+      (element as unknown as { play: () => Promise<void> }).play = spy;
+      return spy;
+    };
+    const videoPlay = play(video);
+    const audioPlay = play(audio);
+
+    expect(studyPageStatus(doc)).toBe('ready');
+    // 隐藏的 <video> 不唤醒（不计入学习时长）
+    expect(videoPlay).not.toHaveBeenCalled();
+    expect(video.muted).toBe(false);
+    // 隐藏但有播放源的 <audio> 仍自动播放，被拒后静音重试
+    expect(audioPlay).toHaveBeenCalledTimes(1);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(audioPlay).toHaveBeenCalledTimes(2);
+    expect(audio.muted).toBe(true);
+  });
+
+  it('keepAlive dispatches mousemove without clicking any button', () => {
+    const { win, doc } = createReadyWindow(
+      '<button id="danger">确定</button><div style="height:4000px"></div>',
+    );
+    const clicked = vi.fn();
+    doc.querySelector('button')?.addEventListener('click', clicked);
+    const moves: string[] = [];
+    doc.body.addEventListener('mousemove', () => moves.push('body'));
+    const scrolls: number[] = [];
+    // JSDOM 没有布局引擎，`scrollHeight` 恒为 0：显式声明「页面可滚动」
+    Object.defineProperty(doc.documentElement, 'scrollHeight', {
+      configurable: true,
+      value: 4000,
+    });
+    Object.defineProperty(win, 'scrollBy', {
+      configurable: true,
+      value: (_x: number, y: number) => scrolls.push(y),
+    });
+
+    expect(studyPageStatus(doc, { keepAlive: true })).toBe('ready');
+    expect(moves).toEqual(['body']);
+    expect(clicked).not.toHaveBeenCalled();
+    expect(scrolls).toEqual([48]);
+
+    // 交替方向反向滚动
+    expect(studyPageStatus(doc, { keepAlive: true })).toBe('ready');
+    expect(scrolls).toEqual([48, -48]);
+
+    // 不带 keepAlive 时完全不产生事件
+    expect(studyPageStatus(doc)).toBe('ready');
+    expect(moves).toEqual(['body', 'body']);
   });
 });
 

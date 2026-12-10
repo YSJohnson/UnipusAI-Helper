@@ -28,7 +28,8 @@ import { gmRequestArrayBuffer } from '../core/gm';
 import { openIdFromToken, readLiveToken } from '../api/token';
 import { Logger } from '../core/logger';
 import { sleep } from '../core/py';
-import { installVirtualMicHook, setBackgroundGuardEventAllowance } from '../browser/bootstrap';
+import { installVirtualMicHook, setBackgroundGuardEventAllowance, studyPageStatus } from '../browser/bootstrap';
+import type { StudyPageStatus, StudyPageStatusOptions } from '../browser/bootstrap';
 import {
   scanTasks,
   type ScanTasksOptions,
@@ -78,7 +79,15 @@ import type {
   UserConfig,
   WorkbenchOperation,
 } from '../types/models';
-import { SessionStore, type SelectTasksMode } from './sessionStore';
+import {
+  SessionStore,
+  buildStudyPlan,
+  studyCurrentSegment,
+  studyRemainingSegmentMs,
+  STUDY_CURRENT_TASK_ID,
+  type SelectTasksMode,
+  type StudyPlan,
+} from './sessionStore';
 
 export type RunnerStatus =
   | '就绪'
@@ -90,6 +99,11 @@ export type RunnerStatus =
   | '等待登录';
 
 export interface AppSnapshot {
+  /** 学习时长计划（含尚未落盘的实时进度）。 */
+  study?: StudyPlan | null;
+  studyRunning?: boolean;
+  /** 是否有可以继续的未完成学习时长进度。 */
+  studyCanResume?: boolean;
   version: string;
   pageKind: PageKind;
   status: RunnerStatus;
@@ -229,6 +243,20 @@ export interface AppRunnerOptions {
   bridgePingTimeoutMs?: number;
   /** `ping` 重试间隔（默认 400ms）。 */
   bridgePingPollMs?: number;
+  /** 学习时长模式的轮询间隔（真实浏览器默认 1000ms）。 */
+  studyTickMs?: number;
+  /** 学习时长模式的落盘节流间隔（真实浏览器默认 5000ms）。 */
+  studyFlushMs?: number;
+  /** 单次 tick 允许计入的最长时间，超出视为休眠 / 冻结（默认 10000ms）。 */
+  studyMaxDeltaMs?: number;
+  /** 页面长时间 `waiting` 后自动跳过当前段的超时（默认 30000ms）。 */
+  studyWaitTimeoutMs?: number;
+  /** 保活最小间隔（默认 25000ms）。 */
+  studyKeepAliveMinMs?: number;
+  /** 保活最大间隔（默认 45000ms）。 */
+  studyKeepAliveMaxMs?: number;
+  /** 学习时长随机源（测试可注入固定序列）。 */
+  studyRng?: () => number;
 }
 
 interface SolveTaskResult {
@@ -281,6 +309,12 @@ const DEFAULT_BRIDGE_PING_POLL_MS = 400;
 const BRIDGE_SOLVE_TIMEOUT_MS = 30 * 60 * 1000;
 /** 页面结构快照跨 iframe 调用超时（软失败，不阻塞导出）。 */
 const BRIDGE_DUMP_STRUCTURE_TIMEOUT_MS = 5000;
+const DEFAULT_STUDY_TICK_MS = 1000;
+const DEFAULT_STUDY_FLUSH_MS = 5000;
+const DEFAULT_STUDY_MAX_DELTA_MS = 10_000;
+const DEFAULT_STUDY_WAIT_TIMEOUT_MS = 30_000;
+const DEFAULT_STUDY_KEEPALIVE_MIN_MS = 25_000;
+const DEFAULT_STUDY_KEEPALIVE_MAX_MS = 45_000;
 
 const PAGE_LABELS: Record<PageKind, string> = {
   sso: '单点登录页',
@@ -725,6 +759,14 @@ export class AppRunner {
   private readonly _bridgePingTimeoutMs: number;
   private readonly _bridgePingPollMs: number;
   private readonly _bridgeHostOption: FrameBridgeHost | null | undefined;
+  private readonly _nowFn: () => number;
+  private readonly _studyTickMs: number;
+  private readonly _studyFlushMs: number;
+  private readonly _studyMaxDeltaMs: number;
+  private readonly _studyWaitTimeoutMs: number;
+  private readonly _studyKeepAliveMinMs: number;
+  private readonly _studyKeepAliveMaxMs: number;
+  private readonly _studyRng: () => number;
   private readonly _session: SessionStore;
   private readonly _logger: Logger;
   private readonly _unsubscribeLogger: () => void;
@@ -751,6 +793,15 @@ export class AppRunner {
   private _relayTimer: ReturnType<typeof setInterval> | null = null;
   private _relayBusy = false;
   private _retryNavigationPending = false;
+
+  /** 尚未落盘的学习时长（按 tick 在内存累加，避免每 tick 写 GM 存储）。 */
+  private _pendingStudyTaskId = '';
+  private _pendingStudyMs = 0;
+  private _lastStudyFlushAt = 0;
+  /** 用户点了「跳过本题」：不污染 `_stopRequested`，交给计时循环自行善后。 */
+  private _studySkipRequested = false;
+  /** 计时循环是否正在运行（决定跳过请求是循环内处理还是直接续跑）。 */
+  private _studyLoopActive = false;
   /** #5：`onPageReady` 幂等键（pageKind + href + activeTaskId），防止路由复检重复拉起同一任务。 */
   private _pageReadyKey = '';
   private _pageReadyBusy = false;
@@ -813,6 +864,26 @@ export class AppRunner {
       Math.trunc(options.bridgePingPollMs ?? DEFAULT_BRIDGE_PING_POLL_MS),
     );
     this._bridgeHostOption = options.bridgeHost;
+    this._nowFn = options.now ?? (() => Date.now());
+    this._studyTickMs = Math.max(1, Math.trunc(options.studyTickMs ?? DEFAULT_STUDY_TICK_MS));
+    this._studyFlushMs = Math.max(0, Math.trunc(options.studyFlushMs ?? DEFAULT_STUDY_FLUSH_MS));
+    this._studyMaxDeltaMs = Math.max(
+      1,
+      Math.trunc(options.studyMaxDeltaMs ?? DEFAULT_STUDY_MAX_DELTA_MS),
+    );
+    this._studyWaitTimeoutMs = Math.max(
+      0,
+      Math.trunc(options.studyWaitTimeoutMs ?? DEFAULT_STUDY_WAIT_TIMEOUT_MS),
+    );
+    this._studyKeepAliveMinMs = Math.max(
+      0,
+      Math.trunc(options.studyKeepAliveMinMs ?? DEFAULT_STUDY_KEEPALIVE_MIN_MS),
+    );
+    this._studyKeepAliveMaxMs = Math.max(
+      this._studyKeepAliveMinMs,
+      Math.trunc(options.studyKeepAliveMaxMs ?? DEFAULT_STUDY_KEEPALIVE_MAX_MS),
+    );
+    this._studyRng = options.studyRng ?? Math.random;
     this.version = options.version ?? defaultVersion();
     this._config = validateConfig(options.config ?? loadConfig());
 
@@ -1021,7 +1092,7 @@ export class AppRunner {
    * 「等待登录」涓点恢复：检测到实时登录态或用户主动操作时回到「就绪」。
    */
   private _recoverFromWaitingLogin(userInitiated: boolean): boolean {
-    if (this._status !== '等待登录') return false;
+    if (this._status !== '等待登录' || this._pageKind === 'sso') return false;
     if (!userInitiated) {
       let token = '';
       try {
@@ -1043,8 +1114,19 @@ export class AppRunner {
     const activeTask = state.tasks.find(
       (task) => String(task.id) === state.activeTaskId,
     );
+    const study = this._studySnapshotPlan(state.study);
+    const studyRunning = Boolean(state.running && state.study);
     return {
       version: this.version,
+      study,
+      studyRunning,
+      studyCanResume: Boolean(
+        !studyRunning &&
+          study &&
+          study.elapsedMs > 0 &&
+          study.elapsedMs < study.totalMs &&
+          study.currentIndex < study.segments.length,
+      ),
       pageKind: this._pageKind,
       status: this._status,
       busy: this._operation !== null,
@@ -1106,6 +1188,69 @@ export class AppRunner {
   }
 
   // ----------------------------------------------------------------------- //
+  // 学习时长时间累积
+  // ----------------------------------------------------------------------- //
+
+  /** 快照用的学习时长计划：把内存里尚未落盘的时长叠加到当前分段上。 */
+  private _studySnapshotPlan(plan: StudyPlan | null | undefined): StudyPlan | null {
+    if (!plan) return null;
+    const clone: StudyPlan = {
+      ...plan,
+      ids: [...plan.ids],
+      segments: plan.segments.map((segment) => ({ ...segment })),
+    };
+    const pending = Math.max(0, Math.trunc(this._pendingStudyMs));
+    if (pending <= 0) return clone;
+    const segment = clone.segments[clone.currentIndex];
+    if (!segment) return clone;
+    const credit = Math.min(
+      pending,
+      Math.max(0, segment.targetMs - segment.elapsedMs),
+      Math.max(0, clone.totalMs - clone.elapsedMs),
+    );
+    segment.elapsedMs += credit;
+    clone.elapsedMs = Math.min(clone.totalMs, clone.elapsedMs + credit);
+    return clone;
+  }
+
+  /** 把一段 tick 时长累加到内存（不写 GM 存储）。 */
+  private _accumulateStudyTime(id: string, deltaMs: number): void {
+    const delta = Math.max(0, Math.round(Number(deltaMs) || 0));
+    if (delta <= 0) return;
+    if (this._pendingStudyTaskId && this._pendingStudyTaskId !== id) {
+      this._flushPendingStudyTime();
+    }
+    if (this._pendingStudyMs === 0) this._lastStudyFlushAt = this._nowFn();
+    this._pendingStudyTaskId = id;
+    this._pendingStudyMs += delta;
+  }
+
+  /** 把内存里的学习时长落盘，并返回本次落盘是否结束了当前段 / 整个计划。 */
+  private _flushPendingStudyTime(): { segmentDone: boolean; planDone: boolean } {
+    const pending = this._pendingStudyMs;
+    const taskId = this._pendingStudyTaskId;
+    this._pendingStudyMs = 0;
+    this._pendingStudyTaskId = '';
+    this._lastStudyFlushAt = this._nowFn();
+    if (pending <= 0 || !taskId) return { segmentDone: false, planDone: false };
+    return this._session.recordStudyTime(taskId, this.tabId, pending);
+  }
+
+  /** 本次保活的随机间隔（`[min, max)`）。 */
+  private _nextStudyKeepAliveDelay(): number {
+    const span = Math.max(0, this._studyKeepAliveMaxMs - this._studyKeepAliveMinMs);
+    return this._studyKeepAliveMinMs + Math.round(this._studyRng() * span);
+  }
+
+  private _taskTitle(id: string): string {
+    if (id === STUDY_CURRENT_TASK_ID) {
+      return String(this._session.state.study?.currentTitle || '当前页面');
+    }
+    const task = this._session.state.tasks.find((item) => String(item.id) === id);
+    return String(task?.l1_title || task?.display || id);
+  }
+
+  // ----------------------------------------------------------------------- //
   // 页面生命周期
   // ----------------------------------------------------------------------- //
 
@@ -1144,6 +1289,11 @@ export class AppRunner {
     this._logger.info(`页面就绪：${label}`);
 
     if (this._pageKind === 'sso') {
+      // 登录页：学习时长必须暂停计时（但保留 running / activeTaskId，登录后可续）
+      if (this._session.running && this._session.state.study) {
+        this._session.setStudyPaused(true);
+        this._logger.warn('检测到登录页，学习时长已自动暂停，重新登录后可继续');
+      }
       this.setStatus('等待登录');
       return;
     }
@@ -1167,6 +1317,18 @@ export class AppRunner {
         }
       }
       if (this._session.running && this._session.mode === 'batch') {
+        // 暂停中的学习时长计划绝不自动打开下一题：否则会在用户明确暂停后继续
+        // 跳转页面。只把本页接成「处理中」占位，等用户点「继续计时」。
+        if (this._session.state.study?.paused) {
+          if (!this._ownedByOtherTab()) {
+            this._claimOwnership();
+            this._ensureRunOperation();
+            this._status = '正在处理';
+            this._logger.warn('学习时长当前处于暂停状态，点击「继续计时」恢复');
+            this.notify();
+          }
+          return;
+        }
         // P0-4：跳回目录的播放器标签页与原目录页可能同时存在。若执行权已在别的
         // 标签页手上，本页只渲染最新状态，不抢锁、不启重复接力。
         if (this._ownedByOtherTab()) {
@@ -1180,6 +1342,23 @@ export class AppRunner {
     }
 
     if (PLAYER_KINDS.has(this._pageKind)) {
+      const studyPlan = this._session.state.study;
+      if (this._session.running && studyPlan?.kind === 'current') {
+        // 当前页计时在刷新 / 路由重载后恢复：重新抢回执行权并接着计时。
+        // 暂停态同样进循环：`_studyCurrentTask` 的 `plan.paused` 分支只等待、
+        // 不计时也不探测 DOM，用户点「继续计时」后无缝接上。
+        if (!this._claimOwnership()) {
+          this._logger.info('学习时长执行权在其他标签页，本页仅同步状态');
+          this.notify();
+          return;
+        }
+        this._ensureRunOperation();
+        this._status = '正在处理';
+        this.notify();
+        setBackgroundGuardEventAllowance(this._win, false);
+        await this._studyCurrentTask(STUDY_CURRENT_TASK_ID);
+        return;
+      }
       if (this._session.running && this._session.mode === 'batch') {
         const state = this._session.state;
         if (state.activeTaskId) {
@@ -1379,8 +1558,12 @@ export class AppRunner {
   async startBatch(): Promise<RunnerActionResult> {
     if (this._disposed) return { ok: false, error: '工作台已关闭' };
     this.refreshPageKind();
+    if (this._pageKind === 'sso') {
+      this.setStatus('等待登录');
+      return { ok: false, error: '请先完成登录，登录后会继续当前任务' };
+    }
     this._recoverFromWaitingLogin(true);
-    if (this._operation) return { ok: false, error: '当前操作进行中' };
+    if (this._operation || (this._session.running && this._session.state.study)) return { ok: false, error: '当前操作进行中' };
     if (!this._session.selectedIds.length) {
       const message = '请先选择至少一项任务';
       this._logger.warn(message);
@@ -1446,6 +1629,8 @@ export class AppRunner {
     } catch {
       // ignore
     }
+    // 停止 / 跳转 / 关闭前先把内存里的学习时长落盘，否则本轮进度白跑
+    this._flushPendingStudyTime();
     const frame = this._activeFrameWindow;
     if (this._bridgeHost && frame) {
       void this._bridgeHost
@@ -1463,6 +1648,270 @@ export class AppRunner {
     this._logger.warn('已请求停止当前操作');
     this.notify();
     return { ok: true };
+  }
+
+  // ----------------------------------------------------------------------- //
+  // 学习时长
+  // ----------------------------------------------------------------------- //
+
+  /**
+   * 启动「学习时长」计划。
+   *
+   * - `currentPageOnly`：只挂当前播放器页面，不返回目录；
+   * - 否则按目录已选题目切段，先回目录逐题打开，段内只计时不作答。
+   */
+  async startStudy(
+    minutes: number,
+    ids?: string[],
+    options?: { muteMedia?: boolean; currentPageOnly?: boolean },
+  ): Promise<RunnerActionResult> {
+    if (this._disposed) return { ok: false, error: '工作台已关闭' };
+    this.refreshPageKind();
+    if (this._pageKind === 'sso') {
+      this.setStatus('等待登录');
+      return { ok: false, error: '请先完成登录，登录后可开始学习时长' };
+    }
+    this._recoverFromWaitingLogin(true);
+    const state = this._session.load();
+    if (this._operation || state.running) return { ok: false, error: '当前操作进行中' };
+    const totalMs = Math.round(Number(minutes) * 60_000);
+    if (!Number.isSafeInteger(totalMs) || totalMs < 1000) {
+      const message = '请填写有效的学习时长（至少 1 分钟）';
+      this._logger.warn(message);
+      return { ok: false, error: message };
+    }
+    this._error = '';
+    this._stopRequested = false;
+    this._studySkipRequested = false;
+    this._pendingStudyMs = 0;
+    this._pendingStudyTaskId = '';
+    const muteMedia = options?.muteMedia !== false;
+
+    if (options?.currentPageOnly) {
+      if (!PLAYER_KINDS.has(this._pageKind)) {
+        const message = '当前页面不支持「仅挂当前页」，请先进入题目播放器页面';
+        this._logger.warn(message);
+        return { ok: false, error: message };
+      }
+      const plan = buildStudyPlan({
+        kind: 'current',
+        ids: [STUDY_CURRENT_TASK_ID],
+        totalMs,
+        muteMedia,
+        currentTitle:
+          String(this._doc?.title ?? '').trim() ||
+          PAGE_LABELS[this._pageKind] ||
+          '当前页面',
+      });
+      if (!this._claimOwnership()) {
+        const message = '另一个标签页正在执行，请稍后重试';
+        this._logger.warn(message);
+        return { ok: false, error: message };
+      }
+      this._session.startCurrentStudy(plan);
+      this._ensureRunOperation();
+      this._status = '正在处理';
+      this._logger.info(
+        `开始学习时长（仅挂当前页）：共 ${Math.round(plan.totalMs / 60_000)} 分钟`,
+      );
+      this.notify();
+      setBackgroundGuardEventAllowance(this._win, false);
+      await this._studyCurrentTask(STUDY_CURRENT_TASK_ID);
+      return { ok: true };
+    }
+
+    const rawIds = ids?.length ? ids : state.selectedIds;
+    const chosen = new Set(rawIds.map((value) => String(value)));
+    // 保留目录顺序，避免计划按调用方传入的任意顺序切段
+    const queue = state.tasks
+      .filter((task) => chosen.has(String(task.id)))
+      .map((task) => String(task.id));
+    if (!queue.length) {
+      const message = '请先选择至少一项任务';
+      this._logger.warn(message);
+      return { ok: false, error: message };
+    }
+    const directoryUrl = this._directoryUrl();
+    if (!directoryUrl) {
+      const message = '无法定位课程目录地址，请先扫描任务或从目录页开始';
+      this._logger.error(message);
+      this._status = '需要检查';
+      this._error = message;
+      this.notify();
+      return { ok: false, error: message };
+    }
+    const plan = buildStudyPlan({
+      kind: 'batch',
+      ids: queue,
+      totalMs,
+      muteMedia,
+      rng: this._studyRng,
+    });
+    if (!this._claimOwnership()) {
+      const message = '另一个标签页正在执行，请稍后重试';
+      this._logger.warn(message);
+      return { ok: false, error: message };
+    }
+    this._session.startBatch(directoryUrl, plan);
+    this._ensureRunOperation();
+    this._status = '正在处理';
+    const uniqueCount = new Set(plan.segments.map((segment) => segment.taskId)).size;
+    const rounds = uniqueCount ? Math.max(1, Math.round(plan.segments.length / uniqueCount)) : 1;
+    const hint =
+      plan.segments.length > queue.length
+        ? `（时长较长，分 ${rounds} 轮轮播）`
+        : uniqueCount < queue.length
+          ? `（题目较多，已均匀抽取 ${uniqueCount} 题）`
+          : '';
+    this._logger.info(
+      `开始学习时长计划：共 ${Math.round(plan.totalMs / 60_000)} 分钟，` +
+        `${plan.segments.length} 段${hint}`,
+    );
+    this.notify();
+    if (this._pageKind === 'ucloud_directory') {
+      await this._resumeFromDirectory();
+    } else {
+      this._logger.info(`返回课程目录开始学习时长：${directoryUrl}`);
+      this._navigate(directoryUrl);
+    }
+    return { ok: true };
+  }
+
+  /** 继续上次未完成的学习时长进度。 */
+  async resumeStudy(): Promise<RunnerActionResult> {
+    if (this._disposed) return { ok: false, error: '工作台已关闭' };
+    const state = this._session.load();
+    if (this._operation || state.running) return { ok: false, error: '当前操作进行中' };
+    const plan = state.study;
+    if (!plan || plan.elapsedMs >= plan.totalMs || plan.currentIndex >= plan.segments.length) {
+      return { ok: false, error: '没有可以继续的学习时长进度' };
+    }
+    this.refreshPageKind();
+    if (this._pageKind === 'sso') {
+      this.setStatus('等待登录');
+      return { ok: false, error: '请先完成登录，登录后可继续学习时长' };
+    }
+    this._error = '';
+    this._stopRequested = false;
+    this._studySkipRequested = false;
+    this._pendingStudyMs = 0;
+    this._pendingStudyTaskId = '';
+
+    if (plan.kind === 'current') {
+      if (!PLAYER_KINDS.has(this._pageKind)) {
+        const message = '请先进入题目播放器页面再继续当前页计时';
+        this._logger.warn(message);
+        return { ok: false, error: message };
+      }
+      if (!this._claimOwnership()) {
+        const message = '另一个标签页正在执行，请稍后重试';
+        this._logger.warn(message);
+        return { ok: false, error: message };
+      }
+      this._session.resumeStudyPlan();
+      this._ensureRunOperation();
+      this._status = '正在处理';
+      this._logger.info('继续上次学习时长（仅挂当前页）');
+      this.notify();
+      setBackgroundGuardEventAllowance(this._win, false);
+      await this._studyCurrentTask(STUDY_CURRENT_TASK_ID);
+      return { ok: true };
+    }
+
+    const directoryUrl = state.directoryUrl || this._directoryUrl();
+    if (!directoryUrl) {
+      const message = '无法定位课程目录地址，请先扫描任务或从目录页开始';
+      this._logger.error(message);
+      return { ok: false, error: message };
+    }
+    if (!this._claimOwnership()) {
+      const message = '另一个标签页正在执行，请稍后重试';
+      this._logger.warn(message);
+      return { ok: false, error: message };
+    }
+    this._session.resumeStudyPlan(directoryUrl);
+    this._ensureRunOperation();
+    this._status = '正在处理';
+    this._logger.info(`继续上次学习时长：剩余 ${plan.segments.length - plan.currentIndex} 段`);
+    this.notify();
+    if (this._pageKind === 'ucloud_directory') {
+      await this._resumeFromDirectory();
+    } else {
+      this._navigate(directoryUrl);
+    }
+    return { ok: true };
+  }
+
+  pauseStudy(paused: boolean): void {
+    if (this._disposed) return;
+    this._flushPendingStudyTime();
+    this._session.setStudyPaused(paused);
+    if (paused) this._logger.warn('学习时长已暂停');
+    else this._logger.info('学习时长已继续');
+    // 暂停时计时循环仍在原地等待（既不累计时间也不探测页面），所以「继续」
+    // 只在本页已经没有循环在手时才需要重新接棒。
+    if (
+      !paused &&
+      this._session.running &&
+      this._session.state.study &&
+      !this._studyLoopActive
+    ) {
+      this.refreshPageKind();
+      const plan = this._session.state.study;
+      if (plan.kind === 'current' && PLAYER_KINDS.has(this._pageKind)) {
+        if (this._claimOwnership()) {
+          this._ensureRunOperation();
+          this._status = '正在处理';
+          setBackgroundGuardEventAllowance(this._win, false);
+          void this._studyCurrentTask(STUDY_CURRENT_TASK_ID);
+        }
+      } else if (plan.kind === 'batch' && this._pageKind === 'ucloud_directory') {
+        void this._resumeFromDirectory();
+      } else if (
+        plan.kind === 'batch' &&
+        PLAYER_KINDS.has(this._pageKind) &&
+        this._session.state.activeTaskId
+      ) {
+        void this._runActiveBatchTask();
+      }
+    }
+    this.notify();
+  }
+
+  /** 跳过当前分段，并把未用完的时长重新分摊给后续题目。 */
+  skipStudyTask(): RunnerActionResult {
+    if (this._disposed) return { ok: false, error: '工作台已关闭' };
+    this._session.load();
+    if (!this._session.running || !this._session.state.study) {
+      return { ok: false, error: '学习时长计划未在运行' };
+    }
+    const current = studyCurrentSegment(this._session.state.study);
+    this._flushPendingStudyTime();
+    const result = this._session.skipCurrentStudySegment();
+    this._logger.warn(
+      `已跳过当前题目，剩余 ${result.remainingSegments} 段，` +
+        `重新分摊 ${Math.round(result.redistributedMs / 1000)} 秒`,
+    );
+    if (current) this._logger.log(`跳过：${this._taskTitle(current.taskId)}`, 'info');
+    if (this._studyLoopActive) {
+      // 计时循环下一轮会集中善后（flush → 续跑 / 收尾）
+      this._studySkipRequested = true;
+    } else if (!result.hasNext) {
+      this._finishBatch('学习时长计划完成');
+      return { ok: true };
+    } else if (this._pageKind === 'ucloud_directory') {
+      // 目录页上没有计时循环在手，直接接棒打开下一题
+      void this._resumeFromDirectory();
+    }
+    this.notify();
+    return { ok: true };
+  }
+
+  /** 清空已停止的学习时长计划。 */
+  clearStudyPlan(): void {
+    if (this._disposed || this._session.running) return;
+    this._session.clearStudyPlan();
+    this.notify();
   }
 
   private _ensureRunOperation(): void {
@@ -1526,6 +1975,34 @@ export class AppRunner {
           opened = true;
           this._logger.info(`已打开任务：${task.l1_title || task.display}`);
           break;
+        }
+        if (this._session.state.study && !signal?.aborted) {
+          if (result === 'not_ready') {
+            // 目录还没渲染完：暂停计划但保留进度，等用户加载后点「继续」
+            this._session.setStudyPaused(true);
+            const message = '课程目录未加载完成，已保留学习时长进度，请等待加载后点击继续';
+            this._error = message;
+            this._status = '需要检查';
+            this._logger.error(message);
+            this._stopHeartbeat();
+            this._stopRelay();
+            this._session.stop();
+            this._operation = null;
+            this._abort = null;
+            this._stopRequested = false;
+            setBackgroundGuardEventAllowance(this._win, true);
+            this.notify();
+            return;
+          }
+          // `locked` / `not_opened` / `skipped`：跳过该题并把时长分摊给后续题目
+          const skipRes = this._session.skipCurrentStudySegment(taskId);
+          this._logger.warn(
+            '学习时长模式无法打开任务，已跳过并将剩余时长分摊给后续题目：' +
+              (task.l1_title || task.display),
+          );
+          if (skipRes.hasNext) continue;
+          this._finishBatch('学习时长计划中断：剩余题目均无法打开', 'error');
+          return;
         }
         if (result === 'not_ready') {
           // 目录还没渲染完：绝不能取消勾选，交给用户等页面加载后重试
@@ -1594,6 +2071,11 @@ export class AppRunner {
 
   private _nextBatchTask(): CatalogTask | null {
     const state = this._session.state;
+    if (state.study) {
+      const segment = studyCurrentSegment(state.study);
+      if (!segment) return null;
+      return state.tasks.find((task) => String(task.id) === segment.taskId) ?? null;
+    }
     const selected = new Set(state.selectedIds);
     const failed = new Set(state.failedIds);
     const candidates = state.tasks.filter((task) => {
@@ -1645,8 +2127,14 @@ export class AppRunner {
         const activeTask = state.tasks.find(
           (task) => String(task.id) === state.activeTaskId,
         );
+        // 学习时长计划的任务可能不在选中的列表里（`__current__` / 轮播段），
+        // 只要它是当前分段的任务就仍算有效，避免接力看门狗与计时会话撞车。
+        const studyExpected = state.study
+          ? studyCurrentSegment(state.study)?.taskId === state.activeTaskId
+          : false;
         const stillSelected =
-          Boolean(activeTask) && state.selectedIds.includes(state.activeTaskId);
+          (Boolean(activeTask) && state.selectedIds.includes(state.activeTaskId)) ||
+          studyExpected;
         if (stillSelected && !state.failedIds.includes(state.activeTaskId)) {
           // 看门狗：activeTaskId 长时间无进展且没有其他活跃标签页持有时清空重试
           const stale =
@@ -1681,7 +2169,7 @@ export class AppRunner {
       this.notify();
       return;
     }
-    if (!this._session.selectedIds.includes(String(task.id))) {
+    if (!this._session.state.study && !this._session.selectedIds.includes(String(task.id))) {
       this._logger.warn('当前任务已完成或未勾选，跳过并继续下一项');
       this._session.setActiveTask('');
       this._ensureRunOperation();
@@ -1728,6 +2216,12 @@ export class AppRunner {
     this._ensureRunOperation();
     this._status = '正在处理';
     this.notify();
+    if (this._session.state.study) {
+      // 学习时长不计时作答：不能屏蔽后台事件以外的任何东西，但要先开后台守卫
+      setBackgroundGuardEventAllowance(this._win, false);
+      await this._studyCurrentTask(String(task.id));
+      return;
+    }
     // P1-3：任务执行期间屏蔽后台可见性事件；stop/批次结束/dispose 时恢复。
     setBackgroundGuardEventAllowance(this._win, false);
 
@@ -1889,6 +2383,174 @@ export class AppRunner {
       this.notify();
       return;
     }
+  }
+
+  /**
+   * 学习时长计时循环：轮询页面状态 → 累加有效停留时长 → 分段结束后续跑下一题。
+   *
+   * 计时只在 `ready` 状态下累计，并容忍三种异常：
+   * - 页面长时间 `waiting`（加载超时）→ 跳过该段并重新分摊时长；
+   * - 出现需要人工确认的危险弹窗 → 自动暂停并提示；
+   * - 系统休眠 / 页面冻结造成的时间跳跃 → 只记录警告，不计入挂起时段。
+   */
+  private async _studyCurrentTask(id: string): Promise<void> {
+    this._studyLoopActive = true;
+    let last: number | null = null;
+    let waitingSince: number | null = null;
+    // 进入页面不要立刻保活：第一轮只做状态探测，等满一个随机间隔再动鼠标 / 滚动。
+    let nextKeepAliveAt = this._nowFn() + this._nextStudyKeepAliveDelay();
+    try {
+      while (!this._disposed && !this._abort?.signal.aborted) {
+        const state = this._session.load();
+        const plan = state.study;
+        if (!state.running || !plan || state.ownerTabId !== this.tabId) return;
+
+        // 1) 用户手动「跳过本题」
+        if (this._studySkipRequested) {
+          this._studySkipRequested = false;
+          this._flushPendingStudyTime();
+          this._advanceStudyPlan();
+          return;
+        }
+
+        // 2) 当前段已经记满（`recordStudyTime` 会清空 activeTaskId）
+        if (!plan.paused && state.activeTaskId !== id) {
+          this._flushPendingStudyTime();
+          this._advanceStudyPlan();
+          return;
+        }
+
+        // 3) 暂停：既不累计时间也不探测页面（避免误点弹窗）
+        if (plan.paused) {
+          this._flushPendingStudyTime();
+          last = null;
+          waitingSince = null;
+          nextKeepAliveAt = 0;
+          this.notify();
+          await this._sleepFn(this._studyTickMs);
+          continue;
+        }
+
+        // 4) 探测页面状态（v3 外壳通过桥接询问内容页）
+        let status: StudyPageStatus = 'waiting';
+        const kind = this.refreshPageKind();
+        if (PLAYER_KINDS.has(kind)) {
+          const now = this._nowFn();
+          // 刚从暂停恢复（`nextKeepAliveAt` 被重置为 0）时也要先等一个间隔，
+          // 避免「继续计时」的瞬间就滚动 / 移动鼠标。
+          if (nextKeepAliveAt === 0) {
+            nextKeepAliveAt = now + this._nextStudyKeepAliveDelay();
+          }
+          const keepAlive = now >= nextKeepAliveAt;
+          const payload: StudyPageStatusOptions = {
+            muteMedia: plan.muteMedia,
+            keepAlive,
+          };
+          status = studyPageStatus(this._doc, payload);
+          if (status === 'ready' && kind === 'player_v3_shell') {
+            const frame = findPublishIframe(this._doc);
+            status = 'waiting';
+            if (frame?.contentWindow) {
+              try {
+                const remote = await this._ensureBridgeHost()?.call<StudyPageStatus>(
+                  frame.contentWindow,
+                  'studyPage',
+                  payload,
+                  { timeoutMs: 1600 },
+                );
+                status = remote ?? 'waiting';
+              } catch {
+                // 内容页尚未就绪：保持 waiting 等下一轮
+              }
+            }
+          }
+          if (status === 'ready' && keepAlive) {
+            nextKeepAliveAt = this._nowFn() + this._nextStudyKeepAliveDelay();
+          }
+        }
+        if (this._disposed || this._abort?.signal.aborted) return;
+
+        // 5) 危险确认弹窗：暂停计时并提示用户处理
+        if (status === 'confirm') {
+          this._flushPendingStudyTime();
+          last = null;
+          waitingSince = null;
+          this._session.setStudyPaused(true);
+          this._logger.warn('页面出现确认弹窗，学习时长已自动暂停，请处理后点击继续计时');
+          this.notify();
+          await this._sleepFn(this._studyTickMs);
+          continue;
+        }
+
+        const now = this._nowFn();
+        if (status === 'ready') {
+          waitingSince = null;
+          if (last !== null) {
+            const delta = now - last;
+            if (delta > this._studyMaxDeltaMs) {
+              // 休眠 / 冻结期间的时间不能算作学习时长
+              this._logger.warn('检测到系统休眠或页面冻结，已跳过挂起时段');
+            } else if (delta > 0) {
+              this._accumulateStudyTime(id, delta);
+            }
+          }
+          last = now;
+          if (
+            now - this._lastStudyFlushAt >= this._studyFlushMs ||
+            studyRemainingSegmentMs(plan) - this._pendingStudyMs <= 0
+          ) {
+            const flushed = this._flushPendingStudyTime();
+            if (flushed.segmentDone) {
+              this._logger.success(`本题停留完成：${this._taskTitle(id)}`);
+              this._advanceStudyPlan();
+              return;
+            }
+          }
+        } else {
+          last = null;
+          if (waitingSince === null) waitingSince = now;
+          if (
+            plan.kind === 'batch' &&
+            waitingSince !== null &&
+            now - waitingSince >= this._studyWaitTimeoutMs
+          ) {
+            this._flushPendingStudyTime();
+            const skip = this._session.skipCurrentStudySegment();
+            this._logger.warn('当前页面加载超时，已跳过并分摊剩余时长');
+            if (!skip.hasNext) {
+              this._finishBatch('学习时长计划中断：页面加载超时', 'error');
+              return;
+            }
+            this._advanceStudyPlan();
+            return;
+          }
+        }
+
+        this.notify();
+        await this._sleepFn(this._studyTickMs);
+      }
+    } finally {
+      this._studyLoopActive = false;
+      // 退出前把尚未落盘的时长写入会话（stop / dispose 前已 flush 时这里是空操作）
+      this._flushPendingStudyTime();
+    }
+  }
+
+  /** 当前段结束后：还有下一段就回目录继续，否则收尾。 */
+  private _advanceStudyPlan(): void {
+    if (!this._session.running) {
+      this._operation = null;
+      this._abort = null;
+      this._stopHeartbeat();
+      setBackgroundGuardEventAllowance(this._win, true);
+      this.notify();
+      return;
+    }
+    if (!this._nextBatchTask()) {
+      this._finishBatch('学习时长计划完成');
+      return;
+    }
+    this._continueAfterTask();
   }
 
   private _continueAfterTask(): void {
@@ -2152,15 +2814,17 @@ export class AppRunner {
     } catch {
       // ignore
     }
+    // 页面卸载 / 跳转前先把内存里的学习时长落盘
+    this._flushPendingStudyTime();
     this._stopHeartbeat();
     this._stopRelay();
     // P1-3：页面卸载/跳转前恢复原始事件监听（小程序/表单校验需要 blur）。
     setBackgroundGuardEventAllowance(this._win, true);
-    if (this._session.mode === 'quick') {
+    if (this._session.mode === 'quick' && !this._session.state.study) {
       // 单页任务无需跨页续跑，关闭页面时直接清理运行态
       this._session.stop();
     } else {
-      // 批量任务保留 running / 勾选，供新标签页或下次打开续跑
+      // 批量 / 学习时长保留 running / 勾选 / 进度，供新标签页或下次打开续跑
       this._session.releaseOwnership(this.tabId);
     }
     this._bridgeLogOff?.();
@@ -3211,6 +3875,14 @@ export function attachIframeWorker(
   bridge.registerHandler('captureScope', () => {
     if (!pageDoc) throw new Error('无法定位当前文档');
     return scopePayload(captureTaskScope(pageDoc, pageWin));
+  });
+  bridge.registerHandler('studyPage', (payload) => {
+    const record = asRecord(payload);
+    const options: StudyPageStatusOptions = {
+      muteMedia: record?.muteMedia === true,
+      keepAlive: record?.keepAlive === true,
+    };
+    return studyPageStatus(pageDoc, options);
   });
 
   // 顶层「导出页面结构快照」：跨域外壳页通过 RPC 取子页面的 v3 结构与 sanitizedHtml
