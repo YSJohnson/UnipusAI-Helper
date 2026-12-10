@@ -1312,6 +1312,25 @@ describe('navigator submit safety', () => {
     expect(messages.some((message) => message.includes('页面无反应'))).toBe(true);
   });
 
+  it('does not report a failed click when directory teardown interrupts verification', async () => {
+    const { win, doc } = createWindow(`
+      <div class="taskItemInnerLayout"><span class="taskTypeName">Practicing</span></div>
+    `);
+    const controller = new AbortController();
+    const { messages, logger } = makeLogger();
+    await expect(openCatalogTask(makeTask({ l1_title: 'Practicing' }), {
+      doc,
+      win,
+      logger,
+      signal: controller.signal,
+      click: () => {
+        win.dispatchEvent(new win.Event('pagehide'));
+        controller.abort();
+      },
+    })).resolves.toBe('skipped');
+    expect(messages.some((message) => message.includes('页面无反应'))).toBe(false);
+  });
+
   it('treats a pagehide event as a confirmed open even if the signal aborts', async () => {
     // 同标签页跳转：浏览器先发 `pagehide`（runner.dispose 随后 abort），
     // 这必须优先于 `signal.aborted` 判定为已打开，否则 `activeTaskId` 会被误清空。

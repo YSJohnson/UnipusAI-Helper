@@ -666,6 +666,8 @@ export async function openCatalogTask(
   });
   if (clickError) return 'skipped';
   if (!verifyResult) {
+    // 目录卸载或用户停止会中止轮询，此时不能把中断当成点击超时。
+    if (options.signal?.aborted) return 'skipped';
     const classText = String(target.element.getAttribute('class') ?? '').trim();
     const captureNote = win
       ? (win as { __unipusOpenCapture?: OpenCaptureState }).__unipusOpenCapture
