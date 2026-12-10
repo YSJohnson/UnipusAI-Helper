@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="website/public/favicon.svg" alt="UnipusAI-Helper 图标" width="100" height="100" />
+</p>
+
 <h1 align="center">UnipusAI-Helper</h1>
 
 <p align="center">

@@ -64,21 +64,17 @@ export const readmeBadges: readonly ReadmeBadge[] = [
     href: site.releasesUrl,
   },
   {
-    alt: 'Manager Tampermonkey | ScriptCat',
-    src: 'https://img.shields.io/badge/manager-Tampermonkey%20%7C%20ScriptCat-43B02A',
-  },
-  {
-    alt: 'Python 3.9+',
-    src: 'https://img.shields.io/badge/python-3.9+-3776AB',
-  },
-  {
-    alt: 'API OpenAI Compatible',
-    src: 'https://img.shields.io/badge/api-OpenAI%20Compatible-111111',
-  },
-  {
     alt: 'License AGPLv3',
     src: 'https://img.shields.io/badge/license-AGPLv3-blue.svg',
     href: site.licenseUrl,
+  },
+  {
+    alt: 'Release 下载量',
+    src: 'https://img.shields.io/github/downloads/YSJohnson/UnipusAI-Helper/total?label=Release%20%E4%B8%8B%E8%BD%BD%E9%87%8F&color=brightgreen',
+  },
+  {
+    alt: 'jsDelivr 加载量',
+    src: 'https://img.shields.io/jsdelivr/gh/hy/YSJohnson/UnipusAI-Helper?label=jsDelivr%20%E5%8A%A0%E8%BD%BD%E9%87%8F&color=blue',
   },
 ];
 
