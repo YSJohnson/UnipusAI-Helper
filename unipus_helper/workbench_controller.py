@@ -16,7 +16,8 @@ from types import SimpleNamespace
 from .browser import quit_driver as close_browser_driver
 from .course_catalog import CourseCatalogMixin
 from .task_grading import selectable_task
-from .update_check import start_update_check
+from .paths import PROJECT_ROOT
+from .update_check import build_update_plan, start_update_check
 
 
 def log_level(message):
@@ -154,10 +155,21 @@ class WorkbenchController(CourseCatalogMixin):
                                   on_result=self._set_update_result)
 
     def _set_update_result(self, result):
+        plan = build_update_plan(PROJECT_ROOT)
         with self._lock:
             self._update = {"available": True,
                             "latestVersion": str(result.get("version", "")),
-                            "updateUrl": str(result.get("url", ""))}
+                            "updateUrl": str(result.get("url", "")),
+                            "projectDir": plan["projectDir"],
+                            "commands": list(plan["commands"]),
+                            "commandText": plan["commandText"],
+                            "hint": plan["hint"],
+                            "manual": plan["mode"] != "git"}
+
+    def update_command_text(self):
+        """返回可直接粘贴执行的更新命令（手动下载时为空白）。"""
+        with self._lock:
+            return str(self._update.get("commandText", ""))
 
     def test_api(self):
         with self._lock:
@@ -296,6 +308,10 @@ class WorkbenchController(CourseCatalogMixin):
                 "updateAvailable": bool(self._update.get("available")),
                 "latestVersion": self._update.get("latestVersion", ""),
                 "updateUrl": self._update.get("updateUrl", ""),
+                "updateDir": self._update.get("projectDir", ""),
+                "updateCommandText": self._update.get("commandText", ""),
+                "updateHint": self._update.get("hint", ""),
+                "updateManual": bool(self._update.get("manual")),
                 "ready": self._ready, "busy": self._operation is not None, "operation": self._operation,
                 "status": self._status, "error": self._error,
                 "excludeUngraded": self._exclude_ungraded, "debug": bool(self._globals.get("DEBUG_MODE")),

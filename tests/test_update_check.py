@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import tempfile
 import threading
 import unittest
+from pathlib import Path
 
 from unipus_helper import update_check
 
@@ -156,6 +158,55 @@ class UpdateCheckTests(unittest.TestCase):
         self.assertTrue(done.wait(3), "后台更新检查未在预期时间内完成")
         self.assertEqual(len(received), 1)
         self.assertEqual(received[0]["version"], "3.9.21")
+
+
+class UpdatePlanTests(unittest.TestCase):
+    """更新命令只做本地生成，不访问网络。"""
+
+    @staticmethod
+    def make_repo(tmp):
+        root = Path(tmp)
+        (root / ".git").mkdir()
+        return str(root)
+
+    def test_git_repo_plan_matches_readme_update_flow(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.make_repo(tmp)
+            plan = update_check.build_update_plan(root, git_installed=True)
+            self.assertEqual(plan["mode"], "git")
+            self.assertEqual(plan["commands"][0], 'cd "%s"' % root)
+            self.assertEqual(plan["commands"][1], "git pull")
+            self.assertIn("pip install -r requirements.txt", plan["commands"][2])
+            self.assertEqual(plan["commandText"], "\n".join(plan["commands"]))
+            self.assertEqual(plan["projectDir"], root)
+            self.assertEqual(plan["repoUrl"], update_check.REPO_URL)
+
+    def test_copy_text_has_no_ui_wording(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = update_check.build_update_plan(self.make_repo(tmp), git_installed=True)
+            self.assertNotIn("发现新版本", plan["commandText"])
+            self.assertNotIn("请", plan["commandText"])
+            self.assertNotIn(update_check.REPO_URL, plan["commandText"])
+            for line in plan["commandText"].splitlines():
+                self.assertTrue(line.strip())
+                self.assertFalse(line.lstrip().startswith("#"))
+
+    def test_non_git_directory_falls_back_to_manual_download(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = update_check.build_update_plan(tmp, git_installed=True)
+            self.assertEqual(plan["mode"], "manual")
+            self.assertEqual(plan["commands"], [])
+            self.assertEqual(plan["commandText"], "")
+            self.assertEqual(plan["hint"], "当前不是 git 仓库，请手动下载新版本")
+
+    def test_missing_git_falls_back_without_git_commands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = update_check.build_update_plan(self.make_repo(tmp), git_installed=False)
+            self.assertEqual(plan["mode"], "manual")
+            self.assertEqual(plan["commands"], [])
+            self.assertEqual(plan["commandText"], "")
+            self.assertIn("git", plan["hint"])
+            self.assertIn("请手动下载新版本", plan["hint"])
 
 
 if __name__ == "__main__":  # pragma: no cover

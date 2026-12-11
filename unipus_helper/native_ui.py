@@ -667,6 +667,15 @@ class NativeBridge(QObject):
         self._notice = "运行日志已复制"
         self.noticeChanged.emit()
 
+    @Slot(result=bool)
+    def copyUpdateCommand(self):
+        """把更新命令写入系统剪贴板；手动下载场景没有命令时返回 False。"""
+        text = self.controller.update_command_text()
+        if not text:
+            return False
+        QGuiApplication.clipboard().setText(text)
+        return True
+
     @Slot()
     def refresh(self, force=False):
         state = self.controller.snapshot()

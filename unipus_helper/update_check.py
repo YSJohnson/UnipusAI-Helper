@@ -9,8 +9,13 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
+import sys
 import threading
 import urllib.request
+from pathlib import Path
+
+from .paths import PROJECT_ROOT
 
 GITHUB_REPO = "YSJohnson/UnipusAI-Helper"
 REPO_URL = "https://github.com/" + GITHUB_REPO
@@ -112,6 +117,49 @@ def fetch_latest_version(opener=None, timeout=DEFAULT_TIMEOUT):
     if unavailable:
         raise UpdateUnavailable("；".join(reasons))
     raise RuntimeError("；".join(reasons) or "无法获取最新版本")
+
+
+def _venv_python():
+    """与 README 的启动方式保持一致：Windows 用 .venv\\Scripts，macOS 用 .venv/bin。"""
+    return r".venv\Scripts\python.exe" if sys.platform.startswith("win") else ".venv/bin/python"
+
+
+def build_update_plan(project_dir=None, git_installed=None, is_git_repo=None):
+    """生成与实际分发方式匹配的更新指引，不访问网络。
+
+    本项目桌面版只通过源码分发（README 的 git clone + venv 流程），没有 EXE 安装包；
+    因此目录是 git 仓库且系统有 git 时给源码更新命令，否则改为手动下载新版本。
+    """
+    root = Path(project_dir or PROJECT_ROOT).expanduser()
+    if is_git_repo is None:
+        is_git_repo = (root / ".git").exists()
+    if git_installed is None:
+        git_installed = shutil.which("git") is not None
+
+    plan = {
+        "projectDir": str(root),
+        "repoUrl": REPO_URL,
+        "mode": "manual",
+        "commands": [],
+        "commandText": "",
+        "hint": "",
+        "isGitRepo": bool(is_git_repo),
+        "gitInstalled": bool(git_installed),
+    }
+    if not is_git_repo:
+        plan["hint"] = "当前不是 git 仓库，请手动下载新版本"
+        return plan
+    if not git_installed:
+        plan["hint"] = "未检测到 git 命令，请手动下载新版本"
+        return plan
+    commands = [
+        'cd "%s"' % root,
+        "git pull",
+        _venv_python() + " -m pip install -r requirements.txt",
+    ]
+    plan.update(mode="git", commands=commands, commandText="\n".join(commands),
+                hint="在项目目录中依次执行；依赖没有变化时可跳过 pip install")
+    return plan
 
 
 def check_for_update(current_version, enabled=True, opener=None, timeout=DEFAULT_TIMEOUT, logger=None):
