@@ -1256,9 +1256,12 @@ class UnitSelectionTests(QuietTests):
         solver, container, tab = self.selected_solver()
         solver.driver.execute_script.return_value = [
             {'index': 0, 'name': 'Practicing', 'section': 'Collocation', 'status': '已锁定'}]
-        with patch.object(m, 'WebDriverWait') as wait, patch.object(m, 'select_course_unit'):
+        with patch.object(m, 'WebDriverWait') as wait, \
+                patch.object(m, 'select_course_unit') as unit_switch:
             wait.return_value.until.return_value = container
             self.assertEqual(m.AISolver._process_selected_tab(solver, tab, 1, 2, 'Chapter', 'directory'), 'error')
+        # 先等目录状态加载完成，避免把加载占位「已锁定」误判为真锁
+        self.assertEqual(unit_switch.call_args.kwargs.get('settle_timeout'), 3.0)
         solver._process_tab_with_accumulation.assert_not_called()
 
     def test_process_selected_tab_passes_settle_timeout_and_waits_for_placeholder_locked_status(self):
