@@ -233,6 +233,8 @@ describe('courseCatalog', () => {
   });
 
   it('classifies pages and detects publish frames', () => {
+    expect(classifyPage('https://sso.unipus.cn/sso/login?service=https%3A%2F%2Fucloud.unipus.cn')).toBe('sso');
+    expect(classifyPage('https://sso.unipus.cn/')).toBe('sso');
     expect(classifyPage('https://uai.unipus.cn/sso/index.html?service=x')).toBe('sso');
     expect(classifyPage('https://sso.unipus.cn/sso/login?service=x')).toBe('sso');
     expect(classifyPage('https://ucontent.unipus.cn/cas-auth/login?next=x')).toBe('sso');

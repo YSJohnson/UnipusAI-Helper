@@ -92,8 +92,18 @@ export function installRouteWatcher(
   let handling = false;
   let recheckTimer: ReturnType<typeof setInterval> | null = null;
   let recheckLeft = 0;
-  /** 已经为哪个 pageKind 补调过 `onPageReady()`，避免重复触发。 */
-  let handledKind: string = runner.pageKind;
+  const currentRouteKey = (kind: string): string => {
+    let href = '';
+    try {
+      href = String(win.location?.href ?? '');
+    } catch {
+      href = '';
+    }
+    return `${kind}|${href}`;
+  };
+
+  /** 已经处理过的 `pageKind|href`，避免同一路由重复触发，同时支持同类型切页与往返复用。 */
+  let handledKey: string = currentRouteKey(runner.pageKind);
 
   const stopRecheck = (): void => {
     if (recheckTimer !== null) {
@@ -103,16 +113,24 @@ export function installRouteWatcher(
     recheckLeft = 0;
   };
 
-  const runPageReady = (kind: string): void => {
-    handledKind = kind;
-    void runner.onPageReady();
+  const syncRoute = (): boolean => {
+    const kind = runner.refreshPageKind();
+    const key = currentRouteKey(kind);
+    if (!shouldRunPageReady(kind)) {
+      handledKey = key;
+      return false;
+    }
+    if (key !== handledKey) {
+      handledKey = key;
+      void runner.onPageReady();
+      return true;
+    }
+    return false;
   };
 
   const recheckTick = (): void => {
     try {
-      const kind = runner.refreshPageKind();
-      if (kind !== handledKind && shouldRunPageReady(kind)) {
-        runPageReady(kind);
+      if (syncRoute()) {
         stopRecheck();
         return;
       }
@@ -141,11 +159,7 @@ export function installRouteWatcher(
     if (handling) return;
     handling = true;
     try {
-      const before = runner.pageKind;
-      const after = runner.refreshPageKind();
-      if (after !== before && shouldRunPageReady(after)) {
-        runPageReady(after);
-      }
+      syncRoute();
     } catch {
       // 路由感知失败不能影响主流程
     } finally {

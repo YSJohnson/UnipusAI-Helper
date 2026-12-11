@@ -462,4 +462,54 @@ describe('AppRunner · SPA 路由变化', () => {
       dom.window.close();
     }
   });
+
+  it('triggers onPageReady on same-kind SPA switches and round-trip async mounts without duplicating unchanged routes', async () => {
+    setGmAdapterForTest(null);
+    resetGmMemoryForTest();
+    const dom = new JSDOM('<!doctype html><html><body></body></html>', {
+      url: 'https://ucloud.unipus.cn/app/cmgt/resource-detail/101',
+    });
+    const win = dom.window as unknown as BrowserHarness['win'];
+    const capture: GmCapture = { menus: new Map(), requests: [], store: new Map() };
+    injectGmGlobals(win, capture);
+
+    const runner = new AppRunner({ win, doc: dom.window.document });
+    const watcher = installRouteWatcher(win, runner, {
+      recheckIntervalMs: 10,
+      recheckAttempts: 30,
+    });
+    const onReady = vi.spyOn(runner, 'onPageReady').mockResolvedValue(undefined);
+    try {
+      expect(runner.pageKind).toBe('ucloud_directory');
+
+      // 同 URL replaceState 不重复触发
+      win.history.replaceState({}, '', '/app/cmgt/resource-detail/101');
+      expect(onReady).toHaveBeenCalledTimes(0);
+
+      // 同类型目录页切到另一门课：ucloud_directory → ucloud_directory
+      win.history.pushState({}, '', '/app/cmgt/resource-detail/202');
+      expect(runner.pageKind).toBe('ucloud_directory');
+      expect(onReady).toHaveBeenCalledTimes(1);
+
+      // 离开到 /home（ucloud_home），随后在同一路径下异步挂载目录容器
+      win.history.pushState({}, '', '/home');
+      expect(runner.pageKind).toBe('ucloud_home');
+      expect(onReady).toHaveBeenCalledTimes(1);
+
+      const dir = win.document.createElement('div');
+      dir.className = 'unitTabScrollContainer';
+      win.document.body.appendChild(dir);
+
+      const deadline = Date.now() + 2000;
+      while (onReady.mock.calls.length < 2 && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(runner.pageKind).toBe('ucloud_directory');
+      expect(onReady).toHaveBeenCalledTimes(2);
+    } finally {
+      watcher.dispose();
+      runner.dispose();
+      dom.window.close();
+    }
+  });
 });
