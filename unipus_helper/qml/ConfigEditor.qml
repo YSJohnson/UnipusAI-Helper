@@ -52,6 +52,7 @@ ApplicationWindow {
                       "screenshot": screenshotCheck.checked,
                       "answer_api_enabled": answerApiCheck.checked,
                       "update_check": updateCheck.checked,
+                      "discussion_auto_comment": discussionCheck.checked,
                       "skip_record_mode": skipRecordCombo.currentValue || "off"}
         for (let i = 0; i < fields.count; ++i) {
             let row = fields.itemAt(i)
@@ -378,6 +379,15 @@ ApplicationWindow {
                                 Layout.fillWidth: true; spacing: 4
                                 UiCheck { id: answerApiCheck; objectName: "field_answer_api_enabled"; text: "启用官方答案接口（实验性）"; checked: configEditor.values.answer_api_enabled !== false; Layout.fillWidth: true }
                                 UiText { text: "默认开启。客观题优先使用平台官方答案，主观题仍由 AI 作答，未命中或异常时自动回落。可与「目标正确率」配合使用，控分更准确。"; color: Theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                            }
+                        }
+                        RowLayout {
+                            Layout.fillWidth: true; spacing: 16
+                            UiText { Layout.preferredWidth: 150; text: "讨论区自动评论"; color: Theme.secondary; font.pixelSize: 13 }
+                            ColumnLayout {
+                                Layout.fillWidth: true; spacing: 4
+                                UiCheck { id: discussionCheck; objectName: "field_discussion_auto_comment"; text: "自动在讨论区发布一条 AI 英文评论"; checked: window.configBool(configEditor.values.discussion_auto_comment, false); Layout.fillWidth: true }
+                                UiText { text: "默认关闭。开启后进入讨论任务时由 AI 生成英文评论并发布；同一任务只发一次，已发过的会跳过。"; color: Theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                             }
                         }
                     }
