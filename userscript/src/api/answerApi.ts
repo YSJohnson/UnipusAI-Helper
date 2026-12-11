@@ -317,10 +317,6 @@ export function validateAnswerApiHost(
 // 解密 / 展平
 // --------------------------------------------------------------------------- //
 
-function reprString(value: string): string {
-  return `'${value.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
-}
-
 /** `decrypt_answers`：AES-128-ECB + ZeroPadding + JSON。 */
 export function decryptAnswers(data: string, k: string): AnswerItem[] {
   if (typeof data !== 'string' || !data.startsWith(CIPHER_PREFIX)) {
@@ -328,9 +324,7 @@ export function decryptAnswers(data: string, k: string): AnswerItem[] {
   }
   const key = utf8Encode(KEY_PREFIX + String(k ?? ''));
   if (key.length !== 16) {
-    throw new AnswerApiError(
-      `AES 密钥长度异常（${key.length} 字节），k=${reprString(String(k ?? ''))}`,
-    );
+    throw new AnswerApiError(`AES 密钥长度异常（${key.length} 字节）`);
   }
   let raw: Uint8Array;
   try {
@@ -1245,7 +1239,7 @@ export class OfficialAnswerProvider {
       return '官方答案接口已关闭';
     }
     if (!this.active) return `官方答案接口未命中（${this.reason}）`;
-    return `官方答案接口就绪：${this.instance}/${this.node}，${this.items.length} 个大题，游标 ${this._cursor}，k=${this.k}`;
+    return `官方答案接口就绪：${this.instance}/${this.node}，${this.items.length} 个大题，游标 ${this._cursor}`;
   }
 
   /** 父端/编排器可随时补上合法 openId（下次 `prepare()` 生效）。 */

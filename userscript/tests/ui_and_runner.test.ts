@@ -1534,6 +1534,56 @@ describe('WorkbenchUI', () => {
     ui.destroy();
   });
 
+  it('redacts credential material from v2 and v3 structure snapshots', () => {
+    const apiSecret = 'sk-live-snapshot-secret-123';
+    const tencentSecretId = 'AKID-tencent-secret-456';
+    const ticket = 'ST-private-ticket-789';
+    const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyMTIzIn0.sigValueXYZ';
+    const fixtures = [
+      {
+        pageKind: 'player_v2',
+        url: 'https://ucloud.unipus.cn/app?ticket=' + ticket,
+        html:
+          '<div class="layout-container"><div class="question-common-abs-directions">' +
+          '<a href="https://cdn.unipus.cn/a.mp3?sign=' + ticket + '" data-auth="' + apiSecret + '">' +
+          'Bearer ' + jwt + '</a></div></div>',
+      },
+      {
+        pageKind: 'player_v3_frame',
+        url: 'https://ipub.unipus.cn/learner/course-v3/abc?ticket=' + ticket,
+        html:
+          '<div id="' + apiSecret + '" data-ipublish-question-group-type="single_choice_group">' +
+          '<div data-question-id="' + tencentSecretId + '"><p>Bearer ' + jwt + '</p>' +
+          '<iframe src="https://bbs.unipus.cn/embed?ticket=' + ticket + '"></iframe></div></div>',
+      },
+    ];
+
+    for (const fixture of fixtures) {
+      const page = createWindow(fixture.html, fixture.url);
+      page.doc.title = 'diagnostic ' + apiSecret + ' ' + jwt;
+      const snapshot = capturePageStructureSnapshot({
+        doc: page.doc,
+        win: page.win,
+        pageKind: fixture.pageKind,
+        secrets: [apiSecret, tencentSecretId],
+        logs: [{ id: 1, time: '10:00:00', message: 'token ' + apiSecret, level: 'info' }],
+        officialAnswer: { k: 'runtime-decrypt-key', reason: 'failure ' + apiSecret },
+      });
+      const serialized = JSON.stringify(snapshot);
+
+      expect(serialized).not.toContain(apiSecret);
+      expect(serialized).not.toContain(tencentSecretId);
+      expect(serialized).not.toContain(ticket);
+      expect(serialized).not.toContain(jwt);
+      expect(serialized).not.toContain('runtime-decrypt-key');
+      expect(snapshot.officialAnswer?.k).toBe('<redacted>');
+      expect(snapshot.recentLogs[0].message).not.toContain(apiSecret);
+      expect(snapshot.sanitizedHtml).not.toContain(apiSecret);
+      expect(snapshot.sanitizedHtml).not.toContain(tencentSecretId);
+      page.dom.window.close();
+    }
+  });
+
   it('exports a sanitized page structure snapshot', async () => {
     const { ui, runner, shadow } = mount();
     // 页面里存在工作台宿主 / 脚本 / base64 与内联事件：快照必须全部清洗

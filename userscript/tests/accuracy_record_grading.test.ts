@@ -691,6 +691,30 @@ describe('logLevel & Logger', () => {
     expect(quiet.debug('abc')).not.toBeNull();
   });
 
+  it('redacts all configured secret fields and preserves extra secrets across config updates', () => {
+    const logger = new Logger({
+      secrets: ['extra-runtime-secret'],
+      config: {
+        answer_api_secret: 'answer-secret-123',
+        stt_tencent_secret_id: 'tencent-secret-id-123',
+        stt_tencent_secret_key: 'tencent-secret-key-123',
+      },
+    });
+    const first = logger.info(
+      'answer=answer-secret-123 id=tencent-secret-id-123 key=tencent-secret-key-123 extra=extra-runtime-secret',
+    );
+    expect(first?.message).toBe('answer=•••• id=•••• key=•••• extra=••••');
+
+    logger.setConfig({
+      answer_api_secret: 'answer-secret-next',
+      stt_tencent_secret_id: 'tencent-secret-id-next',
+    });
+    const second = logger.info(
+      'answer=answer-secret-next id=tencent-secret-id-next extra=extra-runtime-secret',
+    );
+    expect(second?.message).toBe('answer=•••• id=•••• extra=••••');
+  });
+
   it('notifies subscribers and unsubscribes safely', () => {
     const logger = new Logger();
     const seen: string[] = [];

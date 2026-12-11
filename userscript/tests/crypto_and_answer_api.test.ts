@@ -495,6 +495,18 @@ describe('decryptAnswers', () => {
     expect(decryptAnswers(encryptItems([], K, ), K)).toEqual([]);
   });
 
+  it('does not include an invalid runtime AES key in decryption errors', () => {
+    const runtimeKey = 'runtime-answer-key-secret';
+    let message = '';
+    try {
+      decryptAnswers('unipus.abcd', runtimeKey);
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+    expect(message).toContain('AES 密钥长度异常');
+    expect(message).not.toContain(runtimeKey);
+  });
+
   it('reports every documented failure with its exact message', () => {
     expect(() => decryptAnswers('abc', K)).toThrow('答案密文格式不正确（缺少 unipus. 前缀）');
     expect(() => decryptAnswers('unipus.abcd', '')).toThrow(/密钥长度异常/);

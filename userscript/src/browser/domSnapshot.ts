@@ -148,12 +148,12 @@ function isV3Kind(pageKind: string): boolean {
   );
 }
 
-function questionSummary(question: Question): SnapshotV2Question {
+function questionSummary(question: Question, secrets: string[]): SnapshotV2Question {
   const blanks = question.banked_blanks ?? [];
   return {
     number: Number(question.number) || 0,
     q_type: String(question.q_type ?? ''),
-    textSnippet: cleanText(question.text ?? '').slice(0, 160),
+    textSnippet: redactErrorText(cleanText(question.text ?? ''), secrets).slice(0, 160),
     optionCount: (question.options ?? []).length,
     inputCount: Array.isArray(question.inputs) ? question.inputs.length : 0,
     blankCount: Number(question.blank_count) || blanks.length || 0,
@@ -161,7 +161,7 @@ function questionSummary(question: Question): SnapshotV2Question {
   };
 }
 
-function captureV2(doc: Document, win: Window | null): SnapshotV2 {
+function captureV2(doc: Document, win: Window | null, secrets: string[]): SnapshotV2 {
   const parser = new V2QuestionParser({ win });
   let questions: Question[] = [];
   try {
@@ -187,10 +187,16 @@ function captureV2(doc: Document, win: Window | null): SnapshotV2 {
     containerCount,
     incomplete: Boolean(parser.incomplete),
     pageNeedsAnswer: needsAnswer,
-    directions: extractDirectionsFromPage(doc).slice(0, 400),
-    submitButton: { found: Boolean(submit), text: textOf(submit).slice(0, 60) },
-    nextPageButton: { found: Boolean(next), text: textOf(next).slice(0, 60) },
-    questions: questions.map(questionSummary),
+    directions: redactErrorText(extractDirectionsFromPage(doc), secrets).slice(0, 400),
+    submitButton: {
+      found: Boolean(submit),
+      text: redactErrorText(textOf(submit), secrets).slice(0, 60),
+    },
+    nextPageButton: {
+      found: Boolean(next),
+      text: redactErrorText(textOf(next), secrets).slice(0, 60),
+    },
+    questions: questions.map((question) => questionSummary(question, secrets)),
   };
 }
 
@@ -203,7 +209,7 @@ function captureV3(doc: Document, win: Window | null, secrets: readonly string[]
       kind: String(group.kind ?? ''),
       submitted: parser.groupSubmitted(group.element),
       questionCount: topLevelQuestionNodes(group.element).length,
-      key: parser.groupKey(group.element, group.type),
+      key: redactErrorText(parser.groupKey(group.element, group.type), [...secrets]),
     }));
   } catch {
     groups = [];
@@ -253,7 +259,8 @@ function shrinkSvg(svg: Element): void {
 }
 
 /** 深度清洗克隆：删脚本 / 精简 svg / 脱敏 data URI / 截断超长文本。 */
-function sanitizeClone(root: Element): void {
+function sanitizeClone(root: Element, secrets: readonly string[] = []): void {
+  const secretList = [...secrets];
   for (const element of queryAll(root, DROP_SELECTOR)) {
     element.remove();
   }
@@ -270,8 +277,13 @@ function sanitizeClone(root: Element): void {
         element.removeAttribute(attribute.name);
         continue;
       }
-      if (HAS_DATA_URI_RE.test(attribute.value)) {
-        element.setAttribute(attribute.name, attribute.value.replace(DATA_URI_RE, '<data-uri>'));
+      let value = attribute.value;
+      if (HAS_DATA_URI_RE.test(value)) {
+        value = value.replace(DATA_URI_RE, '<data-uri>');
+      }
+      value = redactErrorText(value, secretList);
+      if (value !== attribute.value) {
+        element.setAttribute(attribute.name, value);
       }
     }
   }
@@ -286,6 +298,7 @@ function sanitizeClone(root: Element): void {
         if (HAS_DATA_URI_RE.test(value)) {
           value = value.replace(DATA_URI_RE, '<data-uri>');
         }
+        value = redactErrorText(value, secretList);
         if (value.length > TEXT_NODE_LIMIT) {
           value = `${value.slice(0, TEXT_NODE_LIMIT)}…[truncated ${value.length - TEXT_NODE_LIMIT}]`;
         }
@@ -307,12 +320,16 @@ function byteLength(text: string): number {
 }
 
 /** 核心内容区清洗后的 HTML（含体积上限）。 */
-export function captureSanitizedHtml(doc: Document, limitBytes = SNAPSHOT_HTML_LIMIT_BYTES): string {
+export function captureSanitizedHtml(
+  doc: Document,
+  limitBytes = SNAPSHOT_HTML_LIMIT_BYTES,
+  secrets: readonly string[] = [],
+): string {
   const core = pickCoreElement(doc);
   if (!core) return '';
   try {
     const clone = core.cloneNode(true) as Element;
-    sanitizeClone(clone);
+    sanitizeClone(clone, secrets);
     const html = clone.outerHTML;
     if (byteLength(html) <= limitBytes) return html;
     // 超限：按字节粗截断并标注，保证导出文件轻量
@@ -330,9 +347,29 @@ export function captureSanitizedHtml(doc: Document, limitBytes = SNAPSHOT_HTML_L
   }
 }
 
-function recentLogs(logs: readonly LogEntry[] | undefined): LogEntry[] {
+function recentLogs(logs: readonly LogEntry[] | undefined, secrets: string[]): LogEntry[] {
   if (!logs || !logs.length) return [];
-  return logs.slice(-SNAPSHOT_RECENT_LOG_LIMIT).map((entry) => ({ ...entry }));
+  return logs.slice(-SNAPSHOT_RECENT_LOG_LIMIT).map((entry) => ({
+    ...entry,
+    message: redactErrorText(entry.message, secrets),
+  }));
+}
+
+function sanitizeSnapshotValue(value: unknown, secrets: string[], key = ''): unknown {
+  if (/^(?:k|.*(?:secret|token|password|authorization|cookie).*)$/i.test(key)) {
+    return '<redacted>';
+  }
+  if (typeof value === 'string') return redactErrorText(value, secrets);
+  if (Array.isArray(value)) return value.map((item) => sanitizeSnapshotValue(item, secrets));
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value).map(([childKey, childValue]) => [
+        childKey,
+        sanitizeSnapshotValue(childValue, secrets, childKey),
+      ]),
+    );
+  }
+  return value;
 }
 
 /** 生成结构化脱敏诊断对象。 */
@@ -360,12 +397,14 @@ export function capturePageStructureSnapshot(
     capturedAt,
     url,
     pageKind: String(pageKind),
-    title: cleanText(doc?.title ?? '').slice(0, 200),
+    title: redactErrorText(cleanText(doc?.title ?? ''), secrets).slice(0, 200),
     viewport,
-    v2: doc && !isV3Kind(String(pageKind)) ? captureV2(doc, win) : null,
+    v2: doc && !isV3Kind(String(pageKind)) ? captureV2(doc, win, secrets) : null,
     v3: doc && isV3Kind(String(pageKind)) ? captureV3(doc, win, secrets) : null,
-    officialAnswer: options.officialAnswer ? { ...options.officialAnswer } : null,
-    recentLogs: recentLogs(options.logs),
-    sanitizedHtml: doc ? captureSanitizedHtml(doc, options.htmlLimitBytes) : '',
+    officialAnswer: options.officialAnswer
+      ? (sanitizeSnapshotValue(options.officialAnswer, secrets) as Record<string, unknown>)
+      : null,
+    recentLogs: recentLogs(options.logs, secrets),
+    sanitizedHtml: doc ? captureSanitizedHtml(doc, options.htmlLimitBytes, secrets) : '',
   };
 }
