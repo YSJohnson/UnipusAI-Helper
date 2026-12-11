@@ -272,6 +272,8 @@ git pull
 | `tts_proxy` | `""` | `edge-tts` 代理地址（如 `http://127.0.0.1:7890`） |
 | `token_full` | `""` | 认证兜底 Token，正常登录留空 |
 | `answer_api_enabled` | `true` | **[实验性]** 启用官方答案接口；设为 `false` 则纯 AI 作答 |
+| `read_dwell_seconds` | `1.5` | 正文逐段结算时每个节点的停留秒数（`0.5–5`），用于触发页面自身的进度上报 |
+| `read_total_timeout` | `1200` | 单篇正文结算的总时长硬上限（秒，`180–1200`）；实际每任务上限按 `节点数 × read_dwell_seconds × 1.2 + 30` 动态计算 |
 | `debug_mode` | `false` | 开启调试日志 |
 
 </details>
