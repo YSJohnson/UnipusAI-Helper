@@ -638,6 +638,10 @@ class NativeBridge(QObject):
     def clearSelection(self):
         self._result(self.controller.select_tasks("none", [t["id"] for t in self._state["tasks"]]))
 
+    @Slot()
+    def clearPendingUploads(self):
+        self._result(self.controller.clear_pending_uploads())
+
     @Slot(bool)
     def excludeUngraded(self, value):
         self._result(self.controller.set_exclude_ungraded(value))
@@ -736,7 +740,9 @@ class NativeBridge(QObject):
             "total": len(tasks),
             "unitTitle": scoped[0]["unitName"] if self._unit != "all" and scoped else "",
             "uploadTasks": [{"unit": t["unit"], "title": t["title"], "section": t["section"],
-                             "notes": list(t.get("uploadNotes") or [])}
+                             "notes": list(t.get("uploadNotes") or []),
+                             "lastSeen": t.get("uploadLastSeen") or "",
+                             "firstSeen": t.get("uploadFirstSeen") or ""}
                             for t in tasks if t["status"] == "needs_upload"],
             "leaves": {"done": leaf_done, "pending": leaf_pending, "total": leaf_total,
                        "excluded": leaf_excluded, "confirmedRows": leaf_confirmed_rows,

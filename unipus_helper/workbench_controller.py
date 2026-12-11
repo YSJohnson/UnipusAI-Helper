@@ -284,6 +284,9 @@ class WorkbenchController(CourseCatalogMixin):
                       "score_abnormal": bool(t.get("score_abnormal")),
                       "progress": t.get("progress"), "status": t.get("status", "unknown"),
                       "uploadNotes": list(t.get("upload_notes") or []),
+                      "uploadCached": bool(t.get("upload_cached")),
+                      "uploadFirstSeen": t.get("upload_first_seen_text", ""),
+                      "uploadLastSeen": t.get("upload_last_seen_text", ""),
                       "leaves": (t.get("_leaf_summary") or {}).get("leaves") or [],
                       "leafSummary": {k: v for k, v in (t.get("_leaf_summary") or {}).items()
                                       if k != "leaves"},
@@ -341,6 +344,27 @@ class WorkbenchController(CourseCatalogMixin):
             self._exclude_ungraded = bool(enabled)
             if enabled:
                 self._selected.difference_update(t["id"] for t in self._tasks if t.get("is_scored") is False)
+        return {"ok": True}
+
+    def clear_pending_uploads(self):
+        """清空待上传缓存，并把当前列表里的待上传标记恢复为平台原状态。"""
+        try:
+            from .pending_uploads import get_default_store
+            get_default_store().clear()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"清除待上传缓存失败：{exc}"}
+        with self._lock:
+            for task in self._tasks:
+                if task.get("status") != "needs_upload" and not task.get("upload_cached"):
+                    continue
+                task["status"] = task.pop("_platform_status", "") or "unknown"
+                task["status_text"] = "待确认" if task["status"] == "unknown" else ""
+                if task.get("skip_reason") == "upload":
+                    task.pop("skip_reason", None)
+                for key in ("upload_notes", "upload_cached",
+                            "upload_first_seen_text", "upload_last_seen_text"):
+                    task.pop(key, None)
+        self._add_log("已清除待上传标记与缓存。", "info")
         return {"ok": True}
 
     def start_action(self, action):
