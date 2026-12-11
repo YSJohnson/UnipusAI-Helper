@@ -1229,25 +1229,31 @@ export class TaskOrchestrator {
         }
       }
 
-      // 讨论区/口语题需要 AI 的场景提前阻断。
+      // 讨论区优先使用评论框中的草稿，空白时才走 AI。
       const discussion = answerable.find(
         (question) => questionTypeName(question) === 'DISCUSSION_BOARD',
       );
-      if (discussion && !this._aiEnabled()) {
-        this._log('讨论区发帖需要 AI 作答，但未配置 AI 接口，跳过该任务', 'warning');
-        return { outcome: 'skipped_no_ai', pages, question_types: questionTypes };
+      const discussionEditor = asElement(discussion?.inputs?.[0]);
+      const discussionDraft = discussionEditor?.tagName === 'TEXTAREA'
+        ? (discussionEditor as HTMLTextAreaElement).value
+        : '';
+      const hasDiscussionDraft = Boolean(discussionDraft.trim());
+      if (discussion && !hasDiscussionDraft && !this._aiEnabled()) {
+        const reason = '评论框为空。请先写草稿再处理，或到「设置 → 大模型 API」保存接口配置。';
+        this._log(reason, 'warning');
+        return { outcome: 'skipped_no_ai', reason, pages, question_types: questionTypes };
       }
 
       let answers: string[] = [];
       let exactOfficialMode = false;
       const textQuestionsToAnswer = textQuestions;
       const needsAiQuestions = textQuestionsToAnswer.filter((question) =>
-        this._questionNeedsAi(question),
+        !(question === discussion && hasDiscussionDraft) && this._questionNeedsAi(question),
       );
 
       const providerNeeded = textQuestionsToAnswer.some(
         (question) =>
-          !['SELF_CHECK', 'CHECKLIST', 'VOCABULARY_FLASHCARD', 'EVALUATION'].includes(
+          !['SELF_CHECK', 'CHECKLIST', 'VOCABULARY_FLASHCARD', 'EVALUATION', 'DISCUSSION_BOARD'].includes(
             questionTypeName(question),
           ),
       );
@@ -1311,7 +1317,7 @@ export class TaskOrchestrator {
       };
 
       if (!answers.length && !needsAiQuestions.length) {
-        answers = textQuestionsToAnswer.map(() => '');
+        answers = textQuestionsToAnswer.map((question) => question === discussion ? discussionDraft : '');
       } else if (!answers.length) {
         if (!this._aiEnabled() && needsAiQuestions.length) {
           this._log('未配置 AI 接口，跳过该任务', 'warning');
@@ -1337,6 +1343,7 @@ export class TaskOrchestrator {
           const question = textQuestionsToAnswer[index];
           const ok = await this.v2Executor.execute(question, answers[index] ?? '', {
             exactOfficialMode,
+            useDiscussionDraft: question === discussion && hasDiscussionDraft,
             signal,
           });
           if (!ok) {

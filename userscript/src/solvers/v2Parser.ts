@@ -1492,48 +1492,52 @@ export class V2QuestionParser {
     };
   }
 
-  private _isDiscussionBoard(doc: Document): boolean {
-    const markers = [
-      '.discussion-course-page-sdk',
-      '.discussion-title',
-      '.discussion-view',
-      '.ds-discussion-bottom-textArea-container',
-      '.ds-discussion-bottom',
-      '.discussion-cloud-recordList',
-      '.uai-bbs-ant-input-textarea',
-    ];
-    return markers.reduce((count, selector) => count + (doc.querySelector(selector) ? 1 : 0), 0) >= 2;
+  private _visibleDiscussionNodes(root: Document | Element, selector: string): Element[] {
+    return this._visible(root, selector).filter(
+      (node) => !node.closest('[hidden], [aria-hidden="true"], [inert]'),
+    );
   }
 
-  private _parseDiscussionBoard(container: Element): ParseResult {
-    if (!this._isDiscussionBoard(container.ownerDocument)) return null;
-    return this._buildDiscussionBoard(container);
-  }
-
-  /** 页级讨论板：整页只产出 1 道题，避免多个 layout 容器重复发帖。 */
-  private _parseDiscussionBoardPage(doc: Document): ParseResult {
-    if (!this._isDiscussionBoard(doc)) return null;
-    const element =
-      doc.querySelector('.discussion-course-page-sdk, .discussion-title')?.closest(
-        '.layout-container, .layoutBody-container',
-      ) ?? doc.body;
-    return this._buildDiscussionBoard(element ?? doc.body, doc);
-  }
-
-  private _buildDiscussionBoard(container: Element, docArg?: Document): Question {
-    const doc = docArg ?? container.ownerDocument;
-    const textarea = first<HTMLTextAreaElement>(doc, [
+  private _discussionEditor(root: Element): HTMLTextAreaElement | null {
+    const editors = [
       '.ds-discussion-bottom textarea.uai-bbs-ant-input',
       'textarea.uai-bbs-ant-input',
       '.discussion-view textarea',
       '.ds-discussion-bottom textarea',
       'textarea[placeholder*="评论"]',
       '.ds-discussion-reply textarea',
-    ]);
+    ];
+    for (const selector of editors) {
+      const editor = this._visibleDiscussionNodes(root, selector)[0];
+      if (editor) return editor as HTMLTextAreaElement;
+    }
+    return null;
+  }
+
+  private _discussionState(doc: Document): { scope: Element; editor: HTMLTextAreaElement | null } | null {
+    for (const scope of this._visibleDiscussionNodes(doc, '.discussion-view, .discussion-course-page-sdk')) {
+      const editor = this._discussionEditor(scope);
+      const marker = this._visibleDiscussionNodes(
+        scope, '.discussion-title, .ds-discussion-title, .discussion-course-page-sdk, .ds-discussion-bottom, .discussion-cloud-recordList',
+      )[0];
+      if (editor || marker) return { scope, editor };
+    }
+
+    // 旧课件的讨论标题与编辑器可能分属两个容器。只有可见的编辑器才能确认这种讨论页。
+    for (const title of this._visibleDiscussionNodes(doc, '.discussion-title, .ds-discussion-title')) {
+      const scope = title.closest('.layout-container, .layoutBody-container') ?? doc.body;
+      if (!scope) continue;
+      const editor = this._discussionEditor(scope);
+      if (editor) return { scope, editor };
+    }
+    return null;
+  }
+
+  private _buildDiscussionBoard(container: Element, textarea: HTMLTextAreaElement): Question {
     const topics: string[] = [];
     const seen = new Set<string>();
-    for (const node of queryAllRaw(
-      doc,
+    for (const node of this._visibleDiscussionNodes(
+      container.closest('.layout-container') ?? container,
       '.ds-discussion-title, .discussion-title, ' +
         '.layout-direction-container .component-htmlview, .layout-direction-container, ' +
         '.abs-direction, .component-htmlview, p, .question-common-abs-scoop',
@@ -1554,10 +1558,10 @@ export class V2QuestionParser {
     return {
       number: 0,
       text:
-        topics.join(' ').slice(0, 1200) || textOf(doc.body ?? container).slice(0, 1200),
+        topics.join(' ').slice(0, 1200) || textOf(container).slice(0, 1200),
       q_type: QuestionType.DISCUSSION_BOARD,
       element: container,
-      inputs: textarea ? [textarea] : [],
+      inputs: [textarea],
       blank_count: 1,
     };
   }
@@ -2891,7 +2895,6 @@ export class V2QuestionParser {
       () => this._parseVideoDub(container),
       () => this._parseVideo(container),
       () => this._parseAudio(container),
-      () => this._parseDiscussionBoard(container),
       () => this._parseRecord(container),
       () => this._parseChecklist(container),
       () => this._parseSelfCheck(container),
@@ -2946,9 +2949,12 @@ export class V2QuestionParser {
       this._markIncomplete('无法定位当前文档');
       return [];
     }
-    // B-15：讨论板整页只出一道题，避免多个 layout 容器重复发帖 / 重复解析
-    const board = this._parseDiscussionBoardPage(target);
-    if (board && !Array.isArray(board)) {
+    // 讨论区外壳可能先于评论输入框渲染。
+    const discussion = this._discussionState(target);
+    if (discussion) {
+      if (!discussion.editor) return [];
+      // B-15：讨论板整页只出一道题，避免多个 layout 容器重复发帖 / 重复解析
+      const board = this._buildDiscussionBoard(discussion.scope, discussion.editor);
       board.number = 1;
       return [board];
     }
@@ -2972,6 +2978,8 @@ export class V2QuestionParser {
   pageNeedsAnswer(doc?: Document | null): { needsAnswer: boolean; nonAnswerContainers: number } {
     const target = this._doc(doc);
     if (!target) return { needsAnswer: false, nonAnswerContainers: 0 };
+    const discussion = this._discussionState(target);
+    if (discussion) return { needsAnswer: Boolean(discussion.editor), nonAnswerContainers: 0 };
     for (const selector of ANSWER_WIDGET_SELECTORS) {
       let elements: Element[] = [];
       try {
