@@ -7894,44 +7894,117 @@ class PublishQuestionParser:
         self.missing_group_type_count = 0
         self.missing_group_type_sample: Dict[str, str] = {}
         self.missing_group_type_logged = False
+        # 题组容器诊断：容器总数、类型未知数量、未识别容器特征
+        self.group_container_total = 0
+        self.group_type_unknown_count = 0
+        self.unrecognized_containers: List[Dict[str, Any]] = []
 
     @classmethod
     def classify_group(cls, group_type: str) -> str:
         return cls.GROUP_KINDS.get((group_type or '').strip(), 'unknown')
 
+    def describe_container(self, element, reason: str = '', group_type: str = '') -> Dict[str, Any]:
+        """记录未识别容器的可适配特征：class 片段、有无选项/输入节点、文本样例。"""
+        try:
+            css_class = (element.get_attribute('class') or '').strip()[:120]
+        except Exception:
+            css_class = ''
+        has_options = False
+        for css in (
+                '[class*="strongListView"]', '[role="radio"]', '[role="checkbox"]',
+                '[data-option-value]', '[data-dig-empty-id]',
+                '[data-optionid][data-index]', 'input', 'textarea', 'select', 'button'):
+            try:
+                if element.find_elements(By.CSS_SELECTOR, css):
+                    has_options = True
+                    break
+            except Exception:
+                continue
+        try:
+            sample_text = self.element_text(element, 60)
+        except Exception:
+            sample_text = ''
+        return {
+            'element': element,
+            'reason': reason,
+            'type': group_type or '',
+            'class': css_class,
+            'has_options': has_options,
+            'text': sample_text,
+        }
+
     def collect_groups(self) -> List[Dict[str, Any]]:
         groups = []
         missing_type = 0
         missing_sample: Dict[str, str] = {}
+        self.group_type_unknown_count = 0
+        self.unrecognized_containers = []
         try:
             elements = self.driver.find_elements(By.CSS_SELECTOR, PublishPlayer.GROUP_CSS)
         except Exception:
+            self.group_container_total = 0
             return groups
         for element in elements:
             group_type = (element.get_attribute('data-ipublish-question-group-type') or '').strip()
             if not group_type:
                 missing_type += 1
+                info = self.describe_container(element, '属性缺失')
+                self.unrecognized_containers.append(info)
                 if not missing_sample and not self.missing_group_type_logged:
-                    try:
-                        sample_class = (element.get_attribute('class') or '').strip()[:80]
-                    except Exception:
-                        sample_class = ''
-                    try:
-                        sample_text = self.element_text(element, 40)
-                    except Exception:
-                        sample_text = ''
-                    missing_sample = {'class': sample_class, 'text': sample_text}
+                    missing_sample = {'class': info['class'], 'text': info['text']}
                 continue
             try:
                 visible = element.is_displayed()
             except Exception:
                 visible = False
+            kind = self.classify_group(group_type)
+            if kind == 'unknown':
+                self.group_type_unknown_count += 1
+                self.unrecognized_containers.append(
+                    self.describe_container(element, '未知值', group_type))
             groups.append({
                 'element': element,
                 'type': group_type,
-                'kind': self.classify_group(group_type),
+                'kind': kind,
                 'visible': visible,
             })
+        # 有些模板会保留容器 class 但暂时丢掉类型属性；单独扫描一次，
+        # 与上面的属性选择器按“属性是否存在”区分，避免重复计数。
+        missing_class_only = 0
+        try:
+            class_elements = self.driver.find_elements(
+                By.CSS_SELECTOR, '[class*="i-question_i-question-container"]')
+        except Exception:
+            class_elements = []
+        for element in class_elements:
+            if any(element == typed for typed in elements):
+                continue
+            try:
+                raw_attr = element.get_attribute('data-ipublish-question-group-type')
+            except Exception:
+                raw_attr = None
+            if raw_attr is not None:
+                # 属性存在（含空值）时已由上面的属性选择器统计，跳过以免重复
+                continue
+            missing_class_only += 1
+            missing_type += 1
+            info = self.describe_container(element, '属性缺失')
+            self.unrecognized_containers.append(info)
+            if not missing_sample and not self.missing_group_type_logged:
+                missing_sample = {'class': info['class'], 'text': info['text']}
+        if not elements and not class_elements:
+            # 组容器属性/类名同时改名时，用题目节点兜底告警，避免整页被当成“只有正文”
+            try:
+                orphan_nodes = self.driver.find_elements(By.CSS_SELECTOR, '[data-question-id]')
+            except Exception:
+                orphan_nodes = []
+            for node in orphan_nodes:
+                missing_type += 1
+                self.unrecognized_containers.append(
+                    self.describe_container(node, '属性缺失（未找到题组容器）'))
+            self.group_container_total = len(orphan_nodes)
+        else:
+            self.group_container_total = len(elements) + missing_class_only
         self.missing_group_type_count = missing_type
         if missing_sample:
             self.missing_group_type_sample = missing_sample
@@ -13848,6 +13921,7 @@ class AISolver:
 
     def _process_publish_content(self, task_name: str = '') -> bool:
         print("    检测到新版 ipublish 播放器（course-v3），启用专用适配流程")
+        self._current_publish_task_name = task_name
         self._publish_diag_reset()
         self._publish_played_media_keys = set()
         self._publish_media_failed = False
@@ -13890,6 +13964,10 @@ class AISolver:
         reading = self._publish_read_task()
         if reading is None:
             return False
+        # 记录本任务是否真的完成了音视频/正文：用于区分“无题任务正常完成”和
+        # “范围内 0 题但隔壁小节有题”的范围异常，不再依赖任务标题关键词。
+        self._publish_task_media_done = bool(videos)
+        self._publish_task_reading_done = bool(reading)
 
         self._publish_log_task_snapshot(task_name)
 
@@ -13900,8 +13978,19 @@ class AISolver:
         ai_skipped = 0
         rejected = 0
         idle_reveals = 0
+        body_retry_exhausted = False
         while not self._should_stop():
             result = self._publish_process_next_group()
+            if result in ('blocked_unrecognized', 'blocked_scope'):
+                print("    检测到无法识别的题组或范围内无题组，本任务保持未确认")
+                return False
+            if result == 'retry':
+                # 正文尚未渲染完：滚动触发懒加载后重试，而不是直接判成没有内容
+                if idle_reveals < 6 and self._publish_expand_task_content(max_steps=6, wait=0.3):
+                    idle_reveals += 1
+                    continue
+                body_retry_exhausted = True
+                break
             if result == 'error':
                 return False
             if result == 'answered':
@@ -13939,6 +14028,14 @@ class AISolver:
                 idle_reveals += 1
                 continue
             break
+
+        if body_retry_exhausted:
+            # 多次滚动后正文仍未渲染：不能因为 _publish_read_task 计到了少量文本就判成功
+            with PublishFrameContext(self.driver) as context:
+                rendered = bool(context.entered and self._publish_frame_body_rendered())
+            if not rendered:
+                print("    ipublish 正文始终未渲染出来，本任务保留未完成")
+                return False
 
         # 题组处理会滚动页面，后续视频可能此时才渲染出来；再补播一轮
         extra_media = self._publish_play_task_media()
@@ -13988,6 +14085,10 @@ class AISolver:
             print("    本任务正文已浏览，请以课程目录显示的进度为准")
         if getattr(self, "_publish_media_failed", False):
             print("    有音视频节点未能播放，本任务保留未完成")
+            return False
+        # 无法识别类型的容器必须显式失败，不能因为正文存在而静默成功
+        if getattr(self, '_publish_unrecognized_seen', False):
+            print("    页面存在类型无法识别的题组容器，本任务保持未确认")
             return False
         return (not self._should_stop() and not skipped and not upload_skipped
                 and not rejected and not record_skipped and not ai_skipped)
@@ -15507,8 +15608,12 @@ class AISolver:
             'parse_empty': [],
             'unknown_type': [],
             'render_failed': [],
+            'group_type_unrecognized': False,
+            'scope_empty': False,
         }
         self._publish_logged_events = set()
+        self._publish_unrecognized_seen = False
+        self._publish_unrecognized_containers: List[Dict[str, Any]] = []
         parser = getattr(self, 'publish_parser', None)
         if parser is not None:
             parser.missing_group_type_logged = False
@@ -15628,6 +15733,8 @@ class AISolver:
                 print(
                     f"    [题组快照] 任务={self._publish_log_short(task_name, 80) or '未知'}"
                     f"/section={self._publish_log_short(getattr(self, '_current_task_section', ''), 60) or '未知'}"
+                    f" | 题组容器={getattr(parser, 'group_container_total', len(groups))}"
+                    f" 未识别类型={getattr(parser, 'missing_group_type_count', 0) + getattr(parser, 'group_type_unknown_count', 0)}"
                     f" | 题组总数={len(groups)} | 类型分布={distribution}"
                     f" | 明细={'；'.join(details) if details else '无'}"
                     f" | 锚点 {anchors} | 范围截断={truncated}"
@@ -15642,10 +15749,28 @@ class AISolver:
                 const root = document.querySelector('.editor-content') || document.body;
                 if (!root) return false;
                 const text = (root.innerText || root.textContent || '').trim();
-                return !!text || !!root.querySelector('[data-lexical-node-type], [data-question-id]');
+                if (root.querySelector('[data-lexical-node-type], [data-question-id]')) return true;
+                if (!text) return false;
+                // 只有加载骨架/提示文案才视为未渲染完；纯短正文本身是合法内容，
+                // 不能因为不足 20 字就空滚重试。
+                return !/^(?:加载中|正在加载|请稍候|loading)[.…\\s]*$/i.test(text);
             """))
         except Exception:
             return False
+
+    def _publish_task_leaf_types(self) -> Optional[set]:
+        """当前任务在目录扫描时读到的叶子类型；无快照时返回 None。"""
+        tab = getattr(self, '_current_tab', None) or {}
+        leaves = tab.get('_leaf_nodes') if isinstance(tab, dict) else None
+        if not isinstance(leaves, list) or not leaves:
+            return None
+        return {str(leaf.get('tabType') or '').strip()
+                for leaf in leaves if isinstance(leaf, dict)}
+
+    def _publish_task_allows_empty_scope(self) -> bool:
+        """纯正文/讨论任务不要求页面上存在可作答题组，范围为空是正常形态。"""
+        types = self._publish_task_leaf_types()
+        return bool(types) and types.issubset({'text', 'discussion'})
 
     def _publish_print_skip_diagnostics(self) -> None:
         diag = getattr(self, '_publish_diag', None) or {}
@@ -15655,6 +15780,47 @@ class AISolver:
             print(f"      有题组但解析出 0 道题：{self._publish_diag_item_text(item)}")
         for item in diag.get('render_failed', []):
             print(f"      题组正文未渲染出来：{self._publish_diag_item_text(item)}")
+        if diag.get('group_type_unrecognized'):
+            print("      题组容器类型属性缺失/未知，已保留任务未确认")
+        if diag.get('scope_empty'):
+            print("      页面存在题组但当前任务范围 0 个，已保留任务未确认")
+
+    def _publish_log_unrecognized_containers(self, parser, items=None) -> None:
+        if items is None:
+            items = list(getattr(parser, 'unrecognized_containers', None) or [])
+        else:
+            items = list(items)
+        total = getattr(parser, 'group_container_total', 0) or len(items)
+        count = len(items) or (getattr(parser, 'missing_group_type_count', 0)
+                               + getattr(parser, 'group_type_unknown_count', 0))
+        self._publish_unrecognized_containers = items
+        print(f"    检测到 {total} 个题组容器，其中 {count} 个类型无法识别（属性缺失/未知值）")
+        for info in items[:8]:
+            print(f"      容器 class={info.get('class') or '(空)'} "
+                  f"选项节点={'有' if info.get('has_options') else '无'} "
+                  f"文本={info.get('text') or '(空)'}")
+        if len(items) > 8:
+            print(f"      ... 其余 {len(items) - 8} 个未识别容器已省略")
+
+    def _publish_scoped_unrecognized(self, parser) -> List[Dict[str, Any]]:
+        """只保留落在当前任务作用域内的未识别容器，避免隔壁小节的容器连坐失败。"""
+        items = list(getattr(parser, 'unrecognized_containers', None) or [])
+        if not items:
+            return []
+        elements = [info.get('element') for info in items
+                    if info.get('element') is not None]
+        if not elements:
+            # 没有元素引用时无法按范围过滤（仅测试/旧数据会走到这里）
+            return items
+        try:
+            scoped = self._publish_scoped_groups([{'element': el} for el in elements])
+        except ValueError:
+            raise
+        except Exception:
+            return items
+        kept = {id(item['element']) for item in scoped if item.get('element') is not None}
+        return [info for info in items
+                if info.get('element') is None or id(info.get('element')) in kept]
 
     def _publish_no_content_reason(self) -> str:
         diag = getattr(self, '_publish_diag', None) or {}
@@ -15662,6 +15828,10 @@ class AISolver:
             return "当前任务没有可处理内容：未能进入 ipublish 内容 iframe（iframe 未渲染）"
         if diag.get('body_not_rendered'):
             return "当前任务没有可处理内容：iframe 已进入但正文内容没渲染出来"
+        if diag.get('group_type_unrecognized'):
+            return "当前任务没有可处理内容：存在题组容器，但类型属性缺失/未知"
+        if diag.get('scope_empty'):
+            return "当前任务没有可处理内容：页面有题组，但当前任务范围内 0 个"
         if diag.get('no_groups'):
             return "当前任务没有可处理内容：正文已渲染，但页面里没有任何题组"
         if diag.get('parse_empty'):
@@ -15684,13 +15854,32 @@ class AISolver:
 
             parser = self.publish_parser
             groups = parser.collect_groups()
+            try:
+                scoped_unrecognized = self._publish_scoped_unrecognized(parser)
+            except ValueError as exc:
+                print(f"    {exc}")
+                return 'error'
             if not groups:
+                if scoped_unrecognized:
+                    # 当前任务范围内存在题组容器，但类型属性缺失/改名：不能当成“只有正文”而静默成功
+                    self._publish_log_unrecognized_containers(parser, scoped_unrecognized)
+                    self._publish_diag_flag('group_type_unrecognized')
+                    return 'blocked_unrecognized'
                 if self._publish_frame_body_rendered():
                     self._publish_diag_flag('no_groups')
-                else:
-                    self._publish_diag_flag('body_not_rendered')
-                print(f"    {self._publish_no_content_reason()}")
-                return 'done'
+                    print("    正文已渲染，但页面里没有任何题组")
+                    return 'done'
+                # 正文骨架还没渲染完：走原有滚动/重定范围重试逻辑，而不是直接判空
+                self._publish_diag_flag('body_not_rendered')
+                print("    ipublish 内容 iframe 已进入，但正文内容暂未渲染出来，准备重试")
+                return 'retry'
+
+            # 已认出部分题组，但当前任务范围内仍有容器类型缺失/未知：处理完已知题组后仍判未确认
+            if scoped_unrecognized:
+                if not self._publish_diag.get('group_type_unrecognized'):
+                    self._publish_log_unrecognized_containers(parser, scoped_unrecognized)
+                    self._publish_diag_flag('group_type_unrecognized')
+                self._publish_unrecognized_seen = True
 
             try:
                 scoped_groups = self._publish_scoped_groups(groups)
@@ -15701,6 +15890,23 @@ class AISolver:
             if not scoped_groups:
                 # 锚点识别时题组可能还没渲染完；先滚动再取一次，避免误判为空
                 scoped_groups = self._publish_recover_scope(groups)
+
+            if not scoped_groups and groups:
+                answerable = [state for state in groups if state.get('kind') != 'skip']
+                # 当前任务已实际播完音视频 / 读完正文时，页面其他小节的题组不应连坐；
+                # 只有既没有媒体/正文完成信号、范围内又无题组时才判范围异常。
+                task_done = bool(getattr(self, '_publish_task_media_done', False)
+                                 or getattr(self, '_publish_task_reading_done', False))
+                if (answerable and not task_done
+                        and not self._publish_task_allows_empty_scope()):
+                    self._publish_diag_flag('scope_empty')
+                    print(f"    [范围] 检测到 {len(groups)} 个题组，但当前任务范围内 0 个；"
+                          f"为避免静默成功，本任务保持未确认")
+                    return 'blocked_scope'
+                if task_done:
+                    print(f"    [范围] 页面其他小节有 {len(answerable)} 个题组，"
+                          f"但当前任务已完成正文/音视频，按无题任务继续")
+
             scoped_ids = {id(state) for state in scoped_groups}
             scope = getattr(self, '_publish_scope', None)
             scope_detail = ''
@@ -15720,17 +15926,39 @@ class AISolver:
             pending = None
             answer_index = -1
             for state in scoped_groups:
-                if state['kind'] in self.ANSWER_API_ITEM_KINDS:
-                    answer_index += 1
                 if state['kind'] == 'skip':
                     self._publish_log_group_event(
                         '题组被分类为 skip（静态阅读/讨论区）',
                         state['element'], state.get('type', ''))
                     continue
                 if state['kind'] == 'unknown':
-                    self._publish_diag_add(
-                        'unknown_type', state.get('type', ''),
-                        self._publish_group_container(state['element']))
+                    # 已提交的组优先按“无需再答”处理，不能因为类型未知就误判任务未确认
+                    if parser.group_submitted(state['element']):
+                        self._publish_log_group_event(
+                            '题组已提交，跳过', state['element'], state.get('type', ''))
+                        continue
+                    # 类型值不认识时先按子题类型兜底解析，能解析就继续正常作答
+                    try:
+                        fallback_questions = parser.parse_group(
+                            state['element'], state.get('type', ''))
+                    except Exception:
+                        fallback_questions = []
+                    if not fallback_questions:
+                        # 确实解析不出任何子题：保留未确认，并记录容器特征便于后续适配
+                        self._publish_unrecognized_seen = True
+                        self._publish_diag_add(
+                            'unknown_type', state.get('type', ''),
+                            self._publish_group_container(state['element']))
+                        info = parser.describe_container(state['element'], '未知值',
+                                                         state.get('type', ''))
+                        self._publish_unrecognized_containers.append(info)
+                        self._publish_log_group_event(
+                            '题组类型无法识别', state['element'], state.get('type', ''))
+                        continue
+                    kind = parser._kind_from_questions(state['element'])
+                    state['kind'] = kind if kind != 'unknown' else 'choice'
+                if state['kind'] in self.ANSWER_API_ITEM_KINDS:
+                    answer_index += 1
                 if parser.group_submitted(state['element']):
                     self._publish_log_group_event(
                         '题组已提交，跳过', state['element'], state.get('type', ''))
