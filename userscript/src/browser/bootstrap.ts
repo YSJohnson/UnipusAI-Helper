@@ -90,6 +90,8 @@ export interface VirtualMicController {
   decodeAudioBytes?(data: ArrayBuffer | Uint8Array): Promise<AudioBuffer | null>;
   pushRolePlayBuffers(buffers: AudioBuffer[]): VirtualMicState;
   clearRolePlayQueue(): VirtualMicState;
+  playNextRolePlay?(): boolean;
+  playBuffered?(): boolean;
   getState(): VirtualMicState;
 }
 
@@ -610,6 +612,78 @@ export function installVirtualMicHook(win?: Window | null): VirtualMicController
       ? mediaDevices.getDisplayMedia.bind(mediaDevices)
       : null;
 
+  let persistentDest: MediaStreamAudioDestinationNode | null = null;
+  let activeRolePlaySource: AudioBufferSourceNode | null = null;
+  const activeDests = new Set<MediaStreamAudioDestinationNode>();
+  const gainPairs: Array<{ micGain: GainNode; virtualGain: GainNode }> = [];
+  const syncGainPairs = (): void => {
+    for (const pair of gainPairs) {
+      try {
+        pair.micGain.gain.value = api.armed ? 0 : 1;
+        pair.virtualGain.gain.value = api.armed ? 1 : 0;
+      } catch {
+        // ignore
+      }
+    }
+  };
+  const buildPaddedSource = (
+    ctx: AudioContext,
+    selected: AudioBuffer,
+    padSeconds: number,
+    maxSeconds: number,
+  ): { source: AudioBufferSourceNode; duration: number } => {
+    const sampleRate = selected.sampleRate;
+    let sourceFrames = selected.length;
+    const maxFrames = maxSeconds > 0 ? Math.round(maxSeconds * sampleRate) : 0;
+    if (maxFrames > 0 && sourceFrames > maxFrames) sourceFrames = maxFrames;
+    const padFrames = Math.round(padSeconds * sampleRate);
+    const frames = sourceFrames + padFrames;
+    const channels = Math.max(1, selected.numberOfChannels || 1);
+    const buffer = ctx.createBuffer(channels, Math.max(1, frames), sampleRate);
+    const fade = Math.min(Math.round(0.25 * sampleRate), Math.floor(sourceFrames / 4));
+    for (let channel = 0; channel < channels; channel += 1) {
+      const src = selected.getChannelData(Math.min(channel, selected.numberOfChannels - 1));
+      const dst = buffer.getChannelData(channel);
+      dst.set(src.subarray(0, sourceFrames), padFrames);
+      for (let index = 0; index < fade; index += 1) {
+        dst[frames - 1 - index] *= index / fade;
+      }
+    }
+    const source = ctx.createBufferSource();
+    source.buffer = buffer;
+    return { source, duration: buffer.duration };
+  };
+  const ensurePersistentDest = (): MediaStreamAudioDestinationNode => {
+    const tracks =
+      persistentDest && typeof persistentDest.stream?.getAudioTracks === 'function'
+        ? persistentDest.stream.getAudioTracks()
+        : [];
+    if (
+      !persistentDest ||
+      (tracks.length > 0 && tracks.every((track) => track.readyState === 'ended'))
+    ) {
+      persistentDest = api.ctxOf().createMediaStreamDestination();
+    }
+    return persistentDest;
+  };
+  const connectActiveDests = (source: AudioNode): void => {
+    if (persistentDest) {
+      try {
+        source.connect(persistentDest);
+      } catch {
+        // ignore
+      }
+    }
+    for (const activeDest of activeDests) {
+      if (activeDest === persistentDest) continue;
+      try {
+        source.connect(activeDest);
+      } catch {
+        // ignore
+      }
+    }
+  };
+
   const exportFn = (
     globalThis as unknown as {
       exportFunction?: <F extends (...args: never[]) => unknown>(
@@ -647,6 +721,16 @@ export function installVirtualMicHook(win?: Window | null): VirtualMicController
           // ignore
         }
       }
+    }
+    try {
+      Object.defineProperty(mediaDevices, name, {
+        configurable: true,
+        writable: true,
+        value: impl,
+      });
+      if (mediaDevices[name] === impl) return;
+    } catch {
+      // ignore
     }
     try {
       mediaDevices[name] = impl;
@@ -751,32 +835,51 @@ export function installVirtualMicHook(win?: Window | null): VirtualMicController
         return ctx.createMediaStreamDestination().stream;
       }
 
-      const padSeconds = Number(api.pad) || 0;
-      const sampleRate = selected.sampleRate;
-      let sourceFrames = selected.length;
-      const maxFrames = api.maxDur > 0 ? Math.round(api.maxDur * sampleRate) : 0;
-      if (maxFrames > 0 && sourceFrames > maxFrames) sourceFrames = maxFrames;
-      const padFrames = Math.round(padSeconds * sampleRate);
-      const frames = sourceFrames + padFrames;
-      const channels = Math.max(1, selected.numberOfChannels || 1);
-      const buffer = ctx.createBuffer(channels, Math.max(1, frames), sampleRate);
-      const fade = Math.min(Math.round(0.25 * sampleRate), Math.floor(sourceFrames / 4));
-      for (let channel = 0; channel < channels; channel += 1) {
-        const source = selected.getChannelData(Math.min(channel, selected.numberOfChannels - 1));
-        const destination = buffer.getChannelData(channel);
-        destination.set(source.subarray(0, sourceFrames), padFrames);
-        for (let index = 0; index < fade; index += 1) {
-          destination[frames - 1 - index] *= index / fade;
+      const { source, duration } = buildPaddedSource(
+        ctx,
+        selected,
+        Number(api.pad) || 0,
+        api.maxDur,
+      );
+      const destination = ctx.createMediaStreamDestination();
+      const destTracks =
+        typeof destination.stream?.getAudioTracks === 'function'
+          ? destination.stream.getAudioTracks()
+          : [];
+      let destCleaned = false;
+      const cleanupDest = (): void => {
+        if (destCleaned) return;
+        destCleaned = true;
+        activeDests.delete(destination);
+      };
+      let liveDestTracks = destTracks.length;
+      for (const track of destTracks) {
+        if (track && typeof track.stop === 'function') {
+          const origStop = track.stop.bind(track);
+          let trackStopped = false;
+          const stopWrapper = (): void => {
+            if (!trackStopped) {
+              trackStopped = true;
+              liveDestTracks -= 1;
+              if (liveDestTracks <= 0) cleanupDest();
+            }
+            origStop();
+          };
+          try {
+            track.stop = exportCallback(stopWrapper);
+          } catch {
+            track.stop = stopWrapper;
+          }
         }
       }
-
-      const source = ctx.createBufferSource();
-      source.buffer = buffer;
-      const destination = ctx.createMediaStreamDestination();
       source.connect(destination);
+      connectActiveDests(source);
+      if (destTracks.length > 0) {
+        activeDests.add(destination);
+      }
       source.start();
       api.calls += 1;
-      api.dur = buffer.duration;
+      api.dur = duration;
       return destination.stream;
     },
     async loadAudioBytes(
@@ -843,6 +946,7 @@ export function installVirtualMicHook(win?: Window | null): VirtualMicController
     },
     arm(flag: boolean): VirtualMicState {
       api.armed = Boolean(flag);
+      syncGainPairs();
       return api.getState();
     },
     pushRolePlayBuffers(buffers: AudioBuffer[]): VirtualMicState {
@@ -854,7 +958,63 @@ export function installVirtualMicHook(win?: Window | null): VirtualMicController
     },
     clearRolePlayQueue(): VirtualMicState {
       api.rolePlayQueue.length = 0;
+      if (activeRolePlaySource) {
+        try {
+          activeRolePlaySource.stop();
+        } catch {
+          // ignore
+        }
+        activeRolePlaySource = null;
+      }
       return api.getState();
+    },
+    playNextRolePlay(): boolean {
+      const selected = api.rolePlayQueue.shift() ?? null;
+      if (!selected) return false;
+      const ctx = api.ctxOf();
+      ensurePersistentDest();
+      const padSeconds = Number(api.pad) || 0;
+      const sampleRate = selected.sampleRate;
+      const sourceFrames = selected.length;
+      const padFrames = Math.round(padSeconds * sampleRate);
+      const frames = sourceFrames + padFrames;
+      const channels = Math.max(1, selected.numberOfChannels || 1);
+      const buffer = ctx.createBuffer(channels, Math.max(1, frames), sampleRate);
+      for (let channel = 0; channel < channels; channel += 1) {
+        const src = selected.getChannelData(Math.min(channel, selected.numberOfChannels - 1));
+        buffer.getChannelData(channel).set(src.subarray(0, sourceFrames), padFrames);
+      }
+      if (activeRolePlaySource) {
+        try {
+          activeRolePlaySource.stop();
+        } catch {
+          // ignore
+        }
+      }
+      const source = ctx.createBufferSource();
+      source.buffer = buffer;
+      connectActiveDests(source);
+      activeRolePlaySource = source;
+      source.start();
+      api.dur = buffer.duration;
+      return true;
+    },
+    playBuffered(): boolean {
+      const selected = api.buf;
+      if (!selected) return false;
+      const ctx = api.ctxOf();
+      ensurePersistentDest();
+      const { source, duration } = buildPaddedSource(
+        ctx,
+        selected,
+        Number(api.pad) || 0,
+        api.maxDur,
+      );
+      connectActiveDests(source);
+      source.start();
+      api.calls += 1;
+      api.dur = duration;
+      return true;
     },
     getState(): VirtualMicState {
       return {
@@ -876,9 +1036,13 @@ export function installVirtualMicHook(win?: Window | null): VirtualMicController
     this: MediaDevices,
     ...args: unknown[]
   ): Promise<MediaStream> {
-    if (api.armed && (api.buf || api.rolePlayQueue.length > 0)) {
+    if (api.armed) {
       try {
-        return PagePromise.resolve(api.stream());
+        if (api.buf || api.rolePlayQueue.length > 0) {
+          return PagePromise.resolve(api.stream());
+        }
+        api.calls += 1;
+        return PagePromise.resolve(ensurePersistentDest().stream);
       } catch (error) {
         return PagePromise.reject(error);
       }
@@ -892,6 +1056,80 @@ export function installVirtualMicHook(win?: Window | null): VirtualMicController
     'getUserMedia',
     getUserMedia as typeof navigator.mediaDevices.getUserMedia,
   );
+  try {
+    const mdProto = (page as unknown as { MediaDevices?: { prototype?: Record<string, unknown> } })
+      .MediaDevices?.prototype;
+    if (mdProto && typeof mdProto.getUserMedia === 'function') {
+      if (typeof exportFn === 'function') {
+        try {
+          exportFn(getUserMedia as (...args: never[]) => unknown, mdProto, {
+            defineAs: 'getUserMedia',
+          });
+        } catch {
+          mdProto.getUserMedia = getUserMedia;
+        }
+      } else {
+        Object.defineProperty(mdProto, 'getUserMedia', {
+          configurable: true,
+          writable: true,
+          value: getUserMedia,
+        });
+      }
+    }
+  } catch {
+    // ignore
+  }
+  for (const legacyKey of ['getUserMedia', 'webkitGetUserMedia', 'mozGetUserMedia']) {
+    try {
+      const holder = nav as unknown as Record<string, unknown>;
+      const origLegacy = holder[legacyKey];
+      if (typeof origLegacy !== 'function') continue;
+      const boundOrig = origLegacy.bind(nav) as (
+        constraints: MediaStreamConstraints,
+        onSuccess?: (stream: MediaStream) => void,
+        onError?: (err: unknown) => void,
+      ) => void;
+      const legacyWrapper = function legacyGetUserMedia(
+        constraints: MediaStreamConstraints,
+        onSuccess?: (stream: MediaStream) => void,
+        onError?: (err: unknown) => void,
+      ): void {
+        if (!api.armed) {
+          boundOrig(constraints, onSuccess, onError);
+          return;
+        }
+        getUserMedia.call(mediaDevices, constraints).then(
+          (stream) => {
+            try {
+              onSuccess?.(stream);
+            } catch {
+              // ignore
+            }
+          },
+          (err) => {
+            try {
+              onError?.(err);
+            } catch {
+              // ignore
+            }
+          },
+        );
+      };
+      if (typeof exportFn === 'function') {
+        try {
+          exportFn(legacyWrapper as (...args: never[]) => unknown, nav as object, {
+            defineAs: legacyKey,
+          });
+          continue;
+        } catch {
+          // 回退直接赋值
+        }
+      }
+      holder[legacyKey] = legacyWrapper;
+    } catch {
+      // ignore
+    }
+  }
 
   const getDisplayMedia = function getDisplayMedia(
     this: MediaDevices,
@@ -914,7 +1152,195 @@ export function installVirtualMicHook(win?: Window | null): VirtualMicController
     getDisplayMedia as typeof navigator.mediaDevices.getDisplayMedia,
   );
 
+  const hookedWindows = new WeakSet<Window>();
+  const hookWindowMedia = (targetWin: Window | null | undefined): void => {
+    if (!targetWin || hookedWindows.has(targetWin)) return;
+    hookedWindows.add(targetWin);
+    try {
+      const targetNav = targetWin.navigator as Navigator & { mediaDevices?: MediaDevices };
+      const targetMd = targetNav?.mediaDevices;
+      if (targetMd) {
+        try {
+          Object.defineProperty(targetMd, 'getUserMedia', {
+            configurable: true,
+            writable: true,
+            value: getUserMedia,
+          });
+        } catch {
+          try {
+            targetMd.getUserMedia = getUserMedia as typeof navigator.mediaDevices.getUserMedia;
+          } catch {
+            // ignore
+          }
+        }
+      }
+      const mdProto = (
+        targetWin as unknown as { MediaDevices?: { prototype?: Record<string, unknown> } }
+      ).MediaDevices?.prototype;
+      if (mdProto && typeof mdProto.getUserMedia === 'function') {
+        try {
+          Object.defineProperty(mdProto, 'getUserMedia', {
+            configurable: true,
+            writable: true,
+            value: getUserMedia,
+          });
+        } catch {
+          // ignore
+        }
+      }
+    } catch {
+      // cross-origin iframe
+    }
+  };
+
   page.__ucRec = api;
+  hookedWindows.add(page);
+  try {
+    const AudioCtxCtor = (
+      page as unknown as {
+        AudioContext?: { prototype?: AudioContext };
+        webkitAudioContext?: { prototype?: AudioContext };
+      }
+    );
+    const protos = [AudioCtxCtor.AudioContext?.prototype, AudioCtxCtor.webkitAudioContext?.prototype].filter(
+      (proto, idx, arr): proto is AudioContext =>
+        Boolean(proto && typeof proto.createMediaStreamSource === 'function' && arr.indexOf(proto) === idx),
+    );
+    for (const proto of protos) {
+      const origCreate = proto.createMediaStreamSource;
+      const wrappedCreate = function createMediaStreamSource(
+        this: AudioContext,
+        stream: MediaStream,
+      ): MediaStreamAudioSourceNode {
+        const node = origCreate.call(this, stream);
+        if (persistentDest && stream === persistentDest.stream) {
+          return node;
+        }
+        try {
+          const origConnect = node.connect.bind(node);
+          let routed = false;
+          const wrappedConnect = function connect(
+            this: MediaStreamAudioSourceNode,
+            destination: AudioNode | AudioParam,
+            outputIndex?: number,
+            inputIndex?: number,
+          ): AudioNode | void {
+            if (!routed && destination && typeof (destination as AudioNode).context === 'object') {
+              routed = true;
+              try {
+                const targetCtx = this.context as AudioContext;
+                const micGain = targetCtx.createGain();
+                const virtualGain = targetCtx.createGain();
+                micGain.gain.value = api.armed ? 0 : 1;
+                virtualGain.gain.value = api.armed ? 1 : 0;
+                gainPairs.push({ micGain, virtualGain });
+                const vStream = ensurePersistentDest().stream;
+                const vNode = origCreate.call(targetCtx, vStream);
+                origConnect(micGain);
+                vNode.connect(virtualGain);
+                if (typeof inputIndex === 'number') {
+                  micGain.connect(destination as AudioNode, 0, inputIndex);
+                  virtualGain.connect(destination as AudioNode, 0, inputIndex);
+                } else {
+                  micGain.connect(destination as AudioNode);
+                  virtualGain.connect(destination as AudioNode);
+                }
+                return destination as AudioNode;
+              } catch {
+                // fallback to original connect
+              }
+            }
+            return (origConnect as (...a: unknown[]) => AudioNode)(
+              destination,
+              outputIndex,
+              inputIndex,
+            );
+          };
+          Object.defineProperty(node, 'connect', {
+            configurable: true,
+            writable: true,
+            value: wrappedConnect,
+          });
+        } catch {
+          // ignore
+        }
+        return node;
+      };
+      try {
+        Object.defineProperty(proto, 'createMediaStreamSource', {
+          configurable: true,
+          writable: true,
+          value: wrappedCreate,
+        });
+      } catch {
+        // ignore
+      }
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    const scanIframes = (): void => {
+      try {
+        const frames = page.document?.querySelectorAll?.('iframe') ?? [];
+        for (const frame of frames) {
+          try {
+            const cw = (frame as HTMLIFrameElement).contentWindow;
+            if (cw) hookWindowMedia(cw);
+          } catch {
+            // cross-origin
+          }
+        }
+      } catch {
+        // ignore
+      }
+    };
+    scanIframes();
+    const Observer = (page as unknown as { MutationObserver?: typeof MutationObserver })
+      .MutationObserver ?? (typeof MutationObserver === 'function' ? MutationObserver : null);
+    if (Observer && page.document) {
+      const observer = new Observer((mutations) => {
+        for (const mutation of mutations) {
+          for (const node of mutation.addedNodes) {
+            if ((node as Element)?.nodeName === 'IFRAME') {
+              const iframe = node as HTMLIFrameElement;
+              try {
+                if (iframe.contentWindow) hookWindowMedia(iframe.contentWindow);
+              } catch {
+                // ignore
+              }
+              iframe.addEventListener?.('load', () => {
+                try {
+                  if (iframe.contentWindow) hookWindowMedia(iframe.contentWindow);
+                } catch {
+                  // ignore
+                }
+              });
+            }
+          }
+        }
+      });
+      observer.observe(page.document, { childList: true, subtree: true });
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    const resumeCtx = (): void => {
+      try {
+        if (api.ctx && api.ctx.state === 'suspended') {
+          void api.ctx.resume();
+        }
+      } catch {
+        // ignore
+      }
+    };
+    const safeResume = exportCallback(resumeCtx);
+    page.document?.addEventListener?.('pointerdown', safeResume, { capture: true, passive: true });
+    page.document?.addEventListener?.('keydown', safeResume, { capture: true, passive: true });
+  } catch {
+    // ignore
+  }
   return api;
 }
 

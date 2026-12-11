@@ -6535,3 +6535,501 @@ describe('v2 multi-page pagination & choice stem extraction regressions', () => 
     expect(questions[0].q_type).toBe(QuestionType.VIDEO);
   });
 });
+
+describe('v2 CSS-Module role-play regressions', () => {
+  it('parses CSS-Module role-play step 1 as SINGLE_CHOICE and step 2 via TTS solveRolePlay', async () => {
+    const { question: step1 } = await parsedQuestion(`
+      <div id="main-top" class="pclayout--main-top-xcg9I">
+        <div class="role-play--role-play-container-3yYgY">
+          <div class="role-play--handle-box-style2-acB0n">
+            <label class="role-play--chooseRoleTip-gc_Yk">Step 1. <span>Choose a role</span></label>
+          </div>
+          <ul class="role-play--rolesContainer-Pp5Bh">
+            <li class="role-play--roleLi-3aohS">
+              <input type="radio" name="role" value="Host" class="role-play--roleRadio-2ef3v">
+              <span class="role-play--roleName-14WKy">Host</span>
+            </li>
+            <li class="role-play--roleLi-3aohS">
+              <input type="radio" name="role" value="Mr. Li" class="role-play--roleRadio-2ef3v">
+              <span class="role-play--roleName-14WKy">Mr. Li</span>
+            </li>
+          </ul>
+        </div>
+      </div>
+    `);
+    expect(step1.q_type).toBe(QuestionType.SINGLE_CHOICE);
+    expect(step1.options?.map((o) => o.text)).toEqual(['Host', 'Mr. Li']);
+
+    const { win, doc } = createWindow(`
+      <div id="main-top" class="pclayout--main-top-xcg9I">
+        <div class="role-play--role-play-container-3yYgY">
+          <div class="role-play--handle-box-2s3o8">
+            <div class="role-play--row-HFfBg"><span class="role-play--roleShow-1wvAo">Host</span></div>
+            <div class="role-play--row-HFfBg">
+              <span class="role-play--btn-e5pGf" id="btn-play">play</span>
+              <span class="role-play--btn-e5pGf" id="btn-mic">mic</span>
+              <span class="role-play--btn-e5pGf" id="btn-vol">vol</span>
+            </div>
+          </div>
+          <div class="role-play--players-container-pyFdG">
+            <ul>
+              <li class="role-play--item-3C62e">
+                <div class="role-play--score-2U1fl" style="visibility: visible;"></div>
+                <span class="role-play--role-3m7BW js-role">Host</span>
+                <div class="role-play--text-a-xRl js-text"><p>Line one by host.</p></div>
+              </li>
+              <li class="role-play--item-3C62e">
+                <div class="role-play--score-2U1fl" style="visibility: hidden;"></div>
+                <span class="role-play--role-3m7BW js-role">Mr. Li</span>
+                <div class="role-play--text-a-xRl js-text"><p>Reply by guest.</p></div>
+              </li>
+              <li class="role-play--item-3C62e">
+                <div class="role-play--score-2U1fl" style="visibility: visible;"></div>
+                <span class="role-play--role-3m7BW js-role">Host</span>
+                <div class="role-play--text-a-xRl js-text"><p>Line two by host.</p></div>
+              </li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    `);
+    const questions = new V2QuestionParser({ win }).parseAll(doc);
+    expect(questions).toHaveLength(1);
+    expect(questions[0].q_type).toBe(QuestionType.RECORD);
+
+    const pushed: unknown[] = [];
+    let micArmed = false;
+    (win as unknown as Record<string, unknown>).__ucRec = {
+      arm: (v: boolean) => {
+        micArmed = v;
+        return { armed: v };
+      },
+      ctxOf: () => ({
+        decodeAudioData: () => Promise.resolve({ duration: 1 } as AudioBuffer),
+      }),
+      pushRolePlayBuffers: (bufs: unknown[]) => {
+        pushed.push(...bufs);
+      },
+      clearRolePlayQueue: () => {},
+    };
+    doc.getElementById('btn-mic')!.addEventListener('click', () => {
+      const scores = doc.querySelectorAll('[class*="role-play--score-"]');
+      scores[0].textContent = '92';
+      scores[2].textContent = '95';
+    });
+    const synthCalls: string[] = [];
+    const clock = fakeClock();
+    const ok = await solveRolePlay(questions[0], {
+      win,
+      now: clock.now,
+      sleepFn: (ms) => clock.sleepFn(ms),
+      synthesizer: {
+        synthesize: async (text: string) => {
+          synthCalls.push(text);
+          return new ArrayBuffer(8);
+        },
+      },
+    });
+    expect(ok).toBe(true);
+    expect(synthCalls).toEqual(['Line one by host.', 'Line two by host.']);
+    expect(pushed).toHaveLength(2);
+    expect(micArmed).toBe(false);
+  });
+
+  it('plays each CSS role-play turn only when role-play--icon-record becomes visible and ignores pre-existing 0 scores', async () => {
+    const { win, doc } = createWindow(`
+      <div id="main-top" class="pclayout--main-top-xcg9I">
+        <div class="role-play--role-play-container-3yYgY">
+          <div class="role-play--handle-box-2s3o8">
+            <div class="role-play--row-HFfBg"><span class="role-play--roleShow-1wvAo">Host</span></div>
+            <div class="role-play--row-HFfBg">
+              <span class="role-play--btn-e5pGf" id="btn-play"><svg></svg></span>
+              <span class="role-play--btn-e5pGf" id="btn-mic"><svg></svg></span>
+              <span class="role-play--btn-e5pGf" id="btn-replay"><svg></svg></span>
+            </div>
+          </div>
+          <div class="role-play--players-container-pyFdG">
+            <ul>
+              <li class="role-play--item-3C62e">
+                <div class="role-play--icon-record-9ttf0" style="visibility: hidden;"><svg></svg></div>
+                <div class="role-play--score-2U1fl" style="visibility: visible;">96分</div>
+                <span class="role-play--role-3m7BW js-role">Host</span>
+                <div class="role-play--text-a-xRl js-text"><p>Host turn one.</p></div>
+              </li>
+              <li class="role-play--item-3C62e">
+                <div class="role-play--icon-record-9ttf0" style="visibility: hidden;"><svg></svg></div>
+                <div class="role-play--score-2U1fl" style="visibility: hidden;"></div>
+                <span class="role-play--role-3m7BW js-role">Mr. Zhang</span>
+                <div class="role-play--text-a-xRl js-text"><p>Partner turn one.</p></div>
+              </li>
+              <li class="role-play--item-3C62e">
+                <div class="role-play--icon-record-9ttf0" style="visibility: hidden;"><svg></svg></div>
+                <div class="role-play--score-2U1fl" style="visibility: visible;">0分</div>
+                <span class="role-play--role-3m7BW js-role">Host</span>
+                <div class="role-play--text-a-xRl js-text"><p>Host turn two.</p></div>
+              </li>
+              <li class="role-play--item-3C62e">
+                <div class="role-play--icon-record-9ttf0" style="visibility: hidden;"><svg></svg></div>
+                <div class="role-play--score-2U1fl" style="visibility: visible;">0分</div>
+                <span class="role-play--role-3m7BW js-role">Host</span>
+                <div class="role-play--text-a-xRl js-text"><p>Host turn three.</p></div>
+              </li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    `);
+    const questions = new V2QuestionParser({ win }).parseAll(doc);
+    expect(questions).toHaveLength(1);
+
+    const queue: Array<{ duration: number; id: number }> = [];
+    const playedIds: number[] = [];
+    let queueLenAtClick = -1;
+    let decodeSeq = 0;
+    (win as unknown as Record<string, unknown>).__ucRec = {
+      arm: (v: boolean) => ({ armed: v }),
+      ctxOf: () => ({
+        decodeAudioData: () => {
+          decodeSeq += 1;
+          return Promise.resolve({ duration: 2 + decodeSeq, id: decodeSeq } as unknown as AudioBuffer);
+        },
+      }),
+      pushRolePlayBuffers: (bufs: Array<{ duration: number; id: number }>) => {
+        queue.push(...bufs);
+      },
+      clearRolePlayQueue: () => {
+        queue.length = 0;
+      },
+      playNextRolePlay: () => {
+        const next = queue.shift();
+        if (!next) return false;
+        playedIds.push(next.id);
+        return true;
+      },
+      getState: () => ({ queued: queue.length }),
+    };
+
+    const icons = [...doc.querySelectorAll<HTMLElement>('[class*="role-play--icon-record"]')];
+    const scores = [...doc.querySelectorAll<HTMLElement>('[class*="role-play--score"]')];
+    let started = false;
+    doc.getElementById('btn-mic')!.addEventListener('click', () => {
+      started = true;
+      queueLenAtClick = queue.length;
+    });
+
+    let tick = 0;
+    const clock = fakeClock();
+    const ok = await solveRolePlay(questions[0], {
+      win,
+      now: clock.now,
+      sleepFn: async (ms: number) => {
+        await clock.sleepFn(ms);
+        if (!started) return;
+        tick += 1;
+        if (tick === 2) {
+          icons[0].style.visibility = 'visible';
+        } else if (tick === 3) {
+          icons[0].style.visibility = 'hidden';
+          scores[0].textContent = '94分';
+          icons[1].style.visibility = 'visible';
+        } else if (tick === 4) {
+          icons[1].style.visibility = 'hidden';
+          icons[2].style.visibility = 'visible';
+        } else if (tick === 5) {
+          icons[2].style.visibility = 'hidden';
+          scores[2].textContent = '92分';
+          icons[3].style.visibility = 'visible';
+        } else if (tick === 6) {
+          icons[3].style.visibility = 'hidden';
+        } else if (tick === 8) {
+          scores[3].textContent = '91分';
+        }
+      },
+      synthesizer: {
+        synthesize: async () => new ArrayBuffer(8),
+      },
+    });
+    expect(ok).toBe(true);
+    expect(queueLenAtClick).toBe(0);
+    expect(playedIds).toEqual([1, 2, 3]);
+    expect(tick).toBeGreaterThanOrEqual(8);
+  });
+
+  it('returns false when CSS role-play finishes with 0 scores and honors custom record_score_threshold (< 80)', async () => {
+    // 1) 重录后仍为 0 分不应假通过
+    const failDom = createWindow(`
+      <div class="role-play--role-play-container-3yYgY">
+        <div class="role-play--handle-box-2s3o8">
+          <div class="role-play--row-HFfBg"><span class="role-play--roleShow-1wvAo">Host</span></div>
+          <div class="role-play--row-HFfBg">
+            <span class="role-play--btn-e5pGf">play</span>
+            <span class="role-play--btn-e5pGf" id="btn-mic"><svg></svg></span>
+          </div>
+        </div>
+        <div class="role-play--players-container-pyFdG">
+          <ul>
+            <li class="role-play--item-3C62e">
+              <div class="role-play--icon-record-9ttf0" style="visibility: hidden;"><svg></svg></div>
+              <div class="role-play--score-2U1fl" style="visibility: visible;">0分</div>
+              <span class="role-play--role-3m7BW js-role">Host</span>
+              <div class="role-play--text-a-xRl js-text"><p>Only host line.</p></div>
+            </li>
+          </ul>
+        </div>
+      </div>
+    `);
+    const qFail = new V2QuestionParser({ win: failDom.win }).parseAll(failDom.doc)[0];
+    const q: unknown[] = [];
+    (failDom.win as unknown as Record<string, unknown>).__ucRec = {
+      arm: (v: boolean) => ({ armed: v }),
+      ctxOf: () => ({ decodeAudioData: () => Promise.resolve({ duration: 1 } as AudioBuffer) }),
+      pushRolePlayBuffers: (b: unknown[]) => q.push(...b),
+      clearRolePlayQueue: () => {
+        q.length = 0;
+      },
+      playNextRolePlay: () => Boolean(q.shift()),
+      getState: () => ({ queued: q.length }),
+    };
+    const icon = failDom.doc.querySelector<HTMLElement>('[class*="role-play--icon-record"]')!;
+    let step = 0;
+    const clock = fakeClock();
+    const okFail = await solveRolePlay(qFail, {
+      win: failDom.win,
+      now: clock.now,
+      sleepFn: async (ms: number) => {
+        await clock.sleepFn(ms);
+        step += 1;
+        if (step === 1) icon.style.visibility = 'visible';
+        if (step === 2) icon.style.visibility = 'hidden';
+      },
+      synthesizer: { synthesize: async () => new ArrayBuffer(8) },
+    });
+    expect(okFail).toBe(false);
+
+    // 2) 默认阈值 70（与自定义 < 80 阈值）：已有 72 分应跳过，不调 TTS
+    const skipDom = createWindow(`
+      <div class="role-play--role-play-container-3yYgY">
+        <div class="role-play--handle-box-2s3o8">
+          <div class="role-play--row-HFfBg"><span class="role-play--roleShow-1wvAo">Host</span></div>
+        </div>
+        <div class="role-play--players-container-pyFdG">
+          <ul>
+            <li class="role-play--item-3C62e">
+              <div class="role-play--score-2U1fl" style="visibility: visible;">72分</div>
+              <span class="role-play--role-3m7BW js-role">Host</span>
+              <div class="role-play--text-a-xRl js-text"><p>Already scored.</p></div>
+            </li>
+          </ul>
+        </div>
+      </div>
+    `);
+    const qSkip = new V2QuestionParser({ win: skipDom.win }).parseAll(skipDom.doc)[0];
+    (skipDom.win as unknown as Record<string, unknown>).__ucRec = {
+      arm: (v: boolean) => ({ armed: v }),
+    };
+    const synthSkip = vi.fn(async () => new ArrayBuffer(8));
+    expect(
+      await solveRolePlay(qSkip, {
+        win: skipDom.win,
+        config: { record_score_threshold: 70 },
+        synthesizer: { synthesize: synthSkip },
+      }),
+    ).toBe(true);
+    expect(synthSkip).not.toHaveBeenCalled();
+  });
+
+  it('triggers playBuffered() when page reuses cached MediaStream without calling getUserMedia', async () => {
+    const { win, doc } = createWindow(`
+      <div class="oral-paragraph-container">
+        <div class="oral-study-sentence">
+          <div class="score_layout">0分</div>
+          <div class="component-htmlview">
+            <p>1. Test sentence to read aloud.</p>
+          </div>
+          <button class="record-icon button-record" type="button">record</button>
+        </div>
+      </div>
+    `);
+    const playBuffered = vi.fn(() => true);
+    const mic = {
+      armed: false,
+      buf: null,
+      ctx: null,
+      pad: 0.8,
+      calls: 0,
+      dur: 0,
+      srcDur: 0,
+      maxDur: 0,
+      rolePlayQueue: [],
+      ctxOf: () => ({} as AudioContext),
+      stream: () => ({} as MediaStream),
+      loadAudioBytes: vi.fn(async () => ({ ok: true, dur: 1.5, srcDur: 0.7 })),
+      arm: vi.fn((flag: boolean) => {
+        mic.armed = flag;
+        return {
+          armed: flag,
+          hasBuffer: true,
+          calls: mic.calls,
+          dur: 1.5,
+          srcDur: 0.7,
+          pad: 0.8,
+          maxDur: 0,
+          queued: 0,
+        };
+      }),
+      playBuffered,
+      getState: () => ({
+        armed: mic.armed,
+        hasBuffer: true,
+        calls: mic.calls,
+        dur: 1.5,
+        srcDur: 0.7,
+        pad: 0.8,
+        maxDur: 0,
+        queued: 0,
+      }),
+    };
+    (win as unknown as Record<string, unknown>).__ucRec = mic;
+
+    const btn = doc.querySelector('.record-icon.button-record')!;
+    const scoreWrap = doc.querySelector('.score_layout')!;
+    let clicks = 0;
+    btn.addEventListener('click', () => {
+      clicks += 1;
+      if (clicks === 1) {
+        btn.innerHTML = '<svg><rect fill="currentColor"></rect></svg>';
+      } else {
+        btn.innerHTML = '';
+        scoreWrap.textContent = '88分';
+      }
+    });
+
+    const question = new V2QuestionParser({ win }).parseAll(doc)[0];
+    const ok = await solveRecordQuestion(question, {
+      win,
+      config: { record_score_threshold: 70 },
+      synthesizer: { synthesize: vi.fn(async () => new ArrayBuffer(16)) },
+      sleepFn: async () => {},
+    });
+    expect(ok).toBe('done');
+    expect(playBuffered).toHaveBeenCalledTimes(1);
+    expect(clicks).toBe(2);
+  });
+
+  it('auto-selects inline Step 1 role button in handle-box when roleShow is absent (More for role-playing)', async () => {
+    const { win, doc } = createWindow(`
+      <div id="main-top" class="pclayout--main-top-xcg9I">
+        <div class="role-play--role-play-container-3yYgY">
+          <div class="role-play--handle-box-2s3o8">
+            <div class="role-play--row-HFfBg">
+              <label>Step 1. Choose a role：</label>
+              <span class="role-play--role-3m7BW js-role" id="pick-waiter">Waiter</span>
+              <span class="role-play--role-3m7BW js-role" id="pick-woman">Woman</span>
+            </div>
+            <div class="role-play--row-HFfBg">
+              <label>Step 2. Start role-play：</label>
+              <span class="role-play--btn-e5pGf" id="btn-play"><svg></svg></span>
+              <span class="role-play--btn-e5pGf" id="btn-mic"><svg></svg></span>
+              <span class="role-play--btn-e5pGf" id="btn-vol"><svg></svg></span>
+            </div>
+          </div>
+          <div class="role-play--players-container-pyFdG">
+            <label class="role-play--score-tip-1pdrs">Score</label>
+            <ul>
+              <li class="role-play--item-3C62e clearfix">
+                <div class="role-play--icon-record-9ttf0" style="visibility: hidden;"><svg></svg></div>
+                <div class="role-play--score-2U1fl" style="visibility: visible;"></div>
+                <span class="role-play--role-3m7BW js-role">Waiter</span>
+                <div class="html-view role-play--text-a-xRl js-text"><div>Good afternoon. A table for one?</div></div>
+              </li>
+              <li class="role-play--item-3C62e clearfix">
+                <div class="role-play--icon-record-9ttf0" style="visibility: hidden;"><svg></svg></div>
+                <div class="role-play--score-2U1fl" style="visibility: visible;"></div>
+                <span class="role-play--role-3m7BW js-role">Woman</span>
+                <div class="html-view role-play--text-a-xRl js-text"><div>Yes, please.</div></div>
+              </li>
+              <li class="role-play--item-3C62e clearfix">
+                <div class="role-play--icon-record-9ttf0" style="visibility: hidden;"><svg></svg></div>
+                <div class="role-play--score-2U1fl" style="visibility: visible;"></div>
+                <span class="role-play--role-3m7BW js-role">Waiter</span>
+                <div class="html-view role-play--text-a-xRl js-text"><div>By the window?</div></div>
+              </li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    `);
+    const questions = new V2QuestionParser({ win }).parseAll(doc);
+    expect(questions).toHaveLength(1);
+    expect(questions[0].q_type).toBe(QuestionType.RECORD);
+
+    let roleSelected = '';
+    const rows = [...doc.querySelectorAll('li[class*="role-play--item"]')];
+    doc.getElementById('pick-waiter')!.addEventListener('click', () => {
+      roleSelected = 'Waiter';
+      (rows[1].querySelector('[class*="role-play--score"]') as HTMLElement).style.visibility =
+        'hidden';
+    });
+
+    const pushed: unknown[] = [];
+    let playNextCount = 0;
+    (win as unknown as Record<string, unknown>).__ucRec = {
+      arm: (v: boolean) => ({ armed: v }),
+      ctxOf: () => ({
+        decodeAudioData: () => Promise.resolve({ duration: 1.2 } as AudioBuffer),
+      }),
+      pushRolePlayBuffers: (bufs: unknown[]) => {
+        pushed.push(...bufs);
+      },
+      playNextRolePlay: () => {
+        playNextCount += 1;
+        return true;
+      },
+      clearRolePlayQueue: () => {},
+    };
+
+    let micStarted = false;
+    doc.getElementById('btn-mic')!.addEventListener('click', () => {
+      if (!roleSelected) return;
+      micStarted = true;
+      (rows[0].querySelector('[class*="role-play--icon-record"]') as HTMLElement).style.visibility =
+        'visible';
+    });
+
+    let step = 0;
+    const synthCalls: string[] = [];
+    const clock = fakeClock();
+    const ok = await solveRolePlay(questions[0], {
+      win,
+      now: clock.now,
+      sleepFn: async (ms) => {
+        await clock.sleepFn(ms);
+        if (!micStarted) return;
+        step += 1;
+        if (step === 1) {
+          (rows[0].querySelector('[class*="role-play--icon-record"]') as HTMLElement).style.visibility =
+            'hidden';
+          rows[0].querySelector('[class*="role-play--score"]')!.textContent = '89';
+          (rows[2].querySelector('[class*="role-play--icon-record"]') as HTMLElement).style.visibility =
+            'visible';
+        } else if (step === 2) {
+          (rows[2].querySelector('[class*="role-play--icon-record"]') as HTMLElement).style.visibility =
+            'hidden';
+          rows[2].querySelector('[class*="role-play--score"]')!.textContent = '94';
+        }
+      },
+      synthesizer: {
+        synthesize: async (text: string) => {
+          synthCalls.push(text);
+          return new ArrayBuffer(8);
+        },
+      },
+    });
+    expect(ok).toBe(true);
+    expect(roleSelected).toBe('Waiter');
+    expect(micStarted).toBe(true);
+    expect(synthCalls).toEqual(['Good afternoon. A table for one?', 'By the window?']);
+    expect(pushed).toHaveLength(2);
+    expect(playNextCount).toBe(2);
+  });
+});

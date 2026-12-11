@@ -341,6 +341,349 @@ describe('installVirtualMicHook', () => {
     rec.clearRolePlayQueue();
     expect(rec.getState().queued).toBe(0);
   });
+
+  it('passes through native getUserMedia stream and rejection untouched without AudioContext when unarmed', async () => {
+    const { win } = createWindow();
+    const audioCtxSpy = vi.fn();
+    (win as unknown as Record<string, unknown>).AudioContext = audioCtxSpy;
+    const nativeStream = { id: 'native-hw-mic', getAudioTracks: () => [{ stop: vi.fn() }] };
+    const nativeGum = vi
+      .fn()
+      .mockResolvedValueOnce(nativeStream)
+      .mockRejectedValueOnce(new Error('Permission denied'));
+    Object.defineProperty(win.navigator, 'mediaDevices', {
+      configurable: true,
+      value: { getUserMedia: nativeGum },
+    });
+
+    const rec = installVirtualMicHook(win) as VirtualMicController;
+    rec.arm(false);
+    const got = await win.navigator.mediaDevices.getUserMedia({ audio: true });
+    expect(got).toBe(nativeStream);
+    expect(audioCtxSpy).not.toHaveBeenCalled();
+
+    await expect(win.navigator.mediaDevices.getUserMedia({ audio: true })).rejects.toThrow(
+      'Permission denied',
+    );
+  });
+
+  it('recreates persistentDest when ended, routes playNextRolePlay into armed stream until stopped, and exports callbacks', async () => {
+    const { win } = createWindow();
+    const dests: Array<{
+      stream: { getAudioTracks: () => Array<{ readyState: string; stop: () => void }> };
+    }> = [];
+    const connectedTargets: unknown[] = [];
+    const stoppedSources = vi.fn();
+
+    class FakeAudioContext {
+      resume = vi.fn(() => Promise.resolve());
+      createBuffer(channels: number, frames: number, sampleRate: number) {
+        const data = Array.from({ length: channels }, () => new Float32Array(frames));
+        return {
+          numberOfChannels: channels,
+          length: frames,
+          sampleRate,
+          duration: frames / sampleRate,
+          getChannelData: (idx: number) => data[idx],
+        };
+      }
+      createBufferSource() {
+        return {
+          buffer: null as unknown,
+          connect: vi.fn((target: unknown) => {
+            connectedTargets.push(target);
+          }),
+          start: vi.fn(),
+          stop: stoppedSources,
+        };
+      }
+      createMediaStreamDestination() {
+        const track = {
+          readyState: 'live',
+          stop() {
+            track.readyState = 'ended';
+          },
+        };
+        const dest = {
+          stream: {
+            getAudioTracks: () => [track],
+          },
+        };
+        dests.push(dest);
+        return dest;
+      }
+    }
+
+    (win as unknown as Record<string, unknown>).AudioContext = FakeAudioContext;
+    Object.defineProperty(win.navigator, 'mediaDevices', {
+      configurable: true,
+      value: { getUserMedia: vi.fn() },
+    });
+
+    const exportSpy = vi.fn((fn: unknown, target: Record<string, unknown>, opts?: { defineAs?: string }) => {
+      if (opts?.defineAs) target[opts.defineAs] = fn;
+      return fn;
+    });
+    const prevExport = (globalThis as unknown as Record<string, unknown>).exportFunction;
+    (globalThis as unknown as Record<string, unknown>).exportFunction = exportSpy;
+    try {
+      const rec = installVirtualMicHook(win) as VirtualMicController;
+      rec.arm(true);
+
+      const s1 = await win.navigator.mediaDevices.getUserMedia({ audio: true });
+      expect(dests).toHaveLength(1);
+      s1.getAudioTracks()[0].stop();
+      const s2 = await win.navigator.mediaDevices.getUserMedia({ audio: true });
+      expect(s2).not.toBe(s1);
+      expect(dests).toHaveLength(2);
+
+      const fakeBuf = {
+        sampleRate: 4,
+        length: 2,
+        numberOfChannels: 1,
+        duration: 0.5,
+        getChannelData: () => Float32Array.from([0.2, 0.3]),
+      } as unknown as AudioBuffer;
+      rec.buf = fakeBuf;
+      connectedTargets.length = 0;
+      const armedStream = rec.stream();
+      const armedDest = dests[dests.length - 1];
+      // api.stream() 仅向自身 destination 连接一次，不重复连接
+      expect(connectedTargets.filter((t) => t === armedDest)).toHaveLength(1);
+      // track.stop 经 exportFunction 包装
+      expect(exportSpy).toHaveBeenCalled();
+
+      connectedTargets.length = 0;
+      rec.pushRolePlayBuffers([fakeBuf]);
+      expect(rec.playNextRolePlay?.()).toBe(true);
+      expect(connectedTargets).toContain(armedDest);
+
+      // 再次播放或清空队列会停止上一路 activeRolePlaySource
+      rec.pushRolePlayBuffers([fakeBuf]);
+      expect(rec.playNextRolePlay?.()).toBe(true);
+      expect(stoppedSources).toHaveBeenCalledTimes(1);
+
+      armedStream.getAudioTracks()[0].stop();
+      connectedTargets.length = 0;
+      rec.pushRolePlayBuffers([fakeBuf]);
+      expect(rec.playNextRolePlay?.()).toBe(true);
+      expect(connectedTargets).not.toContain(armedDest);
+
+      rec.clearRolePlayQueue();
+      expect(stoppedSources).toHaveBeenCalledTimes(3);
+    } finally {
+      if (prevExport === undefined) {
+        delete (globalThis as unknown as Record<string, unknown>).exportFunction;
+      } else {
+        (globalThis as unknown as Record<string, unknown>).exportFunction = prevExport;
+      }
+    }
+  });
+
+  it('preserves native legacyGetUserMedia when unarmed and intercepts when armed with exportFunction', async () => {
+    const { win } = createWindow();
+    installFakeAudioContext(win);
+    const nativeStream = { id: 'legacy-native' } as unknown as MediaStream;
+    const origLegacy = vi.fn((_c: unknown, ok?: (s: MediaStream) => void) => {
+      ok?.(nativeStream);
+    });
+    Object.defineProperty(win.navigator, 'mediaDevices', {
+      configurable: true,
+      value: undefined,
+    });
+    (win.navigator as unknown as Record<string, unknown>).webkitGetUserMedia = origLegacy;
+
+    const exportCalls: string[] = [];
+    const exportSpy = vi.fn((fn: unknown, target: Record<string, unknown>, opts?: { defineAs?: string }) => {
+      if (opts?.defineAs) {
+        exportCalls.push(opts.defineAs);
+        target[opts.defineAs] = fn;
+      }
+      return fn;
+    });
+    const prevExport = (globalThis as unknown as Record<string, unknown>).exportFunction;
+    (globalThis as unknown as Record<string, unknown>).exportFunction = exportSpy;
+    try {
+      const rec = installVirtualMicHook(win) as VirtualMicController;
+      expect(exportCalls).toContain('webkitGetUserMedia');
+
+      // 未武装时走原始 legacyGetUserMedia（即使无 mediaDevices 也不报错）
+      rec.arm(false);
+      let gotUnarmed: MediaStream | null = null;
+      (
+        win.navigator as unknown as {
+          webkitGetUserMedia: (c: unknown, ok: (s: MediaStream) => void, err: (e: unknown) => void) => void;
+        }
+      ).webkitGetUserMedia(
+        { audio: true },
+        (s) => {
+          gotUnarmed = s;
+        },
+        () => {},
+      );
+      expect(origLegacy).toHaveBeenCalledTimes(1);
+      expect(gotUnarmed).toBe(nativeStream);
+
+      // 武装后走虚拟麦
+      rec.arm(true);
+      const armedGot = await new Promise<MediaStream>((resolve, reject) => {
+        (
+          win.navigator as unknown as {
+            webkitGetUserMedia: (c: unknown, ok: (s: MediaStream) => void, err: (e: unknown) => void) => void;
+          }
+        ).webkitGetUserMedia({ audio: true }, resolve, reject);
+      });
+      expect(armedGot).toBeTruthy();
+      expect(armedGot).not.toBe(nativeStream);
+    } finally {
+      if (prevExport === undefined) {
+        delete (globalThis as unknown as Record<string, unknown>).exportFunction;
+      } else {
+        (globalThis as unknown as Record<string, unknown>).exportFunction = prevExport;
+      }
+    }
+  });
+
+  it('routes cached unarmed stream via createMediaStreamSource gain mixer and plays via playBuffered', async () => {
+    const { win } = createWindow();
+    const nativeStream = { id: 'cached-native-stream' } as unknown as MediaStream;
+    Object.defineProperty(win.navigator, 'mediaDevices', {
+      configurable: true,
+      value: {
+        getUserMedia: vi.fn(async () => nativeStream),
+      },
+    });
+
+    const gains: Array<{ gain: { value: number }; connect: ReturnType<typeof vi.fn> }> = [];
+    const connectedDests: unknown[] = [];
+    const startedSources: unknown[] = [];
+    const processor = { context: {} };
+
+    class FakeAudioContext {
+      resume = vi.fn(() => Promise.resolve());
+      createBuffer(channels: number, frames: number, sampleRate: number) {
+        const data = Array.from({ length: channels }, () => new Float32Array(frames));
+        return {
+          numberOfChannels: channels,
+          length: frames,
+          sampleRate,
+          duration: frames / sampleRate,
+          getChannelData: (idx: number) => data[idx],
+        };
+      }
+      createBufferSource() {
+        const src = {
+          buffer: null as unknown,
+          connect: vi.fn((target: unknown) => {
+            connectedDests.push(target);
+          }),
+          start: vi.fn(() => {
+            startedSources.push(src);
+          }),
+        };
+        return src;
+      }
+      createMediaStreamDestination() {
+        return {
+          stream: {
+            id: 'persistent-virtual-stream',
+            getAudioTracks: () => [{ readyState: 'live', stop: vi.fn() }],
+          },
+        };
+      }
+      createGain() {
+        const g = {
+          gain: { value: 1 },
+          connect: vi.fn(),
+        };
+        gains.push(g);
+        return g;
+      }
+      createMediaStreamSource(stream: MediaStream) {
+        return {
+          context: this,
+          mediaStream: stream,
+          connect: vi.fn(),
+        };
+      }
+      decodeAudioData() {
+        return Promise.resolve(this.createBuffer(1, 1600, 16000));
+      }
+    }
+    (win as unknown as { AudioContext: unknown }).AudioContext = FakeAudioContext;
+
+    const rec = installVirtualMicHook(win) as VirtualMicController;
+    // 未武装时页面初始化拿走原生流并连接到 processor
+    const cachedStream = await win.navigator.mediaDevices.getUserMedia({ audio: true });
+    expect(cachedStream).toBe(nativeStream);
+
+    const pageCtx = new FakeAudioContext() as unknown as AudioContext;
+    const micNode = pageCtx.createMediaStreamSource(cachedStream);
+    micNode.connect(processor as unknown as AudioNode);
+
+    // 此时未武装：micGain=1, virtualGain=0
+    expect(gains).toHaveLength(2);
+    expect(gains[0].gain.value).toBe(1);
+    expect(gains[1].gain.value).toBe(0);
+    expect(gains[0].connect).toHaveBeenCalledWith(processor);
+    expect(gains[1].connect).toHaveBeenCalledWith(processor);
+
+    // 武装并加载音频，页面未重调 getUserMedia 时通过 playBuffered() 注入
+    await rec.loadAudioBytes(new Uint8Array([1, 2, 3, 4]), 0.1);
+    rec.arm(true);
+    expect(gains[0].gain.value).toBe(0);
+    expect(gains[1].gain.value).toBe(1);
+
+    const callsBefore = rec.calls;
+    expect(rec.playBuffered?.()).toBe(true);
+    expect(rec.calls).toBe(callsBefore + 1);
+    expect(startedSources).toHaveLength(1);
+    expect(connectedDests).toHaveLength(1);
+
+    // 解除武装后恢复原生麦克风增益
+    rec.arm(false);
+    expect(gains[0].gain.value).toBe(1);
+    expect(gains[1].gain.value).toBe(0);
+  });
+
+  it('hooks MediaDevices.prototype.getUserMedia and same-origin iframe mediaDevices', async () => {
+    const { win, doc } = createWindow();
+    const nativeGetUserMedia = vi.fn(async () => ({ id: 'native' }) as unknown as MediaStream);
+    class FakeMediaDevices {
+      getUserMedia = nativeGetUserMedia;
+    }
+    FakeMediaDevices.prototype.getUserMedia = nativeGetUserMedia;
+    (win as unknown as { MediaDevices: unknown }).MediaDevices = FakeMediaDevices;
+    (win as unknown as { AudioContext: unknown }).AudioContext = class {
+      resume = vi.fn(() => Promise.resolve());
+      createMediaStreamDestination() {
+        return { stream: { getAudioTracks: () => [{ readyState: 'live', stop: vi.fn() }] } };
+      }
+    };
+    Object.defineProperty(win.navigator, 'mediaDevices', {
+      configurable: true,
+      value: new FakeMediaDevices(),
+    });
+
+    const iframeStream = { id: 'iframe-native' } as unknown as MediaStream;
+    const iframeMd = {
+      getUserMedia: vi.fn(async (_constraints?: MediaStreamConstraints) => iframeStream),
+    };
+    const iframeEl = doc.createElement('iframe');
+    Object.defineProperty(iframeEl, 'contentWindow', {
+      configurable: true,
+      value: { navigator: { mediaDevices: iframeMd } },
+    });
+    doc.body.appendChild(iframeEl);
+
+    const rec = installVirtualMicHook(win) as VirtualMicController;
+    expect(FakeMediaDevices.prototype.getUserMedia).toBe(win.navigator.mediaDevices.getUserMedia);
+
+    rec.arm(true);
+    const fromIframe = await iframeMd.getUserMedia({ audio: true } as MediaStreamConstraints);
+    expect(fromIframe).not.toBe(iframeStream);
+    expect(rec.calls).toBe(1);
+  });
 });
 
 // --------------------------------------------------------------------------- //
