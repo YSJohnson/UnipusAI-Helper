@@ -5,15 +5,16 @@ from __future__ import annotations
 import os
 import py_compile
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QUrl
+from PySide6.QtCore import QMetaObject, QObject, Qt, QUrl
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtQml import QQmlComponent, QQmlEngine
+from PySide6.QtQml import QQmlApplicationEngine, QQmlComponent, QQmlEngine
 from PySide6.QtQuickControls2 import QQuickStyle
 
 from unipus_helper import native_ui as ui
@@ -63,6 +64,73 @@ class SyntaxAndQmlSmokeTests(unittest.TestCase):
         bridge.state["busy"] = True
         self.assertFalse(reloader._reload("界面已重载"))
         self.assertIn("任务运行中", reloader.status)
+
+
+class RestartAppButtonTests(unittest.TestCase):
+    """重启按钮与确认弹窗的 QML 接线。"""
+
+    @staticmethod
+    def _click(obj):
+        QMetaObject.invokeMethod(obj, "click", Qt.DirectConnection)
+
+    def _load_main(self):
+        QQuickStyle.setStyle("Basic")
+        app = QGuiApplication.instance() or QGuiApplication(sys.argv[:1])
+        tmp = Path(tempfile.mkdtemp())
+        controller = ui.WorkbenchController(bot=SimpleNamespace(config=SimpleNamespace(
+            username="", model="", base_url="", api_key="", update_check=False)))
+        engine = QQmlApplicationEngine()
+        bridge = ui.NativeBridge(controller)
+        editor = ui.ConfigEditor(tmp / "config.json")
+        for name, value in (("configEditor", editor), ("workbench", bridge),
+                            ("taskModel", bridge.task_model)):
+            engine.rootContext().setContextProperty(name, value)
+        engine.load(QUrl.fromLocalFile(str(Path(QML_DIR) / "Main.qml")))
+        roots = engine.rootObjects()
+        self.assertTrue(roots, "Main.qml 未能实例化")
+        win = roots[0]
+        win.setVisible(True)
+        win.resize(1280, 840)
+        for _ in range(10):
+            app.processEvents()
+
+        def cleanup():
+            win.close()
+            bridge.timer.stop()
+            controller.close()
+            engine.deleteLater()
+            app.processEvents()
+
+        self.addCleanup(cleanup)
+        return win
+
+    def test_restart_button_opens_confirmation_dialog(self):
+        win = self._load_main()
+        app = QGuiApplication.instance()
+        button = win.findChild(QObject, "restartAppButton")
+        dialog = win.findChild(QObject, "restartAppDialog")
+        confirm = win.findChild(QObject, "confirmRestart")
+        cancel = win.findChild(QObject, "cancelRestart")
+
+        self.assertIsNotNone(button)
+        self.assertIsNotNone(dialog)
+        self.assertIsNotNone(confirm)
+        self.assertIsNotNone(cancel)
+        self.assertTrue(button.property("visible"))
+        self.assertTrue(button.property("enabled"))
+        self.assertEqual(button.property("text"), "重启程序")
+        self.assertFalse(dialog.property("opened"))
+
+        self._click(button)
+        for _ in range(10):
+            app.processEvents()
+        self.assertTrue(dialog.property("opened"))
+        self.assertTrue(confirm.property("enabled"), "空闲时确认按钮应可用")
+
+        self._click(cancel)
+        for _ in range(10):
+            app.processEvents()
+        self.assertFalse(dialog.property("opened"))
 
 
 if __name__ == "__main__":  # pragma: no cover
