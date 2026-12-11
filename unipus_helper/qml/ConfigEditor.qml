@@ -52,6 +52,7 @@ ApplicationWindow {
                       "screenshot": screenshotCheck.checked,
                       "answer_api_enabled": answerApiCheck.checked,
                       "update_check": updateCheck.checked,
+                      "low_score_retry": lowScoreRetryCheck.checked,
                       "skip_record_mode": skipRecordCombo.currentValue || "off"}
         for (let i = 0; i < fields.count; ++i) {
             let row = fields.itemAt(i)
@@ -324,7 +325,7 @@ ApplicationWindow {
                                         }
                                     }
                                 }
-                                UiText { text: "实验性功能（默认关闭，尚未覆盖所有教材实测）：目标正确率仅作用于客观题，开启后自动联动放宽重做下限并守住新版 60% 最低提交线；开启跟读跳过后纯跟读任务将保留未完成状态。"; color: Theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                                UiText { text: "实验性功能（默认开启，可在上方按需关闭，尚未覆盖所有教材实测）：目标正确率仅作用于客观题，开启后自动联动放宽重做下限并守住新版 60% 最低提交线；开启跟读跳过后纯跟读任务将保留未完成状态。"; color: Theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                             }
                         }
                         RowLayout {
@@ -369,6 +370,15 @@ ApplicationWindow {
                                 Layout.fillWidth: true; spacing: 4
                                 UiCheck { id: screenshotCheck; objectName: "field_screenshot"; text: "题目截图发给模型（需支持识图）"; checked: !!configEditor.values.screenshot; Layout.fillWidth: true }
                                 UiText { text: "开启后发送练习截图，消耗较多 token。依赖图片的口语题需要使用支持识图的模型。"; color: Theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                            }
+                        }
+                        RowLayout {
+                            Layout.fillWidth: true; spacing: 16
+                            UiText { Layout.preferredWidth: 150; text: "低分重做"; color: Theme.secondary; font.pixelSize: 13 }
+                            ColumnLayout {
+                                Layout.fillWidth: true; spacing: 4
+                                UiCheck { id: lowScoreRetryCheck; objectName: "field_low_score_retry"; text: "低分时读取平台答案重做"; checked: window.configBool(configEditor.values.low_score_retry, true); Layout.fillWidth: true }
+                                UiText { text: "仅对提交后能看到答案、照答案重做可拿满分的客观题生效；录音、口语、主观题不会重做。"; color: Theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                             }
                         }
                         RowLayout {

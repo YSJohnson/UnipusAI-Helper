@@ -224,6 +224,7 @@ class Config:
     answer_api_host: str = ""
     answer_api_timeout: float = 30.0
     update_check: bool = True
+    low_score_retry: bool = True
 
     @property
     def ai_configured(self) -> bool:
@@ -281,6 +282,7 @@ class Config:
             answer_api_host=(data.get("answer_api_host") or "").strip(),
             answer_api_timeout=answer_api_timeout,
             update_check=_as_bool(data.get("update_check"), True),
+            low_score_retry=_as_bool(data.get("low_score_retry"), True),
         )
 
 
@@ -11124,6 +11126,18 @@ class AISolver:
     # 只有“正文锚点还没渲染出来”才适合换标签页重开；其余锚点错误属于数据问题，重开无用。
     # 与油猴脚本 runner.ts 的 isRetryableScopeError 语义对齐：只有瞬态的渲染缺失才重试，
     # '新版任务没有明确的正文锚点' / '没有当前任务锚点' 是确定性错误，重开只会白等约 30 秒。
+    REDO_ELIGIBLE_TYPES = frozenset({
+        QuestionType.FILL_IN, QuestionType.LISTENING_FILL_IN,
+        QuestionType.BANKED_CLOZE, QuestionType.SINGLE_CHOICE,
+        QuestionType.MULTIPLE_CHOICE,
+    })
+    REDO_NON_GRADED_TYPES = frozenset({
+        QuestionType.VIDEO, QuestionType.AUDIO,
+        QuestionType.VOCABULARY_FLASHCARD, QuestionType.SELF_CHECK,
+        QuestionType.DISCUSSION_BOARD,
+    })
+    REDO_REASON_NO_ANSWER = 'no_answer'
+    REDO_REASON_OPTION_MISMATCH = 'option_mismatch'
     ANCHOR_MISSING_REASONS = (
         '找不到当前任务正文锚点',
     )
@@ -11161,6 +11175,7 @@ class AISolver:
         self._processed_audio_tabs: set = set()
         self._processed_audio_context = self.ai_client.material_messages
         self._publish_processed_groups: set = set()
+        self._publish_submitted_type_scans: set = set()
         self._publish_scope: Optional[PublishTaskScope] = None
         self._publish_scope_url: str = ''
         # 已处理的音视频节点（按锚点去重），支持多轮遍历时只处理新增节点
@@ -11170,6 +11185,8 @@ class AISolver:
         self._last_question_types: set = set()
         self._last_tab_outcome: str = ''
         self._last_tab_upload_notes: List[str] = []
+        self._current_task_key: str = ''
+        self._redo_attempted_tasks: set = set()
         self.accuracy_controller = AccuracyController(
             getattr(config, 'target_accuracy_min', 100.0),
             getattr(config, 'target_accuracy_max', 100.0),
@@ -11183,6 +11200,32 @@ class AISolver:
             return normalize_skip_record_mode(getattr(config, 'skip_record_mode', 'off'))
         except ValueError:
             return 'off'
+
+    def _low_score_retry_enabled(self) -> bool:
+        return bool(getattr(self.config, 'low_score_retry', True))
+
+    def _low_score_redo_supported(self) -> bool:
+        """当前任务的计分题型是否都支持“照答案重做拿满分”。"""
+        types = set(getattr(self, '_last_question_types', None) or ())
+        types -= self.REDO_NON_GRADED_TYPES
+        return bool(types) and types <= self.REDO_ELIGIBLE_TYPES
+
+    @staticmethod
+    def _task_identity(tab: Dict) -> str:
+        """用课程/单元/章节信息标识一个任务，避免同名任务互相复用状态。"""
+        if not isinstance(tab, dict):
+            return ''
+        unit = tab.get('_unit_id')
+        if unit in (None, ''):
+            unit = tab.get('_unit_idx')
+        parts = [
+            str(tab.get('section') or tab.get('_section_title') or ''),
+            str(tab.get('l2_title') or ''),
+            '' if unit is None else str(unit),
+            str(tab.get('l1_title') or ''),
+            str(tab.get('display') or ''),
+        ]
+        return '|'.join(parts)
 
     def _accuracy_controller(self) -> AccuracyController:
         controller = getattr(self, 'accuracy_controller', None)
@@ -11301,6 +11344,7 @@ class AISolver:
         self.ai_client.start_new_chapter(chapter_name)
         self.processed_hashes.clear()
         self._publish_processed_groups = set()
+        self._publish_submitted_type_scans = set()
         self._accuracy_controller().reset()
 
         course_home_url = selected_tabs[0].get('_directory_url') if selected_tabs else ''
@@ -11390,19 +11434,36 @@ class AISolver:
                         if score is not None:
                             print(f"  朗读评分已返回: {score:g}")
                             break
+                retake_score = getattr(self, '_publish_retake_score', None)
+                if retake_score is not None:
+                    score = retake_score
                 retries = 0
                 retry_status = status
-                while score is not None and self._score_is_abnormal(score) and retries < 3:
+                redo_key = getattr(self, '_current_task_key', '') or f"tab:{id(tab)}"
+                outer_retry_used = False
+                while (self._low_score_retry_enabled()
+                       and self._low_score_redo_supported()
+                       and score is not None and self._score_is_abnormal(score)
+                       and retries < 3):
+                    if redo_key in self._redo_attempted_tasks:
+                        print("  该任务已重做过一次，不再重复重做")
+                        logger.info("分数异常重做跳过 %s：本任务已重做过", tab.get('display'))
+                        break
+                    if outer_retry_used:
+                        break
+                    outer_retry_used = True
                     retries += 1
                     hint = self._read_answer_analysis()
                     self._retry_hint = hint
                     print(f"  本次得分 {score:g} 偏低，"
-                          f"{'使用答案解析' if hint else '用 AI 重做'}（第 {retries}/3 次）")
+                          f"{'使用答案解析' if hint else '用 AI 重做'}（仅重做一次）")
                     logger.warning("分数异常重试 %s: %.1f -> %s", tab.get('display'), score,
                                    '答案解析' if hint else 'AI 重做')
                     self.processed_hashes.clear()
                     if hasattr(self, '_publish_processed_groups'):
                         self._publish_processed_groups.clear()
+                    # 重做成功后复用重做时已读到的分数，避免二次读取失败丢分
+                    self._publish_retake_score = None
                     try:
                         retry_status = self._process_selected_tab(
                             tab, task_idx, len(selected_tabs), chapter_name, course_home_url)
@@ -11428,7 +11489,8 @@ class AISolver:
                     if retry_status != 'done':
                         break
                     consecutive_driver_timeouts = 0
-                    score = self._read_task_score()
+                    retake_score = getattr(self, '_publish_retake_score', None)
+                    score = retake_score if retake_score is not None else self._read_task_score()
 
                 if retry_status != 'done':
                     print(f"  重做未完成（{retry_status}），保留任务状态，不标记完成")
@@ -11837,8 +11899,8 @@ class AISolver:
                     if len(values) == 1}
         return statuses or None
 
-    def _score_is_abnormal(self, score: float) -> bool:
-        types = getattr(self, '_last_question_types', set())
+    def _score_is_abnormal(self, score: float, *, objective_only: bool = False) -> bool:
+        types = set() if objective_only else getattr(self, '_last_question_types', set())
         record_types = {QuestionType.RECORD, QuestionType.ORAL_ALOUD,
                         QuestionType.MY_VOICE_TEXT}
         controller = self._accuracy_controller()
@@ -12036,11 +12098,14 @@ class AISolver:
                               _retry: bool = True) -> str:
         tab_name = tab.get('l1_title', 'unknown')
         self._current_task_section = str(tab.get('section') or tab.get('l2_title') or '')
+        self._current_task_key = f"{course_home_url}|{self._task_identity(tab)}"
 
         if self._should_stop():
             return 'stopped'
 
         self._last_question_types = set()
+        self._publish_submitted_type_scans = set()
+        self._publish_retake_score = None
         self._inline_learning_tried = False
         self._reading_ctx_tried = False
         self._pending_reading_context = None
@@ -13853,6 +13918,7 @@ class AISolver:
         self._publish_media_failed = False
         self._publish_scope_recoveries = 0
         self._publish_empty_scope_revealed = False
+        self._publish_retake_done = False
         self.publish_executor.dismiss_rules_popup()
         if not self._publish_prepare_scope(task_name):
             return False
@@ -13973,6 +14039,12 @@ class AISolver:
             print(f"    另有 {skipped} 个题目组题型暂不支持或未渲染，已跳过")
             self._publish_print_skip_diagnostics()
         self._answer_api_report()
+        if not self._should_stop() and self._publish_scope is not None:
+            self._publish_retake_with_revealed_answers()
+        if getattr(self, '_publish_retake_unverified', False):
+            print("    低分重做失败且未能核实原提交/成绩，本任务保留待确认")
+            self._last_tab_outcome = 'error'
+            return False
         if ai_skipped and not skipped and not upload_skipped and not rejected:
             self._last_tab_outcome = 'skipped_no_ai'
             return False
@@ -14750,6 +14822,725 @@ class AISolver:
                     self.driver.execute_script('arguments[0].pause()', media)
             except Exception:
                 pass
+
+    @staticmethod
+    def _parse_revealed_answers(text: str) -> List[str]:
+        """按 DOM 顺序抽取答案块里的答案值，不依赖题号映射。
+
+        真实已提交题组的答案块是「你的答案: B / 正确答案: BC」，没有编号；
+        填空题答案块是「(1) xxx / (2) yyy」。两种结构都只按出现顺序返回，
+        调用方再用每道题自己的容器结果对齐，避免跨题错配。
+        """
+        answers: List[str] = []
+        source = text or ''
+        for match in re.finditer(r'正确答案\s*[:：]\s*([^\n]+)', source):
+            value = re.sub(r'\s*(?:你的答案|参考答案)\s*[:：].*$', '',
+                           match.group(1)).strip()
+            if value:
+                answers.append(value)
+        if answers:
+            return answers
+        for match in re.finditer(r'[（(]\s*\d+\s*[)）]\s*[:：]?\s*([^\n(（]+)', source):
+            value = re.sub(r'\s*[（(].*$', '', match.group(1)).strip()
+            value = re.sub(r'\s*答案\s*[:：]?\s*$', '', value).strip()
+            if value:
+                answers.append(value)
+        return answers
+
+    def _publish_revealed_answer_text(self, element) -> str:
+        """只读取指定题目容器/题组内的答案面板，不跨题猜答案。"""
+        if element is None:
+            return ''
+        try:
+            return self.driver.execute_script("""
+const root = arguments[0];
+const nodes = [...root.querySelectorAll(
+    '[class*="analysis"], [class*="answer-detail"], [class*="correct-answer"], .answer-content')]
+    .filter(n => n.offsetParent !== null);
+// 嵌套节点会重复同一段内文，只保留最外层，避免填空答案被重复计数。
+const outer = nodes.filter(n => !nodes.some(other => other !== n && other.contains(n)));
+let text = outer.map(n => n.innerText || '').join('\\n');
+if (!/答案/.test(text)) {
+    const all = root.innerText || '';
+    const idx = all.lastIndexOf('答案');
+    if (idx >= 0) text = all.slice(idx);
+}
+return text;
+""", element) or ''
+        except Exception:
+            return ''
+
+    def _publish_find_question_action(self, text: str):
+        actions = self._publish_find_question_actions(text)
+        return actions[0] if actions else None
+
+    def _publish_find_question_actions(self, text: str) -> List[Any]:
+        """返回题目区里所有文字匹配的操作按钮（提交/重新作答共用 question-submit 事件）。"""
+        found = []
+        try:
+            for el in self.driver.find_elements(
+                    By.CSS_SELECTOR, '[data-ipublish-event-type="question-submit"]'):
+                try:
+                    if el.is_displayed() and (el.text or '').strip() == text:
+                        found.append(el)
+                except Exception:
+                    continue
+        except Exception:
+            return []
+        return found
+
+    def _publish_click_question_action(self, element) -> None:
+        """播放器按钮只认真实鼠标事件，JS click 不触发 React 处理。"""
+        try:
+            self.driver.execute_script(
+                "arguments[0].scrollIntoView({block: 'center'});", element)
+            if self.stop_requested.wait(0.3):
+                return
+            ActionChains(self.driver).move_to_element(element).pause(0.1).click().perform()
+            return
+        except Exception:
+            pass
+        try:
+            element.click()
+        except Exception:
+            WebDriverHelper.safe_click(self.driver, element)
+
+    @staticmethod
+    def _publish_retake_inputs(container) -> List[Any]:
+        """重做流程只认可编辑的文本框；控件数量和顺序必须与答案一一对应。"""
+        try:
+            inputs = [el for el in container.find_elements(
+                By.CSS_SELECTOR, 'input') if el.is_displayed()]
+        except Exception:
+            return []
+        inputs = [el for el in inputs
+                  if 'answerInput' in (el.get_attribute('class') or '')
+                  or (el.get_attribute('type') or '').lower() in ('', 'text')]
+        return [el for el in inputs
+                if not (el.get_attribute('placeholder') or '').strip()]
+
+    @staticmethod
+    def _publish_retake_slot_count(container) -> int:
+        """重置前按空位结构判断可填数量；提交态下输入框可能不可见，不能只看 input。"""
+        try:
+            blanks = container.find_elements(By.CSS_SELECTOR, 'span[data-dig-empty-id]')
+        except Exception:
+            blanks = []
+        if blanks:
+            return len(blanks)
+        try:
+            return len(container.find_elements(
+                By.CSS_SELECTOR, 'input[class*="answer_answerInput"]'))
+        except Exception:
+            return 0
+
+    def _publish_restore_after_failed_retake(self, container=None,
+                                             expected_score: str = '') -> bool:
+        """重置后未能继续填写时刷新任务页，并核实平台原提交仍在。
+
+        只等 ``document.readyState`` 不能证明原成绩还在；这里按题目组 key 重新定位，
+        确认组仍处于已提交状态，或页面仍显示重做前的得分。无法核实时返回 False，
+        由调用方把任务保留为待确认，交给批量结束后的平台叶子核对兜底。
+        """
+        if self._should_stop():
+            return False
+        group_key = ''
+        if container is not None:
+            try:
+                group = self._publish_retake_group_in(container)
+                if group is not None:
+                    group_key = self.publish_parser.group_key(group)
+            except Exception:
+                group_key = ''
+        try:
+            PublishPlayer.reset(self.driver)
+            self.driver.refresh()
+        except Exception as exc:
+            logger.warning("重做失败后恢复页面异常: %s", exc)
+            self._publish_retake_unverified = True
+            return False
+        deadline = time.time() + 15
+        while time.time() < deadline and not self._should_stop():
+            try:
+                ready = self.driver.execute_script("return document.readyState") == 'complete'
+            except Exception:
+                ready = False
+            if ready and self._publish_restored_submission_verified(
+                    group_key, expected_score):
+                print("    重做未完成，已刷新页面并核实原提交/成绩仍在")
+                return True
+            self.stop_requested.wait(0.4)
+        print("    重做未完成，刷新后未能核实原提交/成绩，本任务保留待确认")
+        self._publish_retake_unverified = True
+        return False
+
+    def _publish_restored_submission_verified(self, group_key: str,
+                                              expected_score: str = '') -> bool:
+        """刷新后核实目标题目组已提交，或页面仍显示重做前的得分。"""
+        try:
+            with PublishFrameContext(self.driver) as context:
+                if not context.entered:
+                    return False
+                groups = self.publish_parser.collect_groups()
+                if group_key:
+                    for state in groups:
+                        try:
+                            if self.publish_parser.group_key(state['element']) != group_key:
+                                continue
+                        except Exception:
+                            continue
+                        if self.publish_parser.group_submitted(state['element']):
+                            return True
+                        break
+                else:
+                    for state in groups:
+                        try:
+                            if self.publish_parser.group_submitted(state['element']):
+                                return True
+                        except Exception:
+                            continue
+                if expected_score:
+                    try:
+                        body = self.driver.find_element(By.TAG_NAME, 'body').text
+                    except Exception:
+                        body = ''
+                    pattern = r'得分\s*[:：]?\s*' + re.escape(str(expected_score))
+                    if re.search(pattern, body or ''):
+                        return True
+        except Exception:
+            return False
+        return False
+
+    def _publish_retake_group_in(self, container):
+        """返回重做容器所属的题目组；容器本身就是题目组时直接返回。"""
+        if container is None:
+            return None
+        try:
+            return self.driver.execute_script("""
+const css = '[data-ipublish-question-group-type]';
+if (!arguments[0]) return null;
+if (arguments[0].matches && arguments[0].matches(css)) return arguments[0];
+const up = arguments[0].closest ? arguments[0].closest(css) : null;
+return up || arguments[0].querySelector(css);
+""", container)
+        except Exception:
+            return None
+
+    def _publish_choice_answer_letters(self, question, answer) -> List[str]:
+        """把答案文本（字母或选项原文）反查成该题的选项字母集合。"""
+        def norm(value):
+            return re.sub(r'\s+', ' ', (value or '').strip()).strip('.:：').lower()
+
+        target = norm(answer)
+        valid = [opt.letter.upper() for opt in question.options if opt.letter]
+        letters = []
+        if target:
+            letters = [opt.letter for opt in question.options if norm(opt.text) == target]
+        if not letters:
+            letters = self.executor._parse_choice_letters(answer, valid)
+        if not letters:
+            letters = self.executor._letters_from_option_text(answer, question)
+        if not letters and target:
+            for opt in question.options:
+                body = norm(opt.text)
+                if not body:
+                    continue
+                if (len(body) >= 3 and body in target) or (len(target) >= 3 and target in body):
+                    letters.append(opt.letter)
+        return list(dict.fromkeys(letter.upper() for letter in letters if letter))
+
+    def _publish_choice_option_selected(self, option) -> bool:
+        element = getattr(option, 'element', None)
+        if element is None:
+            return False
+        try:
+            if self.driver.execute_script('return !!arguments[0].checked;', element):
+                return True
+        except Exception:
+            pass
+        for attr in ('aria-checked', 'aria-selected'):
+            try:
+                if (element.get_attribute(attr) or '').strip().lower() == 'true':
+                    return True
+            except Exception:
+                continue
+        try:
+            return bool(self.driver.execute_script("""
+let el = arguments[0];
+for (let i = 0; el && i < 3; i += 1, el = el.parentElement) {
+    if (!el.getAttribute) continue;
+    const cls = (el.getAttribute('class') || '').toLowerCase().replace(/unselected/g, '');
+    if (cls.indexOf('selected') >= 0) return true;
+    if (el.getAttribute('aria-checked') === 'true') return true;
+    if (el.getAttribute('aria-selected') === 'true') return true;
+}
+return false;
+""", element))
+        except Exception:
+            return False
+
+    def _publish_wait_choice_selected(self, option, selected: bool = True,
+                                      timeout: float = 1.5) -> bool:
+        deadline = time.time() + timeout
+        while True:
+            if self._publish_choice_option_selected(option) == selected:
+                return True
+            if self._should_stop() or time.time() >= deadline:
+                return False
+            if self.stop_requested.wait(0.15):
+                return False
+
+    def _publish_select_single_choice(self, question, letter: str) -> bool:
+        target = (letter or '').upper()
+        option = next((opt for opt in question.options
+                       if (opt.letter or '').upper() == target), None)
+        if option is None:
+            return False
+        for _ in range(2):
+            if self._publish_choice_option_selected(option):
+                return True
+            if not WebDriverHelper.safe_click(self.driver, option.element):
+                continue
+            if self._publish_wait_choice_selected(option, True):
+                return True
+        return False
+
+    def _publish_select_multiple_choice(self, question, letters: List[str]) -> bool:
+        expected = {letter.upper() for letter in letters if letter}
+        options = {(opt.letter or '').upper(): opt for opt in question.options}
+        if not expected or not expected <= set(options):
+            return False
+        for letter in expected:
+            option = options[letter]
+            if self._publish_choice_option_selected(option):
+                continue
+            if not WebDriverHelper.safe_click(self.driver, option.element):
+                return False
+            if not self._publish_wait_choice_selected(option, True):
+                return False
+        for letter, option in options.items():
+            if letter in expected:
+                continue
+            if self._publish_choice_option_selected(option):
+                WebDriverHelper.safe_click(self.driver, option.element)
+                self._publish_wait_choice_selected(option, False)
+        deadline = time.time() + 1.5
+        while True:
+            selected = {letter for letter, option in options.items()
+                        if self._publish_choice_option_selected(option)}
+            if selected == expected:
+                return True
+            if self._should_stop() or time.time() >= deadline:
+                return False
+            self.stop_requested.wait(0.15)
+
+    def _publish_retake_choice_plan(self, container, question_root=None):
+        """逐题读取题目容器里的「正确答案」，按 DOM 顺序生成选择题计划。
+
+        返回 (是否选择题, 计划或 None, 失败原因)。失败原因区分“没有读到答案”和
+        “答案与选项不匹配”，调用方据此打印不同诊断，并放弃重置以免题目停在未提交状态。
+        """
+        group = self._publish_retake_group_in(container)
+        if group is None:
+            return False, None, ''
+        try:
+            group_type = (group.get_attribute('data-ipublish-question-group-type') or '').strip()
+        except Exception:
+            return False, None, ''
+        kind = self.publish_parser.classify_group(group_type)
+        if kind == 'unknown':
+            kind = self.publish_parser._kind_from_questions(group)
+        if kind != 'choice':
+            return False, None, ''
+        root = question_root if question_root is not None else group
+        try:
+            questions = self.publish_parser._parse_choices(root, group_type, 1)
+        except Exception:
+            return True, None, self.REDO_REASON_NO_ANSWER
+        questions = [q for q in questions
+                     if q.q_type in (QuestionType.SINGLE_CHOICE, QuestionType.MULTIPLE_CHOICE)
+                     and not q.is_evaluation]
+        if container is not None:
+            try:
+                questions = [q for q in questions if self.driver.execute_script(
+                    'return arguments[0] === arguments[1] || arguments[0].contains(arguments[1]);',
+                    container, q.element)]
+            except Exception:
+                return True, None, self.REDO_REASON_NO_ANSWER
+        if not questions:
+            return True, None, self.REDO_REASON_NO_ANSWER
+        expected = []
+        for question in questions:
+            values = self._parse_revealed_answers(
+                self._publish_revealed_answer_text(question.element))
+            answer = values[0] if values else ''
+            if not answer:
+                return True, None, self.REDO_REASON_NO_ANSWER
+            letters = self._publish_choice_answer_letters(question, answer)
+            if not letters:
+                return True, None, self.REDO_REASON_OPTION_MISMATCH
+            if question.q_type == QuestionType.SINGLE_CHOICE and len(letters) != 1:
+                return True, None, self.REDO_REASON_OPTION_MISMATCH
+            expected.append(letters)
+        question_ids = []
+        for question in questions:
+            try:
+                question_ids.append(question.element.get_attribute('data-question-id') or '')
+            except Exception:
+                question_ids.append('')
+        try:
+            group_id = group.get_attribute('id') or ''
+        except Exception:
+            group_id = ''
+        return True, {
+            'group_id': group_id,
+            'group_type': group_type,
+            'question_ids': question_ids,
+            'expected': expected,
+        }, ''
+
+    def _publish_retake_fill_answers(self, container) -> Optional[List[str]]:
+        """逐题读取题目容器里的答案块，按 DOM 顺序展开成填空答案列表。"""
+        group = self._publish_retake_group_in(container)
+        if group is None:
+            return None
+        try:
+            group_type = (group.get_attribute('data-ipublish-question-group-type') or '').strip()
+        except Exception:
+            return None
+        kind = self.publish_parser.classify_group(group_type)
+        if kind == 'unknown':
+            kind = self.publish_parser._kind_from_questions(group)
+        if kind not in ('fill', 'dropdown'):
+            return None
+        try:
+            questions = self.publish_parser._parse_fill_blanks(
+                group, 1, dropdown=(kind == 'dropdown'))
+        except Exception:
+            return None
+        if container is not None:
+            try:
+                questions = [q for q in questions if self.driver.execute_script(
+                    'return arguments[0] === arguments[1] || arguments[0].contains(arguments[1]);',
+                    container, q.element)]
+            except Exception:
+                return None
+        if not questions:
+            return None
+        answers: List[str] = []
+        for question in questions:
+            values = self._parse_revealed_answers(
+                self._publish_revealed_answer_text(question.element))
+            if not values:
+                return None
+            answers.extend(values)
+        return answers or None
+
+    def _publish_find_retake_group(self, plan):
+        try:
+            return self.driver.execute_script("""
+const groupId = arguments[0], ids = arguments[1] || [];
+if (groupId) {
+    const byId = document.getElementById(groupId);
+    if (byId && byId.matches('[data-ipublish-question-group-type]')) return byId;
+}
+for (const id of ids) {
+    if (!id) continue;
+    const node = document.querySelector('[data-question-id="' + CSS.escape(id) + '"]');
+    if (node) {
+        const group = node.closest('[data-ipublish-question-group-type]');
+        if (group) return group;
+    }
+}
+return null;
+""", plan.get('group_id') or '', plan.get('question_ids') or [])
+        except Exception:
+            return None
+
+    def _publish_reparse_choice_questions(self, plan):
+        group = self._publish_find_retake_group(plan)
+        if group is None:
+            return None, []
+        try:
+            questions = self.publish_parser._parse_choices(
+                group, plan.get('group_type') or '', 1)
+        except Exception:
+            return group, []
+        questions = [q for q in questions
+                     if q.q_type in (QuestionType.SINGLE_CHOICE, QuestionType.MULTIPLE_CHOICE)
+                     and not q.is_evaluation]
+        ids = [str(qid) for qid in (plan.get('question_ids') or []) if qid]
+        if ids:
+            wanted = set(ids)
+            selected = []
+            for question in questions:
+                try:
+                    qid = question.element.get_attribute('data-question-id') or ''
+                except Exception:
+                    qid = ''
+                if qid in wanted:
+                    selected.append(question)
+            if len(selected) == len(plan.get('expected') or []):
+                questions = selected
+        return group, questions
+
+    def _publish_fill_choice_answers(self, plan):
+        """重置后按题目节点逐题点选；成功返回题目组，失败返回 None 供调用方恢复。"""
+        expected = plan.get('expected') or []
+        group = None
+        # 多选时 React 可能异步重建选项节点，重新解析后重试一次，避免误判失败。
+        for attempt in range(2):
+            if self._should_stop():
+                return None
+            items = []
+            deadline = time.time() + (8 if attempt == 0 else 3)
+            while time.time() < deadline:
+                if self._should_stop():
+                    return None
+                group, questions = self._publish_reparse_choice_questions(plan)
+                if len(questions) == len(expected):
+                    items = list(zip(questions, expected))
+                    break
+                self.stop_requested.wait(0.3)
+            if not items:
+                continue
+            failed = False
+            for question, letters in items:
+                if question.q_type == QuestionType.SINGLE_CHOICE:
+                    if len(letters) != 1 or not self._publish_select_single_choice(question, letters[0]):
+                        failed = True
+                        break
+                elif not self._publish_select_multiple_choice(question, letters):
+                    failed = True
+                    break
+            if not failed:
+                return group
+            self.stop_requested.wait(0.4)
+        return None
+
+    def _publish_retake_with_revealed_answers(self) -> None:
+        """提交后读答案 → 重新作答 → 按题型填写/点选 → 再提交，用于低分题目补救。"""
+        retake_desc = (
+            f"标题={(self._publish_scope.title if self._publish_scope else '') or '未知'}，"
+            f"接口={self._publish_scope_url or '未知'}")
+        if not self._low_score_retry_enabled():
+            logger.info("低分重做：未开启低分重做开关，跳过（%s）", retake_desc)
+            return
+        if not self._low_score_redo_supported():
+            types = sorted(str(item) for item in
+                           (getattr(self, '_last_question_types', None) or ()))
+            logger.info("低分重做：当前任务题型不支持照答案重做（题型=%s），跳过（%s）",
+                        ','.join(types) or '空', retake_desc)
+            return
+        if getattr(self, '_publish_retake_done', False):
+            logger.info("低分重做：该任务本轮已执行过重做，跳过（%s）", retake_desc)
+            return
+        retake_key = getattr(self, '_current_task_key', '')
+        if retake_key and retake_key in self._redo_attempted_tasks:
+            logger.info("低分重做：该任务已重做过一次，跳过")
+            return
+        submit_clicked = False
+        self._publish_retake_unverified = False
+        expected_score = ''
+        container = None
+        with PublishFrameContext(self.driver) as context:
+            if not context.entered:
+                logger.info(f"低分重做：未进入 iframe，跳过（{retake_desc}）")
+                return
+            try:
+                body = self.driver.find_element(By.TAG_NAME, 'body').text
+                score_match = re.search(r'得分[:：]?\s*([\d.]+)', body)
+                if not score_match:
+                    logger.info(f"低分重做：页面未匹配到「得分」，跳过（{retake_desc}）")
+                    return
+                score = float(score_match.group(1))
+                expected_score = score_match.group(1)
+                target_low = self._accuracy_controller().target_range[0]
+                if target_low >= 100.0:
+                    # 目标正确率为 100（功能关闭）时保持原有判定：非满分即页内重做
+                    needs_retake = score < 100.0
+                else:
+                    # 开启控分时与外层一致：客观题按普通阈值判定，避免重做刷回 100
+                    needs_retake = self._score_is_abnormal(score, objective_only=True)
+                if not needs_retake:
+                    logger.info("低分重做：当前得分 %s 未低于重做阈值，跳过（%s）",
+                                score_match.group(1), retake_desc)
+                    return
+                retries = self._publish_find_question_actions('重新作答')
+                if not retries:
+                    logger.info("低分重做：页面未找到「重新作答」按钮，跳过（%s）", retake_desc)
+                    return
+                # 先确认这道题可填/可点、答案数量一致，再执行重置，
+                # 避免预检失败时把题目留在“已重置未提交”的状态。
+                target_retry = None
+                container = None
+                target_choice_plan = None
+                target_answers = None
+                precheck_failures = []
+                for retry in retries:
+                    try:
+                        candidate = self.driver.execute_script("""
+// 向上找到“最近一道题”的容器（只包含一个题目标题的最大祖先），
+// 后续只在它内部找输入框和提交按钮，绝不碰同页其他题目。
+let node = arguments[0], best = null;
+while (node && node !== document.body) {
+  if (node.querySelectorAll('[class*="q-view-title_questionTitleView"]').length === 1) best = node;
+  node = node.parentElement;
+}
+return best || arguments[0].parentElement;
+""", retry)
+                    except Exception:
+                        candidate = None
+                    if candidate is None:
+                        precheck_failures.append('未能定位题目容器')
+                        continue
+                    try:
+                        ctext = candidate.text or ''
+                        cscore = re.search(r'得分[:：]?\s*([\d.]+)', ctext)
+                        if cscore and float(cscore.group(1)) >= 100:
+                            continue
+                    except Exception:
+                        pass
+                    is_choice, choice_plan, choice_reason = (
+                        self._publish_retake_choice_plan(candidate))
+                    if is_choice:
+                        if choice_plan is not None:
+                            target_retry, container = retry, candidate
+                            target_choice_plan = choice_plan
+                            break
+                        if choice_reason == self.REDO_REASON_OPTION_MISMATCH:
+                            reason = '选择题答案与选项不匹配（缺少对应选项或单选题出现多字母）'
+                        else:
+                            reason = '选择题未从各题容器读到「正确答案」节点'
+                        logger.info("低分重做：%s，跳过该题（%s）", reason, retake_desc)
+                        precheck_failures.append(reason)
+                        continue
+                    slots = self._publish_retake_slot_count(candidate)
+                    fill_answers = self._publish_retake_fill_answers(candidate)
+                    if fill_answers is None:
+                        reason = '填空题未从各题容器按顺序读到答案'
+                        logger.info("低分重做：%s，跳过该题（%s）", reason, retake_desc)
+                        precheck_failures.append(reason)
+                        continue
+                    if slots != len(fill_answers):
+                        reason = (f'填空题空位数（{slots}）与答案数'
+                                  f'（{len(fill_answers)}）不一致')
+                        logger.info("低分重做：%s，跳过该题（%s）", reason, retake_desc)
+                        precheck_failures.append(reason)
+                        continue
+                    target_retry, container = retry, candidate
+                    target_answers = fill_answers
+                    break
+                if target_retry is None or container is None:
+                    reason = ('；'.join(dict.fromkeys(precheck_failures))
+                              or '未找到可重做的题目容器')
+                    logger.info("低分重做：预检未通过（%s），不重置题目（%s）",
+                                reason, retake_desc)
+                    print(f"    重做预检未通过（{reason}），不重置题目")
+                    return
+                self._publish_retake_done = True
+                if retake_key:
+                    self._redo_attempted_tasks.add(retake_key)
+                self._publish_click_question_action(target_retry)
+                if target_choice_plan is not None:
+                    # 等 React 完成重置后再解析选项，避免读到重置前的选中态。
+                    if self.stop_requested.wait(0.8):
+                        return
+                    submit_root = self._publish_fill_choice_answers(target_choice_plan)
+                    if submit_root is None:
+                        print("    重做选择题填写校验未通过（选项未选中或答案不匹配），恢复原提交状态")
+                        self._publish_restore_after_failed_retake(container, expected_score)
+                        return
+                else:
+                    answers = target_answers or []
+                    submit_root = container
+                    inputs = []
+                    deadline = time.time() + 5
+                    while time.time() < deadline:
+                        if self.stop_requested.wait(0.5):
+                            return
+                        inputs = self._publish_retake_inputs(container)
+                        if len(inputs) == len(answers):
+                            break
+                    if len(inputs) != len(answers):
+                        print(f"    重做重置后输入框数（{len(inputs)}）与答案数（{len(answers)}）不一致，恢复原提交状态")
+                        self._publish_restore_after_failed_retake(container, expected_score)
+                        return
+                    for el, ans in zip(inputs, answers):
+                        for _ in range(3):
+                            try:
+                                el.click()
+                                el.clear()
+                                el.send_keys(Keys.CONTROL, 'a')
+                                el.send_keys(Keys.DELETE)
+                                el.send_keys(ans)
+                            except Exception:
+                                pass
+                            if (el.get_attribute('value') or '').strip() == ans.strip():
+                                break
+                            try:
+                                self.driver.execute_script("""
+const el = arguments[0], v = arguments[1];
+const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+setter.call(el, v);
+el.dispatchEvent(new Event('input', {bubbles: true}));
+el.dispatchEvent(new Event('change', {bubbles: true}));
+""", el, ans)
+                            except Exception:
+                                pass
+                    values = []
+                    for el in inputs:
+                        try:
+                            values.append((el.get_attribute('value') or '').strip())
+                        except Exception:
+                            values.append('')
+                    if values != answers:
+                        print(f"    重做填写校验未通过（{values}），恢复原提交状态")
+                        self._publish_restore_after_failed_retake(container, expected_score)
+                        return
+                submit = None
+                try:
+                    for el in submit_root.find_elements(
+                            By.CSS_SELECTOR, '[data-ipublish-event-type="question-submit"]'):
+                        if el.is_displayed() and (el.text or '').strip() == '提交':
+                            submit = el
+                            break
+                except Exception:
+                    submit = None
+                if submit is None:
+                    print('    重做时未找到提交按钮，恢复原提交状态')
+                    self._publish_restore_after_failed_retake(container, expected_score)
+                    return
+                submit_clicked = True
+                self._publish_click_question_action(submit)
+                new_score = ''
+                deadline = time.time() + 20
+                while time.time() < deadline:
+                    if self.stop_requested.wait(1.0):
+                        return
+                    try:
+                        after = self.driver.find_element(By.TAG_NAME, 'body').text
+                    except Exception:
+                        break
+                    new_match = re.search(r'得分[:：]?\s*([\d.]+)', after)
+                    new_score = new_match.group(1) if new_match else ''
+                    if new_score and new_score != score_match.group(1):
+                        break
+                if new_score and new_score == score_match.group(1):
+                    print(f"    重做已提交，但得分仍为 {new_score}（答案可能未被接受）")
+                else:
+                    if new_score:
+                        try:
+                            self._publish_retake_score = float(new_score)
+                        except ValueError:
+                            pass
+                    print(f"    已有标准答案，重做完成，当前得分：{new_score or '未读取到'}")
+            except Exception as exc:
+                if self._is_window_closed_error(exc) or self._is_fatal_driver_error(exc):
+                    raise
+                if getattr(self, '_publish_retake_done', False) and not submit_clicked:
+                    self._publish_restore_after_failed_retake(container, expected_score)
+                print(f"    重做流程失败：{str(exc)[:80]}")
 
     def _publish_play_task_media(self, reset_failed: bool = False):
         # 视频页的「单元学习规则」弹窗常在正文渲染后才出现，会挡住页面；
@@ -15672,6 +16463,36 @@ class AISolver:
             return "当前任务没有可处理内容：有题组但正文内容没渲染出来"
         return "当前任务没有可处理的题目或视频，请检查课程目录中的实际进度"
 
+    def _publish_collect_submitted_question_types(self, group,
+                                                  group_type: str = '') -> None:
+        """已提交题组不再作答，但只解析一次题型，供低分重做门禁判断。"""
+        try:
+            key = self.publish_parser.group_key(group)
+        except Exception:
+            key = ''
+        scanned = getattr(self, '_publish_submitted_type_scans', None)
+        if scanned is None:
+            scanned = self._publish_submitted_type_scans = set()
+        if key and key in scanned:
+            return
+        kind = self.publish_parser.classify_group(group_type)
+        if kind == 'unknown':
+            kind = self.publish_parser._kind_from_questions(group)
+        if kind in ('skip', 'upload', 'ai_oral'):
+            if key:
+                scanned.add(key)
+            return
+        try:
+            questions = self.publish_parser.parse_group(group, group_type, 1)
+        except Exception:
+            return
+        if key:
+            scanned.add(key)
+        if questions:
+            self._last_question_types = (
+                set(getattr(self, '_last_question_types', None) or ())
+                | {question.q_type for question in questions})
+
     def _publish_process_next_group(self) -> str:
         if getattr(self, '_publish_diag', None) is None:
             self._publish_diag_reset()
@@ -15734,6 +16555,8 @@ class AISolver:
                 if parser.group_submitted(state['element']):
                     self._publish_log_group_event(
                         '题组已提交，跳过', state['element'], state.get('type', ''))
+                    self._publish_collect_submitted_question_types(
+                        state['element'], state.get('type', ''))
                     continue
                 key = parser.group_key(state['element'])
                 if key in self._publish_processed_groups:
@@ -15913,6 +16736,9 @@ class AISolver:
                 )
                 if prepared_items is None:
                     return False
+                prepared_items = self._publish_retry_missing_fill_blanks(
+                    prepared_items, direction
+                )
 
                 adjusted_answers, _ = self._accuracy_controller().apply_to_items(
                     prepared_items, enforce_submit_floor=True
@@ -16262,6 +17088,182 @@ class AISolver:
                 blank_offset += question.answer_count or 1
         return prepared_items
 
+    PUBLISH_FILL_RETRY_TYPES = (
+        QuestionType.FILL_IN, QuestionType.LISTENING_FILL_IN, QuestionType.BANKED_CLOZE,
+    )
+
+    @staticmethod
+    def _publish_fill_blank_count(question: Question) -> int:
+        if question.q_type == QuestionType.BANKED_CLOZE:
+            return len(question.banked_blanks) or question.answer_count or 0
+        if question.q_type == QuestionType.FILL_IN:
+            return len(question.inputs) or question.answer_count or 0
+        if question.q_type == QuestionType.LISTENING_FILL_IN:
+            return (len(question.inputs) or len(question.banked_blanks)
+                    or question.answer_count or 0)
+        return question.answer_count or 0
+
+    @staticmethod
+    def _publish_format_fill_values(values: List[str]) -> str:
+        return ' '.join(f'{index}. {value}'
+                        for index, value in enumerate(values, 1)
+                        if (value or '').strip())
+
+    @staticmethod
+    def _publish_missing_blank_text(missing: List[Tuple[int, int]],
+                                    prepared_items: List[Tuple[Question, str]]) -> str:
+        by_question: Dict[int, List[int]] = {}
+        for question_index, blank_index in missing:
+            by_question.setdefault(question_index, []).append(blank_index + 1)
+        parts = []
+        for question_index in sorted(by_question):
+            numbers = sorted(set(by_question[question_index]))
+            try:
+                question_number = prepared_items[question_index][0].number
+            except Exception:
+                question_number = question_index + 1
+            parts.append(f"小题 {question_number} 第 {'、'.join(map(str, numbers))} 空")
+        return '；'.join(parts)
+
+    def _publish_build_missing_blanks_prompt(self, question: Question,
+                                             blank_indices: List[int],
+                                             direction: str) -> str:
+        numbers = '、'.join(str(index + 1) for index in sorted(blank_indices))
+        prompt = self.prompt_builder.build([question], direction)
+        return prompt + (
+            f"\n\n【补全缺失空】上一次回答中，本题第 {numbers} 空为空或缺失。"
+            f"请只补全这些空，按空号从小到大每行输出一条，格式为“空号. 答案”，"
+            f"共 {len(blank_indices)} 行。只输出答案，不要重复其它空，不要解释。"
+        )
+
+    @staticmethod
+    def _publish_parse_missing_blanks_response(response: str,
+                                               blank_indices: List[int]) -> Dict[int, str]:
+        wanted = set(blank_indices)
+        result: Dict[int, str] = {}
+        fallback: List[str] = []
+        for raw in (response or '').splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            match = (re.match(r'^\s*(?:空|Blank)\s*(\d{1,2})\s*[.、:：\)）]\s*(.+)$', line, re.I)
+                     or re.match(r'^\s*(\d{1,2})\s*[、:：\)）]\s*(.+)$', line)
+                     or re.match(r'^\s*[（(](\d{1,2})[）)]\s*[.、:：]?\s*(.+)$', line)
+                     or re.match(r'^\s*(\d{1,2})\s*\.\s+(.+)$', line))
+            if match:
+                index = int(match.group(1)) - 1
+                value = match.group(2).strip()
+                if index in wanted and value:
+                    result[index] = value
+                # 带编号但与待补空号不符：整行丢弃，不能退化成无编号答案按序回填。
+                continue
+            cleaned = re.sub(r'^\s*(?:空|Blank)\s*\d+\s*[.、:：\)）]\s*',
+                             '', line, flags=re.I)
+            cleaned = re.sub(r'^\s*[（(]\d{1,2}[）)]\s*', '', cleaned).strip()
+            if cleaned:
+                fallback.append(cleaned)
+        if not result and fallback and len(fallback) >= len(blank_indices):
+            for index, value in zip(sorted(blank_indices), fallback):
+                result[index] = value
+        return result
+
+    def _publish_retry_missing_fill_blanks(
+            self, prepared_items: List[Tuple[Question, str]],
+            direction: str) -> List[Tuple[Question, str]]:
+        if not prepared_items:
+            return prepared_items
+
+        values_map: Dict[int, List[str]] = {}
+        missing: List[Tuple[int, int]] = []
+        for question_index, (question, answer) in enumerate(prepared_items):
+            if question.q_type not in self.PUBLISH_FILL_RETRY_TYPES:
+                continue
+            count = self._publish_fill_blank_count(question)
+            if count <= 0:
+                continue
+            values = list(AnswerExecutor._parse_banked_answer(answer, count))
+            values = (values + [''] * count)[:count]
+            values_map[question_index] = values
+            for blank_index, value in enumerate(values):
+                if not (value or '').strip():
+                    missing.append((question_index, blank_index))
+        if not missing:
+            return prepared_items
+
+        max_attempts = 2
+        attempts = 0
+        print(f"    填空题答案缺少{self._publish_missing_blank_text(missing, prepared_items)}，"
+              f"开始追加询问（最多 {max_attempts} 次）")
+
+        for attempt in range(1, max_attempts + 1):
+            if self._should_stop():
+                break
+            attempts = attempt
+            remaining_by_question: Dict[int, List[int]] = {}
+            for question_index, blank_index in missing:
+                values = values_map.get(question_index)
+                if values is None or (values[blank_index] or '').strip():
+                    continue
+                remaining_by_question.setdefault(question_index, []).append(blank_index)
+            if not remaining_by_question:
+                break
+
+            for question_index, blank_indices in remaining_by_question.items():
+                question = prepared_items[question_index][0]
+                values = values_map[question_index]
+                wanted = sorted({index for index in blank_indices
+                                 if not (values[index] or '').strip()})
+                if not wanted:
+                    continue
+                prompt = self._publish_build_missing_blanks_prompt(
+                    question, wanted, direction)
+                response = self.ai_client.ask(
+                    prompt, stop_requested=self.stop_requested,
+                    screenshot=self._question_screenshot([question]),
+                    require_image=self._requires_image_context([question]))
+                if self._should_stop():
+                    break
+                if not response:
+                    print(f"    第 {attempt} 次补问：小题 {question.number} 未返回内容")
+                    continue
+                parsed = self._publish_parse_missing_blanks_response(response, wanted)
+                applied = []
+                for blank_index in wanted:
+                    value = (parsed.get(blank_index) or '').strip()
+                    if value:
+                        values[blank_index] = value
+                        applied.append(blank_index + 1)
+                if applied:
+                    print(f"    第 {attempt} 次补问：小题 {question.number} 补回第 "
+                          f"{'、'.join(map(str, applied))} 空")
+                still = [index + 1 for index in wanted
+                         if not (values[index] or '').strip()]
+                if still:
+                    print(f"    第 {attempt} 次补问后，小题 {question.number} 仍缺第 "
+                          f"{'、'.join(map(str, still))} 空")
+
+            prepared_items = [
+                (question,
+                 self._publish_format_fill_values(values_map[question_index])
+                 if question_index in values_map else answer)
+                for question_index, (question, answer) in enumerate(prepared_items)
+            ]
+            missing = [
+                (question_index, blank_index)
+                for question_index, values in values_map.items()
+                for blank_index, value in enumerate(values)
+                if not (value or '').strip()
+            ]
+            if not missing:
+                break
+
+        if missing:
+            print(f"    已补问 {attempts} 次，仍缺"
+                  f"{self._publish_missing_blank_text(missing, prepared_items)}，放弃该题组")
+        else:
+            print(f"    已补问 {attempts} 次，填空题答案已补齐")
+        return prepared_items
+
     def _publish_wait_group_rendered(self, group, timeout: float = 12.0) -> bool:
         deadline = time.time() + timeout
         while time.time() < deadline:
@@ -16547,6 +17549,7 @@ class AISolver:
         print("=" * 60)
 
         self._publish_processed_groups = set()
+        self._publish_submitted_type_scans = set()
         self._inline_learning_tried = False
         self._reading_ctx_tried = False
         self._pending_reading_context = None
