@@ -19,7 +19,8 @@ import {
   safeClick,
 } from '../browser/domUtils';
 import { looksLikeGivenPrefix } from '../core/answerParser';
-import { extractFiberRecordAudioUrl } from './speaking/blankSpeaking';
+import { extractFiberRecordAudioUrl, isBlankFillSpeakingContext } from './speaking/blankSpeaking';
+import { speakingIntent } from './speaking/intent';
 
 export interface SelectedCssOptions {
   /** 接受 `active` token（用于 tab 之类的 UI，不用于选项）。 */
@@ -1926,7 +1927,9 @@ export class V2QuestionParser {
       if (seenRows.has(row)) continue;
       seenRows.add(row);
       const scope = singleButtonScopeOf(button, row);
-      const url = audioUrlOf(row) || extractFiberRecordAudioUrl(button, row);
+      const url = personalPrompt
+        ? ''
+        : audioUrlOf(row) || extractFiberRecordAudioUrl(button, row);
       const sentence = pickTargetLine(button, row, scope);
       // `dialog-follow`（Oral practice 2）：`singleButtonScopeOf` 常停在 `B: ____ .`，
       // 会把同一题里的 `A:` 台词丢掉；整题只有 1 个录音按钮时直接用题目容器做上下文根，
@@ -1952,11 +1955,7 @@ export class V2QuestionParser {
       });
     }
     if (!items.length) return null;
-    const hasBlankItem = items.some(
-      (item) =>
-        !String(item.url ?? '').trim() && /_{2,}|\[\s*\]/.test(String(item.text ?? '')),
-    );
-    return {
+    const question: Question = {
       number: 0,
       text: textOf(container).slice(0, 900) || '跟读录音',
       q_type: QuestionType.RECORD,
@@ -1964,14 +1963,20 @@ export class V2QuestionParser {
       directions,
       banked_options: wordBankLines.length ? wordBankLines : undefined,
       record_items: items,
-      // B-3/B-4：有台词无原声可以 TTS 直读；既无原声又无台词，或台词含挖空需要补全时才需要 AI
-      needs_speech_script:
-        hasBlankItem ||
-        items.some(
-          (item) => !String(item.url ?? '').trim() && !String(item.text ?? '').trim(),
-        ),
       blank_count: 1,
     };
+    const blank = isBlankFillSpeakingContext(question);
+    if (personalPrompt) {
+      question.speaking_intent = 'answer';
+    } else if (!blank && !vocabWrapper && !buttons[0].closest('.dialog-follow-question-wrapper')) {
+      const knownRow = buttons[0].closest('.oral-study-sentence, .oral-paragraph-container');
+      const timedQuestion = container.querySelector('.count-down-time') && items.some((item) => /[?？]/.test(item.text ?? ''));
+      question.speaking_intent = speakingIntent(directions) ?? (knownRow && !timedQuestion ? undefined : 'unknown');
+    }
+    question.needs_speech_script =
+      question.speaking_intent === 'answer' || question.speaking_intent === 'unknown' ||
+      items.some((item) => !item.url && (blank || !item.text));
+    return question;
   }
 
   private _parseChecklist(container: Element): ParseResult {

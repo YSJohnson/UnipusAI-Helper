@@ -40,6 +40,7 @@ import {
   solveVideoQuestion,
 } from '../src/solvers/mediaSolvers';
 import { DEFAULT_CONFIG } from '../src/core/config';
+import { speakingIntent, recordingLimit } from '../src/solvers/speaking/intent';
 import { isLayoutAvailable } from '../src/browser/domUtils';
 import { installSubmitNetworkHook } from '../src/browser/bootstrap';
 import { generateQuestionsSignature } from '../src/browser/navigator';
@@ -1628,6 +1629,160 @@ describe('media and speaking solvers', () => {
     expect(mic.armed).toBe(false);
   });
 
+  it.each([
+    ['Listen and repeat.', 'read'], ['Read the sentences aloud.', 'read'],
+    ['Repeat after the speaker.', 'read'], ['Imitate the pronunciation.', 'read'],
+    ['Answer the following questions.', 'answer'], ['Express your opinions.', 'answer'],
+    ['Share your experience.', 'answer'], ['Retell the story.', 'answer'],
+    ['Describe the picture.', 'answer'], ['Read aloud and answer the question.', 'unknown'],
+  ])('identifies speaking directions: %s', (direction, intent) => {
+    expect(speakingIntent(direction)).toBe(intent);
+  });
+
+  it('distinguishes response limits from preparation time', () => {
+    const { doc } = createWindow('<div class="i-record-count-down_title-wrapper">准备时长 00:05</div>');
+    expect(recordingLimit(doc.body, 'Your talk should be no more than one minute.')).toBe(60);
+    expect(recordingLimit(doc.body, 'Speak for 15 seconds.')).toBe(15);
+    expect(recordingLimit(doc.body, '')).toBeUndefined();
+  });
+
+  function oralTask(directions: string, row = 'question-new-oral') {
+    const { win, doc } = createWindow(`
+      <div class="layout-direction-container">${directions}</div>
+      <div class="layoutBody-container"><div class="${row}">
+        <div class="component-htmlview">Do you go out a lot? Why or why not?</div>
+        <div class="question-audio"><audio src="https://cdn/question.mp3"></audio></div>
+        <span class="count-down-time">00:15</span><span class="score_layout"></span>
+        <button class="button-record"></button>
+      </div></div>`);
+    const question = new V2QuestionParser({ win }).parseAll(doc)[0];
+    const mic = fakeVirtualMic(4);
+    const load = vi.fn(async () => ({ ok: true, dur: 4, srcDur: 3.2 }));
+    Object.assign(win, { __ucRec: { ...mic, loadAudioBytes: load } });
+    const score = doc.querySelector('.score_layout')!;
+    const scores = ['92'];
+    const click = vi.fn(() => { score.textContent = scores.shift() ?? score.textContent; });
+    doc.querySelector('.button-record')!.addEventListener('click', click);
+    const answer = 'I go out with friends on weekends.';
+    const ask = vi.fn(async (_prompt: string) => answer);
+    const fetchAudio = vi.fn(async () => new Uint8Array([1]).buffer);
+    const synthesize = vi.fn(async () => new Uint8Array([2]).buffer);
+    const log = vi.fn();
+    const deps = { win, ...fakeClock(), aiClient: { ask }, synthesizer: { synthesize }, fetchAudio, log, recordFinishTimeoutMs: 500 };
+    return { question, deps, ask, fetchAudio, synthesize, load, score, scores, click, answer, log };
+  }
+
+  it('answers a timed prompt with audio even when skipping follow-aloud', async () => {
+    const t = oralTask("Now it's your turn to talk about your social life.", 'oral-study-sentence');
+    expect(await solveRecordQuestion(t.question, {
+      ...t.deps, config: { skip_record_mode: 'follow_aloud' }, officialScripts: ['Read me.'],
+    })).toBe('done');
+    expect(t.fetchAudio).not.toHaveBeenCalled();
+    expect(t.ask.mock.calls[0][0]).toContain('长度约 25-31 词');
+    expect(t.synthesize).toHaveBeenCalledWith(t.answer);
+    expect(t.load).toHaveBeenCalledWith(new Uint8Array([2]).buffer, 0.8, 13.2);
+    expect(t.log).toHaveBeenCalledWith(expect.stringContaining('音频 3.2 秒，录音上限 15 秒'));
+    expect(t.log).toHaveBeenCalledWith(expect.stringContaining('课程评分：92 分'));
+  });
+
+  it('resolves an unfamiliar task and generates the answer in one request', async () => {
+    const t = oralTask('Your turn.');
+    t.ask.mockResolvedValue(JSON.stringify({ mode: 'answer', script: t.answer }));
+    expect(await solveRecordQuestion(t.question, t.deps)).toBe('done');
+    expect(t.ask).toHaveBeenCalledOnce();
+    expect(t.ask.mock.calls[0][0]).toContain('【题目音频】有');
+    expect(t.fetchAudio).not.toHaveBeenCalled();
+    expect(t.synthesize).toHaveBeenCalledWith(t.answer);
+  });
+
+  it.each(['invalid JSON', '{"mode":"unknown"}', '{"mode":"answer","script":"Do you go out a lot? Why or why not?"}'])(
+    'leaves an ambiguous task untouched for %s', async (reply) => {
+      const t = oralTask('Your turn.');
+      t.ask.mockResolvedValue(reply);
+      expect(await solveRecordQuestion(t.question, t.deps)).toBe('failed');
+      expect(t.click).not.toHaveBeenCalled();
+      expect(t.fetchAudio).not.toHaveBeenCalled();
+      expect(t.synthesize).not.toHaveBeenCalled();
+    },
+  );
+
+  it('checks skip mode after AI resolves an ambiguous follow-aloud', async () => {
+    const t = oralTask('Your turn.');
+    t.ask.mockResolvedValue('{"mode":"read"}');
+    expect(await solveRecordQuestion(t.question, { ...t.deps, config: { skip_record_mode: 'follow_aloud' } })).toBe('skipped_record');
+    expect(t.click).not.toHaveBeenCalled();
+  });
+
+  it('does not record an unclassified prompt without AI or when all recording is skipped', async () => {
+    const t = oralTask('Your turn.', 'oral-study-sentence');
+    expect(await solveRecordQuestion(t.question, { ...t.deps, aiClient: null })).toBe('skipped_no_ai');
+    expect(await solveRecordQuestion(t.question, { ...t.deps, config: { skip_record_mode: 'all' } })).toBe('skipped_record');
+    expect(t.ask).not.toHaveBeenCalled();
+    expect(t.click).not.toHaveBeenCalled();
+  });
+
+  it('waits for a delayed low score and stops if review is uncertain', async () => {
+    const t = oralTask('Your turn.');
+    t.ask.mockResolvedValueOnce('{"mode":"read"}').mockResolvedValueOnce('{"mode":"unknown"}');
+    t.click.mockImplementation(() => {
+      t.score.insertAdjacentHTML('afterend', '<audio src="https://cdn/recording.mp3"></audio>');
+    });
+    expect(await solveRecordQuestion(t.question, {
+      ...t.deps,
+      sleepFn: async (ms) => {
+        await t.deps.sleepFn(ms);
+        if (ms === 500) t.score.textContent = '13';
+      },
+    })).toBe('failed');
+    expect(t.click).toHaveBeenCalledOnce();
+    expect(t.ask).toHaveBeenCalledTimes(2);
+    expect(t.synthesize).not.toHaveBeenCalled();
+  });
+
+  it('revises an answer once and respects the configured recording threshold', async () => {
+    const t = oralTask('Answer the following questions.');
+    t.scores.splice(0, 1, '65', '66');
+    t.ask.mockResolvedValueOnce(t.answer).mockResolvedValueOnce('I enjoy going out to meet my friends.');
+    expect(await solveRecordQuestion(t.question, { ...t.deps, config: { record_score_threshold: 70 } })).toBe('failed');
+    expect(t.ask).toHaveBeenCalledTimes(2);
+    expect(t.click).toHaveBeenCalledTimes(2);
+    expect(t.fetchAudio).not.toHaveBeenCalled();
+    expect(t.synthesize).toHaveBeenLastCalledWith('I enjoy going out to meet my friends.');
+  });
+
+  it('switches from sample to answer only after a fresh low score and AI review', async () => {
+    const t = oralTask('Your turn.');
+    t.scores.unshift('13');
+    t.ask.mockResolvedValueOnce('{"mode":"read"}').mockResolvedValueOnce(JSON.stringify({ mode: 'answer', script: t.answer }));
+    expect(await solveRecordQuestion(t.question, t.deps)).toBe('done');
+    expect(t.ask).toHaveBeenCalledTimes(2);
+    expect(t.ask.mock.calls[1][0]).toContain('13 分');
+    expect(t.fetchAudio).toHaveBeenCalledOnce();
+    expect(t.synthesize).toHaveBeenCalledWith(t.answer);
+    expect(t.load).toHaveBeenLastCalledWith(new Uint8Array([2]).buffer, 1.3, 12.7);
+    expect(t.click).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the original audio for explicit follow-aloud even on a low score', async () => {
+    const t = oralTask('Listen and repeat.');
+    t.scores.unshift('13');
+    expect(await solveRecordQuestion(t.question, t.deps)).toBe('done');
+    expect(t.ask).not.toHaveBeenCalled();
+    expect(t.synthesize).not.toHaveBeenCalled();
+    expect(t.click).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps timing retries separate from a stale score', async () => {
+    const t = oralTask('Your turn.');
+    t.score.textContent = '13';
+    t.scores.length = 0;
+    t.ask.mockResolvedValue('{"mode":"read"}');
+    expect(await solveRecordQuestion(t.question, t.deps)).toBe('failed');
+    expect(t.ask).toHaveBeenCalledOnce();
+    expect(t.click).toHaveBeenCalledTimes(4);
+    expect(t.log).not.toHaveBeenCalledWith(expect.stringContaining('课程评分：13'));
+  });
+
   it('skips free speaking without AI', async () => {
     // B-3/B-4 契约变更：有台词的跟读/配音题不能再当作「需要 AI 写稿」，只有
     // 既无原声又无台词的开放式口语题才需要 AI。这里用真正的空稿题验证 skipped_no_ai。
@@ -1654,6 +1809,7 @@ describe('media and speaking solvers', () => {
           <div class="component-htmlview">What would you change about university education?</div>
         </div>
         <div class="oral-personal-state__reply"><div class="record-button-group">
+          <div class="question-audio"><audio src="https://cdn/question.mp3"></audio></div>
           <div class="count-down-time">02:00</div><button class="button-record">结束录音</button>
         </div></div>
       </div></div>
@@ -1661,11 +1817,12 @@ describe('media and speaking solvers', () => {
     const question = new V2QuestionParser({ win }).parseAll(doc)[0];
     expect(question.element?.className).toBe('p-oral-personal-state');
     expect(question.record_items?.[0]).toMatchObject({
-      text: '', prompt: 'What would you change about university education?',
+      text: '', url: '', prompt: 'What would you change about university education?',
     });
     expect(question.needs_speech_script).toBe(true);
     const ask = vi.fn(async () => 'I would introduce more project-based learning.');
     const synthesize = vi.fn(async () => new Uint8Array([1]).buffer);
+    const fetchAudio = vi.fn(async () => new Uint8Array([1]).buffer);
     (win as unknown as { __ucRec: unknown }).__ucRec = fakeVirtualMic();
     const button = doc.querySelector('.button-record')!;
     let clicks = 0;
@@ -1683,13 +1840,16 @@ describe('media and speaking solvers', () => {
     const clock = fakeClock();
     expect(await solveRecordQuestion(question, {
       win, aiClient: { ask }, synthesizer: { synthesize },
+      officialScripts: ['What would you change about university education?'],
       now: clock.now, sleepFn: (ms) => clock.sleepFn(ms),
+      fetchAudio,
     })).toBe('done');
     expect(ask).toHaveBeenCalledWith(
       expect.stringContaining('What would you change about university education?'),
       expect.any(Object),
     );
     expect(synthesize).toHaveBeenCalledWith('I would introduce more project-based learning.');
+    expect(fetchAudio).not.toHaveBeenCalled();
     expect(clicks).toBe(2);
   });
 });

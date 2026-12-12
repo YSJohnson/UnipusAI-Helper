@@ -50,6 +50,7 @@ import {
   isReallyVisible,
   isLayoutAvailable,
   readPageScore,
+  readPublishGroupScore,
   readPublishGroupsAnalysis,
   readPublishGroupsScore,
   readSubmittedAverageScore,
@@ -86,6 +87,7 @@ import {
   type SpeakingDeps,
   type SpeakingOutcome,
 } from './speakingSolvers';
+import { answerScript, parseSpeakingDecision, recordingLimit, scriptTarget } from './speaking/intent';
 import {
   completeBlankSpeakingLines,
   hasBlankPlaceholder,
@@ -3101,6 +3103,7 @@ export class TaskOrchestrator {
 
         let answers: string[] = [];
         let exactOfficialMode = false;
+        let skippedRecordItems = false;
         const skipOfficialForKind = group.kind === 'record';
         const groupExternalId = !skipOfficialForKind
           ? String(group.element.id || attrOf(group.element, 'data-group-id') || '').trim()
@@ -3174,7 +3177,6 @@ export class TaskOrchestrator {
           if (mediaError) {
             return { outcome: 'error', reason: mediaError, rejected: sawRejected };
           }
-          // v3 录音组使用样音 + 虚拟麦克风；只有完全无样音的自由口语才需要 AI 写稿。
           // P2-3：词汇卡免录音（`vocab_record_enabled === false`）不需要任何音频稿，
           // 不能因为无样音 / 未配 AI 就被拦成 `skipped_no_ai`。
           const vocabNoRecord =
@@ -3194,19 +3196,47 @@ export class TaskOrchestrator {
               continue;
             }
             if (this._stop(signal)) return { outcome: 'error', reason: '已停止' };
-            const prompt =
+            const classify = question.speaking_intent === 'unknown';
+            const limit = recordingLimit(question.element ?? group.element, '') ?? recordingLimit(group.element, direction);
+            let prompt =
               group.type === 'oral_sentence_scoop_group'
                 ? this._buildOralScoopPrompt(question, direction)
-                : this.promptBuilder.buildSpeakingScript(question, direction);
-            const script = await this.aiClient?.ask(this._withRetryHint(prompt, retryHint), {
+                : this.promptBuilder.buildSpeakingScript(question, direction, scriptTarget(limit, 90), classify);
+            if (classify) prompt += `\n【题目音频】${question.sample_audio?.length ? '有' : '未发现'}`;
+            let script = await this.aiClient?.ask(this._withRetryHint(prompt, retryHint), {
               stopRequested: () => this._stop(signal),
               screenshot: (question as unknown as { screenshot?: string }).screenshot,
             });
+            if (classify) {
+              const decision = parseSpeakingDecision(script ?? '', question.text);
+              if (!decision) return { outcome: 'error', reason: '无法确认录音意图', rejected: sawRejected };
+              question.speaking_intent = decision.mode;
+              question.needs_speech_script = decision.mode === 'answer';
+              this._log(`口语意图 AI 判断：${decision.mode === 'read' ? '跟读' : '自主回答'}`);
+              if (decision.mode === 'read') {
+                answers.push('');
+                continue;
+              }
+              script = decision.script;
+            } else if (question.speaking_intent === 'answer') {
+              script = answerScript(script ?? '', question.text);
+            }
             if (!script || !String(script).trim()) {
               this._log('口语题 AI 未返回可朗读稿件，保留未完成', 'error');
               return { outcome: 'error', reason: 'AI 未返回口语稿', rejected: sawRejected };
             }
             answers.push(String(script).trim());
+          }
+          if (!vocabNoRecord && this.config.skip_record_mode === 'follow_aloud') {
+            const active = questions.map((q) => !shouldSkipRecordQuestion(q, 'follow_aloud'));
+            skippedRecordItems = active.includes(false);
+            questions = questions.filter((_, index) => active[index]);
+            answers = answers.filter((_, index) => active[index]);
+            if (skippedRecordItems) recordSkippedGroups += 1;
+            if (!questions.length) {
+              this._processedGroups.add(key);
+              continue;
+            }
           }
         } else if (!answers.length) {
           if (!this._aiEnabled()) {
@@ -3271,7 +3301,7 @@ export class TaskOrchestrator {
         }
 
         const autoSubmit = options.autoSubmit ?? this.config.auto_submit !== false;
-        if (autoSubmit) {
+        if (autoSubmit && !skippedRecordItems) {
           // C-23：提交前关闭已知弹窗，并按 key 重新定位可能被重渲染的题组
           const dismissed = dismissKnownPopups(doc);
           if (dismissed) this._log('提交前已关闭已知弹窗');
@@ -3332,6 +3362,10 @@ export class TaskOrchestrator {
             }
             if (status === 'failed') {
               return { ...submitFailure(doc.defaultView), rejected: sawRejected };
+            }
+            if (group.kind === 'record') {
+              const score = readPublishGroupScore(group.element);
+              if (score !== null) this._log(`v3 录音题组评分：${score} 分`);
             }
           }
         }

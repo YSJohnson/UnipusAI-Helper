@@ -122,7 +122,7 @@ export interface Question {
   record_items?: RecordItem[];
   link_items?: LinkItem[];
   is_evaluation?: boolean;
-  /** Python property：任一录音条目既无 url 也无 text 时需要 AI 写稿。 */
+  speaking_intent?: 'answer' | 'read' | 'unknown';
   needs_speech_script?: boolean;
   /** Python 侧是 property；TS 侧允许显式覆盖（不填时按 blank_count/inputs 推导）。 */
   answer_count?: number;

@@ -1634,11 +1634,17 @@ describe('v3 round-2 regressions', () => {
     expect(onCrossOriginQuizFrame).toHaveBeenCalledTimes(1);
   });
 
-  it('writes an AI speech script and synthesizes audio for a record group without sample audio', async () => {
+  it.each([
+    { type: 'oral_personal_state_group', direction: '', sample: false, maxDur: 105 },
+    { type: 'oral_personal_state_group', direction: 'Introduce yourself. Speak for 15 seconds.', sample: true, maxDur: 13.2 },
+    { type: 'new_oral_group', direction: 'Your turn.', sample: true, maxDur: 105 },
+  ])('writes and synthesizes a v3 answer for $type: $direction', async ({ type, direction, sample, maxDur }) => {
     const { win, doc } = createWindow(`
-      <div data-ipublish-question-group-type="oral_personal_state_group" id="g-oral">
+      <p>${direction}</p>
+      <div data-ipublish-question-group-type="${type}" id="g-oral">
         <div data-question-id="o1" data-ipublish-question-type="record">
           <div class="editor-content">Introduce yourself to the class.</div>
+          ${sample ? '<div class="answer_sample-audio-wrapper"><audio src="https://cdn/question.mp3"></audio></div>' : ''}
           <button class="i-record_record-wave-wrapper">record</button>
         </div>
       </div>
@@ -1678,7 +1684,8 @@ describe('v3 round-2 regressions', () => {
         doc.getElementById('g-oral')!.appendChild(audio);
       }
     });
-    const ask = vi.fn(async (_prompt: string) => 'Hello, my name is Li. I am from China.');
+    const script = 'Hello, my name is Li. I am from China.';
+    const ask = vi.fn(async (_prompt: string) => type === 'new_oral_group' ? JSON.stringify({ mode: 'answer', script }) : script);
     const synthesize = vi.fn(async () => new Uint8Array([1, 2, 3, 4]).buffer);
     const clock = fakeClock();
     const orchestrator = new TaskOrchestrator({
@@ -1699,7 +1706,7 @@ describe('v3 round-2 regressions', () => {
     expect(ask).toHaveBeenCalledTimes(1);
     expect(String(ask.mock.calls[0][0])).toContain('Introduce yourself');
     expect(synthesize).toHaveBeenCalledWith('Hello, my name is Li. I am from China.');
-    expect(captured.maxDur).toBe(105);
+    expect(captured.maxDur).toBe(maxDur);
     expect(clicks).toBe(2);
   });
 
@@ -2477,6 +2484,28 @@ describe('v3 batch-2 parity regressions', () => {
     const scoopQuestion = parser(scoop.win).parseGroup(groupOf(scoop.doc, 'g-scoop-empty'))[0];
     expect(scoopQuestion.record_items?.[0]?.text).toBe('');
     expect(scoopQuestion.needs_speech_script).toBe(true);
+  });
+
+  it('keeps v3 answers aligned and skips submission when AI identifies a read-aloud in a mixed group', async () => {
+    const { win, doc } = createWindow(`
+      <div data-ipublish-question-group-type="new_oral_group" id="mixed-speaking">
+        <div data-question-id="r1" data-ipublish-question-type="record"><div class="editor-content">First prompt</div></div>
+        <div data-question-id="r2" data-ipublish-question-type="record"><div class="editor-content">Second prompt</div></div>
+        <button data-ipublish-event-type="question-submit">提交</button>
+      </div>`);
+    const executor = new PublishAnswerExecutor({ win });
+    const execute = vi.spyOn(executor, 'executeGroup').mockResolvedValue(true);
+    const submit = vi.spyOn(executor, 'submitAndWaitGraded');
+    const ask = vi.fn().mockResolvedValueOnce('{"mode":"read"}').mockResolvedValueOnce('{"mode":"answer","script":"My reply."}');
+    const runner = new TaskOrchestrator({
+      win, ...fakeClock(), config: config({ skip_record_mode: 'follow_aloud' }),
+      aiClient: { enabled: true, ask }, v3Executor: executor,
+    });
+    const result = await runner.solveV3InDocument({ doc, win, scope: new PublishTaskScope({}), autoSubmit: true });
+    expect(result.outcome).toBe('skipped_record');
+    expect(execute.mock.calls[0][1].map((q) => q.question_id)).toEqual(['r2']);
+    expect(execute.mock.calls[0][2]).toEqual(['My reply.']);
+    expect(submit).not.toHaveBeenCalled();
   });
 
   it("C-12: skips a follow-aloud record group under skip_record_mode='follow_aloud'", async () => {

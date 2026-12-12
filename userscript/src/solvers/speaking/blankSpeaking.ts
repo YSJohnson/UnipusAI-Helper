@@ -8,7 +8,7 @@
  * - 校验混排页中官方答案是否真正属于口语台词，防止误消费选择题/判断题等非录音题答案。
  */
 
-import type { Question, RecordItem } from '../../types/models';
+import type { Question } from '../../types/models';
 import { questionTypeName } from '../../types/models';
 import { cleanText } from '../../browser/domUtils';
 import { cleanSpeechScript, extractAnswerByNumber } from '../../core/answerParser';
@@ -329,11 +329,9 @@ export function extractFiberRecordAudioUrl(button: Element, row: Element): strin
   return '';
 }
 
-export function isBlankFillSpeakingContext(
-  question: Question,
-  targets: readonly { item: RecordItem }[],
-): boolean {
-  if (targets.some(({ item }) => hasBlankPlaceholder(String(item.text ?? '')))) return true;
+export function isBlankFillSpeakingContext(question: Question): boolean {
+  const items = question.record_items ?? [];
+  if (items.some((item) => hasBlankPlaceholder(String(item.text ?? '')))) return true;
   const directions = String(question.directions ?? '').toLowerCase();
   if (
     /missing\s+words?|complete\s+the\s+(?:short\s+)?conversations?|expressions?\s+or\s+sentences?\s+in\s+the\s+box/.test(
@@ -344,7 +342,7 @@ export function isBlankFillSpeakingContext(
   }
   const hasWordBank = Boolean(
     (question.banked_options && question.banked_options.length) ||
-      targets.some(({ item }) => Boolean(String(item.word_bank ?? '').trim())),
+      items.some((item) => Boolean(String(item.word_bank ?? '').trim())),
   );
   return hasWordBank && /complete|fill\s+in/.test(directions);
 }
@@ -448,6 +446,7 @@ export async function insertOfficialPhraseIntoTemplate(
 /** 判断某道录音题是否为可走「官方参考句 / 挖空补全」的普通文本跟读/口语题（排除词汇卡/角色扮演/段落朗读）。 */
 export function isPlainTextRecordQuestion(question: Question): boolean {
   if (questionTypeName(question) !== 'RECORD') return false;
+  if (question.speaking_intent === 'answer' || question.speaking_intent === 'unknown') return false;
   const items = question.record_items ?? [];
   if (items.some((item) => item.vocab === true || item.role_play === true)) return false;
   return !items.length || items.some((item) => !String(item.url ?? '').trim());

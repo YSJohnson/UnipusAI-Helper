@@ -39,6 +39,7 @@ import {
   type ResolvedRecordLineSource,
 } from './speaking/blankSpeaking';
 import { runRolePlay } from './speaking/rolePlay';
+import { answerScript, parseSpeakingDecision, recordingLimit, scriptTarget } from './speaking/intent';
 
 // --------------------------------------------------------------------------- //
 // 音频下载（LRU 64）
@@ -1001,25 +1002,24 @@ export async function solveRolePlay(
 // 逐句跟读 / 视频配音 / 自由口语
 // --------------------------------------------------------------------------- //
 
-function buildScriptPrompt(question: Question, item: RecordItem, deps: SpeakingDeps): string {
-  const builder = deps.promptBuilder ?? new PromptBuilder();
-  const target = Number(deps.targetSeconds ?? 89);
-  const base = builder.buildSpeakingScript(
-    { ...question, text: itemText(item, question) || item.prompt || question.text },
-    String(question.directions ?? ''),
-    target,
-  );
-  return base;
-}
-
 async function speakingScript(
   question: Question,
   item: RecordItem,
   deps: SpeakingDeps,
-): Promise<string | null> {
+  limit: number | undefined,
+  classify: boolean,
+  score?: number,
+) {
   const ai = deps.aiClient;
-  if (!ai || ai.enabled === false || typeof ai.ask !== 'function') return null;
-  const prompt = buildScriptPrompt(question, item, deps);
+  if (!ai?.ask || ai.enabled === false || deps.signal?.aborted) return null;
+  const text = itemText(item, question) || item.prompt || question.text;
+  const builder = deps.promptBuilder ?? new PromptBuilder();
+  let prompt = builder.buildSpeakingScript(
+    { ...question, text }, question.directions, scriptTarget(limit, deps.targetSeconds), classify,
+  );
+  if (item.context && item.context !== text) prompt += `\n【上下文】${item.context.slice(0, 800)}`;
+  if (classify) prompt += `\n【题目音频】${item.url ? '有' : '未发现'}`;
+  if (score !== undefined) prompt += `\n上次录音得 ${score} 分。以题目要求为准，检查是否误读题干，回答时给出具体理由或例子。`;
   let screenshot: string | null = null;
   const config = deps.config ?? {};
   const root = question.element;
@@ -1034,14 +1034,16 @@ async function speakingScript(
   }
   try {
     const answer = await ai.ask(prompt, { screenshot });
-    const script = cleanSpeechScript(answer ?? '');
-    return script || null;
+    if (classify) return parseSpeakingDecision(answer ?? '', text);
+    const script = answerScript(answer ?? '', text);
+    return script ? { mode: 'answer' as const, script } : null;
   } catch {
     return null;
   }
 }
 
 interface RecordRowState {
+  replay: string;
   score: number | null;
   /** 仍在录音（停图标在录音按钮内部，不是整行任意 svg）。 */
   stop: boolean;
@@ -1063,7 +1065,7 @@ function audioSrcOf(audio: Element): string {
  * - `uploaded` / `blob` 分开统计，避免「本来就有样音」被当成已录音。
  */
 function rowState(row: Element): RecordRowState {
-  const blank: RecordRowState = { score: null, stop: false, uploaded: 0, blob: 0 };
+  const blank: RecordRowState = { score: null, stop: false, uploaded: 0, blob: 0, replay: '' };
   if (!row) return blank;
   let scope: Element = row;
   try {
@@ -1083,7 +1085,7 @@ function rowState(row: Element): RecordRowState {
     (row.matches('.item') ? row.querySelector('.score') : null) ??
     scope.querySelector('.score_layout');
   const scoreText = scoreNode ? textOf(scoreNode) : '';
-  const scoreMatch = /(\d{1,3})/.exec(scoreText);
+  const scoreMatch = /(\d{1,3}(?:\.\d+)?)/.exec(scoreText);
   const icon = row.querySelector(RECORD_BUTTON_SELECTOR);
   const stop = recordActiveState(icon);
   const audios = [...scope.querySelectorAll('audio')].filter((audio) => {
@@ -1094,6 +1096,7 @@ function rowState(row: Element): RecordRowState {
   const blob = audios.filter((audio) => /^(?:blob:|data:)/i.test(audioSrcOf(audio))).length;
   return {
     score: scoreMatch ? Number(scoreMatch[1]) : null,
+    replay: scope.querySelector('.audio-replay audio')?.getAttribute('src') ?? '',
     stop,
     uploaded: audios.length - blob,
     blob,
@@ -1193,22 +1196,29 @@ export async function solveRecordItems(
   }
 
   const officialList = Array.isArray(deps.officialScripts) ? deps.officialScripts : [];
+  const intent = question.speaking_intent;
   const dub = root.matches('.question-video-dub-pc') ? root : root.querySelector('.question-video-dub-pc');
   const video = dub?.querySelector('video');
   const videoUrl = video?.currentSrc || video?.src;
   let dubAudio: Promise<AudioBuffer | undefined> | undefined;
-  const blankMode = isBlankFillSpeakingContext(question, targets);
+  const blankMode = isBlankFillSpeakingContext(question);
+  const limits = targets.map(({ button }) => recordingLimit(
+    targets.length === 1 ? root : recordRowOf(button), question.directions ?? '',
+  ));
 
+  const answerSource = (script = ''): ResolvedRecordLineSource => ({
+    mediaUrl: '', spokenText: script, sourceLabel: 'AI 写稿', needsBlankAi: false,
+    needsFreeScript: true, template: '', context: '', wordBank: '',
+  });
   const resolvedSources: ResolvedRecordLineSource[] = targets.map((target, index) => {
+    if (intent === 'answer') return answerSource();
     const row = recordRowOf(target.button);
-    const mediaUrl = dub
-      ? audioSrc(row.querySelector('.audio-origin'))
-      : String(target.item.url ?? '') ||
-        audioSrc(row) ||
-        extractFiberRecordAudioUrl(target.button, row);
     const template = String(target.item.text ?? target.item.prompt ?? '').trim();
     const context = String(target.item.context ?? '');
     const wordBank = String(target.item.word_bank ?? '');
+    const mediaUrl = dub
+      ? audioSrc(row.querySelector('.audio-origin'))
+      : String(target.item.url ?? '') || audioSrc(row) || extractFiberRecordAudioUrl(target.button, row);
     if (mediaUrl) {
       return {
         mediaUrl,
@@ -1303,19 +1313,11 @@ export async function solveRecordItems(
     }
 
     // 5) 既无原声又无台词 → AI 写稿
-    return {
-      mediaUrl: '',
-      spokenText: '',
-      sourceLabel: 'AI 写稿',
-      needsBlankAi: false,
-      needsFreeScript: true,
-      template,
-      context,
-      wordBank,
-    };
+    return answerSource();
   });
 
   const needsScript =
+    intent === 'unknown' ||
     resolvedSources.some((entry) => entry.needsBlankAi || entry.needsFreeScript) ||
     (question.needs_speech_script === true &&
       resolvedSources.some((entry) => !entry.mediaUrl && !entry.spokenText));
@@ -1325,6 +1327,29 @@ export async function solveRecordItems(
   ) {
     log('   口语题需要 AI 补全或写稿，但未配置 AI 接口，跳过该任务');
     return 'skipped_no_ai';
+  }
+
+  const skipped = new Set<number>();
+  if (intent === 'unknown') {
+    for (const [index, source] of resolvedSources.entries()) {
+      log(`   第 ${index + 1} 句指令不明确，使用 AI 判断口语意图`);
+      const decision = await speakingScript(question, targets[index].item, deps, limits[index], true);
+      if (!decision || deps.signal?.aborted) {
+        log('   无法确认录音意图，保留未完成');
+        return 'failed';
+      }
+      if (decision.mode === 'read') {
+        log('   AI 判断：跟读');
+        if (deps.config?.skip_record_mode === 'follow_aloud') skipped.add(index);
+        else if (!source.mediaUrl && !source.spokenText) return 'failed';
+      } else {
+        log('   AI 判断：自主回答');
+        resolvedSources[index] = answerSource(decision.script);
+      }
+    }
+    if (skipped.size === targets.length) return 'skipped_record';
+  } else if (intent) {
+    log(`   题型或指令判定：${intent === 'answer' ? '自主回答' : '跟读'}`);
   }
 
   // 对所有待补全的挖空口语行做一次批量 AI 补全，避免词库重复选用
@@ -1360,6 +1385,8 @@ export async function solveRecordItems(
 
   const sleepFn = sleepDeps(deps);
   const synthesizedCache = new Map<number, ArrayBuffer>();
+  const reviewed = new Set<number>();
+  const threshold = deps.config?.record_score_threshold ?? 60;
 
   const recordRow = async (index: number): Promise<boolean> => {
     if (deps.signal?.aborted) return false;
@@ -1367,9 +1394,9 @@ export async function solveRecordItems(
     const button = target.button;
     const item = target.item;
     const row = recordRowOf(button);
-    const source = resolvedSources[index];
-    const mediaUrl = source.mediaUrl;
-    const ownText = mediaUrl ? '' : source.spokenText;
+    let source = resolvedSources[index];
+    const limit = limits[index];
+    const label = `   第 ${index + 1} 句`;
     const range = dub ? videoDubRange(row) : null;
     let clip: AudioBuffer | null = null;
     if (range && videoUrl) {
@@ -1390,70 +1417,47 @@ export async function solveRecordItems(
         }
       }
     }
-    let bytes: ArrayBuffer | null = null;
-
-    if (clip) {
-      log(`   第 ${index + 1} 句使用视频原声`);
-    } else if (mediaUrl) {
-      bytes = await (deps.fetchAudio ?? ((url) => fetchAudioBytes(url)))(mediaUrl);
-    } else if (synthesizedCache.has(index)) {
-      bytes = synthesizedCache.get(index) ?? null;
-    } else if (ownText) {
-      // B-3：自带/已补全台词 → 直接 TTS 读原文，绝不调用 AI 编造 150 词独白
-      if (!deps.synthesizer?.synthesize) {
-        log('   TTS 已关闭，跳过该题');
-        return false;
-      }
-      try {
-        bytes = await deps.synthesizer.synthesize(ownText);
-      } catch {
-        bytes = null;
-      }
-      if (!bytes) {
-        log('   TTS 合成失败，跳过该题');
-        return false;
-      }
-      synthesizedCache.set(index, bytes);
-    } else if (source.needsBlankAi) {
-      log(`   第 ${index + 1} 句口语填空补全失败，跳过该句`);
+    if (!clip && source.needsBlankAi) {
+      log(`${label}口语填空补全失败，跳过该句`);
       return false;
-    } else {
-      const script = await speakingScript(question, item, deps);
-      if (needsScript && !script) {
-        log(`   第 ${index + 1} 句口语稿生成失败，跳过该句`);
+    }
+    if (!clip && source.needsFreeScript && !source.spokenText) {
+      if (intent === 'read') {
+        log(`${label}跟读缺少样音和台词，保留未完成`);
         return false;
       }
-      if (script) {
+      const answer = await speakingScript(question, item, deps, limit, false);
+      if (!answer?.script || deps.signal?.aborted) {
+        log(`${label}口语稿生成失败，跳过该句`);
+        return false;
+      }
+      source.spokenText = answer.script;
+    }
+    let bytes = !clip && source.mediaUrl
+      ? await (deps.fetchAudio ?? fetchAudioBytes)(source.mediaUrl)
+      : synthesizedCache.get(index);
+    let attempts = 2;
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      const pad = attempt === 0 ? RECORD_LEAD_PAD : RECORD_RETRY_PAD;
+      if (deps.signal?.aborted) return false;
+      if (!clip && !bytes && !source.mediaUrl) {
         if (!deps.synthesizer?.synthesize) {
           log('   TTS 已关闭，跳过该题');
           return false;
         }
-        try {
-          bytes = await deps.synthesizer.synthesize(script);
-        } catch {
-          bytes = null;
-        }
-        if (!bytes) {
-          log('   TTS 合成失败，跳过该题');
+        bytes = await synthesizeBytes(source.spokenText, deps);
+        if (!bytes || deps.signal?.aborted) {
+          log(`${label} TTS 合成失败，跳过该题`);
           return false;
         }
         synthesizedCache.set(index, bytes);
       }
-    }
-    if (!clip && !bytes) {
-      log(`   第 ${index + 1} 句缺少音频，跳过该句`);
-      return false;
-    }
-
-    const baseline = rowState(row);
-    // 无原声 TTS 行低分重录时复用已合成音频并切换前导静音（0.8s → 1.3s），不重复调 TTS
-    const pads = [RECORD_LEAD_PAD, RECORD_RETRY_PAD];
-    let ok = false;
-    for (const pad of pads) {
-      if (deps.signal?.aborted) return false;
+      const baseline = rowState(row);
+      let score: number | null = null;
       try {
         let duration: number;
         if (clip) {
+          log(`${label}使用视频原声，时长 ${clip.duration.toFixed(1)} 秒`);
           const mic = virtualMicOf(win);
           if (!mic) return false;
           mic.buf = clip;
@@ -1463,57 +1467,107 @@ export async function solveRecordItems(
           mic.dur = duration = clip.duration + pad;
           mic.arm(true);
         } else if (bytes) {
+          const maxSeconds = source.needsFreeScript && limit
+            ? Math.max(1, Math.min(RECORD_MAX_SECONDS, limit - pad - 1)) : RECORD_MAX_SECONDS;
           const loaded = await loadAudioIntoVirtualMic(
-            win, bytes, pad, mediaUrl ? 0 : RECORD_MAX_SECONDS,
+            win, bytes, pad, source.mediaUrl ? 0 : maxSeconds,
           );
           if (!loaded.ok) return false;
           duration = loaded.dur ?? 0;
+          const original = loaded.srcDur ?? duration - pad;
+          const origin = source.mediaUrl ? '原声' : `${source.sourceLabel} + TTS（${source.spokenText.split(/\s+/).length} 词）`;
+          log(`${label}来源：${origin}，音频 ${original.toFixed(1)} 秒${limit ? `，录音上限 ${limit} 秒` : ''}`);
+          if (!source.mediaUrl && original > maxSeconds) log(`${label}音频超长，仅录制前 ${maxSeconds.toFixed(1)} 秒`);
         } else {
+          log(`${label}缺少音频，跳过该句`);
           return false;
         }
+        if (deps.signal?.aborted) return false;
         safeClick(button, win);
+        let scoreCleared = baseline.score === null || rowState(row).score === null;
         await sleepFn(Math.max(0, duration + 1.0) * 1000);
         // 仅当仍在录音态时才点停止（避免把第二次点击当成新的开始录音）
-        if (rowState(row).stop) safeClick(button, win) || jsMouseClick(button, win);
+        const during = rowState(row);
+        if (during.score === null) scoreCleared = true;
+        if (during.stop) safeClick(button, win) || jsMouseClick(button, win);
 
         const timeout = deps.recordFinishTimeoutMs ?? clamp(duration * 1.2, 30, 120) * 1000;
+        const now = nowDeps(deps);
+        let uploadedAt: number | undefined;
         const finished = await waitFor(
           deps,
           () => {
             const current = rowState(row);
-            if (current.score !== null) return current.score >= 60;
-            // 必须看到**新的**上传/新录音：行内原本就有样音 audio 不算成功
-            return (
-              current.uploaded > baseline.uploaded || current.blob > baseline.blob
-            );
+            if (current.score !== null) {
+              return scoreCleared || current.score !== baseline.score ||
+                Boolean(current.replay && current.replay !== baseline.replay);
+            }
+            scoreCleared = true;
+            // 回放可能比评分先出现，保留无评分题的上传兜底。
+            if (current.uploaded <= baseline.uploaded && current.blob <= baseline.blob) return false;
+            uploadedAt ??= now();
+            return now() - uploadedAt >= Math.min(timeout, 1500);
           },
           timeout,
           500,
         );
-        const finalState = rowState(row);
-        ok = finished && (finalState.score === null || finalState.score >= 60);
+        if (finished || (uploadedAt !== undefined && !deps.signal?.aborted)) {
+          score = rowState(row).score;
+          if (score === null) {
+            log(`${label}已检测到新录音，页面未显示评分`);
+            return true;
+          }
+          log(`${label}课程评分：${score} 分`);
+          if (score >= threshold) return true;
+        }
       } catch {
-        // 中止 / sleep 被 reject：本行按失败处理，不抛出
-        ok = false;
+        if (deps.signal?.aborted) return false;
       } finally {
         disarmVirtualMic(win);
       }
-      if (ok) break;
-      log(`   第 ${index + 1} 句录音未通过（pad=${pad}s），${pads.length > 1 && pad === RECORD_LEAD_PAD ? '换 1.3s 重试' : '本轮结束'}`);
+      if (deps.signal?.aborted) return false;
+      if (score !== null && !dub && !blankMode && !button.closest('.dialog-follow-question-wrapper')) {
+        if (reviewed.has(index)) return false;
+        reviewed.add(index);
+        // 首次评分可能在时序重试后才出现，给复核结果保留一次录音机会。
+        attempts = attempt + 2;
+        if (intent === 'read' || !deps.aiClient?.ask || deps.aiClient.enabled === false) {
+          log(`${label}低分，保留原策略并调整录音时序`);
+        } else {
+          log(`${label}低分，复核${source.sourceLabel}是否符合题目要求`);
+          const decision = await speakingScript(question, item, deps, limit, intent !== 'answer', score);
+          if (!decision || deps.signal?.aborted) {
+            log(`${label}无法确认录音意图，保留未完成`);
+            return false;
+          }
+          if (decision.mode === 'answer') {
+            source = answerSource(decision.script);
+            synthesizedCache.delete(index);
+            bytes = undefined;
+            log(`${label}复核为自主回答，使用新回答稿`);
+          } else if (source.needsFreeScript) {
+            log(`${label}两次判断冲突，保留未完成`);
+            return false;
+          } else {
+            log(`${label}复核为跟读，保留原音频`);
+          }
+        }
+      }
+      log(`${label}${score === null ? '未获得新评分或录音' : '录音未通过'}（pad=${pad}s），${attempt + 1 < attempts ? '用 1.3s 重试' : '本轮结束'}`);
     }
-    return ok;
+    return false;
   };
 
   const results: boolean[] = new Array(targets.length).fill(false);
   try {
     for (let index = 0; index < targets.length; index += 1) {
       if (deps.signal?.aborted) return 'failed';
-      results[index] = await recordRow(index);
+      results[index] = skipped.has(index) || await recordRow(index);
     }
     // P2-6：首轮结束后扫一遍，对未录成功 / 缺失分数的行补录一轮
     const missing = results
       .map((value, index) => (value ? -1 : index))
-      .filter((index) => index >= 0);
+      .filter((index) => index >= 0 && !reviewed.has(index));
     if (missing.length) {
       log(`   有 ${missing.length} 条没有录制结果，补录: ${missing.map((i) => i + 1).join(',')}`);
       for (const index of missing) {
@@ -1524,7 +1578,8 @@ export async function solveRecordItems(
   } finally {
     disarmVirtualMic(win);
   }
-  return results.every(Boolean) ? 'done' : 'failed';
+  if (!results.every(Boolean)) return 'failed';
+  return skipped.size ? 'skipped_record' : 'done';
 }
 
 // --------------------------------------------------------------------------- //

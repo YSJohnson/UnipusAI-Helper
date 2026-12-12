@@ -52,6 +52,7 @@ export function isFollowAloudQuestion(question: Question | null | undefined): bo
 
   const first = asRecordItem(items[0]);
   if (first.vocab || first.role_play) return true;
+  if (question?.speaking_intent) return question.speaking_intent === 'read';
 
   const groupType = String(first.group_type ?? '').trim();
   if (groupType === 'vocabulary_group') return true;

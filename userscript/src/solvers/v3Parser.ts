@@ -12,6 +12,7 @@ import { QuestionType } from '../types/models';
 import { cleanText, elementText, isReallyVisible } from '../browser/domUtils';
 import { sleep } from '../core/py';
 import { isSelectedCssClasses } from './v2Parser';
+import { speakingIntent } from './speaking/intent';
 
 export type PublishGroupKind =
   | 'choice'
@@ -1229,6 +1230,17 @@ export class PublishQuestionParser {
         group_kind: group.kind,
         group_type: group.type,
       });
+    }
+    if (group.type !== 'vocabulary_group' && group.type !== 'oral_sentence_scoop_group') {
+      const directions = this.groupDirection(group.element);
+      const intent = speakingIntent(directions);
+      for (const question of out) {
+        question.directions = directions;
+        question.speaking_intent = intent ?? (
+          group.type === 'oral_personal_state_group' && !question.sample_audio?.length ? 'answer' : 'unknown'
+        );
+        question.needs_speech_script = question.speaking_intent !== 'read';
+      }
     }
     return out;
   }

@@ -51,6 +51,7 @@ import {
   loadAudioIntoVirtualMic,
   virtualMicOf,
 } from './speakingSolvers';
+import { recordingLimit } from './speaking/intent';
 
 export type SolverLogLike =
   | ((message: string) => void)
@@ -1701,7 +1702,9 @@ export class PublishAnswerExecutor {
     const itemUrls = (question.record_items ?? [])
       .map((item) => String(item.url ?? ''))
       .filter(Boolean);
-    const audioUrls = itemUrls.length ? itemUrls : sampleUrls;
+    const answer = question.speaking_intent === 'answer';
+    if (question.speaking_intent === 'unknown' || (answer && !scriptAnswer?.trim())) return false;
+    const audioUrls = answer ? [] : (itemUrls.length || question.speaking_intent === 'read' ? itemUrls : sampleUrls);
     await this._playSample(audioUrls, signal);
 
     const sampleBytes = audioUrls.length ? await this._fetchAudio(audioUrls[0]) : null;
@@ -1747,10 +1750,13 @@ export class PublishAnswerExecutor {
     );
 
     try {
-      // 合成语音可能较长：maxDur = 105s（Python 同步）。
-      const loaded = await loadAudioIntoVirtualMic(win, bytes, prep + 0.8, synthesized ? 105 : 0);
+      const limit = recordingLimit(liveNode ?? liveGroup, '') ?? recordingLimit(liveGroup, question.directions ?? '');
+      const maxSeconds = answer && limit ? Math.max(1, Math.min(105, limit - 1.8)) : 105;
+      const loaded = await loadAudioIntoVirtualMic(win, bytes, prep + 0.8, synthesized ? maxSeconds : 0);
       if (!loaded.ok) return false;
       const clip = loaded.dur ?? 0;
+      const source = synthesized ? (scriptAnswer ? `AI 写稿 + TTS（${scriptAnswer.split(/\s+/).length} 词）` : '原文朗读 + TTS') : '原声';
+      this.log(`  v3 录音来源：${source}，音频 ${(loaded.srcDur ?? clip - prep - 0.8).toFixed(1)} 秒${limit ? `，录音上限 ${limit} 秒` : ''}`);
       liveGroup = this._resolveLiveRecordGroup(liveGroup, sig, targetId);
       liveNode = this._resolveLiveRecordNode(liveGroup, question) ?? liveNode;
       const startButton =

@@ -704,13 +704,13 @@ export class PromptBuilder {
     ];
   }
 
-  buildSpeakingScript(question: Question, directions = '', targetSeconds = 90): string {
+  buildSpeakingScript(question: Question, directions = '', targetSeconds = 90, classify = false): string {
     const seconds = Number(targetSeconds) || 90;
-    const wordsLow = Math.max(60, Math.trunc(seconds * 2.1));
-    const wordsHigh = Math.max(wordsLow + 20, Math.trunc(seconds * 2.6));
+    const wordsLow = Math.max(1, Math.trunc(seconds * 2.1));
+    const wordsHigh = Math.max(wordsLow + 1, Math.trunc(seconds * 2.6));
 
     const lines = [
-      '【口语录音题】页面上只有一个计时录音按钮，没有参考答案，需要你自己说一段英文。',
+      classify ? '【口语意图判断】依据指令和题干区分朗读与自主回答。有音频不代表要求跟读。' : '【口语录音题】请直接用英文回答，不要复读题目。',
       `【题目要求】${String(question.text ?? '').trim().slice(0, 900)}`,
     ];
     const cleanDirections = String(directions ?? '').trim();
@@ -723,8 +723,10 @@ export class PromptBuilder {
     }
     lines.push(
       '【输出要求】',
-      '1. 只输出可以直接朗读的英文正文；不要标题、不要 markdown、不要括号说明、不要中文。',
-      `2. 长度约 ${wordsLow}-${wordsHigh} 词，句子短、口语化，适合朗读。`,
+      classify
+        ? '1. 只输出 JSON。跟读或朗读：{"mode":"read"}；自主回答、描述或复述：{"mode":"answer","script":"可直接朗读的英文回答，不复读题目"}；无法确定：{"mode":"unknown"}。'
+        : '1. 只输出可以直接朗读的英文正文；不要标题、不要 markdown、不要括号说明、不要中文。',
+      `2. 回答稿目标 ${seconds} 秒，长度约 ${wordsLow}-${wordsHigh} 词，句子短、口语化，适合朗读。`,
       '3. 紧扣题目要求组织内容，并结合相关材料给出具体回答。',
     );
     return lines.join('\n');
