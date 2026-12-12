@@ -43,6 +43,7 @@ import {
   generateQuestionsSignature,
   PublishTaskScope,
   resetSubmitMonitor,
+  readMonitor,
   waitForSubmitComplete,
 } from '../browser/navigator';
 import {
@@ -570,6 +571,13 @@ function hasSubstantialPageTurn(
     return true;
   }
   return false;
+}
+
+function submitFailure(win: Window | null) {
+  const code = readMonitor(win)?.rateLimitCode;
+  return code
+    ? { outcome: 'rate_limited', reason: `平台限制提交频率（${code}），请休息几分钟后再继续学习` } as const
+    : { outcome: 'error', reason: '提交未被确认' } as const;
 }
 
 export class TaskOrchestrator {
@@ -1151,10 +1159,8 @@ export class TaskOrchestrator {
               options.submitTimeoutMs,
             );
             if (submitted === false) {
-              this._log('提交未被确认，保留任务为未完成', 'error');
               return {
-                outcome: 'error',
-                reason: '提交未被确认',
+                ...submitFailure(win),
                 pages,
                 question_types: questionTypes,
               };
@@ -1607,10 +1613,8 @@ export class TaskOrchestrator {
             pollMs: 50,
           });
           if (!completed) {
-            this._log('提交未被确认，保留任务为未完成', 'error');
             return {
-              outcome: 'error',
-              reason: '提交未被确认',
+              ...submitFailure(win),
               pages,
               question_types: questionTypes,
               answered,
@@ -3327,7 +3331,7 @@ export class TaskOrchestrator {
               continue;
             }
             if (status === 'failed') {
-              return { outcome: 'error', reason: '提交未被确认', rejected: sawRejected };
+              return { ...submitFailure(doc.defaultView), rejected: sawRejected };
             }
           }
         }

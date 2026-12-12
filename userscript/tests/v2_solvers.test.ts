@@ -2241,7 +2241,9 @@ describe('v2 round-2 regressions', () => {
       sleepFn: (ms) => clock.sleepFn(ms), now: clock.now,
     });
     render();
-    expect((await orchestrator.solveV2Task({ doc, win, readyTimeoutMs: 0 })).outcome).toBe('error');
+    expect(await orchestrator.solveV2Task({ doc, win, readyTimeoutMs: 0 })).toMatchObject({
+      outcome: 'rate_limited', reason: expect.stringContaining('600002'),
+    });
     expect(monitor.lastError).toContain('600002');
     code = 0;
     render();

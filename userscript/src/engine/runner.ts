@@ -2286,6 +2286,13 @@ export class AppRunner {
       const result = await this._solveCurrentPage(signal);
       if (signal?.aborted || this._stopRequested) return;
 
+      if (result.outcome === 'rate_limited') {
+        this._error = result.reason || '平台限制提交频率';
+        this._stopRequested = true;
+        this._finishBatch(`${this._error}。批量任务已停止，已保留勾选，稍后点击「开始处理」继续`, 'warning');
+        return;
+      }
+
       if (result.outcome === 'done') {
         const types = result.question_types ?? [];
         // v3 作用域读到分时（含 `null`）绝不回退到整页读分：同源文档可能并列多个单元任务

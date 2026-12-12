@@ -162,6 +162,7 @@ export type TaskOutcome =
   /** 已提交并停留在解析视图：既不需作答也不应重做。 */
   | 'already_done'
   | 'rejected'
+  | 'rate_limited'
   | 'error'
   | 'pending';
 

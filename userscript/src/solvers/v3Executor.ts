@@ -33,6 +33,7 @@ import {
   setReactInputValue,
   simulateDrag,
 } from '../browser/domUtils';
+import { readMonitor } from '../browser/navigator';
 import { getGmAdapter } from '../core/gm';
 import { normalizeTrueFalse } from '../core/accuracyControl';
 import { clamp, sleep } from '../core/py';
@@ -2049,6 +2050,8 @@ export class PublishAnswerExecutor {
       return 'failed';
     }
     this.last_rejection = '';
+    const monitor = readMonitor(groupEl.ownerDocument.defaultView);
+    monitor?.reset();
     safeClick(button, this.win) || jsMouseClick(button, this.win);
     const timeout = Math.max(100, options.timeoutMs ?? this._submitTimeout);
     const start = this._now();
@@ -2056,10 +2059,11 @@ export class PublishAnswerExecutor {
     for (;;) {
       attempts += 1;
       if (signal?.aborted) return 'failed';
+      if (monitor?.rateLimitCode) return 'failed';
       const current = resolveGroup();
       if (!current) return 'failed';
       button = this.findSubmitButton(current);
-      if (this.buttonIsSubmitted(button) || current.querySelector('[class*="answerPreview"]')) {
+      if (!monitor?.inFlight && (this.buttonIsSubmitted(button) || current.querySelector('[class*="answerPreview"]'))) {
         return 'graded';
       }
       if (targetDoc) {

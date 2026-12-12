@@ -4095,6 +4095,43 @@ describe('AppRunner', () => {
     second.dispose();
   });
 
+  it('stops on a rate limit and reopens the same task on manual restart', async () => {
+    const session = new SessionStore({ now: () => 1000 });
+    const url = 'https://ucloud.unipus.cn/app/cmgt/resource-detail/1';
+    const ids = ['task-0', 'task-1'];
+    session.setTasks(ids.map((id) => makeTask({ id, status: 'todo' })));
+    session.setSelection(ids, true);
+    session.startBatch(url);
+    session.setActiveTask('task-0', 0, '');
+    session.save();
+    const { win, doc } = createWindow('', 'https://ucontent.unipus.cn/pc.html?courseResourceId=1#/course-v2:abc');
+    const navigate = vi.fn();
+    const options = { config: makeConfig(), session, tabId: 'tab-a', heartbeatMs: 0, relayPollMs: 0, playerReadyDelayMs: 0 };
+    const runner = new AppRunner({
+      ...options, win, doc, navigate,
+      orchestratorFactory: () => new FakeOrchestrator({
+        v2: [{ outcome: 'rate_limited', reason: '平台限制提交频率（600002）' }],
+      }),
+    });
+    await runner.onPageReady();
+    expect(navigate).not.toHaveBeenCalled();
+    expect(session.running).toBe(false);
+    expect(runner.snapshot()).toMatchObject({ selectedIds: ids, activeTaskId: '', operation: null, status: '已停止' });
+    expect(runner.snapshot().logs.some((entry) => entry.message.includes('600002'))).toBe(true);
+    expect((await runner.startBatch()).ok).toBe(true);
+    expect(navigate).toHaveBeenCalledWith(url);
+    runner.dispose();
+    const directory = createWindow(undefined, url);
+    const opened: string[] = [];
+    const resumed = new AppRunner({
+      ...options, win: directory.win, doc: directory.doc,
+      openTaskFn: async (task) => { opened.push(String(task.id)); return 'opened'; },
+    });
+    await resumed.onPageReady();
+    expect(opened).toEqual(['task-0']);
+    resumed.dispose();
+  });
+
   it('keeps failed tasks selected, skips them on resume and opens the next task', async () => {
     const session = new SessionStore({ now: () => 1000 });
     session.setTasks([

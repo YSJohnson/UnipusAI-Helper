@@ -30,6 +30,7 @@ export interface SubmitMonitor {
   gradingPending: boolean;
   submitSucceeded: boolean;
   lastError: string;
+  rateLimitCode?: number;
   reset(): void;
 }
 
@@ -951,6 +952,7 @@ function inspectSubmitResponse(
       const code = Number(result.code);
       if (result.code !== undefined && Number.isFinite(code)) {
         const okCode = code === 0 || (code === 200 && result.success !== false);
+        if (code === 600001 || code === 600002) state.rateLimitCode = code;
         state.gradingPending = false;
         state.submitSucceeded = okCode;
         state.lastError = okCode
@@ -999,6 +1001,7 @@ export function installSubmitNetworkHook(win?: Window | null): SubmitMonitor | n
     lastError: '',
     reset(): void {
       generation += 1;
+      state.rateLimitCode = undefined;
       state.reqCount = 0;
       state.inFlight = 0;
       state.gradingPending = false;

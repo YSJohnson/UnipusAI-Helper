@@ -8,6 +8,7 @@ import { ANSWER_API_ITEM_KINDS } from '../src/api/answerApi';
 import { AccuracyController } from '../src/core/accuracyControl';
 import { DEFAULT_CONFIG } from '../src/core/config';
 import { PublishTaskScope } from '../src/browser/navigator';
+import { installSubmitNetworkHook } from '../src/browser/bootstrap';
 import {
   DROPDOWN_PLACEHOLDERS,
   GROUP_KINDS,
@@ -1237,6 +1238,26 @@ describe('TaskOrchestrator', () => {
     });
     const result = await orchestrator.solveV2Task({ doc, win });
     expect(result.outcome).toBe('skipped_record');
+  });
+
+  it('prioritizes a v3 rate limit over an optimistic submitted button', async () => {
+    const { win, doc } = createWindow(choiceGroup);
+    win.fetch = async () => new Response(JSON.stringify({ code: '600001' }));
+    installSubmitNetworkHook(win);
+    const button = doc.querySelector('#g-choice button')!;
+    button.addEventListener('click', () => {
+      button.textContent = '已提交';
+      void win.fetch('/api/submit');
+    });
+    for (const option of doc.querySelectorAll('#g-choice .answer_option')) {
+      option.addEventListener('click', () => option.classList.add('selected'));
+    }
+    const orchestrator = new TaskOrchestrator({
+      config: config(), win, answerProvider: providerMock([0, [['A']]]),
+      sleepFn: async () => undefined,
+    });
+    const result = await orchestrator.solveV3InDocument({ doc, win, scope: new PublishTaskScope({}) });
+    expect(result).toMatchObject({ outcome: 'rate_limited', reason: expect.stringContaining('600001') });
   });
 
   it('uses official answers in v3 and applies the submit floor to accuracy', async () => {

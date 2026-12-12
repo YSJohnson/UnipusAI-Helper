@@ -855,7 +855,7 @@ export function handleConfirmDialog(doc?: Document | null): DialogKind {
   return 'none';
 }
 
-function readMonitor(win: Window | null): SubmitMonitor | null {
+export function readMonitor(win: Window | null): SubmitMonitor | null {
   if (!win) return null;
   const from = (target: Window | null): SubmitMonitor | null => {
     if (!target) return null;
@@ -981,6 +981,7 @@ export async function waitForSubmitComplete(
     if (iterations > 6000) break;
     const elapsed = nowFn() - start;
     const monitor = readMonitor(win);
+    if (monitor?.rateLimitCode) return false;
     if (monitor?.lastError) {
       emitCatalogLog(logger, monitor.lastError, 'warning');
       return false;
