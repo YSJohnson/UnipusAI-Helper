@@ -36,6 +36,7 @@ import {
   hasLegacyMenuCatalog,
   isPublishPage,
   LEGACY_MENU_CATALOG_SELECTOR,
+  directoryResourceId,
   playerDirectoryTarget,
 } from './playerDetect';
 
@@ -1224,17 +1225,7 @@ export async function enrichTaskGrading(
   } catch {
     parsed = null;
   }
-  const resourceMatch = parsed
-    ? /\/app\/cmgt\/(?:resource|course)-detail\/([^/?#]+)/i.exec(parsed.pathname)
-    : null;
-  let resourceId = resourceMatch ? resourceMatch[1] : '';
-  if (!resourceId && parsed) {
-    resourceId = (
-      parsed.searchParams.get('courseResourceId') ??
-      parsed.searchParams.get('resourceId') ??
-      ''
-    ).trim();
-  }
+  const resourceId = directoryResourceId(route);
   const unitIds = [
     ...new Set(
       tasks

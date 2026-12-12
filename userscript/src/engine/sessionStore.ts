@@ -530,10 +530,21 @@ export class SessionStore {
     gmSetValue(this.storageKey, updated);
   }
 
-  /**
-   * 替换任务列表并执行默认勾选（§6.4）：
-   * 未完成 + 必修 + `selectableTask`。
-   */
+  emptyDirectory(): PersistedSessionState {
+    return {
+      ...defaultState(),
+      excludeUngraded: this._state.excludeUngraded,
+      pendingScanUnitOnly: this._state.pendingScanUnitOnly,
+    };
+  }
+
+  clearDirectory(expectedUrl: string): void {
+    this._mutate((state) => {
+      if (state.directoryUrl === expectedUrl) Object.assign(state, this.emptyDirectory());
+    });
+  }
+
+  /** 新扫描的目录从空选择开始，避免沿用上一份目录中的任务 ID。 */
   setTasks(tasks: readonly CatalogTask[]): PersistedSessionState {
     return this._mutate((state) => {
       state.failedIds = [];
@@ -543,14 +554,7 @@ export class SessionStore {
         if (!task.id) task.id = `task-${index}`;
         return task;
       });
-      state.selectedIds = state.tasks
-        .filter(
-          (task) =>
-            Boolean(task.is_compulsory) &&
-            task.status !== 'done' &&
-            selectableTask(task, state.excludeUngraded),
-        )
-        .map((task) => String(task.id));
+      state.selectedIds = [];
       return state;
     });
   }

@@ -75,7 +75,7 @@ async function main() {
   const versionArg = process.argv[2];
   const outArg = process.argv[3] || path.join(repoRoot, 'dist', 'release-notes.md');
   const pkg = JSON.parse(await readFile(path.join(repoRoot, 'userscript', 'package.json'), 'utf8'));
-  const appVersion = String(versionArg || pkg.version || '0.1').replace(/^v/i, '').replace(/\.0$/, '');
+  const appVersion = (versionArg || pkg.version).replace(/^v/i, '');
   const tag = process.argv[4] || `userscript-v${appVersion}`;
 
   const changelogPath = path.join(repoRoot, 'CHANGELOG.md');

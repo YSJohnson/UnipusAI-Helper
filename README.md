@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img alt="Userscript" src="https://img.shields.io/badge/userscript-v0.1.9%20Beta-007AFF">
+  <img alt="Userscript" src="https://img.shields.io/badge/userscript-v0.2.0%20Beta-007AFF">
   <img alt="Desktop" src="https://img.shields.io/badge/desktop-v3.9.23-2561C7">
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-AGPLv3-blue.svg"></a>
   <img alt="Release 下载量" src="https://img.shields.io/github/downloads/YSJohnson/UnipusAI-Helper/total?label=Release%20%E4%B8%8B%E8%BD%BD%E9%87%8F&color=brightgreen">
@@ -32,9 +32,9 @@
 ## 版本选型
 
 > [!IMPORTANT]
-> **油猴脚本版（`v0.1.9`）** 是后续主线版本，零环境依赖、装好即用；目前仍处于早期迭代阶段，与 Python 桌面版同步维护，后期将全面转向油猴脚本版。欢迎提前使用并通过 Issue 反馈问题。
+> **油猴脚本版（`v0.2.0`）** 是后续主线版本，零环境依赖、装好即用；目前仍处于早期迭代阶段，与 Python 桌面版同步维护，后期将全面转向油猴脚本版。欢迎提前使用并通过 Issue 反馈问题。
 
-| 对比项 | 油猴脚本版（`v0.1.9`） | Python 桌面版（`v3.9.23`） |
+| 对比项 | 油猴脚本版（`v0.2.0`） | Python 桌面版（`v3.9.23`） |
 | --- | --- | --- |
 | **适用场景** | **推荐首选**，开箱即用 | 需要本地离线 Whisper 转写或本地 TTS |
 | **运行依赖** | 浏览器 + Tampermonkey / ScriptCat | Python 3.9+、Selenium、FFmpeg、浏览器驱动 |
@@ -375,11 +375,13 @@ UnipusAI-Helper/
 
 最新版本重点摘要（完整条目与历史版本详见 [CHANGELOG.md](CHANGELOG.md)）：
 
-### Userscript v0.1.9（2026-12-10）
+### Userscript v0.2.0（2026-12-12）
+在 500 项任务、500 条日志的工作台渲染基准中，勾选和分数刷新耗时的中位数均降低约 90%，日志面板打开时的追加耗时降低约 82%；脚本安装包由 1.21 MiB 缩至 639 KiB（约小 48%），并新增标签切换和勾选反馈动效。
+- `[feat]` 更新悬浮工作台布局，新增标签切换和勾选反馈动效，默认浅色并支持手动切换深色
+- `[perf]` 增量更新任务列表和日志，勾选和分数刷新的基准耗时降低约 90%
+- `[fix]` 切换教材时清空旧教材的任务与进度，新扫描从空选择开始
 
-- `[feat]` 新增学习时长模式，支持「自动作答 / 学习时长」双模式切换、目标时长预设与自定义输入、自然波动分段与护栏抽样/轮播、仅挂当前页、跳过重分摊、断点续挂、静音媒体播放及温和保活
-- `[fix]` 新增长时间未操作继续使用提示与学习截止期非计分提示的安全自动关闭，保留提交/交卷/重做等危险确认弹窗拦截；修复 `*.unipus.cn` 下显式 SSO/登录页识别及目录跳转中断误报（[#177](https://github.com/YSJohnson/UnipusAI-Helper/issues/177)）
-- `[refactor]` 整理悬浮工作台顶栏与进度展示，移除被挤压的页面类型胶囊并统一活动横幅与顶栏的时间制进度显示
+省略了 5 条内容，详见 [完整更新日志](CHANGELOG.md)。
 
 ### Python 桌面版 v3.9.23（2026-12-08）
 

@@ -31,6 +31,7 @@ import type {
   RunnerOrchestratorLike,
 } from '../src/engine/runner';
 import { AppRunner, attachIframeWorker } from '../src/engine/runner';
+import { installRouteWatcher } from '../src/engine/routeWatcher';
 import { installBackgroundGuard } from '../src/browser/bootstrap';
 import {
   SESSION_STORAGE_KEY,
@@ -1007,7 +1008,7 @@ describe('WorkbenchUI', () => {
     // 1. 旧的「U」字母 logo 已移除
     expect(shadow.querySelector('.uph-logo')).toBeNull();
 
-    // 2. 头部单行：标题、GitHub 徽标同处 .uph-brand，没有第二行
+    // 2. 标题与 GitHub 徽标同处品牌行
     const brand = shadow.querySelector<HTMLElement>('.uph-brand')!;
     expect(brand).toBeTruthy();
     expect(shadow.querySelector('.uph-brand-sub')).toBeNull();
@@ -1047,6 +1048,8 @@ describe('WorkbenchUI', () => {
     const statusText = shadow.querySelector<HTMLElement>('.uph-status-text')!;
     const statusDot = shadow.querySelector<HTMLElement>('.uph-status-dot')!;
     const sep = shadow.querySelector<HTMLElement>('.uph-brand-sep')!;
+    expect(statusText.parentElement).toBe(shadow.querySelector('.uph-header-status'));
+    expect(brand.contains(statusText)).toBe(false);
     expect(runner.snapshot().status).toBe('就绪');
     expect(statusText.hidden).toBe(true);
     expect(statusDot.hidden).toBe(true);
@@ -1080,6 +1083,55 @@ describe('WorkbenchUI', () => {
     runner.emit();
     expect(versionBadge.hidden).toBe(false);
     expect(versionBadge.textContent).toBe('v0.1');
+    ui.destroy();
+  });
+
+  it('defaults to light and remembers theme independently of configuration', () => {
+    const adapter = new FakeGmAdapter();
+    adapter.store.set(PANEL_STORAGE_KEY, { activeTab: 'settings' });
+    setGmAdapterForTest(adapter);
+    const { ui, runner, shadow } = mount();
+    const toggle = shadow.querySelector<HTMLInputElement>('[data-role="dark-mode"]')!;
+    expect(toggle.checked).toBe(false);
+    expect(ui.host!.hasAttribute('data-dark')).toBe(false);
+    toggle.click();
+    expect(ui.host!.hasAttribute('data-dark')).toBe(true);
+    expect(shadow.querySelector<HTMLElement>('[data-role="dirty-hint"]')!.hidden).toBe(true);
+    expect(runner.calls.updateConfig).toHaveLength(0);
+    ui.destroy();
+    const next = mount();
+    const restored = next.shadow.querySelector<HTMLInputElement>('[data-role="dark-mode"]')!;
+    expect(restored.checked).toBe(true);
+    expect(next.ui.host!.hasAttribute('data-dark')).toBe(true);
+    restored.click();
+    expect(adapter.store.get(PANEL_STORAGE_KEY)).toMatchObject({ darkMode: false });
+    next.ui.destroy();
+  });
+
+  it('discards unsaved fields and validation errors without writing settings', () => {
+    const { ui, runner, shadow } = mount();
+    shadow.querySelector<HTMLElement>('[data-tab="settings"]')!.click();
+    const discard = shadow.querySelector<HTMLButtonElement>('[data-action="discard-config"]')!;
+    const model = shadow.querySelector<HTMLInputElement>('[data-field="model"]')!;
+    const url = shadow.querySelector<HTMLInputElement>('[data-field="base_url"]')!;
+    const error = shadow.querySelector<HTMLElement>('[data-role="form-error"]')!;
+    expect(discard.hidden).toBe(true);
+    model.value = 'draft';
+    url.value = 'invalid';
+    url.dispatchEvent(new ctx.win.Event('input', { bubbles: true }));
+    shadow.querySelector<HTMLInputElement>('[data-role="dark-mode"]')!.click();
+    expect(model.value).toBe('draft');
+    expect(discard.hidden).toBe(false);
+    shadow.querySelector<HTMLElement>('[data-action="save-config"]')!.click();
+    expect(error.hidden).toBe(false);
+    discard.click();
+    expect(discard.hidden).toBe(true);
+    expect(error.hidden).toBe(true);
+    expect(shadow.querySelector('.uph-toast.is-visible')).toBeNull();
+    expect(model.value).toBe(runner.state.config.model);
+    expect(url.value).toBe(runner.state.config.base_url);
+    expect(ui.layout.darkMode).toBe(true);
+    expect(runner.calls.updateConfig).toHaveLength(0);
     ui.destroy();
   });
 
@@ -1476,6 +1528,130 @@ describe('WorkbenchUI', () => {
     ui.destroy();
   });
 
+  it('keeps task focus and unit controls across selection and refreshes same-ID metadata', () => {
+    const { ui, runner, shadow } = mount();
+    const check = shadow.querySelector<HTMLInputElement>('[data-task-check="task-1"]')!;
+    const first = shadow.querySelector('.uph-task');
+    const unit = shadow.querySelector<HTMLInputElement>('.uph-unit-check')!;
+    check.focus();
+    check.click();
+    expect(shadow.activeElement).toBe(check);
+    expect(shadow.querySelector('.uph-task')).toBe(first);
+    expect(unit.isConnected && unit.checked && !unit.indeterminate).toBe(true);
+    expect(shadow.querySelector('.uph-unit-meta')?.textContent).toBe('已选 2/2');
+    runner.state.tasks[0].l1_title = 'Updated';
+    runner.state.tasks[0].is_compulsory = false;
+    runner.emit();
+    expect(shadow.querySelector('.uph-task-title')?.textContent).toBe('Updated');
+    expect(shadow.querySelector('.uph-req-badge')?.textContent).toBe('选修');
+    ui.destroy();
+  });
+
+  it('patches results and completion counts without remounting the list', () => {
+    const { ui, runner, shadow } = mount();
+    const first = shadow.querySelector('.uph-task')!;
+    runner.state.selectedIds = [];
+    Object.assign(runner.state.tasks[0], { status: 'done', session_score: 82, score_abnormal: true });
+    runner.emit();
+    expect(first.classList.contains('is-done')).toBe(true);
+    expect(first.querySelector('.is-abnormal')?.textContent).toContain('82');
+    expect(shadow.querySelector('.uph-unit-meta')?.textContent).toBe('2/2');
+    delete runner.state.tasks[0].session_score;
+    runner.emit();
+    expect(shadow.querySelector('.uph-task')).toBe(first);
+    expect(first.querySelector('.uph-task-status')?.textContent).toContain('已完成');
+    runner.state.tasks[0].session_score = 82;
+    runner.emit();
+    expect(first.querySelector('.is-abnormal')?.textContent).toContain('82');
+    ui.destroy();
+  });
+
+  it('refreshes deferred tasks on tab return, unhide and automatic batch completion', () => {
+    const { ui, runner, shadow } = mount();
+    const rows = () => shadow.querySelectorAll('.uph-task');
+    shadow.querySelector<HTMLElement>('[data-tab="logs"]')!.click();
+    runner.state.tasks.pop();
+    runner.emit();
+    expect(rows()).toHaveLength(3);
+    expect(shadow.querySelector('.uph-tab-count')?.textContent).toBe('2');
+    shadow.querySelector<HTMLElement>('[data-tab="tasks"]')!.click();
+    expect(rows()).toHaveLength(2);
+    ui.toggleVisible();
+    runner.state.tasks.pop();
+    runner.emit();
+    expect(rows()).toHaveLength(2);
+    ui.toggleVisible();
+    expect(rows()).toHaveLength(1);
+    Object.assign(runner.state, { busy: true, operation: 'run' });
+    runner.state.tasks[0].session_score = 93;
+    runner.emit();
+    expect(shadow.querySelector('.uph-task-status')?.textContent).not.toContain('93');
+    Object.assign(runner.state, { busy: false, operation: null });
+    runner.emit();
+    expect(shadow.querySelector('.uph-task-status')?.textContent).toContain('93');
+    ui.destroy();
+  });
+
+  it('defers hidden logs, retains overlapping lines and refreshes replaced entries', () => {
+    const { ui, runner, shadow } = mount();
+    const lines = () => [...shadow.querySelectorAll('.uph-log-line')];
+    expect(lines()).toHaveLength(0);
+    shadow.querySelector<HTMLElement>('[data-tab="logs"]')!.click();
+    const retained = lines()[1];
+    const logs = runner.state.logs;
+    logs.shift();
+    logs.push({ id: 4, level: 'info', time: '10:00:03', message: '新增' });
+    runner.emit();
+    expect(lines()[0]).toBe(retained);
+    expect(lines()[2].textContent).toContain('新增');
+    ui.setCollapsed(true);
+    logs[1] = { ...logs[1], message: '替换' };
+    runner.emit();
+    expect(lines()[1].textContent).not.toContain('替换');
+    ui.setCollapsed(false);
+    expect(lines()[1].textContent).toContain('替换');
+    ui.destroy();
+  });
+
+  it('follows the log tail until the reader scrolls up and resumes at the bottom', () => {
+    const { ui, runner, shadow } = mount();
+    const view = shadow.querySelector<HTMLElement>('.uph-log-view')!;
+    const jump = shadow.querySelector<HTMLButtonElement>('[data-action="log-latest"]')!;
+    let top = 0;
+    Object.defineProperties(view, {
+      clientHeight: { value: 40 },
+      scrollHeight: { get: () => view.childElementCount * 20 },
+      scrollTop: { get: () => top, set: (n: number) => { top = Math.min(n, view.scrollHeight - 40); } },
+    });
+    const scroll = (n: number) => {
+      view.scrollTop = n;
+      view.dispatchEvent(new ctx.win.Event('scroll'));
+    };
+    const append = (id: number) => {
+      runner.state.logs.push({ id, time: '10:00:03', message: `log ${id}`, level: 'info' });
+      runner.emit();
+    };
+    shadow.querySelector<HTMLElement>('[data-tab="logs"]')!.click();
+    expect(top).toBe(20);
+    scroll(0);
+    append(4);
+    expect(top).toBe(0);
+    expect(jump.hidden).toBe(false);
+    jump.click();
+    expect(top).toBe(40);
+    expect(jump.hidden).toBe(true);
+    append(5);
+    expect(top).toBe(60);
+    scroll(10);
+    scroll(60);
+    append(6);
+    expect(top).toBe(80);
+    scroll(10);
+    runner.clearLogs();
+    expect(jump.hidden).toBe(true);
+    ui.destroy();
+  });
+
   it('copies and clears filtered logs', async () => {
     let copied = '';
     Object.defineProperty(ctx.win.navigator, 'clipboard', {
@@ -1642,6 +1818,8 @@ describe('WorkbenchUI', () => {
     const host = ctx.doc.getElementById(PANEL_HOST_ID)!;
     const header = shadow.querySelector<HTMLElement>('[data-role="drag-handle"]')!;
     const defaultX = ui.layout.x;
+    const frame = vi.fn((_paint: FrameRequestCallback) => 1);
+    ctx.win.requestAnimationFrame = frame;
 
     header.dispatchEvent(
       new ctx.win.MouseEvent('pointerdown', {
@@ -1653,7 +1831,13 @@ describe('WorkbenchUI', () => {
     ctx.win.dispatchEvent(
       new ctx.win.MouseEvent('pointermove', { clientX: 120, clientY: 60 }),
     );
+    ctx.win.dispatchEvent(new ctx.win.MouseEvent('pointermove', { clientX: 110, clientY: 60 }));
+    expect(frame).toHaveBeenCalledTimes(1);
+    frame.mock.calls[0][0](0);
+    expect(host.style.transform).toContain('-90px');
     ctx.win.dispatchEvent(new ctx.win.MouseEvent('pointerup'));
+    expect(host.style.transform).toBe('');
+    expect(host.style.left).toBe(`${ui.layout.x}px`);
     expect(ui.layout.x).toBeLessThan(defaultX);
 
     shadow.querySelector<HTMLElement>('[data-action="collapse"]')!.click();
@@ -3127,7 +3311,58 @@ describe('AppRunner', () => {
     dom.window.close();
   });
 
-  it('scans the directory, stores tasks and auto-selects pending compulsory items', async () => {
+  it('keeps the same book across units and clears the workbench on a same-kind SPA book switch', async () => {
+    const { win, doc } = createWindow();
+    const runner = new AppRunner({ win, doc, scanFn: async () => [makeTask()] });
+    const ui = new WorkbenchUI({ runner, win, doc });
+    const watcher = installRouteWatcher(win, runner, { recheckAttempts: 0 });
+    await runner.scan();
+    runner.setSelection(['task-0'], true);
+    runner.setExcludeUngraded(true);
+    win.history.pushState({}, '', '/app/cmgt/resource-detail/20000980824/unit2?tab=1#section');
+    expect(runner.snapshot().selectedIds).toEqual(['task-0']);
+    expect(ui.shadowRoot!.querySelectorAll('.uph-task')).toHaveLength(1);
+    win.history.replaceState({}, '', '/app/cmgt/course-detail/book-b');
+    expect(ui.shadowRoot!.querySelectorAll('.uph-task')).toHaveLength(0);
+    expect(new SessionStore().state).toMatchObject({
+      tasks: [], selectedIds: [], activeTaskId: '', directoryUrl: '', excludeUngraded: true,
+      completedCount: 0, totalCount: 0,
+    });
+    watcher.dispose();
+    ui.destroy();
+    runner.dispose();
+  });
+
+  it('hides another book without interrupting its owning tab', async () => {
+    const { win, doc } = createWindow();
+    const session = new SessionStore();
+    session.setTasks([makeTask()]);
+    session.setSelection(['task-0'], true);
+    session.startBatch('https://ucloud.unipus.cn/app/cmgt/resource-detail/other');
+    session.claimOwnership('other-tab');
+    const runner = new AppRunner({ win, doc, tabId: 'this-tab' });
+    await runner.onPageReady();
+    expect(runner.snapshot().tasks).toEqual([]);
+    expect(new SessionStore().state).toMatchObject({ running: true, ownerTabId: 'other-tab', selectedIds: ['task-0'] });
+    runner.dispose();
+  });
+
+  it('drops the previous book on reload and ignores late results from a different directory', async () => {
+    const { win, doc } = createWindow();
+    const session = new SessionStore();
+    session.setTasks([makeTask()]);
+    session.setDirectoryUrl('https://uai.unipus.cn/app/cmgt/resource-detail/book-a');
+    const runner = new AppRunner({ win, doc, session, scanFn: async () => {
+      win.history.pushState({}, '', '/app/cmgt/resource-detail/book-c');
+      return [makeTask()];
+    } });
+    expect(runner.snapshot().tasks).toEqual([]);
+    expect((await runner.scan(true)).ok).toBe(false);
+    expect(new SessionStore().tasks).toEqual([]);
+    runner.dispose();
+  });
+
+  it('scans the directory and stores tasks with an empty selection', async () => {
     const { win, doc } = createWindow();
     const tasks = [
       makeTask({ id: 'task-0', l1_title: 'Required todo', is_compulsory: true, status: 'todo' }),
@@ -3151,7 +3386,7 @@ describe('AppRunner', () => {
     expect(result.tasks).toHaveLength(3);
     const snapshot = runner.snapshot();
     expect(snapshot.tasks).toHaveLength(3);
-    expect(snapshot.selectedIds).toEqual(['task-0']);
+    expect(snapshot.selectedIds).toEqual([]);
     expect(snapshot.status).toBe('就绪');
     expect(snapshot.operation).toBeNull();
     expect(snapshots.length).toBeGreaterThan(1);
@@ -3286,7 +3521,7 @@ describe('AppRunner', () => {
     expect(scanCalls).toEqual([false]);
     expect(result.ok).toBe(true);
     expect(result.tasks).toHaveLength(1);
-    expect(runner.snapshot().selectedIds).toEqual(['task-0']);
+    expect(runner.snapshot().selectedIds).toEqual([]);
     runner.dispose();
   });
 
@@ -3491,6 +3726,7 @@ describe('AppRunner', () => {
     session.setTasks([
       makeTask({ id: 'task-0', l1_title: 'Unit 1', status: 'todo', is_scored: true }),
     ]);
+    session.setSelection(['task-0'], true);
     session.startBatch('https://ucloud.unipus.cn/app/cmgt/resource-detail/1');
     session.setActiveTask('task-0', 0, '');
     session.save();
@@ -3555,6 +3791,7 @@ describe('AppRunner', () => {
     session.setTasks([
       makeTask({ id: 'task-0', l1_title: 'Unit 1', status: 'todo', is_scored: true }),
     ]);
+    session.setSelection(['task-0'], true);
     session.startBatch('https://ucloud.unipus.cn/app/cmgt/resource-detail/1');
     session.setActiveTask('task-0', 0, '');
     session.save();
@@ -3614,6 +3851,7 @@ describe('AppRunner', () => {
     session.setTasks([
       makeTask({ id: 'task-0', l1_title: 'Low score', status: 'todo', is_scored: true }),
     ]);
+    session.setSelection(['task-0'], true);
     session.startBatch('https://ucloud.unipus.cn/app/cmgt/resource-detail/1');
     session.setActiveTask('task-0', 0, '');
     session.save();
@@ -3691,6 +3929,7 @@ describe('AppRunner', () => {
     session.setTasks([
       makeTask({ id: 'task-0', l1_title: 'Low score', status: 'todo', is_scored: true }),
     ]);
+    session.setSelection(['task-0'], true);
     session.startBatch('https://ucloud.unipus.cn/app/cmgt/resource-detail/1');
     session.setActiveTask('task-0', 0, '');
     session.save();
@@ -3756,6 +3995,7 @@ describe('AppRunner', () => {
     session.setTasks([
       makeTask({ id: 'task-0', l1_title: 'Record', status: 'todo', is_scored: true }),
     ]);
+    session.setSelection(['task-0'], true);
     session.startBatch('https://ucloud.unipus.cn/app/cmgt/resource-detail/1');
     session.setActiveTask('task-0', 0, '');
     session.save();
@@ -3861,6 +4101,7 @@ describe('AppRunner', () => {
       makeTask({ id: 'task-0', l1_title: 'Will fail', status: 'todo' }),
       makeTask({ id: 'task-1', l1_title: 'Next task', status: 'todo' }),
     ]);
+    session.setSelection(['task-0', 'task-1'], true);
     session.startBatch('https://ucloud.unipus.cn/app/cmgt/resource-detail/1');
     session.setActiveTask('task-0', 0, '');
     session.save();
@@ -3895,7 +4136,7 @@ describe('AppRunner', () => {
     expect(visited).toEqual(['https://ucloud.unipus.cn/app/cmgt/resource-detail/1']);
     playerRunner.dispose();
 
-    const directory = createWindow();
+    const directory = createWindow(undefined, 'https://ucloud.unipus.cn/app/cmgt/resource-detail/1');
     const opened: string[] = [];
     const directoryRunner = new AppRunner({
       win: directory.win,
@@ -3920,7 +4161,7 @@ describe('AppRunner', () => {
   });
 
   it('keeps retry count and hint when reopening the same task from the directory', async () => {
-    const { win, doc } = createWindow();
+    const { win, doc } = createWindow(undefined, 'https://ucloud.unipus.cn/app/cmgt/resource-detail/1');
     const session = new SessionStore({ now: () => 1000 });
     session.setTasks([makeTask({ id: 'task-0', l1_title: 'Low score', status: 'todo' })]);
     session.setSelection(['task-0'], true);
@@ -3953,7 +4194,7 @@ describe('AppRunner', () => {
   });
 
   it('keeps selections when the directory is not ready yet', async () => {
-    const { win, doc } = createWindow();
+    const { win, doc } = createWindow(undefined, 'https://ucloud.unipus.cn/app/cmgt/resource-detail/1');
     const session = new SessionStore({ now: () => 1000 });
     session.setTasks([
       makeTask({ id: 'task-0', l1_title: 'Quiz', status: 'todo' }),
@@ -3997,7 +4238,7 @@ describe('AppRunner', () => {
   });
 
   it('records open failures and keeps trying without deadlocking', async () => {
-    const { win, doc } = createWindow();
+    const { win, doc } = createWindow(undefined, 'https://ucloud.unipus.cn/app/cmgt/resource-detail/1');
     const session = new SessionStore({ now: () => 1000 });
     session.setTasks([
       makeTask({ id: 'task-0', l1_title: 'Quiz', status: 'todo' }),
@@ -4040,7 +4281,7 @@ describe('AppRunner', () => {
   });
 
   it('keeps the active task when the same-tab navigation disposes the runner', async () => {
-    const { win, doc } = createWindow();
+    const { win, doc } = createWindow(undefined, 'https://ucloud.unipus.cn/app/cmgt/resource-detail/1');
     const session = new SessionStore({ now: () => 1000 });
     session.setTasks([
       makeTask({ id: 'task-0', l1_title: 'Quotation', status: 'todo' }),
@@ -4146,7 +4387,7 @@ describe('AppRunner', () => {
   });
 
   it('clears a stuck active task once the relay watchdog expires', async () => {
-    const { win, doc, dom } = createWindow();
+    const { win, doc, dom } = createWindow(undefined, 'https://ucloud.unipus.cn/app/cmgt/resource-detail/1');
     let now = 1000;
     const session = new SessionStore({ now: () => now });
     session.setTasks([makeTask({ id: 'task-0', status: 'todo' })]);
@@ -4231,6 +4472,7 @@ describe('AppRunner', () => {
       makeTask({ id: 'task-0', status: 'todo', is_compulsory: true }),
       makeTask({ id: 'task-1', status: 'todo', is_compulsory: true }),
     ]);
+    session.setSelection(['task-0', 'task-1'], true);
     session.save();
     const opened: string[] = [];
     const runner = new AppRunner({
@@ -4339,6 +4581,8 @@ describe('AppRunner', () => {
       heartbeatMs: 0,
       relayPollMs: 0,
     });
+    expect(runner.snapshot().selectedIds).toEqual([]);
+    runner.selectTasks('pending', ['task-0', 'task-1', 'task-2']);
     expect(runner.snapshot().selectedIds).toEqual(['task-0', 'task-1']);
 
     runner.setSelection(['task-2'], true);
@@ -4460,6 +4704,7 @@ describe('AppRunner', () => {
     session.setTasks([
       makeTask({ id: 'task-0', l1_title: 'Unit 1', status: 'todo', is_scored: true }),
     ]);
+    session.setSelection(['task-0'], true);
     session.startBatch('https://ucloud.unipus.cn/app/cmgt/resource-detail/1');
     session.setActiveTask('task-0', 0, '');
     session.save();
@@ -4500,6 +4745,7 @@ describe('AppRunner', () => {
     session.setTasks([
       makeTask({ id: 'task-0', l1_title: 'Unit 1', status: 'todo', is_scored: true }),
     ]);
+    session.setSelection(['task-0'], true);
     session.startBatch('https://ucloud.unipus.cn/app/cmgt/resource-detail/1');
     session.setActiveTask('task-0', 0, '');
     session.save();
@@ -4923,6 +5169,7 @@ describe('SessionStore cross-page ownership', () => {
       makeTask({ id: 'task-0', status: 'todo' }),
       makeTask({ id: 'task-1', status: 'todo' }),
     ]);
+    store.setSelection(['task-0', 'task-1'], true);
     store.startBatch('https://ucloud.unipus.cn/app/cmgt/resource-detail/1');
     expect(store.claimOwnership('tab-a', 1000)).toBe(true);
     store.markTaskFailed('task-0');
@@ -5112,9 +5359,10 @@ describe('AppRunner · v3 content iframe readiness', () => {
     expect(aiPreset.options[0].textContent).toBe('自定义 OpenAI 兼容接口');
     aiPreset.value = 'aliyun';
     aiPreset.dispatchEvent(new win.Event('change', { bubbles: true }));
-    expect(runner.snapshot().config.base_url).toBe('https://dashscope.aliyuncs.com/compatible-mode/v1');
+    const field = (name: string) => shadow.querySelector<HTMLInputElement>(`[data-field="${name}"]`)!;
+    expect(field('base_url').value).toBe('https://dashscope.aliyuncs.com/compatible-mode/v1');
     // 预设只填接口地址：不写死模型，且换服务商时清掉旧模型 ID
-    expect(runner.snapshot().config.model).toBe('');
+    expect(field('model').value).toBe('');
     expect(aiPreset.value).toBe('aliyun');
     expect(shadow.querySelector<HTMLInputElement>('[data-field="model"]')!.placeholder).toBe(
       '填写模型 ID，或点击「拉取模型清单」选择',
@@ -5131,22 +5379,22 @@ describe('AppRunner · v3 content iframe readiness', () => {
     ]);
     sttPreset.value = 'cloud_tencent';
     sttPreset.dispatchEvent(new win.Event('change', { bubbles: true }));
-    expect(runner.snapshot().config.stt_engine).toBe('tencent');
+    expect(field('stt_engine').value).toBe('tencent');
     expect(sttPreset.value).toBe('cloud_tencent');
     expect(shadow.querySelector('[data-field="stt_tencent_app_id"]')!.closest<HTMLElement>('.uph-field')!.hidden).toBe(false);
     expect(shadow.querySelector('[data-field="stt_base_url"]')!.closest<HTMLElement>('.uph-field')!.hidden).toBe(true);
 
     sttPreset.value = 'cloud_siliconflow';
     sttPreset.dispatchEvent(new win.Event('change', { bubbles: true }));
-    expect(runner.snapshot().config.stt_enabled).toBe(true);
-    expect(runner.snapshot().config.stt_engine).toBe('openai');
-    expect(runner.snapshot().config.stt_base_url).toBe('https://api.siliconflow.cn/v1');
+    expect(field('stt_enabled').checked).toBe(true);
+    expect(field('stt_engine').value).toBe('openai');
+    expect(field('stt_base_url').value).toBe('https://api.siliconflow.cn/v1');
     expect(sttPreset.value).toBe('cloud_siliconflow');
     expect(shadow.querySelector('[data-field="stt_tencent_app_id"]')!.closest<HTMLElement>('.uph-field')!.hidden).toBe(true);
 
     sttPreset.value = 'off';
     sttPreset.dispatchEvent(new win.Event('change', { bubbles: true }));
-    expect(runner.snapshot().config.stt_enabled).toBe(false);
+    expect(field('stt_enabled').checked).toBe(false);
     expect(sttPreset.value).toBe('off');
 
     const ttsPreset = shadow.querySelector<HTMLSelectElement>('[data-role="tts-preset"]')!;
@@ -5159,6 +5407,9 @@ describe('AppRunner · v3 content iframe readiness', () => {
     ]);
     ttsPreset.value = 'cloud_openai';
     ttsPreset.dispatchEvent(new win.Event('change', { bubbles: true }));
+    expect(runner.calls.updateConfig).toHaveLength(0);
+    shadow.querySelector<HTMLButtonElement>('[data-action="save-config"]')!.click();
+    expect(runner.calls.updateConfig).toHaveLength(1);
     expect(runner.snapshot().config.tts_engine).toBe('openai');
     expect(runner.snapshot().config.tts_model).toBe('gpt-4o-mini-tts');
     expect(runner.snapshot().config.tts_voice).toBe('coral');
@@ -5177,6 +5428,14 @@ describe('AppRunner · v3 content iframe readiness', () => {
     const aiPreset = shadow.querySelector<HTMLSelectElement>('[data-role="ai-preset"]')!;
     expect(aiPreset.value).toBe('openrouter');
 
+    const field = (name: string) => shadow.querySelector<HTMLInputElement>(`[data-field="${name}"]`)!;
+    const discard = shadow.querySelector<HTMLButtonElement>('[data-action="discard-config"]')!;
+    field('model').value = 'saved-model';
+    field('model').dispatchEvent(new win.Event('input', { bubbles: true }));
+    shadow.querySelector<HTMLButtonElement>('[data-action="save-config"]')!.click();
+    const saved = { ...runner.snapshot().config };
+    expect(saved.model).toBe('saved-model');
+
     // 拉取过模型后切回「自定义 OpenAI 兼容接口」：清空地址/密钥/模型并收起模型下拉框
     shadow.querySelector<HTMLButtonElement>('[data-action="fetch-models"]')!.click();
     await Promise.resolve();
@@ -5184,13 +5443,26 @@ describe('AppRunner · v3 content iframe readiness', () => {
     const modelList = shadow.querySelector<HTMLSelectElement>('[data-role="model-list"]')!;
     expect(modelList.hidden).toBe(false);
 
-    aiPreset.value = 'custom';
-    aiPreset.dispatchEvent(new win.Event('change', { bubbles: true }));
-    expect(aiPreset.value).toBe('custom');
-    expect(runner.snapshot().config.base_url).toBe('');
-    expect(runner.snapshot().config.api_key).toBe('');
-    expect(runner.snapshot().config.model).toBe('');
-    expect(modelList.hidden).toBe(true);
+    for (const preset of ['custom', 'openai']) {
+      aiPreset.value = preset;
+      aiPreset.dispatchEvent(new win.Event('input', { bubbles: true }));
+      aiPreset.dispatchEvent(new win.Event('change', { bubbles: true }));
+      expect(aiPreset.value).toBe(preset);
+      expect(field('base_url').value).toBe(preset === 'custom' ? '' : 'https://api.openai.com/v1');
+      expect(field('api_key').value).toBe('');
+      expect(field('model').value).toBe('');
+      expect(modelList.hidden).toBe(true);
+      runner.emit();
+      expect(discard.hidden).toBe(false);
+      expect(runner.snapshot().config).toEqual(saved);
+      discard.click();
+      expect(discard.hidden).toBe(true);
+      expect(aiPreset.value).toBe('openrouter');
+      for (const key of ['base_url', 'api_key', 'model'] as const) {
+        expect(field(key).value).toBe(saved[key]);
+      }
+    }
+    expect(runner.calls.updateConfig).toHaveLength(1);
 
     // 已经处于自定义中转地址时，再次选「自定义」或刷新回显不会清掉已填内容
     runner.updateConfig({ base_url: 'https://relay.example.com/v1', api_key: 'sk-relay', model: 'my-model' });
@@ -5227,8 +5499,10 @@ describe('AppRunner · v3 content iframe readiness', () => {
     modelList.value = 'model-b';
     modelList.dispatchEvent(new win.Event('change', { bubbles: true }));
     expect(shadow.querySelector<HTMLInputElement>('[data-field="model"]')!.value).toBe('model-b');
+    expect(runner.snapshot().config.model).toBe('');
+    expect(shadow.querySelector('[data-role="form-note"]')!.textContent).toContain('已选择模型 model-b');
+    shadow.querySelector<HTMLButtonElement>('[data-action="save-config"]')!.click();
     expect(runner.snapshot().config.model).toBe('model-b');
-    expect(shadow.querySelector('.uph-toast')!.textContent).toContain('已选择模型 model-b');
     ui.destroy();
   });
 
@@ -5300,6 +5574,7 @@ describe('AppRunner · v3 content iframe readiness', () => {
     ttsPreset.value = 'cloud_siliconflow';
     ttsPreset.dispatchEvent(new win.Event('change', { bubbles: true }));
 
+    shadow.querySelector<HTMLButtonElement>('[data-action="save-config"]')!.click();
     const nextCfg = runner.snapshot().config;
     expect(nextCfg.base_url).toBe('https://api.openai.com/v1');
     expect(nextCfg.api_key).toBe('');
@@ -5391,6 +5666,7 @@ describe('AppRunner · v3 content iframe readiness', () => {
     ttsPreset.value = 'cloud_siliconflow';
     ttsPreset.dispatchEvent(new win.Event('change', { bubbles: true }));
 
+    shadow.querySelector<HTMLButtonElement>('[data-action="save-config"]')!.click();
     const cfg = runner.snapshot().config;
     expect(cfg.api_key).toBe('');
     expect(cfg.stt_api_key).toBe('');
@@ -5719,6 +5995,7 @@ describe('Issue #175 · v3 scoped score preservation', () => {
       session.setTasks([
         makeTask({ id: 'task-0', l1_title: 'Unit 1', status: 'todo', is_scored: true }),
       ]);
+      session.setSelection(['task-0'], true);
       session.startBatch('https://ucloud.unipus.cn/app/cmgt/resource-detail/1');
       session.setActiveTask('task-0', 0, '');
       session.save();

@@ -63,7 +63,7 @@ jobs:
           INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          APP_VERSION=$(node -e "const p=require('./userscript/package.json'); console.log(String(p.version||'0.1').replace(/\.0$/,''))")
+          APP_VERSION=$(node -p "require('./userscript/package.json').version")
           if [ -n "${INPUT_TAG:-}" ]; then
             TAG="$INPUT_TAG"
           elif [[ "${GITHUB_REF:-}" == refs/tags/userscript-v* ]]; then

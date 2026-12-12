@@ -15,7 +15,18 @@
 export const WORKBENCH_STYLES = String.raw`
 :host {
   all: initial;
+  color-scheme: light;
+  --ink: #1d1d1f;
+  --muted: #626772;
+  --accent: #075fcc;
+  --success: #187438;
+  --danger: #c12821;
+  --surface: #fff;
+  --tint: #f6f7fa;
+  --line: rgba(50, 57, 73, 0.13);
+  --spring: cubic-bezier(.2, .85, .25, 1.12);
   position: fixed;
+  letter-spacing: 0;
   z-index: 2147483640;
   top: 72px;
   left: 16px;
@@ -24,7 +35,7 @@ export const WORKBENCH_STYLES = String.raw`
     sans-serif;
   font-size: 12.5px;
   line-height: 1.4;
-  color: #1d1d1f;
+  color: var(--ink);
   text-align: left;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
@@ -62,14 +73,25 @@ export const WORKBENCH_STYLES = String.raw`
     0 6px 20px -6px rgba(0, 0, 0, 0.08),
     0 0 0 0.5px rgba(0, 0, 0, 0.12),
     0 1px 0 0 rgba(255, 255, 255, 0.92) inset;
-  color: #1d1d1f;
+  color: var(--ink);
   font-size: 12.5px;
   user-select: none;
-  transition: border-radius 0.22s cubic-bezier(0.25, 0.8, 0.25, 1);
+  transform-origin: top right;
+  animation: uph-open 260ms var(--spring);
+  transition: border-radius 220ms ease, background 180ms ease;
+}
+
+@keyframes uph-open {
+  from { opacity: 0; transform: translateY(-6px) scale(.97); }
+}
+
+@keyframes uph-in {
+  from { opacity: 0; transform: translateY(5px); }
 }
 
 /* 折叠态：白色磨砂胶囊 */
 .uph-panel.is-collapsed {
+  animation: uph-compact 220ms var(--spring);
   width: auto;
   height: auto;
   min-height: 0;
@@ -91,21 +113,26 @@ export const WORKBENCH_STYLES = String.raw`
   display: none !important;
 }
 
+@keyframes uph-compact {
+  from { transform: scaleX(1.08) scaleY(.9); }
+}
+
 /* ------------------------------------------------------------------- header */
 
 .uph-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 4px 8px;
   flex: 0 0 auto;
   min-height: 40px;
-  padding: 8px 10px 8px 12px;
+  padding: 6px 10px 6px 12px;
   background: linear-gradient(
     180deg,
     rgba(255, 255, 255, 0.76),
     rgba(246, 246, 248, 0.24)
   );
-  border-bottom: 0.5px solid rgba(60, 60, 67, 0.11);
+  border-bottom: 0.5px solid var(--line);
   cursor: grab;
   touch-action: none;
 }
@@ -115,12 +142,29 @@ export const WORKBENCH_STYLES = String.raw`
 }
 
 .uph-panel.is-collapsed .uph-header {
+  flex-wrap: nowrap;
   padding: 8px 10px 8px 12px;
   border-bottom: 0;
   background: transparent;
 }
 
-/* 单行品牌行：标题 + GitHub 徽标 + 状态/页面类型/进度横向排布 */
+.uph-header-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 6px;
+  min-width: 0;
+}
+
+.uph-header-status:not(:has(> :not([hidden]))) {
+  display: none;
+}
+
+.uph-panel:not(.is-collapsed) .uph-header-status {
+  order: 1;
+  flex: 0 0 100%;
+}
+
 .uph-brand {
   display: flex;
   align-items: center;
@@ -155,12 +199,14 @@ export const WORKBENCH_STYLES = String.raw`
 }
 
 .uph-brand-title {
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-width: 48px;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
   font-size: 12.5px;
   font-weight: 650;
-  letter-spacing: -0.015em;
-  color: #1d1d1f;
+  color: var(--ink);
 }
 
 .uph-panel.is-collapsed .uph-brand-title {
@@ -173,7 +219,7 @@ export const WORKBENCH_STYLES = String.raw`
   font-size: 10px;
   font-weight: 550;
   font-variant-numeric: tabular-nums;
-  color: rgba(60, 60, 67, 0.56);
+  color: var(--muted);
   background: rgba(118, 118, 128, 0.10);
   padding: 1px 5px;
   border-radius: 5px;
@@ -195,7 +241,7 @@ export const WORKBENCH_STYLES = String.raw`
   padding: 0 6px;
   border-radius: 999px;
   background: rgba(118, 118, 128, 0.10);
-  color: rgba(60, 60, 67, 0.78);
+  color: var(--muted);
   font-size: 10.5px;
   font-weight: 500;
   text-decoration: none;
@@ -206,7 +252,7 @@ export const WORKBENCH_STYLES = String.raw`
 .uph-github-link:hover,
 .uph-github-link:focus-visible {
   background: rgba(0, 122, 255, 0.12);
-  color: #007aff;
+  color: var(--accent);
   outline: none;
 }
 
@@ -229,13 +275,13 @@ export const WORKBENCH_STYLES = String.raw`
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 10.5px;
-  color: rgba(60, 60, 67, 0.62);
+  font-size: 11.5px;
+  color: var(--muted);
 }
 
 .uph-brand-sep {
   flex: 0 0 auto;
-  color: rgba(60, 60, 67, 0.28);
+  color: var(--muted);
 }
 
 .uph-panel.is-collapsed .uph-brand-sep,
@@ -287,7 +333,7 @@ export const WORKBENCH_STYLES = String.raw`
   border-radius: 999px;
   border: 0;
   background: rgba(0, 122, 255, 0.12);
-  color: #007aff;
+  color: var(--accent);
   font-size: 10px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
@@ -312,7 +358,7 @@ export const WORKBENCH_STYLES = String.raw`
   border: 0;
   border-radius: 999px;
   background: rgba(118, 118, 128, 0.10);
-  color: rgba(60, 60, 67, 0.72);
+  color: var(--muted);
   font-size: 13px;
   line-height: 1;
   cursor: pointer;
@@ -321,12 +367,12 @@ export const WORKBENCH_STYLES = String.raw`
 
 .uph-icon-btn:hover {
   background: rgba(118, 118, 128, 0.20);
-  color: #1d1d1f;
+  color: var(--ink);
 }
 
 .uph-panel.is-collapsed .uph-icon-btn.is-collapse {
   background: rgba(0, 122, 255, 0.14);
-  color: #007aff;
+  color: var(--accent);
   font-weight: 600;
 }
 
@@ -356,19 +402,43 @@ export const WORKBENCH_STYLES = String.raw`
 }
 
 /* 原生分段控件（Segmented Control） */
-.uph-tabs {
+.uph-tabs,
+.uph-mode-switch {
+  --segments: 3;
+  position: relative;
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 2px;
+  grid-template-columns: repeat(var(--segments), minmax(0, 1fr));
   flex: 0 0 auto;
-  margin: 10px 12px 0;
+  margin: 8px 10px 0;
   padding: 2px;
   border-radius: 9px;
   border: 0;
   background: rgba(118, 118, 128, 0.12);
 }
 
-.uph-tab {
+.uph-mode-switch {
+  --segments: 2;
+  margin: 7px 8px 0;
+}
+
+.uph-tabs::before,
+.uph-mode-switch::before {
+  content: "";
+  position: absolute;
+  inset: 2px auto 2px 2px;
+  width: calc((100% - 4px) / var(--segments));
+  border-radius: 7px;
+  background: var(--surface);
+  box-shadow: 0 1px 4px #0002, 0 0 0 .5px #0001;
+  transition: transform 280ms var(--spring);
+}
+
+:is(.uph-tabs, .uph-mode-switch):has(> :nth-child(2).is-active)::before { transform: translateX(100%); }
+.uph-tabs:has(> :nth-child(3).is-active)::before { transform: translateX(200%); }
+
+.uph-tab,
+.uph-mode-btn {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -377,25 +447,22 @@ export const WORKBENCH_STYLES = String.raw`
   border: 0;
   border-radius: 7px;
   background: transparent;
-  color: rgba(60, 60, 67, 0.78);
+  color: var(--muted);
   font-family: inherit;
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
-  transition: background 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
+  transition: color 160ms ease;
 }
 
-.uph-tab:hover {
-  color: #1d1d1f;
+.uph-mode-btn {
+  padding: 4px 8px;
+  font-size: 11.5px;
 }
 
-.uph-tab.is-active {
-  background: #ffffff;
-  color: #1d1d1f;
+:is(.uph-tab, .uph-mode-btn):is(:hover, .is-active) {
+  color: var(--ink);
   font-weight: 600;
-  box-shadow:
-    0 1px 3px rgba(0, 0, 0, 0.11),
-    0 0.5px 1px rgba(0, 0, 0, 0.05);
 }
 
 .uph-tab-count {
@@ -407,7 +474,7 @@ export const WORKBENCH_STYLES = String.raw`
   padding: 0 5px;
   border-radius: 999px;
   background: rgba(0, 122, 255, 0.12);
-  color: #007aff;
+  color: var(--accent);
   font-size: 10px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
@@ -416,7 +483,7 @@ export const WORKBENCH_STYLES = String.raw`
 
 .uph-tab.is-active .uph-tab-count {
   background: rgba(0, 122, 255, 0.14);
-  color: #007aff;
+  color: var(--accent);
 }
 
 .uph-tab-panel {
@@ -424,8 +491,10 @@ export const WORKBENCH_STYLES = String.raw`
   flex-direction: column;
   flex: 1 1 auto;
   min-height: 0;
-  padding: 10px 12px 12px;
-  gap: 10px;
+  padding: 8px 10px 10px;
+  gap: 8px;
+  overflow-y: auto;
+  animation: uph-in 180ms ease-out;
 }
 
 /* ------------------------------------------------------------------ buttons */
@@ -440,7 +509,7 @@ export const WORKBENCH_STYLES = String.raw`
   border: 0;
   border-radius: 8px;
   background: rgba(118, 118, 128, 0.10);
-  color: #1d1d1f;
+  color: var(--ink);
   font-family: inherit;
   font-size: 11.5px;
   font-weight: 550;
@@ -453,11 +522,11 @@ export const WORKBENCH_STYLES = String.raw`
 
 .uph-btn:hover:not(:disabled) {
   background: rgba(118, 118, 128, 0.17);
-  color: #1d1d1f;
+  color: var(--ink);
 }
 
 .uph-btn:active:not(:disabled) {
-  transform: scale(0.99);
+  transform: scale(0.97);
 }
 
 /* 按钮内小图标：继承 currentColor，不参与收缩 / 不撑开按钮 */
@@ -493,22 +562,22 @@ export const WORKBENCH_STYLES = String.raw`
 
 .uph-btn.is-danger {
   background: rgba(255, 59, 48, 0.12);
-  color: #d70015;
+  color: var(--danger);
 }
 
 .uph-btn.is-danger:hover:not(:disabled) {
   background: rgba(255, 59, 48, 0.18);
-  color: #d70015;
+  color: var(--danger);
 }
 
 .uph-btn.is-ghost {
   background: transparent;
-  color: #007aff;
+  color: var(--accent);
 }
 
 .uph-btn.is-ghost:hover:not(:disabled) {
   background: rgba(0, 122, 255, 0.10);
-  color: #007aff;
+  color: var(--accent);
 }
 
 .uph-btn.is-small {
@@ -538,54 +607,10 @@ export const WORKBENCH_STYLES = String.raw`
   overflow: hidden;
   border: 0;
   border-radius: 12px;
-  background: #ffffff;
+  background: var(--surface);
   box-shadow:
     0 1px 2px rgba(0, 0, 0, 0.04),
-    0 0 0 0.5px rgba(60, 60, 67, 0.10);
-}
-
-/* ------------------------------------------------- 双模式分段控件（hero） */
-
-.uph-mode-switch {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 2px;
-  flex: 0 0 auto;
-  margin: 9px 10px 0;
-  padding: 2px;
-  border-radius: 9px;
-  border: 0;
-  background: rgba(118, 118, 128, 0.12);
-}
-
-.uph-mode-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  padding: 4px 8px;
-  border: 0;
-  border-radius: 7px;
-  background: transparent;
-  color: rgba(60, 60, 67, 0.78);
-  font-family: inherit;
-  font-size: 11.5px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
-}
-
-.uph-mode-btn:hover {
-  color: #1d1d1f;
-}
-
-.uph-mode-btn.is-active {
-  background: #ffffff;
-  color: #1d1d1f;
-  font-weight: 600;
-  box-shadow:
-    0 1px 3px rgba(0, 0, 0, 0.11),
-    0 0.5px 1px rgba(0, 0, 0, 0.05);
+    0 0 0 0.5px var(--line);
 }
 
 .uph-mode-btn:disabled {
@@ -620,7 +645,7 @@ export const WORKBENCH_STYLES = String.raw`
   border: 0;
   border-radius: 999px;
   background: rgba(118, 118, 128, 0.10);
-  color: rgba(60, 60, 67, 0.82);
+  color: var(--muted);
   font-family: inherit;
   font-size: 11px;
   font-weight: 550;
@@ -630,7 +655,7 @@ export const WORKBENCH_STYLES = String.raw`
 
 .uph-study-chip:hover {
   background: rgba(118, 118, 128, 0.17);
-  color: #1d1d1f;
+  color: var(--ink);
 }
 
 .uph-study-chip.is-active {
@@ -645,7 +670,7 @@ export const WORKBENCH_STYLES = String.raw`
   align-items: center;
   gap: 5px;
   min-width: 0;
-  color: rgba(60, 60, 67, 0.62);
+  color: var(--muted);
   font-size: 10.5px;
 }
 
@@ -675,7 +700,7 @@ export const WORKBENCH_STYLES = String.raw`
 .uph-study-meta-text {
   flex: 1 1 140px;
   min-width: 0;
-  color: rgba(60, 60, 67, 0.68);
+  color: var(--muted);
   font-size: 10.5px;
   line-height: 1.35;
 }
@@ -683,7 +708,7 @@ export const WORKBENCH_STYLES = String.raw`
 .uph-study-mute {
   flex: 0 0 auto;
   margin-left: auto;
-  color: rgba(60, 60, 67, 0.72);
+  color: var(--muted);
   font-size: 10.5px;
 }
 
@@ -728,7 +753,6 @@ export const WORKBENCH_STYLES = String.raw`
   color: #ffffff;
   font-size: 13px;
   font-weight: 600;
-  letter-spacing: -0.01em;
   box-shadow: 0 2px 8px rgba(0, 122, 255, 0.25);
 }
 
@@ -740,7 +764,7 @@ export const WORKBENCH_STYLES = String.raw`
 
 .uph-study-actions .uph-btn.is-hero:disabled {
   background: rgba(118, 118, 128, 0.14);
-  color: rgba(60, 60, 67, 0.45);
+  color: var(--muted);
   box-shadow: none;
   opacity: 1;
 }
@@ -793,17 +817,17 @@ export const WORKBENCH_STYLES = String.raw`
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 6px;
   flex: 0 0 auto;
-  padding: 10px;
+  padding: 7px 8px;
 }
 
 .uph-actions .uph-btn {
-  height: 30px;
-  min-height: 30px;
+  height: 27px;
+  min-height: 27px;
   padding: 0 6px;
   border: 0;
   border-radius: 8px;
   background: rgba(118, 118, 128, 0.10);
-  color: #1d1d1f;
+  color: var(--ink);
   font-size: 11.5px;
   font-weight: 550;
   box-shadow: none;
@@ -811,38 +835,37 @@ export const WORKBENCH_STYLES = String.raw`
 
 .uph-actions .uph-btn:hover:not(:disabled) {
   background: rgba(118, 118, 128, 0.17);
-  color: #1d1d1f;
+  color: var(--ink);
 }
 
 /* 蓝色染色的「陪伴动作」 */
 .uph-actions .uph-btn.is-tinted {
   background: rgba(0, 122, 255, 0.10);
-  color: #007aff;
+  color: var(--accent);
 }
 
 .uph-actions .uph-btn.is-tinted:hover:not(:disabled) {
   background: rgba(0, 122, 255, 0.17);
-  color: #007aff;
+  color: var(--accent);
 }
 
 /* 英雄按钮：整行占满、蓝色（或忙碌红色）实心 */
 .uph-actions .uph-btn.is-hero {
   grid-column: 1 / -1;
   order: -1;
-  height: 36px;
-  min-height: 36px;
+  height: 33px;
+  min-height: 33px;
   padding: 0 12px;
   border-radius: 10px;
   font-size: 13px;
   font-weight: 600;
-  letter-spacing: -0.01em;
   background: rgba(118, 118, 128, 0.10);
-  color: #1d1d1f;
+  color: var(--ink);
   box-shadow: none;
 }
 
 .uph-actions .uph-btn.is-primary.is-hero {
-  background: #007aff;
+  background: linear-gradient(#1677ef, #0862d2);
   color: #ffffff;
   box-shadow: 0 2px 8px rgba(0, 122, 255, 0.25);
 }
@@ -872,17 +895,18 @@ export const WORKBENCH_STYLES = String.raw`
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 0;
   flex: 0 0 auto;
-  border-top: 0.5px solid rgba(60, 60, 67, 0.10);
-  background: rgba(249, 249, 251, 0.78);
+  border-top: 0.5px solid var(--line);
+  background: var(--tint);
 }
 
 .uph-stat {
   position: relative;
   display: flex;
-  flex-direction: column;
+  flex-direction: row-reverse;
+  justify-content: center;
   align-items: center;
-  gap: 1px;
-  padding: 7px 8px;
+  gap: 6px;
+  padding: 6px 4px;
   border: 0;
   border-radius: 0;
   background: transparent;
@@ -895,42 +919,38 @@ export const WORKBENCH_STYLES = String.raw`
   top: 18%;
   bottom: 18%;
   width: 0.5px;
-  background: rgba(60, 60, 67, 0.12);
+  background: var(--line);
 }
 
 .uph-stat-value {
+  animation: uph-in 180ms ease-out;
   font-size: 14px;
   font-weight: 650;
   line-height: 1.1;
   font-variant-numeric: tabular-nums;
-  letter-spacing: -0.02em;
-  color: #1d1d1f;
+  color: var(--ink);
 }
 
 .uph-stat-label {
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 500;
-  color: rgba(60, 60, 67, 0.58);
+  color: var(--muted);
 }
 
 .uph-stat.is-selected .uph-stat-value {
-  color: #007aff;
+  color: var(--accent);
 }
 
 .uph-stat.is-pending .uph-stat-value {
-  color: #ff9500;
+  color: #ae5800;
 }
 
 .uph-stat.is-done .uph-stat-value {
-  color: #248a3d;
+  color: var(--success);
 }
 
 .uph-stat.is-empty .uph-stat-value {
-  color: #1d1d1f;
-}
-
-.uph-stat.is-empty .uph-stat-label {
-  color: rgba(60, 60, 67, 0.45);
+  color: var(--ink);
 }
 
 /* ----------------------------------------------------------------- activity */
@@ -959,7 +979,7 @@ export const WORKBENCH_STYLES = String.raw`
   flex: 0 0 auto;
   font-size: 10.5px;
   font-weight: 600;
-  color: #0066d6;
+  color: var(--accent);
   font-variant-numeric: tabular-nums;
 }
 
@@ -968,7 +988,7 @@ export const WORKBENCH_STYLES = String.raw`
   align-items: center;
   gap: 6px;
   min-width: 0;
-  color: #0066d6;
+  color: var(--accent);
   font-size: 11.5px;
   font-weight: 550;
 }
@@ -1020,7 +1040,7 @@ export const WORKBENCH_STYLES = String.raw`
 .uph-filter-card {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
   flex: 0 0 auto;
   padding: 0;
   border: 0;
@@ -1045,7 +1065,7 @@ export const WORKBENCH_STYLES = String.raw`
   border: 0;
   border-radius: 9px;
   background: rgba(118, 118, 128, 0.12);
-  color: #1d1d1f;
+  color: var(--ink);
   font-family: inherit;
   font-size: 12px;
   line-height: 1.35;
@@ -1060,7 +1080,7 @@ export const WORKBENCH_STYLES = String.raw`
   border: 0;
   border-radius: 9px;
   background: rgba(118, 118, 128, 0.12);
-  color: #1d1d1f;
+  color: var(--ink);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 11px;
   line-height: 1.5;
@@ -1072,14 +1092,14 @@ export const WORKBENCH_STYLES = String.raw`
 
 .uph-input::placeholder,
 .uph-textarea::placeholder {
-  color: rgba(60, 60, 67, 0.42);
+  color: var(--muted);
 }
 
 .uph-input:focus,
 .uph-select:focus,
 .uph-textarea:focus {
   outline: none;
-  background: #ffffff;
+  background: var(--surface);
   box-shadow: 0 0 0 2.5px rgba(0, 122, 255, 0.28);
 }
 
@@ -1105,7 +1125,7 @@ export const WORKBENCH_STYLES = String.raw`
   border: 0;
   border-radius: 7px;
   background: transparent;
-  color: rgba(60, 60, 67, 0.70);
+  color: var(--muted);
   font-size: 11px;
   white-space: nowrap;
   cursor: pointer;
@@ -1124,32 +1144,32 @@ export const WORKBENCH_STYLES = String.raw`
 .uph-quick-select {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 2px;
   flex-wrap: wrap;
   flex: 0 0 auto;
 }
 
 .uph-quick-select .uph-btn {
   min-height: 0;
-  height: 22px;
-  padding: 3px 7px;
+  height: 24px;
+  padding: 3px 5px;
   border: 0;
   border-radius: 7px;
   background: transparent;
-  color: #007aff;
+  color: var(--accent);
   font-size: 11px;
   font-weight: 500;
 }
 
 .uph-quick-select .uph-btn:hover:not(:disabled) {
   background: rgba(0, 122, 255, 0.10);
-  color: #007aff;
+  color: var(--accent);
 }
 
 .uph-count {
   margin-left: auto;
-  color: rgba(60, 60, 67, 0.52);
-  font-size: 10px;
+  color: var(--muted);
+  font-size: 10.5px;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -1161,20 +1181,20 @@ export const WORKBENCH_STYLES = String.raw`
   display: flex;
   flex-direction: column;
   flex: 1 1 auto;
-  min-height: 0;
+  min-height: 112px;
+  scroll-padding-top: 31px;
   overflow-y: auto;
   border-radius: 12px;
-  background: #ffffff;
+  background: var(--surface);
   box-shadow:
     0 1px 2px rgba(0, 0, 0, 0.04),
-    0 0 0 0.5px rgba(60, 60, 67, 0.10);
+    0 0 0 0.5px var(--line);
   user-select: text;
 }
 
 /* 按单元分组时：列表本身只是透明的 flex 容器，每个单元各自是一张白卡 */
 .uph-task-list.is-grouped {
   gap: 8px;
-  border-radius: 0;
   background: transparent;
   box-shadow: none;
 }
@@ -1185,29 +1205,33 @@ export const WORKBENCH_STYLES = String.raw`
   display: flex;
   flex-direction: column;
   flex: 0 0 auto;
-  overflow: hidden;
+  overflow: clip;
   border-radius: 12px;
-  background: #ffffff;
+  background: var(--surface);
   box-shadow:
     0 1px 2px rgba(0, 0, 0, 0.04),
-    0 0 0 0.5px rgba(60, 60, 67, 0.10);
+    0 0 0 0.5px var(--line);
 }
 
 .uph-unit-header {
+  position: sticky;
+  top: 0;
+  z-index: 1;
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 8px 12px;
-  background: rgba(249, 249, 251, 0.92);
+  padding: 6px 12px;
+  background: var(--tint);
 }
 
 /* 仅展开时显示底部细分割线 */
 .uph-unit-group:not(.is-collapsed) .uph-unit-header {
-  border-bottom: 0.5px solid rgba(60, 60, 67, 0.10);
+  border-bottom: 0.5px solid var(--line);
 }
 
 /* 单元级全选：与任务行一致的 Apple 圆形勾选框（半选显示白色横杠） */
-.uph-unit-header input[type="checkbox"].uph-unit-check {
+.uph-unit-check,
+.uph-task input[type="checkbox"] {
   appearance: none;
   -webkit-appearance: none;
   position: relative;
@@ -1217,18 +1241,21 @@ export const WORKBENCH_STYLES = String.raw`
   flex: 0 0 auto;
   border: 1.5px solid rgba(60, 60, 67, 0.28);
   border-radius: 50%;
-  background: #ffffff;
+  background: var(--surface);
   cursor: pointer;
   transition: background 0.15s ease, border-color 0.15s ease;
 }
 
-.uph-unit-header input[type="checkbox"].uph-unit-check:checked,
-.uph-unit-header input[type="checkbox"].uph-unit-check:indeterminate {
+.uph-unit-check:checked,
+.uph-unit-check:indeterminate,
+.uph-task input[type="checkbox"]:checked {
   border-color: #007aff;
   background: #007aff;
 }
 
-.uph-unit-header input[type="checkbox"].uph-unit-check:checked::after {
+.uph-unit-check:checked::after,
+.uph-task input[type="checkbox"]:checked::after {
+  animation: uph-check 210ms var(--spring);
   content: "";
   position: absolute;
   left: 5px;
@@ -1251,7 +1278,13 @@ export const WORKBENCH_STYLES = String.raw`
   background: #ffffff;
 }
 
-.uph-unit-header input[type="checkbox"].uph-unit-check:disabled {
+@keyframes uph-check {
+  from { transform: rotate(45deg) scale(.25); opacity: 0; }
+  70% { transform: rotate(45deg) scale(1.2); }
+}
+
+.uph-unit-check:disabled,
+.uph-task input[type="checkbox"]:disabled {
   cursor: not-allowed;
   opacity: 0.4;
 }
@@ -1281,7 +1314,7 @@ export const WORKBENCH_STYLES = String.raw`
   flex: 0 0 auto;
   display: inline-block;
   width: 10px;
-  color: rgba(60, 60, 67, 0.45);
+  color: var(--muted);
   font-size: 13px;
   font-weight: 600;
   line-height: 1;
@@ -1295,15 +1328,15 @@ export const WORKBENCH_STYLES = String.raw`
 }
 
 .uph-unit-title {
-  flex: 0 1 auto;
+  flex: 0 0 auto;
+  max-width: 65%;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   font-size: 12px;
   font-weight: 600;
-  color: #1d1d1f;
-  letter-spacing: -0.005em;
+  color: var(--ink);
 }
 
 .uph-unit-subtitle {
@@ -1314,7 +1347,7 @@ export const WORKBENCH_STYLES = String.raw`
   white-space: nowrap;
   font-size: 10.5px;
   font-weight: 400;
-  color: rgba(60, 60, 67, 0.52);
+  color: var(--muted);
 }
 
 .uph-unit-meta {
@@ -1327,20 +1360,21 @@ export const WORKBENCH_STYLES = String.raw`
 }
 
 .uph-unit-meta.is-selected {
-  color: #007aff;
+  color: var(--accent);
 }
 
 .uph-unit-meta.is-done {
-  color: #248a3d;
+  color: var(--success);
 }
 
 .uph-unit-meta.is-muted {
-  color: rgba(60, 60, 67, 0.45);
+  color: var(--muted);
 }
 
 .uph-unit-items {
   display: flex;
   flex-direction: column;
+  animation: uph-in 180ms ease-out;
 }
 
 .uph-unit-items[hidden] {
@@ -1352,7 +1386,8 @@ export const WORKBENCH_STYLES = String.raw`
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 9px 12px;
+  padding: 5px 12px;
+  flex: 0 0 auto;
   border: 0;
   border-radius: 0;
   background: transparent;
@@ -1369,7 +1404,7 @@ export const WORKBENCH_STYLES = String.raw`
   left: 40px;
   right: 0;
   height: 0.5px;
-  background: rgba(60, 60, 67, 0.12);
+  background: var(--line);
 }
 
 .uph-task:hover {
@@ -1393,44 +1428,6 @@ export const WORKBENCH_STYLES = String.raw`
   width: 2.5px;
   border-radius: 0 2px 2px 0;
   background: #007aff;
-}
-
-/* 圆形 Apple 勾选框 */
-.uph-task input[type="checkbox"] {
-  appearance: none;
-  -webkit-appearance: none;
-  position: relative;
-  width: 18px;
-  height: 18px;
-  margin: 0;
-  flex: 0 0 auto;
-  border: 1.5px solid rgba(60, 60, 67, 0.28);
-  border-radius: 50%;
-  background: #ffffff;
-  cursor: pointer;
-  transition: background 0.15s ease, border-color 0.15s ease;
-}
-
-.uph-task input[type="checkbox"]:checked {
-  border-color: #007aff;
-  background: #007aff;
-}
-
-.uph-task input[type="checkbox"]:checked::after {
-  content: "";
-  position: absolute;
-  left: 5px;
-  top: 2px;
-  width: 4.5px;
-  height: 8.5px;
-  border: solid #ffffff;
-  border-width: 0 1.8px 1.8px 0;
-  transform: rotate(45deg);
-}
-
-.uph-task input[type="checkbox"]:disabled {
-  cursor: not-allowed;
-  opacity: 0.4;
 }
 
 .uph-task-main {
@@ -1457,21 +1454,20 @@ export const WORKBENCH_STYLES = String.raw`
   height: 16px;
   padding: 0 5px;
   border-radius: 5px;
-  font-size: 9.5px;
+  font-size: 10.5px;
   line-height: 1;
-  letter-spacing: 0.01em;
   white-space: nowrap;
 }
 
 .uph-req-badge.is-required {
-  background: #007aff;
-  color: #ffffff;
+  background: rgba(0, 122, 255, 0.09);
+  color: var(--accent);
   font-weight: 600;
 }
 
 .uph-req-badge.is-elective {
   background: transparent;
-  color: rgba(60, 60, 67, 0.56);
+  color: var(--muted);
   border: 1px solid rgba(60, 60, 67, 0.22);
   font-weight: 500;
 }
@@ -1484,8 +1480,7 @@ export const WORKBENCH_STYLES = String.raw`
   white-space: nowrap;
   font-size: 12.5px;
   font-weight: 600;
-  color: #1d1d1f;
-  letter-spacing: -0.005em;
+  color: var(--ink);
 }
 
 /* 选修 + 不计分：整行降权，必修 / 计分任务视觉上先被看到 */
@@ -1507,7 +1502,7 @@ export const WORKBENCH_STYLES = String.raw`
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: rgba(60, 60, 67, 0.58);
+  color: var(--muted);
   font-size: 10.5px;
 }
 
@@ -1526,7 +1521,7 @@ export const WORKBENCH_STYLES = String.raw`
   height: 16px;
   padding: 0 5px;
   border-radius: 5px;
-  font-size: 9.5px;
+  font-size: 10.5px;
   font-weight: 550;
   line-height: 1;
   white-space: nowrap;
@@ -1539,7 +1534,7 @@ export const WORKBENCH_STYLES = String.raw`
 .uph-task-status.is-done,
 .uph-task-status.is-score {
   background: rgba(52, 199, 89, 0.14);
-  color: #248a3d;
+  color: var(--success);
 }
 
 .uph-task-status.is-done {
@@ -1548,6 +1543,10 @@ export const WORKBENCH_STYLES = String.raw`
 
 .uph-task-status.is-score {
   font-weight: 650;
+}
+
+.uph-task-side.is-updated {
+  animation: uph-in 200ms ease-out;
 }
 
 /* 低分异常：实心 Apple 红 */
@@ -1559,7 +1558,7 @@ export const WORKBENCH_STYLES = String.raw`
 
 .uph-task-status.is-doing {
   background: rgba(0, 122, 255, 0.13);
-  color: #0066d6;
+  color: var(--accent);
   font-weight: 600;
 }
 
@@ -1572,7 +1571,7 @@ export const WORKBENCH_STYLES = String.raw`
 
 .uph-task-status.is-unknown {
   background: rgba(118, 118, 128, 0.08);
-  color: rgba(60, 60, 67, 0.52);
+  color: var(--muted);
   font-weight: 500;
 }
 
@@ -1584,7 +1583,7 @@ export const WORKBENCH_STYLES = String.raw`
   height: 16px;
   padding: 0 5px;
   border-radius: 5px;
-  font-size: 9.5px;
+  font-size: 10.5px;
   line-height: 1;
   white-space: nowrap;
 }
@@ -1600,14 +1599,14 @@ export const WORKBENCH_STYLES = String.raw`
 /* 不计分：安静灰虚线框 */
 .uph-task-scoring.is-ungraded {
   background: rgba(118, 118, 128, 0.07);
-  color: rgba(60, 60, 67, 0.5);
+  color: var(--muted);
   border: 0.5px dashed rgba(60, 60, 67, 0.22);
 }
 
 /* 计分未知：极简弱化文字 */
 .uph-task-scoring.is-unknown {
   padding: 0;
-  color: rgba(60, 60, 67, 0.42);
+  color: var(--muted);
 }
 
 .uph-empty {
@@ -1625,17 +1624,24 @@ export const WORKBENCH_STYLES = String.raw`
 .uph-empty-title {
   font-size: 13px;
   font-weight: 600;
-  color: #1d1d1f;
+  color: var(--ink);
 }
 
 .uph-empty-hint {
   max-width: 260px;
-  color: rgba(60, 60, 67, 0.58);
+  color: var(--muted);
   font-size: 11.5px;
   line-height: 1.55;
 }
 
 /* ----------------------------------------------------- 日志（macOS Console） */
+
+.uph-btn.uph-log-latest {
+  flex: 0 0 auto;
+  align-self: center;
+  padding: 6px 12px;
+  animation: uph-in 160ms ease-out;
+}
 
 .uph-log-toolbar {
   display: flex;
@@ -1655,7 +1661,7 @@ export const WORKBENCH_STYLES = String.raw`
   flex: 0 0 auto;
   height: 26px;
   font-size: 11px;
-  color: rgba(60, 60, 67, 0.85);
+  color: var(--muted);
 }
 
 .uph-log-toolbar .uph-btn {
@@ -1675,6 +1681,7 @@ export const WORKBENCH_STYLES = String.raw`
 }
 
 .uph-log-view {
+  overflow-anchor: none;
   display: flex;
   flex-direction: column;
   gap: 0;
@@ -1707,10 +1714,17 @@ export const WORKBENCH_STYLES = String.raw`
 
 .uph-log-line {
   display: flex;
+  flex-shrink: 0;
   gap: 8px;
   padding: 1.5px 0;
   border-radius: 4px;
   word-break: break-word;
+}
+
+.uph-log-line:last-child,
+.uph-activity,
+.uph-group[open] > .uph-group-body {
+  animation: uph-in 180ms ease-out;
 }
 
 .uph-log-line:hover {
@@ -1755,9 +1769,12 @@ export const WORKBENCH_STYLES = String.raw`
 }
 
 .uph-section-cap {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   font-size: 11px;
   font-weight: 600;
-  color: rgba(60, 60, 67, 0.56);
+  color: var(--muted);
   padding: 0 6px;
   margin: 2px 0 -3px;
 }
@@ -1768,10 +1785,10 @@ export const WORKBENCH_STYLES = String.raw`
   overflow: hidden;
   border: 0;
   border-radius: 12px;
-  background: #ffffff;
+  background: var(--surface);
   box-shadow:
     0 1px 2px rgba(0, 0, 0, 0.04),
-    0 0 0 0.5px rgba(60, 60, 67, 0.10);
+    0 0 0 0.5px var(--line);
 }
 
 /* 进阶选项：4 个披露行共用一张白卡 */
@@ -1782,7 +1799,7 @@ export const WORKBENCH_STYLES = String.raw`
 }
 
 .uph-group-stack > .uph-group.is-collapsible + .uph-group.is-collapsible {
-  border-top: 0.5px solid rgba(60, 60, 67, 0.11);
+  border-top: 0.5px solid var(--line);
 }
 
 /* 披露行（Disclosure Row） */
@@ -1815,7 +1832,7 @@ export const WORKBENCH_STYLES = String.raw`
   gap: 6px;
   margin: 0;
   min-width: 0;
-  color: #1d1d1f;
+  color: var(--ink);
   font-size: 12px;
   font-weight: 500;
   white-space: nowrap;
@@ -1830,7 +1847,7 @@ export const WORKBENCH_STYLES = String.raw`
   border: 0;
   border-radius: 0;
   background: transparent;
-  color: rgba(60, 60, 67, 0.52);
+  color: var(--muted);
   font-size: 11px;
   font-weight: 500;
   line-height: 1.5;
@@ -1840,12 +1857,12 @@ export const WORKBENCH_STYLES = String.raw`
 .uph-group-badge.is-on {
   border: 0;
   background: transparent;
-  color: #007aff;
+  color: var(--accent);
 }
 
 .uph-chevron {
   flex: 0 0 auto;
-  color: rgba(60, 60, 67, 0.35);
+  color: var(--muted);
   font-size: 13px;
   line-height: 1;
   transition: transform 0.18s ease;
@@ -1858,19 +1875,19 @@ export const WORKBENCH_STYLES = String.raw`
 .uph-group-body {
   display: block;
   padding: 0 0 2px;
-  border-top: 0.5px solid rgba(60, 60, 67, 0.09);
-  background: rgba(249, 249, 251, 0.88);
+  border-top: 0.5px solid var(--line);
+  background: var(--tint);
 }
 
 /* api-more：大模型 API 白卡内部的披露行 */
 .uph-sub-collapse {
   display: block;
-  border-top: 0.5px solid rgba(60, 60, 67, 0.11);
+  border-top: 0.5px solid var(--line);
   background: transparent;
 }
 
 .uph-sub-collapse > .uph-group-body {
-  border-top: 0.5px solid rgba(60, 60, 67, 0.09);
+  border-top: 0.5px solid var(--line);
 }
 
 .uph-sub-collapse[open] > .uph-group-summary .uph-chevron {
@@ -1894,7 +1911,7 @@ export const WORKBENCH_STYLES = String.raw`
   left: 12px;
   right: 0;
   height: 0.5px;
-  background: rgba(60, 60, 67, 0.11);
+  background: var(--line);
 }
 
 .uph-field.is-stacked {
@@ -1906,7 +1923,7 @@ export const WORKBENCH_STYLES = String.raw`
 .uph-field-label {
   flex: 0 0 auto;
   max-width: 52%;
-  color: #1d1d1f;
+  color: var(--ink);
   font-size: 12px;
   font-weight: 400;
   line-height: 1.3;
@@ -1918,7 +1935,7 @@ export const WORKBENCH_STYLES = String.raw`
 .uph-field-hint {
   flex: 1 0 100%;
   margin-top: -1px;
-  color: rgba(60, 60, 67, 0.45);
+  color: var(--muted);
   font-size: 10px;
   line-height: 1.35;
 }
@@ -1939,7 +1956,7 @@ export const WORKBENCH_STYLES = String.raw`
   padding: 0 2px;
   text-align: right;
   background: transparent;
-  color: rgba(60, 60, 67, 0.85);
+  color: var(--muted);
   font-size: 12px;
   box-shadow: none;
 }
@@ -1948,7 +1965,7 @@ export const WORKBENCH_STYLES = String.raw`
   padding: 0 6px;
   border-radius: 6px;
   background: rgba(118, 118, 128, 0.10);
-  color: #007aff;
+  color: var(--accent);
   box-shadow: 0 0 0 2px rgba(0, 122, 255, 0.24);
 }
 
@@ -1959,7 +1976,7 @@ export const WORKBENCH_STYLES = String.raw`
   padding: 0 6px;
   border-radius: 6px;
   background: rgba(118, 118, 128, 0.10);
-  color: #1d1d1f;
+  color: var(--ink);
   font-size: 11.5px;
 }
 
@@ -1989,7 +2006,7 @@ export const WORKBENCH_STYLES = String.raw`
   align-items: center;
   gap: 7px;
   flex: 0 0 auto;
-  color: rgba(60, 60, 67, 0.70);
+  color: var(--muted);
   font-size: 11px;
   cursor: pointer;
 }
@@ -2042,7 +2059,7 @@ export const WORKBENCH_STYLES = String.raw`
   border: 0;
   border-radius: 10px;
   background: rgba(255, 59, 48, 0.10);
-  color: #d70015;
+  color: var(--danger);
   font-size: 11px;
   line-height: 1.45;
   white-space: pre-wrap;
@@ -2056,7 +2073,7 @@ export const WORKBENCH_STYLES = String.raw`
   border: 0;
   border-radius: 10px;
   background: rgba(52, 199, 89, 0.12);
-  color: #248a3d;
+  color: var(--success);
   font-size: 11px;
   line-height: 1.45;
 }
@@ -2068,7 +2085,7 @@ export const WORKBENCH_STYLES = String.raw`
   padding: 1px 7px;
   border-radius: 999px;
   background: rgba(142, 142, 147, 0.14);
-  color: rgba(60, 60, 67, 0.72);
+  color: var(--muted);
   font-size: 11px;
   font-weight: 500;
   white-space: nowrap;
@@ -2076,17 +2093,17 @@ export const WORKBENCH_STYLES = String.raw`
 
 .uph-api-status.is-ok {
   background: rgba(52, 199, 89, 0.14);
-  color: #248a3d;
+  color: var(--success);
 }
 
 .uph-api-status.is-fail {
   background: rgba(255, 59, 48, 0.12);
-  color: #d70015;
+  color: var(--danger);
 }
 
 .uph-api-status.is-testing {
   background: rgba(0, 122, 255, 0.12);
-  color: #0066d6;
+  color: var(--accent);
 }
 
 .uph-group-actions {
@@ -2114,34 +2131,28 @@ export const WORKBENCH_STYLES = String.raw`
 /* 粘性底部保存栏（磨砂） */
 .uph-settings-footer {
   display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  gap: 6px;
+  align-items: center;
+  gap: 8px;
   flex: 0 0 auto;
-  margin: 2px -12px -12px;
-  padding: 8px 12px 10px;
-  border-top: 0.5px solid rgba(60, 60, 67, 0.11);
-  background: rgba(249, 249, 251, 0.92);
+  margin: 0 -10px -10px;
+  padding: 8px 10px 10px;
+  border-top: 0.5px solid var(--line);
+  background: var(--tint);
   backdrop-filter: blur(18px) saturate(1.6);
   -webkit-backdrop-filter: blur(18px) saturate(1.6);
   box-shadow: 0 -6px 16px -14px rgba(0, 0, 0, 0.45);
 }
 
-.uph-footer-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 0;
+.uph-settings-footer .uph-btn {
+  min-height: 34px;
+  flex: 1 1 0;
 }
 
 .uph-btn.is-save {
-  width: 100%;
   height: 34px;
-  min-height: 34px;
   border-radius: 10px;
   font-size: 13px;
   font-weight: 600;
-  letter-spacing: -0.01em;
 }
 
 .uph-dirty-hint {
@@ -2202,35 +2213,53 @@ export const WORKBENCH_STYLES = String.raw`
 
 /* --------------------------------------------------------------- scrollbar */
 
-.uph-task-list::-webkit-scrollbar,
-.uph-settings::-webkit-scrollbar,
-.uph-log-view::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+:is(.uph-tab-panel, .uph-task-list, .uph-settings, .uph-log-view) {
+  overflow-x: hidden;
+  scrollbar-width: none;
 }
 
-.uph-task-list::-webkit-scrollbar-thumb,
-.uph-settings::-webkit-scrollbar-thumb {
-  border: 2px solid transparent;
-  border-radius: 999px;
-  background: rgba(142, 142, 147, 0.45);
-  background-clip: content-box;
+:is(.uph-tab-panel, .uph-task-list, .uph-settings, .uph-log-view)::-webkit-scrollbar {
+  display: none;
 }
 
-.uph-log-view::-webkit-scrollbar-thumb {
-  border: 2px solid transparent;
-  border-radius: 999px;
-  background: rgba(235, 235, 245, 0.28);
-  background-clip: content-box;
+:host([data-dark]) {
+  color-scheme: dark;
+  --ink: #f5f5f7;
+  --muted: #b7bac3;
+  --accent: #80beff;
+  --success: #71e597;
+  --danger: #ff918c;
+  --surface: #303035;
+  --tint: #28282c;
+  --line: #ffffff20;
 }
 
-.uph-task-list::-webkit-scrollbar-track,
-.uph-settings::-webkit-scrollbar-track,
-.uph-log-view::-webkit-scrollbar-track {
-  background: transparent;
+:host([data-dark]) .uph-panel {
+  background: rgba(29, 29, 32, .94);
+  box-shadow: 0 14px 50px #0005, 0 0 0 1px var(--line) inset;
 }
+:host([data-dark]) .uph-header { background: transparent; }
+:host([data-dark]) :is(.uph-tabs, .uph-mode-switch) { background: #11111470; }
+:host([data-dark]) :is(.uph-tabs, .uph-mode-switch)::before { background: #49494f; }
+:host([data-dark]) :is(.uph-task-status.is-todo, .uph-task.is-low-priority .uph-task-title) { color: var(--muted); }
+:host([data-dark]) .uph-task-status.is-abnormal { color: white; background: #bf2727; }
+:host([data-dark]) :is(.uph-task-scoring.is-scored, .uph-stat.is-pending .uph-stat-value,
+  .uph-study-resume, .uph-dirty-hint) { color: #ffc370; }
+:host([data-dark]) .uph-task.is-selected { background: #007aff30; }
+:host([data-dark]) :is(.uph-unit-check:not(:checked):not(:indeterminate), .uph-task input:not(:checked),
+  .uph-req-badge.is-elective, .uph-task-scoring.is-ungraded) { border-color: #ffffff54; }
+:host([data-dark]) .uph-select option { color: var(--ink); background: var(--surface); }
 
 /* ------------------------------------------------------------- small screen */
+
+@media (max-width: 395px) {
+  .uph-github-text { display: none; }
+  .uph-quick-select { justify-content: space-between; }
+  .uph-count { position: absolute; clip-path: inset(50%); }
+  .uph-quick-select .uph-btn { padding-inline: 3px; }
+  .uph-actions .uph-btn:not(.is-hero) { gap: 3px; padding-inline: 2px; }
+  .uph-activity-head { flex-wrap: wrap; }
+}
 
 @media (max-width: 460px) {
   .uph-panel {

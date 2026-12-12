@@ -1584,13 +1584,17 @@ describe('SessionStore', () => {
     ];
   }
 
-  it('auto-selects pending compulsory tasks (§6.4)', () => {
+  it('starts each scan empty and selects pending compulsory tasks on request', () => {
     const store = new SessionStore({ autoLoad: true });
     store.setTasks(buildTasks());
+    expect(store.selectedIds).toEqual([]);
+    store.selectTasks('pending', store.tasks.map((task) => String(task.id)));
     expect(store.selectedIds).toEqual(['task-0', 'task-3']);
 
     store.setExcludeUngraded(true);
     expect(store.selectedIds).toEqual(['task-0']);
+    store.setTasks(buildTasks());
+    expect(store.selectedIds).toEqual([]);
   });
 
   it('splits ten minutes across three selected pages and excludes paused / foreign-tab time', () => {
@@ -1932,6 +1936,7 @@ describe('SessionStore', () => {
   it('persists and reloads the whole session (DOM refs stripped)', () => {
     const store = new SessionStore({ now: () => 1000 });
     store.setTasks(buildTasks());
+    store.setSelection(['task-0', 'task-3'], true);
     store.startBatch('https://ucloud.unipus.cn/app/cmgt/resource-detail/1');
     store.setActiveTask('task-0', 2, 'retry later');
     store.requestPendingScan(true);
@@ -1958,6 +1963,7 @@ describe('SessionStore', () => {
     let now = 1000;
     const store = new SessionStore({ now: () => now });
     store.setTasks(buildTasks());
+    store.setSelection(['task-0', 'task-3'], true);
     store.startBatch('directory');
     expect(store.snapshot.totalCount).toBe(2);
 
@@ -1980,6 +1986,7 @@ describe('SessionStore', () => {
   it('ignores invalid selection payloads without throwing', () => {
     const store = new SessionStore();
     store.setTasks(buildTasks());
+    store.setSelection(['task-0', 'task-3'], true);
     expect(() => store.setSelection('nope' as unknown as string[], true)).not.toThrow();
     expect(() =>
       store.selectTasks('bad' as unknown as 'all', ['task-0']),
@@ -1994,6 +2001,7 @@ describe('SessionStore', () => {
     expect(staleB.tasks).toHaveLength(0);
 
     tabA.setTasks(buildTasks());
+    tabA.setSelection(['task-0', 'task-3'], true);
     tabA.startBatch('https://ucloud.unipus.cn/app/cmgt/resource-detail/1');
 
     // B 的写盘不能把 A 的 tasks / selectedIds / running / totalCount 抹掉
@@ -2017,6 +2025,7 @@ describe('SessionStore', () => {
   it('keeps markTaskDone idempotent so progress never exceeds the total (P1-9)', () => {
     const store = new SessionStore({ now: () => 1000 });
     store.setTasks(buildTasks());
+    store.setSelection(['task-0', 'task-3'], true);
     store.startBatch('https://ucloud.unipus.cn/app/cmgt/resource-detail/1');
     expect(store.state.totalCount).toBe(2);
 
@@ -2038,6 +2047,7 @@ describe('SessionStore', () => {
   it('handoff releases the lock but keeps running / selections (P0-4)', () => {
     const store = new SessionStore({ now: () => 1000 });
     store.setTasks(buildTasks());
+    store.setSelection(['task-0', 'task-3'], true);
     store.startBatch('https://ucloud.unipus.cn/app/cmgt/resource-detail/1');
     expect(store.claimOwnership('tab-a', 15000)).toBe(true);
 

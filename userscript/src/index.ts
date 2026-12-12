@@ -41,9 +41,9 @@ declare global {
 
 const VERSION = (() => {
   try {
-    return typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '0.1.9';
+    return typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '0.2.0';
   } catch {
-    return '0.1.9';
+    return '0.2.0';
   }
 })();
 
@@ -122,7 +122,8 @@ function init(): void {
   // SPA 路由感知：ucloud.unipus.cn 是 React 应用，跨页不整页刷新
   const routeWatcher = installRouteWatcher(win as Window & typeof globalThis, runner);
   if (!auth?.jwt) runner.setStatus('等待登录');
-  runner.logger.info(`UnipusAI-Helper v${VERSION} 工作台已就绪`);
+  const ready = `UnipusAI-Helper v${VERSION} 工作台已就绪`;
+  if (!runner.logger.entries.some((entry) => entry.message === ready)) runner.logger.info(ready);
   void runner.onPageReady();
 
   installDebugHandle(win, {

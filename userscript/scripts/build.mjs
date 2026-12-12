@@ -11,8 +11,7 @@ const outFile = path.join(distDir, 'unipus-ai-helper.user.js');
 
 const pkg = JSON.parse(await readFile(path.join(projectRoot, 'package.json'), 'utf8'));
 
-// `0.1.0` → `0.1`，`0.2.0` → `0.2`，`0.1.1` 保持 `0.1.1`（去掉末尾的 `.0`）
-const appVersion = String(pkg.version || '0.1').replace(/\.0$/, '');
+const appVersion = pkg.version;
 
 export const USERSCRIPT_BANNER = `// ==UserScript==
 // @name         UnipusAI-Helper (U校园 AI 版全功能助手)
@@ -66,7 +65,7 @@ async function main() {
     target: ['es2022'],
     platform: 'browser',
     charset: 'utf8',
-    minify: false,
+    minify: true,
     sourcemap: false,
     write: false,
     legalComments: 'none',

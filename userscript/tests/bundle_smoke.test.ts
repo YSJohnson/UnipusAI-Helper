@@ -257,7 +257,7 @@ describe('dist/unipus-ai-helper.user.js · UserScript Header', () => {
     expect(BUNDLE_CODE.startsWith('// ==UserScript==')).toBe(true);
     expect(BUNDLE_CODE).toContain('// ==/UserScript==');
     expect(BUNDLE_CODE).toMatch(/^\/\/ @name\s+\S+/m);
-    expect(BUNDLE_CODE.match(/^\/\/ @version\s+(\S+)\s*$/m)?.[1]).toBe(version.replace(/\.0$/, ''));
+    expect(BUNDLE_CODE.match(/^\/\/ @version\s+(\S+)\s*$/m)?.[1]).toBe(version);
     expect(BUNDLE_CODE).toMatch(/^\/\/ @run-at\s+document-start\s*$/m);
   });
 
@@ -296,6 +296,26 @@ describe('dist/unipus-ai-helper.user.js · 语法合法性', () => {
 });
 
 describe('dist/unipus-ai-helper.user.js · 顶层窗口', () => {
+  it('keeps one workbench ready message across same-tab reloads', async () => {
+    const first = createHarness(TOP_URL);
+    const next = createHarness(TOP_URL);
+    try {
+      runBundle(first.win);
+      await waitFor(() => Boolean(first.unsafe.__unipusHelper), '首次挂载');
+      next.unsafe.name = first.unsafe.name;
+      next.capture.store = first.capture.store;
+      first.unsafe.__unipusHelper.runner.logger.info('before reload');
+      runBundle(next.win);
+      await waitFor(() => Boolean(next.unsafe.__unipusHelper), '刷新后挂载');
+      const messages = next.unsafe.__unipusHelper.logs().map((entry: { message: string }) => entry.message);
+      expect(messages).toContain('before reload');
+      expect(messages.filter((text: string) => text.endsWith('工作台已就绪'))).toHaveLength(1);
+    } finally {
+      first.dispose();
+      next.dispose();
+    }
+  });
+
   it('boots at document-start, mounts the workbench and survives undefined GM requests', async () => {
     setGmAdapterForTest(null);
     resetGmMemoryForTest();

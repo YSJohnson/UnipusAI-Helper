@@ -57,6 +57,7 @@ import {
   findUnitTestIframe,
   hasDirectoryContainers,
   DIRECTORY_ROUTE_RE,
+  directoryResourceId,
   playerDirectoryTarget,
   type PageKind,
 } from '../browser/playerDetect';
@@ -389,9 +390,9 @@ export function shouldRunPageReady(kind: PageKind): boolean {
 
 function defaultVersion(): string {
   try {
-    return typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '0.1.9';
+    return typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '0.2.0';
   } catch {
-    return '0.1.9';
+    return '0.2.0';
   }
 }
 
@@ -785,6 +786,7 @@ export class AppRunner {
   private _stopRequested = false;
   /** `refreshPageKind()` 重入保护：`snapshot()` 会反向调用它。 */
   private _refreshingPageKind = false;
+  private _foreignDirectory = false;
   /** `notify()` 重入保护：日志写入会递归触发 notify。 */
   private _notifying = false;
 
@@ -1059,9 +1061,29 @@ export class AppRunner {
     if (this._refreshingPageKind) return this._pageKind;
     this._refreshingPageKind = true;
     try {
-      const next = classifyPage(currentHref(this._win), this._doc);
-      const changed = next !== this._pageKind;
+      const href = currentHref(this._win);
+      const next = classifyPage(href, this._doc);
+      let changed = next !== this._pageKind;
       this._pageKind = next;
+      const resource = next === 'ucloud_directory' ? directoryResourceId(href) : '';
+      const wasForeign = this._foreignDirectory;
+      this._foreignDirectory = false;
+      if (this._differentDirectory(resource)) {
+        // 同类目录之间的 SPA 跳转不会触发 onPageReady，先核对其他标签页的最新写入。
+        this._session.load();
+        if (this._differentDirectory(resource)) {
+          this._foreignDirectory = this._ownedByOtherTab();
+          if (!this._foreignDirectory) {
+            const previousUrl = this._session.state.directoryUrl;
+            if (this._operation === 'run') this.stop();
+            this._session.clearDirectory(previousUrl);
+            this._error = '';
+            if (this._status !== '等待登录') this._status = '就绪';
+          }
+        }
+        changed = changed || !wasForeign;
+      }
+      changed = changed || wasForeign !== this._foreignDirectory;
       if (next === 'player_v3_shell') this._ensureBridgeHost();
       const recovered = this._recoverFromWaitingLogin(false);
       if ((changed || recovered) && !this._notifying) this.notify();
@@ -1071,6 +1093,12 @@ export class AppRunner {
       this._refreshingPageKind = false;
     }
     return this._pageKind;
+  }
+
+  private _differentDirectory(resource: string): boolean {
+    if (!resource) return false;
+    const saved = directoryResourceId(this._session.state.directoryUrl);
+    return Boolean(saved && saved !== resource);
   }
 
   /**
@@ -1095,7 +1123,7 @@ export class AppRunner {
 
   snapshot(): AppSnapshot {
     this.refreshPageKind();
-    const state = this._session.state;
+    const state = this._foreignDirectory ? this._session.emptyDirectory() : this._session.state;
     const activeTask = state.tasks.find(
       (task) => String(task.id) === state.activeTaskId,
     );
@@ -1270,6 +1298,7 @@ export class AppRunner {
     if (this._disposed) return;
     this._session.load();
     this.refreshPageKind();
+    if (this._foreignDirectory) return;
     const label = PAGE_LABELS[this._pageKind] ?? '页面';
     this._logger.info(`页面就绪：${label}`);
 
@@ -1419,6 +1448,7 @@ export class AppRunner {
 
       // 其余页面（目录 / 播放器无 resource / DOM 已渲染目录容器）一律直接尝试扫描：
       // Python 不看 URL，只找 DOM；扫不到再回落老版章节页。
+      const scanUrl = currentHref(this._win);
       const tasks = await this._scanFn({
         currentUnitOnly,
         doc: this._doc,
@@ -1429,6 +1459,10 @@ export class AppRunner {
       if (signal?.aborted) {
         this._logger.warn('扫描已停止');
         return { ok: false, error: '已停止' };
+      }
+      const scanned = directoryResourceId(scanUrl);
+      if (scanned && scanned !== directoryResourceId(currentHref(this._win))) {
+        return { ok: false, error: '教材已切换，请重新扫描' };
       }
       if (!tasks.length) {
         const pageLabel = PAGE_LABELS[this._pageKind] ?? this._pageKind;

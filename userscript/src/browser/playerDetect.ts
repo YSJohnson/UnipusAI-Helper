@@ -43,7 +43,14 @@ export const LEGACY_MENU_CATALOG_SELECTOR =
   '#menuBox.student-menu-ucontent, [class*="menupage--menupageBox"] li.group.courseware, ul > li.group.courseware';
 
 /** `/app/cmgt/(resource|course)-detail/<id>`（id 不再限定纯数字，允许后续路径段）。 */
-export const DIRECTORY_ROUTE_RE = /\/app\/cmgt\/(?:resource|course)-detail\/[^/?#]+/i;
+export const DIRECTORY_ROUTE_RE = /\/app\/cmgt\/(?:resource|course)-detail\/([^/?#]+)/i;
+
+export function directoryResourceId(route: string): string {
+  const url = parseUrl(route);
+  if (!url) return '';
+  return DIRECTORY_ROUTE_RE.exec(url.pathname)?.[1] ??
+    (url.searchParams.get('courseResourceId') ?? url.searchParams.get('resourceId') ?? '').trim();
+}
 
 /** SSO 登录页路径：`/sso...` 或 `/login...`。 */
 export const SSO_PATH_RE = /^\/(?:sso|login)(?:\/|$)/i;

@@ -41,6 +41,7 @@ export interface PanelLayoutState {
   y: number;
   collapsed: boolean;
   hidden: boolean;
+  darkMode: boolean;
   activeTab: WorkbenchTab;
   /** 当前工作模式（默认自动作答）。 */
   workMode: WorkMode;
@@ -361,10 +362,17 @@ export class WorkbenchUI {
   private _mounted = false;
   private _menuRegistered = false;
   private _settingsDirty = false;
-  private _settingsPopulated = false;
-  private _autoScroll = true;
-  private _logSignature = '';
-  private _taskSignature = '';
+  private _settingsConfig: UserConfig | null = null;
+  private _actionState = '';
+  private _jumpToLatest: HTMLButtonElement | null = null;
+  private _renderedLogs: LogEntry[] = [];
+  private _visibleRows: CatalogTask[] = [];
+  private _totalTasks = -1;
+  private _taskRows = new Map<string, HTMLInputElement>();
+  private _unitUpdates: Array<(selected: Set<string>, active: string, busy: boolean) => void> = [];
+  private _selected = new Set<string>();
+  private _activeId = '';
+  private _tasksBusy = false;
   private _toastTimer: ReturnType<typeof setTimeout> | null = null;
   private _dragCleanup: (() => void) | null = null;
 
@@ -395,6 +403,7 @@ export class WorkbenchUI {
   private _tabTaskCount: HTMLElement | null = null;
   private _stats = new Map<string, { tile: HTMLElement; value: HTMLElement }>();
   private _dirtyHint: HTMLElement | null = null;
+  private _discardBtn: HTMLButtonElement | null = null;
   private _speechBadge: HTMLElement | null = null;
   private _thresholdBadge: HTMLElement | null = null;
   private _advancedDetails: HTMLDetailsElement | null = null;
@@ -404,7 +413,6 @@ export class WorkbenchUI {
   /** 英雄按钮里的文字 span（图标另存，不用 `textContent =` 覆盖，避免图标被清掉）。 */
   private _batchLabel: HTMLElement | null = null;
   private _batchIcon: Element | null = null;
-  private _stopRunningBtn: HTMLButtonElement | null = null;
   /** 任务页活动横幅。 */
   private _activity: ActivityBannerRefs | null = null;
   /** 日志页顶部的同步活动横幅（自动跳转到日志页后仍能看到实时进度）。 */
@@ -461,11 +469,10 @@ export class WorkbenchUI {
     this._build();
     this._mounted = true;
     this._applyVisibility();
-    this._applyPosition();
     this._collapseVisual();
     this._setTab(this._layout.activeTab, false);
-    this._render(this._runner.snapshot());
     this._unsubscribe = this._runner.subscribe((snapshot) => this._render(snapshot));
+    if (!this._snapshot) this._render(this._runner.snapshot());
     win.addEventListener('resize', this._onResize);
     this._clampPosition();
   }
@@ -494,6 +501,7 @@ export class WorkbenchUI {
     if (!this._mounted) return false;
     this._layout.hidden = !this._layout.hidden;
     this._applyVisibility();
+    if (!this._layout.hidden && this._snapshot) this._render(this._snapshot);
     this._saveLayout();
     return !this._layout.hidden;
   }
@@ -504,7 +512,6 @@ export class WorkbenchUI {
     this._layout.x = fallback.x;
     this._layout.y = fallback.y;
     this._clampPosition();
-    this._applyPosition();
     this._saveLayout();
     this._toastMessage('面板位置已重置', 'success');
   }
@@ -513,7 +520,7 @@ export class WorkbenchUI {
     if (!this._mounted) return;
     this._layout.collapsed = Boolean(collapsed);
     this._collapseVisual();
-    this._clampPosition();
+    if (!collapsed && this._snapshot) this._render(this._snapshot);
     this._saveLayout();
   }
 
@@ -656,6 +663,7 @@ export class WorkbenchUI {
 
     const host = doc.createElement('div');
     host.id = PANEL_HOST_ID;
+    host.toggleAttribute('data-dark', this._layout.darkMode);
     const shadow = host.attachShadow({ mode: 'open' });
     const style = doc.createElement('style');
     style.textContent = WORKBENCH_STYLES;
@@ -681,22 +689,8 @@ export class WorkbenchUI {
     this._toast = toast;
 
     panel.addEventListener('click', (event) => this._onClick(event));
-    panel.addEventListener('input', (event) => {
-      const target = event.target as HTMLElement | null;
-      if (target && target.closest('[data-panel="settings"]')) {
-        this._settingsDirty = true;
-        this._syncDirtyHint();
-      }
-      this._onPanelsChange(event);
-    });
-    panel.addEventListener('change', (event) => {
-      const target = event.target as HTMLElement | null;
-      if (target && target.closest('[data-panel="settings"]')) {
-        this._settingsDirty = true;
-        this._syncDirtyHint();
-      }
-      this._onPanelsChange(event);
-    });
+    panel.addEventListener('input', (event) => this._onPanelsChange(event));
+    panel.addEventListener('change', (event) => this._onPanelsChange(event));
     this._attachDrag();
   }
 
@@ -704,7 +698,6 @@ export class WorkbenchUI {
     const header = this._el('header', 'uph-header');
     header.dataset.role = 'drag-handle';
 
-    // 单行头部：品牌图标 + 标题 + GitHub 徽标 + 状态/进度全部横向排布
     const brand = this._el('div', 'uph-brand');
     brand.appendChild(this._brandIcon());
     this._brandTitle = this._el('span', 'uph-brand-title', 'UnipusAI-Helper');
@@ -723,13 +716,14 @@ export class WorkbenchUI {
     this._statusSep.hidden = true;
     this._progressText = this._el('span', 'uph-progress-text', '');
     this._progressText.hidden = true;
-    brand.append(
+    const status = this._el('div', 'uph-header-status');
+    status.append(
       this._statusDot,
       this._statusText,
       this._statusSep,
       this._progressText,
     );
-    header.appendChild(brand);
+    header.append(brand, status);
 
     const meta = this._el('div', 'uph-header-meta');
     const collapseBtn = this._button('−', 'collapse', 'uph-icon-btn is-collapse');
@@ -925,7 +919,7 @@ export class WorkbenchUI {
 
   /** 忙 / 闲切换时只换图标，文字始终留在 label span 里。 */
   private _setBatchIcon(stop: boolean): void {
-    if (!this._batchIcon) return;
+    if (!this._batchIcon || this._batchBtn?.classList.contains('is-danger') === stop) return;
     const next = stop ? this._iconStop() : this._iconPlay();
     this._batchIcon.replaceWith(next);
     this._batchIcon = next;
@@ -1041,6 +1035,7 @@ export class WorkbenchUI {
     panel.appendChild(filterCard);
 
     this._taskList = this._el('div', 'uph-task-list');
+    this._taskList.tabIndex = 0;
     panel.appendChild(this._taskList);
     return panel;
   }
@@ -1364,7 +1359,6 @@ export class WorkbenchUI {
       this._iconStop(),
     );
     stopRunning.hidden = true;
-    this._stopRunningBtn = stopRunning;
     toolbar.append(
       select,
       stopRunning,
@@ -1381,15 +1375,23 @@ export class WorkbenchUI {
     );
     panel.appendChild(toolbar);
 
-    this._logView = this._el('div', 'uph-log-view');
-    this._logView.dataset.role = 'log-view';
-    this._logView.addEventListener('scroll', () => {
-      const view = this._logView;
-      if (!view) return;
-      this._autoScroll =
-        view.scrollHeight - view.scrollTop - view.clientHeight < 24;
+    const view = this._el('div', 'uph-log-view');
+    this._logView = view;
+    view.tabIndex = 0;
+    view.dataset.role = 'log-view';
+    const jump = this._button('↓ 回到最新', 'log-latest', 'uph-btn is-primary uph-log-latest');
+    this._jumpToLatest = jump;
+    jump.hidden = true;
+    jump.title = '回到底部并自动跟随新日志';
+    jump.addEventListener('click', () => {
+      jump.hidden = true;
+      view.scrollTop = view.scrollHeight;
+      view.focus({ preventScroll: true });
     });
-    panel.appendChild(this._logView);
+    view.addEventListener('scroll', () => {
+      if (view.clientHeight) jump.hidden = view.scrollHeight - view.scrollTop - view.clientHeight <= 2;
+    });
+    panel.append(view, jump);
     return panel;
   }
 
@@ -1399,6 +1401,7 @@ export class WorkbenchUI {
     panel.hidden = true;
 
     const scroll = this._el('div', 'uph-settings');
+    scroll.tabIndex = 0;
     this._formError = this._el('div', 'uph-form-error');
     this._formError.dataset.role = 'form-error';
     this._formError.hidden = true;
@@ -1408,7 +1411,16 @@ export class WorkbenchUI {
     scroll.append(this._formError, this._formNote);
 
     // 大模型 API（白卡 + 内部「更多模型参数」披露行）
-    scroll.appendChild(this._sectionCap('大模型 API'));
+    const cap = this._sectionCap('大模型 API');
+    const theme = this._el('label', 'uph-switch', '深色模式');
+    const dark = this._el('input');
+    dark.type = 'checkbox';
+    dark.setAttribute('role', 'switch');
+    dark.dataset.role = 'dark-mode';
+    dark.checked = this._layout.darkMode;
+    theme.appendChild(dark);
+    cap.appendChild(theme);
+    scroll.appendChild(cap);
     scroll.appendChild(this._buildApiGroup());
 
     // 常用作答策略（白卡）
@@ -1433,10 +1445,11 @@ export class WorkbenchUI {
     this._dirtyHint = this._el('span', 'uph-dirty-hint', '有未保存更改');
     this._dirtyHint.dataset.role = 'dirty-hint';
     this._dirtyHint.hidden = true;
-    const footerRow = this._el('div', 'uph-footer-row');
-    footerRow.appendChild(this._dirtyHint);
+    this._discardBtn = this._button('放弃修改', 'discard-config', 'uph-btn');
+    this._discardBtn.hidden = true;
     footer.append(
-      footerRow,
+      this._dirtyHint,
+      this._discardBtn,
       this._button('保存配置', 'save-config', 'uph-btn is-primary is-save'),
     );
     panel.appendChild(footer);
@@ -1971,17 +1984,24 @@ export class WorkbenchUI {
     if (!this._mounted) return;
     this._snapshot = snapshot;
     this._syncAutoTab(snapshot);
+    if (this._layout.hidden) return;
     this._renderHeader(snapshot);
+    if (this._layout.collapsed) return;
     this._renderActions(snapshot);
-    this._renderTasks(snapshot);
+    const total = snapshot.tasks.length;
+    const count = total ? String(total) : '';
+    if (this._tabTaskCount && this._tabTaskCount.textContent !== count) {
+      this._tabTaskCount.textContent = count;
+      this._tabTaskCount.hidden = !total;
+    }
+    if (this._layout.activeTab === 'tasks') this._renderTasks(snapshot);
     this._renderStudy(snapshot);
     this._renderActivity(snapshot);
-    this._renderLogs(snapshot);
-    if (!this._settingsPopulated) {
-      this._populateSettings(snapshot.config);
-      this._settingsPopulated = true;
-    } else if (!this._settingsDirty) {
-      // 仅在用户没有未保存输入时同步外部变化
+    if (this._layout.activeTab === 'logs') this._renderLogs(snapshot);
+    const prev = this._settingsConfig;
+    if (!this._settingsDirty && (!prev || Object.keys(snapshot.config).some(
+      (key) => prev[key as keyof UserConfig] !== snapshot.config[key as keyof UserConfig],
+    ))) {
       this._populateSettings(snapshot.config);
     }
     this._renderApiStatus(snapshot);
@@ -2152,76 +2172,33 @@ export class WorkbenchUI {
 
   private _renderActions(snapshot: AppSnapshot): void {
     const panel = this._panel;
-    if (!panel) return;
-    // `.uph-actions` 与学习时长面板各有一份扫描按钮，两处都要同步禁用态 / 英雄态
-    const actionsRoot = panel.querySelector<HTMLElement>('.uph-actions') ?? panel;
-    const scanAll = actionsRoot.querySelector<HTMLButtonElement>('[data-action="scan"]');
-    const scanUnit = actionsRoot.querySelector<HTMLButtonElement>('[data-action="scan-unit"]');
-    const quick = actionsRoot.querySelector<HTMLButtonElement>('[data-action="quick"]');
-    for (const button of panel.querySelectorAll<HTMLButtonElement>(
-      '[data-action="scan"], [data-action="scan-unit"], [data-action="quick"]',
-    )) {
-      button.disabled = snapshot.busy;
-    }
-
-    // 英雄按钮只允许一个：忙时无主按钮（batch 变成红色停止），空闲时按页面 / 任务态选择
-    let primaryAction: string | null = null;
-    if (!snapshot.busy) {
-      if (PLAYER_PAGE_KINDS.has(String(snapshot.pageKind ?? ''))) {
-        primaryAction = 'quick';
-      } else if (snapshot.tasks.length === 0) {
-        primaryAction = 'scan';
-      } else {
-        primaryAction = 'batch';
-      }
-    }
-    const emphasize = (action: string, button: HTMLButtonElement | null): void => {
-      if (!button) return;
-      const hero = action === primaryAction;
+    if (!panel || !this._actions) return;
+    const state = `${snapshot.busy}:${snapshot.studyRunning}:${snapshot.pageKind}:${snapshot.tasks.length > 0}`;
+    if (this._actionState === state) return;
+    this._actionState = state;
+    const onPlayer = PLAYER_PAGE_KINDS.has(String(snapshot.pageKind ?? ''));
+    const primary = onPlayer ? 'quick' : snapshot.tasks.length ? 'batch' : 'scan';
+    const tinted = onPlayer ? 'batch' : 'quick';
+    this._setBatchIcon(snapshot.busy);
+    if (this._batchLabel) this._batchLabel.textContent = snapshot.busy ? '停止处理' : '批量处理勾选';
+    for (const button of this._actions.querySelectorAll<HTMLButtonElement>('[data-action]')) {
+      const action = button.dataset.action;
+      const stop = snapshot.busy && action === 'batch';
+      const hero = !snapshot.busy && action === primary;
+      button.disabled = snapshot.busy && !stop;
+      button.classList.toggle('is-danger', stop);
       button.classList.toggle('is-primary', hero);
-      button.classList.toggle('is-hero', hero);
-    };
-    emphasize('scan', scanAll);
-    emphasize('scan-unit', scanUnit);
-    emphasize('quick', quick);
-
-    if (this._batchBtn) {
-      // 后台 `stop()` 覆盖 run / scan / scan_unit / quick，UI 也不再把「可停止」绑死到 run
-      const stoppable = snapshot.busy;
-      // 只改文字 span 与图标，绝不 `textContent =`（否则会把图标清掉）
-      if (this._batchLabel) {
-        this._batchLabel.textContent = stoppable ? '停止处理' : '批量处理勾选';
-      }
-      this._setBatchIcon(stoppable);
-      this._batchBtn.classList.toggle('is-danger', stoppable);
-      this._batchBtn.classList.toggle('is-primary', !stoppable && primaryAction === 'batch');
-      this._batchBtn.classList.toggle('is-hero', stoppable || primaryAction === 'batch');
-      this._batchBtn.disabled = false;
-    }
-
-    // 英雄按钮旁边那枚「陪伴动作」用 Apple 蓝淡染强调（同一时刻只有一个）
-    const tintedAction = snapshot.busy
-      ? null
-      : primaryAction === 'quick'
-        ? 'batch'
-        : 'quick';
-    for (const [action, button] of [
-      ['batch', this._batchBtn],
-      ['quick', quick],
-      ['scan', scanAll],
-      ['scan-unit', scanUnit],
-    ] as const) {
-      if (button) button.classList.toggle('is-tinted', action === tintedAction);
+      button.classList.toggle('is-hero', stop || hero);
+      button.classList.toggle('is-tinted', !snapshot.busy && action === tinted);
     }
 
     // 日志页工具栏与学习时长运行控制行的「停止处理」都随忙碌态 / 学习时长显隐
     // （学习时长（含暂停）运行中必须始终能一键停下，即使 `busy` 已回落）。
     const stopVisible = Boolean(snapshot.busy || snapshot.studyRunning);
-    if (this._stopRunningBtn) this._stopRunningBtn.hidden = !stopVisible;
     for (const button of panel.querySelectorAll<HTMLButtonElement>(
       '[data-action="stop-running"]',
     )) {
-      if (button !== this._stopRunningBtn) button.hidden = !stopVisible;
+      button.hidden = !stopVisible;
     }
 
     panel
@@ -2257,13 +2234,9 @@ export class WorkbenchUI {
 
   private _renderTasks(snapshot: AppSnapshot): void {
     if (!this._taskList) return;
-    if (this._countLabel) {
+    const total = snapshot.tasks.length;
+    if (this._countLabel && (total !== this._totalTasks || snapshot.selectedIds.length !== this._selected.size)) {
       this._countLabel.textContent = `已选 ${snapshot.selectedIds.length} / 共 ${snapshot.tasks.length}`;
-    }
-    if (this._tabTaskCount) {
-      const total = snapshot.tasks.length;
-      this._tabTaskCount.textContent = total > 0 ? String(total) : '';
-      this._tabTaskCount.hidden = total <= 0;
     }
     this._renderStats(snapshot);
     const excludeInput = this._panel?.querySelector<HTMLInputElement>(
@@ -2273,47 +2246,71 @@ export class WorkbenchUI {
 
     const visible = this._visibleTasks(snapshot);
     const selected = new Set(snapshot.selectedIds);
-    const sig = JSON.stringify({
-      ids: visible.map((task) => String(task.id)),
-      selected: [...snapshot.selectedIds],
-      statuses: visible.map((task) => task.status),
-      scores: visible.map((task) => `${task.session_score ?? task.score ?? ''}:${task.score_abnormal ?? false}`),
-      active: snapshot.activeTaskId,
-      exclude: snapshot.excludeUngraded,
-      busy: snapshot.busy,
-      q: this._query,
-      f: this._statusFilter,
-      units: visible.map((task) =>
-        [task._unit_id, task.unit_label, task.unit_name]
-          .map((value) => String(value ?? '').trim())
-          .join('|'),
-      ),
-      collapsed: [...this._collapsedUnits].sort(),
-    });
-    if (sig === this._taskSignature) return;
-    this._taskSignature = sig;
+    const active = snapshot.operation === 'run' ? snapshot.activeTaskId : '';
+    const rebuild = this._totalTasks < 0 || (!visible.length && total !== this._totalTasks) ||
+      visible.length !== this._visibleRows.length || visible.some((t, i) => {
+        const prev = this._visibleRows[i];
+        return t.id !== prev.id || t._unit_id !== prev._unit_id || t.unit_label !== prev.unit_label ||
+          t.unit_name !== prev.unit_name || t.l1_title !== prev.l1_title || t.display !== prev.display ||
+          t.section !== prev.section || t.l2_title !== prev.l2_title || t.is_compulsory !== prev.is_compulsory ||
+          t.is_scored !== prev.is_scored;
+      });
+    this._totalTasks = total;
+    if (rebuild) {
+      this._visibleRows = visible.map((task) => ({ ...task }));
+      this._taskRows.clear();
+      this._unitUpdates = [];
+      this._buildTaskList(this._visibleRows, total > 0);
+    }
+    for (const [i, task] of visible.entries()) {
+      const id = String(task.id);
+      const input = this._taskRows.get(id)!;
+      const prev = this._visibleRows[i];
+      if (task.status !== prev.status || task.status_text !== prev.status_text ||
+          (task.session_score ?? task.score) !== (prev.session_score ?? prev.score) ||
+          task.score_abnormal !== prev.score_abnormal) {
+        const row = input.parentElement!;
+        row.classList.remove(`is-${this._rowStatus(prev)}`);
+        const status = this._rowStatus(task);
+        row.classList.add(`is-${status}`);
+        const side = this._buildTaskSide(task, status);
+        side.classList.add('is-updated');
+        row.lastElementChild!.replaceWith(side);
+        // 分组与列表共享这份副本，刷新单元计数时也要看到最新状态。
+        prev.status = task.status;
+        prev.status_text = task.status_text;
+        prev.session_score = task.session_score;
+        prev.score = task.score;
+        prev.score_abnormal = task.score_abnormal;
+      }
+      const checked = selected.has(id);
+      if (rebuild || checked !== this._selected.has(id)) {
+        input.checked = checked;
+        input.parentElement!.classList.toggle('is-selected', checked);
+      }
+      if (rebuild || this._tasksBusy !== snapshot.busy) input.disabled = snapshot.busy;
+      if (rebuild || (id === active) !== (id === this._activeId)) {
+        input.parentElement!.classList.toggle('is-active', id === active);
+      }
+    }
+    this._activeId = active;
+    this._tasksBusy = snapshot.busy;
+    this._selected = selected;
+    for (const update of this._unitUpdates) update(selected, active, snapshot.busy);
+  }
 
+  private _buildTaskList(visible: CatalogTask[], filtered: boolean): void {
     const groups = this._groupByUnit(visible);
-    const scrollTop = this._taskList.scrollTop;
-    const list = this._taskList;
-    list.textContent = '';
+    const list = this._taskList!;
+    const scrollTop = list.scrollTop;
     list.classList.toggle('is-grouped', Boolean(groups));
     if (!visible.length) {
-      list.appendChild(this._emptyState(snapshot.tasks.length > 0));
+      list.replaceChildren(this._emptyState(filtered));
       return;
     }
-
-    const frag = this._doc!.createDocumentFragment();
-    if (!groups) {
-      for (const task of visible) {
-        frag.appendChild(this._buildTaskRow(task, snapshot, selected, false));
-      }
-    } else {
-      for (const group of groups) {
-        frag.appendChild(this._buildUnitGroup(group, snapshot, selected));
-      }
-    }
-    list.appendChild(frag);
+    list.replaceChildren(...(groups
+      ? groups.map((group) => this._buildUnitGroup(group))
+      : visible.map((task) => this._buildTaskRow(task, false))));
     list.scrollTop = scrollTop;
   }
 
@@ -2345,29 +2342,10 @@ export class WorkbenchUI {
     return [...groups.values()];
   }
 
-  /** 单元内可勾选任务（`excludeUngraded` 生效时剔除不计分任务）。 */
-  private _unitSelectable(
-    group: UnitGroup,
-    snapshot: AppSnapshot,
-  ): CatalogTask[] {
-    return group.tasks.filter(
-      (task) => !(snapshot.excludeUngraded && task.is_scored === false),
-    );
-  }
-
   /** 单个单元折叠卡片：全选勾选框 + 折叠按钮 + 进度摘要 + 任务行。 */
-  private _buildUnitGroup(
-    group: UnitGroup,
-    snapshot: AppSnapshot,
-    selected: Set<string>,
-  ): HTMLElement {
+  private _buildUnitGroup(group: UnitGroup): HTMLElement {
     const wrapper = this._el('div', 'uph-unit-group');
     wrapper.dataset.unitGroup = group.key;
-
-    const selectable = this._unitSelectable(group, snapshot);
-    const selectedCount = selectable.filter((task) =>
-      selected.has(String(task.id)),
-    ).length;
 
     const header = this._el('div', 'uph-unit-header');
 
@@ -2375,10 +2353,6 @@ export class WorkbenchUI {
     const checkbox = this._el('input', 'uph-unit-check');
     checkbox.type = 'checkbox';
     checkbox.dataset.unitCheck = group.key;
-    checkbox.checked = selectable.length > 0 && selectedCount === selectable.length;
-    checkbox.indeterminate =
-      selectedCount > 0 && selectedCount < selectable.length;
-    checkbox.disabled = snapshot.busy || selectable.length === 0;
     checkbox.setAttribute('aria-label', `${group.title} 全选`);
     // 勾选不应触发折叠 / 展开
     checkbox.addEventListener('click', (event) => event.stopPropagation());
@@ -2404,60 +2378,48 @@ export class WorkbenchUI {
     // 右：紧凑的进度 / 计数摘要
     const meta = this._el('span', 'uph-unit-meta');
     const total = group.tasks.length;
-    const doneCount = group.tasks.filter(
-      (task) => String(task.status ?? '') === 'done',
-    ).length;
-    if (selectedCount > 0) {
-      meta.textContent = `已选 ${selectedCount}/${total}`;
-      meta.classList.add('is-selected');
-    } else {
-      meta.textContent = `${doneCount}/${total}`;
-      meta.classList.add(doneCount === total ? 'is-done' : 'is-muted');
-    }
     header.appendChild(meta);
     wrapper.appendChild(header);
 
-    // 正文：折叠时隐藏；搜索 / 运行中自动展开
-    const activeId =
-      snapshot.operation === 'run' ? String(snapshot.activeTaskId ?? '') : '';
-    const autoExpand =
-      this._query.trim() !== '' ||
-      (activeId !== '' &&
-        group.tasks.some((task) => String(task.id) === activeId));
-    const collapsed = this._collapsedUnits.has(group.key) && !autoExpand;
-    toggle.setAttribute('aria-expanded', String(!collapsed));
-    wrapper.classList.toggle('is-collapsed', collapsed);
-
     const items = this._el('div', 'uph-unit-items');
-    items.hidden = collapsed;
-    const frag = this._doc!.createDocumentFragment();
-    for (const task of group.tasks) {
-      frag.appendChild(this._buildTaskRow(task, snapshot, selected, true));
-    }
-    items.appendChild(frag);
+    items.append(...group.tasks.map((task) => this._buildTaskRow(task, true)));
     wrapper.appendChild(items);
+    const ids = group.tasks.map((task) => String(task.id));
+    let lastCount = -1;
+    let lastDone = -1;
+    this._unitUpdates.push((selected, active, busy) => {
+      const count = ids.reduce((n, id) => n + Number(selected.has(id)), 0);
+      const doneCount = group.tasks.reduce((n, task) => n + Number(task.status === 'done'), 0);
+      if (count !== lastCount || doneCount !== lastDone) {
+        checkbox.checked = count === total;
+        checkbox.indeterminate = count > 0 && count < total;
+        meta.textContent = count ? `已选 ${count}/${total}` : `${doneCount}/${total}`;
+        meta.className = `uph-unit-meta ${count ? 'is-selected' : doneCount === total ? 'is-done' : 'is-muted'}`;
+        lastCount = count;
+        lastDone = doneCount;
+      }
+      if (checkbox.disabled !== busy) checkbox.disabled = busy;
+      const collapsed = this._collapsedUnits.has(group.key) && !this._query.trim() && !ids.includes(active);
+      if (items.hidden !== collapsed || !toggle.hasAttribute('aria-expanded')) {
+        toggle.setAttribute('aria-expanded', String(!collapsed));
+        wrapper.classList.toggle('is-collapsed', collapsed);
+        items.hidden = collapsed;
+      }
+    });
     return wrapper;
   }
 
-  /** 单条任务行（`inUnit` 时省略重复的单元名）。 */
-  private _buildTaskRow(
-    task: CatalogTask,
-    snapshot: AppSnapshot,
-    selected: Set<string>,
-    inUnit: boolean,
-  ): HTMLElement {
-    const id = String(task.id);
-    const isSelected = selected.has(id);
-    const isActive = snapshot.operation === 'run' && id === snapshot.activeTaskId;
+  private _rowStatus(task: CatalogTask): string {
     const rawStatus = String(task.status ?? 'unknown');
-    const status =
-      rawStatus === 'todo' || rawStatus === 'doing' || rawStatus === 'done'
-        ? rawStatus
-        : 'unknown';
+    return rawStatus === 'todo' || rawStatus === 'doing' || rawStatus === 'done' ? rawStatus : 'unknown';
+  }
+
+  /** 单条任务行（`inUnit` 时省略重复的单元名）。 */
+  private _buildTaskRow(task: CatalogTask, inUnit: boolean): HTMLElement {
+    const id = String(task.id);
+    const status = this._rowStatus(task);
     const row = this._el('label', `uph-task is-${status}`);
     row.dataset.taskId = id;
-    if (isSelected) row.classList.add('is-selected');
-    if (isActive) row.classList.add('is-active');
     // 选修 + 不计分：整行降权，让必修 / 计分任务更快跳出来
     if (!task.is_compulsory && task.is_scored === false) {
       row.classList.add('is-low-priority');
@@ -2465,10 +2427,8 @@ export class WorkbenchUI {
 
     const checkbox = this._el('input');
     checkbox.type = 'checkbox';
-    checkbox.checked = isSelected;
     checkbox.dataset.taskCheck = id;
-    checkbox.disabled =
-      snapshot.busy || (snapshot.excludeUngraded && task.is_scored === false);
+    this._taskRows.set(id, checkbox);
     row.appendChild(checkbox);
 
     // 主列：①②两条轴线各自占一行，位置 / 形状 / 色系完全不重叠
@@ -2551,7 +2511,11 @@ export class WorkbenchUI {
     for (const [role, count] of Object.entries(counts)) {
       const entry = this._stats.get(role);
       if (!entry) continue;
-      entry.value.textContent = String(count);
+      if (entry.value.textContent !== String(count)) {
+        const next = this._el('span', 'uph-stat-value', String(count));
+        entry.value.replaceWith(next);
+        entry.value = next;
+      }
       entry.tile.classList.toggle('is-empty', count <= 0);
     }
   }
@@ -2573,35 +2537,45 @@ export class WorkbenchUI {
   }
 
   private _renderLogs(snapshot: AppSnapshot): void {
-    if (!this._logView) return;
+    if (!this._logView || !this._jumpToLatest) return;
     const logs = snapshot.logs.filter(
       (entry) => this._logFilter === 'all' || entry.level === this._logFilter,
     );
-    const first = logs.length ? logs[0].id : 0;
-    const last = logs.length ? logs[logs.length - 1].id : 0;
-    const sig = `${this._logFilter}:${snapshot.logs.length}:${first}:${last}`;
-    if (sig === this._logSignature) return;
-    this._logSignature = sig;
-
-    const wasAuto = this._autoScroll;
     const view = this._logView;
-    const previousTop = view.scrollTop;
-    view.textContent = '';
     if (!logs.length) {
-      const empty = this._el('div', 'uph-empty', '暂无日志');
-      view.appendChild(empty);
+      this._jumpToLatest.hidden = true;
+      if (!view.firstChild || this._renderedLogs.length) {
+        view.replaceChildren(this._el('div', 'uph-empty', '暂无日志'));
+      }
+      this._renderedLogs = [];
       return;
     }
-    const frag = this._doc!.createDocumentFragment();
-    for (const entry of logs) {
-      frag.appendChild(this._logLine(entry));
+    // 复用滚动窗口的重叠部分；切换课程后日志 ID 可能相同。
+    const old = this._renderedLogs;
+    const start = old.findIndex((entry) => entry.id === logs[0].id);
+    let keep = 0;
+    while (start >= 0 && keep < logs.length && start + keep < old.length) {
+      const a = old[start + keep];
+      const b = logs[keep];
+      if (a.id !== b.id || a.level !== b.level || a.time !== b.time || a.message !== b.message) break;
+      keep++;
     }
-    view.appendChild(frag);
-    if (wasAuto) {
-      view.scrollTop = view.scrollHeight;
-    } else {
-      view.scrollTop = previousTop;
+    if (keep === old.length && keep === logs.length) return;
+    const follow = this._jumpToLatest.hidden;
+    let previousTop = view.scrollTop;
+    if (!follow && keep && start > 0) {
+      // 日志达到上限后从头部淘汰，按实际行高保留当前阅读位置。
+      previousTop -= (view.children[start] as HTMLElement).offsetTop - (view.firstElementChild as HTMLElement).offsetTop;
     }
+    if (!keep) view.replaceChildren();
+    else {
+      for (let i = 0; i < start; i++) view.firstChild!.remove();
+      while (view.childElementCount > keep) view.lastChild!.remove();
+    }
+    const added = logs.slice(keep);
+    view.append(...added.map((entry) => this._logLine(entry)));
+    this._renderedLogs = old.slice(start, start + keep).concat(added.map((entry) => ({ ...entry })));
+    view.scrollTop = follow ? view.scrollHeight : Math.max(0, previousTop);
   }
 
   private _logLine(entry: LogEntry): HTMLElement {
@@ -2620,7 +2594,7 @@ export class WorkbenchUI {
     if (snapshot.apiTesting) this._apiStatus.classList.add('is-testing');
     else if (snapshot.apiOk) this._apiStatus.classList.add('is-ok');
     else if (snapshot.apiFail) this._apiStatus.classList.add('is-fail');
-    const testBtn = this._panel?.querySelector<HTMLButtonElement>('[data-action="test-api"]');
+    const testBtn = this._apiStatus.parentElement?.querySelector<HTMLButtonElement>('[data-action="test-api"]');
     if (testBtn) testBtn.disabled = snapshot.apiTesting;
   }
 
@@ -2634,23 +2608,17 @@ export class WorkbenchUI {
   }
 
   private _populateSettings(config: UserConfig): void {
-    for (const [field, input] of this._fields) {
-      const raw = (config as unknown as Record<string, unknown>)[field];
-      const tag = input.tagName.toLowerCase();
-      if (tag === 'input') {
-        const element = input as HTMLInputElement;
-        if (element.type === 'checkbox') {
-          element.checked = Boolean(raw);
-        } else {
-          element.value = raw === null || raw === undefined ? '' : String(raw);
-        }
-      } else if (tag === 'select') {
-        const element = input as HTMLSelectElement;
-        element.value = raw === null || raw === undefined ? '' : String(raw);
-      } else {
-        (input as HTMLTextAreaElement).value =
-          raw === null || raw === undefined ? '' : String(raw);
-      }
+    this._settingsConfig = { ...config };
+    this._fillSettings(config);
+  }
+
+  private _fillSettings(config: UserConfig, fields: Iterable<string> = this._fields.keys()): void {
+    for (const field of fields) {
+      const input = this._fields.get(field);
+      if (!input) continue;
+      const raw = config[field as keyof UserConfig];
+      if (input.type === 'checkbox') (input as HTMLInputElement).checked = Boolean(raw);
+      else input.value = String(raw ?? '');
     }
     this._renderGroupBadges(config);
     this._syncSpeechFieldVisibility();
@@ -2754,6 +2722,7 @@ export class WorkbenchUI {
 
   /** 未保存更改提示（粘性底部操作栏）。 */
   private _syncDirtyHint(): void {
+    if (this._discardBtn) this._discardBtn.hidden = !this._settingsDirty;
     if (!this._dirtyHint) return;
     this._dirtyHint.hidden = !this._settingsDirty;
     this._dirtyHint.classList.toggle('is-dirty', this._settingsDirty);
@@ -2828,19 +2797,9 @@ export class WorkbenchUI {
   }
 
   private _applyConfigPatch(patch: Partial<UserConfig>, note: string): void {
-    const current = this._collectSettings();
-    const result = this._runner.updateConfig({ ...current, ...patch });
-    if (!result.ok) {
-      this._showFormError(result.error ?? '预设应用失败');
-      this._toastMessage(result.error ?? '预设应用失败', 'error');
-      return;
-    }
-    this._settingsDirty = false;
-    this._syncDirtyHint();
-    this._populateSettings(this._runner.snapshot().config);
+    this._fillSettings({ ...this._collectSettings(), ...patch }, Object.keys(patch));
     this._showFormError('');
     this._showFormNote(note);
-    this._toastMessage(note, 'success');
   }
 
   private _originChanged(prevUrl: string | undefined, nextUrl: string | undefined): boolean {
@@ -3147,6 +3106,17 @@ export class WorkbenchUI {
         this._render(this._runner.snapshot());
         this._toastMessage('日志已清空', 'success');
         break;
+      case 'discard-config':
+        this._settingsDirty = false;
+        this._syncDirtyHint();
+        this._resetModelList();
+        this._populateSettings(this._runner.snapshot().config);
+        this._showFormError('');
+        this._showFormNote('');
+        if (this._importArea) this._importArea.value = '';
+        if (this._importBox) this._importBox.hidden = true;
+        this._toast?.classList.remove('is-visible');
+        break;
       case 'save-config':
         this._saveSettings();
         break;
@@ -3203,6 +3173,18 @@ export class WorkbenchUI {
   private _onPanelsChange(event: Event): void {
     const target = event.target as HTMLInputElement | HTMLSelectElement | null;
     if (!target || !this._snapshot) return;
+    if (target.dataset.role === 'dark-mode') {
+      if (event.type === 'change') {
+        this._layout.darkMode = (target as HTMLInputElement).checked;
+        this._host?.toggleAttribute('data-dark', this._layout.darkMode);
+        this._saveLayout();
+      }
+      return;
+    }
+    if (!this._settingsDirty && target.closest('[data-panel="settings"]')) {
+      this._settingsDirty = true;
+      this._syncDirtyHint();
+    }
     const taskCheck = target.dataset.taskCheck;
     if (taskCheck) {
       const checked = Boolean((target as HTMLInputElement).checked);
@@ -3214,9 +3196,6 @@ export class WorkbenchUI {
       const checked = Boolean((target as HTMLInputElement).checked);
       const ids = this._visibleTasks(this._snapshot)
         .filter((task) => unitKeyOf(task) === unitCheck)
-        .filter(
-          (task) => !(this._snapshot!.excludeUngraded && task.is_scored === false),
-        )
         .map((task) => String(task.id));
       if (ids.length) {
         this._runSync(() => this._runner.setSelection(ids, checked));
@@ -3224,6 +3203,7 @@ export class WorkbenchUI {
       return;
     }
     const role = target.dataset.role;
+    if (target.tagName === 'SELECT' && event.type === 'input' && target.closest('[data-panel="settings"]')) return;
     if (role === 'task-search') {
       this._query = target.value;
       this._renderTasks(this._snapshot);
@@ -3240,7 +3220,7 @@ export class WorkbenchUI {
       return;
     }
     if (role === 'model-list') {
-      this._applyModelSelection(target.value);
+      if (target.value) this._applyConfigPatch({ model: target.value }, `已选择模型 ${target.value}`);
       return;
     }
     if (role === 'ai-preset') {
@@ -3261,8 +3241,9 @@ export class WorkbenchUI {
     }
     if (role === 'log-filter') {
       this._logFilter = (target.value as LogLevel | 'all') ?? 'all';
-      this._autoScroll = true;
-      this._logSignature = '';
+      if (this._jumpToLatest) this._jumpToLatest.hidden = true;
+      this._logView?.replaceChildren();
+      this._renderedLogs = [];
       this._renderLogs(this._snapshot);
     }
   }
@@ -3277,8 +3258,10 @@ export class WorkbenchUI {
     for (const [key, panel] of this._tabPanels) {
       panel.hidden = key !== tab;
     }
-    if (tab === 'settings' && !this._settingsDirty && this._snapshot) {
-      this._populateSettings(this._snapshot.config);
+    // 自动切页由当前渲染周期接着更新，手动切页则补齐后台积累的变化。
+    if (persist && this._snapshot) {
+      if (tab === 'logs') this._renderLogs(this._snapshot);
+      if (tab === 'tasks') this._renderTasks(this._snapshot);
     }
     if (persist) this._saveLayout();
   }
@@ -3398,23 +3381,6 @@ export class WorkbenchUI {
       select.hidden = true;
     }
     if (this._modelListRow) this._modelListRow.hidden = true;
-  }
-
-  /** 选中已拉取的模型：回填输入框并立即保存生效。 */
-  private _applyModelSelection(model: string): void {
-    if (!model) return;
-    const input = this._fields.get('model');
-    if (input) input.value = model;
-    const result = this._runner.updateConfig(this._collectSettings());
-    if (!result.ok) {
-      this._toastMessage(result.error ?? '模型选择保存失败', 'error');
-      return;
-    }
-    this._settingsDirty = false;
-    this._syncDirtyHint();
-    this._showFormError('');
-    this._showFormNote(`已选择模型 ${model}`);
-    this._toastMessage(`已选择模型 ${model}`, 'success');
   }
 
   private async _copyLogs(): Promise<void> {
@@ -3563,6 +3529,7 @@ export class WorkbenchUI {
       y: number(record?.y, fallback.y),
       collapsed: record?.collapsed === true,
       hidden: record?.hidden === true,
+      darkMode: record?.darkMode === true,
       activeTab,
       workMode,
       studyMinutes,
@@ -3576,6 +3543,7 @@ export class WorkbenchUI {
       y: Math.round(this._layout.y),
       collapsed: this._layout.collapsed,
       hidden: this._layout.hidden,
+      darkMode: this._layout.darkMode,
       activeTab: this._layout.activeTab,
       workMode: this._layout.workMode,
       studyMinutes: this._layout.studyMinutes,
@@ -3622,7 +3590,6 @@ export class WorkbenchUI {
     }
     // 展开 / 折叠会改变面板宽度：立刻重新钳制，保证面板完整留在可视窗口内。
     this._clampPosition();
-    this._applyPosition();
   }
 
   private _measure(): { width: number; height: number } {
@@ -3644,8 +3611,8 @@ export class WorkbenchUI {
     };
   }
 
-  private _clampPosition(): void {
-    const { width, height } = this._measure();
+  private _clampPosition(size = this._measure()): void {
+    const { width, height } = size;
     const viewportWidth =
       this._win?.innerWidth || this._doc?.documentElement?.clientWidth || 1024;
     const viewportHeight =
@@ -3654,7 +3621,7 @@ export class WorkbenchUI {
     const maxY = Math.max(8, viewportHeight - height - 12);
     this._layout.x = Math.min(Math.max(8, this._layout.x), maxX);
     this._layout.y = Math.min(Math.max(8, this._layout.y), maxY);
-    this._applyPosition();
+    if (!this._dragCleanup) this._applyPosition();
   }
 
   private _onResize = (): void => {
@@ -3662,7 +3629,7 @@ export class WorkbenchUI {
     this._saveLayout();
   };
 
-  private async _attachDrag(): Promise<void> {
+  private _attachDrag(): void {
     const panel = this._panel;
     const header = panel?.querySelector<HTMLElement>('[data-role="drag-handle"]');
     const win = this._win;
@@ -3671,12 +3638,20 @@ export class WorkbenchUI {
     const onPointerDown = (event: Event): void => {
       const target = event.target as HTMLElement | null;
       if (target?.closest('button, input, select, textarea, a')) return;
+      if (this._dragCleanup) return;
+      const size = this._measure();
       const pointer = event as MouseEvent;
       const startX = Number(pointer.clientX) || 0;
       const startY = Number(pointer.clientY) || 0;
       const originX = this._layout.x;
       const originY = this._layout.y;
       let moved = false;
+      let frame = 0;
+      const paint = (): void => {
+        frame = 0;
+        if (this._host) this._host.style.transform =
+          `translate3d(${this._layout.x - originX}px, ${this._layout.y - originY}px, 0)`;
+      };
 
       const onMove = (moveEvent: Event): void => {
         const move = moveEvent as MouseEvent;
@@ -3686,15 +3661,22 @@ export class WorkbenchUI {
         moved = true;
         this._layout.x = originX + dx;
         this._layout.y = originY + dy;
-        this._clampPosition();
+        this._clampPosition(size);
+        if (!frame) frame = win.requestAnimationFrame(paint);
         move.preventDefault?.();
       };
 
       const cleanup = (): void => {
         win.removeEventListener('pointermove', onMove);
         win.removeEventListener('pointerup', onUp);
+        win.removeEventListener('pointercancel', onUp);
+        if (frame) win.cancelAnimationFrame(frame);
         this._dragCleanup = null;
-        if (moved) this._saveLayout();
+        if (moved) {
+          this._host?.style.removeProperty('transform');
+          this._applyPosition();
+          this._saveLayout();
+        }
       };
       const onUp = (): void => {
         cleanup();
@@ -3702,6 +3684,7 @@ export class WorkbenchUI {
 
       win.addEventListener('pointermove', onMove);
       win.addEventListener('pointerup', onUp);
+      win.addEventListener('pointercancel', onUp);
       this._dragCleanup = cleanup;
       pointer.preventDefault?.();
     };
