@@ -506,7 +506,12 @@ export async function runRolePlay(
     if (mic.pushRolePlayBuffers) mic.pushRolePlayBuffers(decoded);
     mic.arm(true);
     const activeSeat = first(root, ROLE_SEAT_SELECTORS, win) ?? seat;
-    safeClick(activeSeat, win) || jsMouseClick(activeSeat, win);
+    const recordIcon = first(activeSeat, [':scope > svg'], win);
+    if (recordIcon) {
+      jsMouseClick(recordIcon, win);
+    } else {
+      safeClick(activeSeat, win) || jsMouseClick(activeSeat, win);
+    }
 
     const timeout = deps.rolePlayTimeoutMs ?? clamp(recordTimeMs * 2 + 60000, 90000, 600000);
     for (;;) {

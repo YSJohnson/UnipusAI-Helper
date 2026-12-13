@@ -1527,12 +1527,15 @@ describe('media and speaking solvers', () => {
     expect(mic.armed).toBe(false);
   });
 
-  it('answers role-play from React fiber original audio and cleans the queue', async () => {
+  it.each([
+    ['container', '<button class="record-seat">record</button>', '.record-seat'],
+    ['nested icon', '<div class="record-seat"><svg></svg></div>', '.record-seat svg'],
+  ])('starts role-play through the %s and cleans the queue', async (_kind, control, selector) => {
     const { win, doc } = createWindow(`
       <div class="layoutBody-container"><div class="role-play-wrapper">
         <div class="role-list"><label class="label">A. Speaker A</label></div>
         <div class="role-reply">
-          <button class="record-seat">record</button>
+          ${control}
           <div class="list-item-review"><div class="score">80</div></div>
           <div class="list-item-review"><div class="score">82</div></div>
         </div>
@@ -1607,6 +1610,10 @@ describe('media and speaking solvers', () => {
       }),
     };
     (win as unknown as { __ucRec: typeof mic }).__ucRec = mic;
+    const starts: number[] = [];
+    doc.querySelector(selector)!.addEventListener('click', () => {
+      starts.push(mic.armed ? mic.rolePlayQueue.length : 0);
+    });
     const outcome = await solveRolePlay(
       {
         number: 1,
@@ -1624,6 +1631,7 @@ describe('media and speaking solvers', () => {
       },
     );
     expect(outcome).toBe(true);
+    expect(starts).toEqual([2]);
     expect(pushed[0]).toHaveLength(2);
     expect(mic.rolePlayQueue).toHaveLength(0);
     expect(mic.armed).toBe(false);
@@ -2061,20 +2069,30 @@ describe('v2 orchestration regressions', () => {
     { mode: 'normal', autoSubmit: false, clicks: 0 },
     { mode: 'skip', autoSubmit: true, clicks: 0 },
     { mode: 'vocabulary', autoSubmit: true, clicks: 0 },
+    { mode: 'role-play', autoSubmit: true, clicks: 1 },
+    { mode: 'role-play', autoSubmit: false, clicks: 0 },
+    { mode: 'role-play without footer', autoSubmit: true, clicks: 0 },
+    { mode: 'role-play disabled footer', autoSubmit: true, clicks: 0 },
   ])('submits completed recording pages according to $mode / autoSubmit=$autoSubmit', async ({ mode, autoSubmit, clicks }) => {
+    const rolePlay = mode.startsWith('role-play');
     const { win, doc } = createWindow(`
-      ${mode === 'vocabulary' ? vocabularyCardsHtml(['word']) : `
+      ${rolePlay ? '<div class="layoutBody-container"><div class="role-play-wrapper"></div></div>' :
+        mode === 'vocabulary' ? vocabularyCardsHtml(['word']) : `
         <div class="layoutBody-container"><div class="oral-study-sentence">
           <div class="component-htmlview">Confucian classics</div>
           <div class="record-button-group"><button class="record-icon button-record"></button></div>
         </div></div>`}
-      <button class="submit-btn">提交</button>
+      ${mode === 'role-play without footer' ? '' : rolePlay ? `
+        <footer class="ant-layout-footer"><div class="question-common-course-page">
+          <a class="btn" id="submit" ${mode === 'role-play disabled footer' ? 'aria-disabled="true"' : ''}>提 交</a>
+        </div></footer>` : '<button class="submit-btn" id="submit">提交</button>'}
     `);
+    const button = doc.querySelector('#submit');
     const submit = vi.fn(() => {
-      doc.querySelector('.submit-btn')!.remove();
+      button?.remove();
       doc.body.insertAdjacentHTML('beforeend', '<p>答题小结 共1道题，已作答1道</p><footer>提交平均分：95</footer>');
     });
-    doc.querySelector('.submit-btn')!.addEventListener('click', submit);
+    button?.addEventListener('click', submit);
     const runner = orchestrator(win, {
       config: baseConfig({ auto_submit: autoSubmit, skip_record_mode: mode === 'skip' ? 'all' : 'off' }),
       media: { solveRecordQuestion: async () => 'done' },

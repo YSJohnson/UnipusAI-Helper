@@ -1529,8 +1529,13 @@ export class TaskOrchestrator {
         textQuestionsToAnswer,
         recordQuestions,
       );
-      const needsRecordSubmit = recordQuestions.length > 0 && !sawSkippedRecord &&
-        !selfSubmittingOnly && Boolean(findVisibleSubmitButton(doc));
+      const recordSubmitButton = recordQuestions.length > 0 && !sawSkippedRecord
+        ? findVisibleSubmitButton(doc)
+        : null;
+      const rolePlayNeedsSubmit = recordSubmitButton !== null &&
+        !this._isQuizButtonDisabled(recordSubmitButton) &&
+        recordQuestions.some((question) => question.record_items?.some((item) => item.role_play === true));
+      const needsRecordSubmit = recordSubmitButton !== null && (!selfSubmittingOnly || rolePlayNeedsSubmit);
       const selfSubmittingPage =
         textQuestionsToAnswer.length > 0 &&
         textQuestionsToAnswer.every((question) =>
@@ -1627,7 +1632,7 @@ export class TaskOrchestrator {
           this._log('未找到提交按钮，保留任务为未完成', 'error');
           return { outcome: 'error', reason: '未找到提交按钮', pages, question_types: questionTypes };
         }
-      } else if (selfSubmittingOnly) {
+      } else if (selfSubmittingOnly && !needsRecordSubmit && !sawSkippedRecord) {
         this._log('本页录音已逐条上传/评分，无需点击提交');
       }
 
@@ -1791,7 +1796,7 @@ export class TaskOrchestrator {
     return true;
   }
 
-  /** 纯自提交录音页：vocab / role_play / ORAL_ALOUD，逐条上传评分，无需点「提交」。 */
+  /** 逐条上传评分的录音页；角色扮演有可用提交按钮时仍需整页提交。 */
   private _isSelfSubmittingRecordPage(
     textQuestions: readonly Question[],
     recordQuestions: readonly Question[],
