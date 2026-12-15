@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "UnipusAI-Helper 官方网站 —— 浏览器原生自动化工作台",
+  "description": "UnipusAI-Helper 官方网站（U 校园 AI 版自动化学习助手）",
   "scripts": {
     "dev": "node scripts/run-vite.mjs dev",
     "build": "node scripts/run-vite.mjs build",

@@ -2,29 +2,39 @@ name: 问题反馈 / 教材题型适配 / 优化建议
 description: 报告 Bug、投稿暂不适配的教材题型，或提优化建议。
 body:
   - type: dropdown
+    id: edition
+    attributes:
+      label: "1. 使用的版本形态（必填）"
+      options:
+        - "油猴脚本版（Tampermonkey / ScriptCat）"
+        - "Python 桌面版"
+    validations:
+      required: true
+
+  - type: dropdown
     id: problem_type
     attributes:
-      label: "1. 遇到什么问题（必填）"
+      label: "1.1 遇到什么问题（必填）"
       options:
-        - "Bug：程序报错 / 崩溃 / 卡住不动 / 登录失败 / 界面异常"
+        - "Bug：脚本报错 / 卡住不动 / 登录识别失败 / 界面异常"
         - "题型没适配：某类题被跳过、答错、填不进去或提交失败"
         - "Bug 和题型不适配都有"
-        - "脚本优化建议：功能想法、速度 / 稳定性 / 界面体验改进"
-        - "使用与配置问题：安装依赖、config.json 怎么填、命令怎么跑"
+        - "优化建议：功能想法、速度 / 稳定性 / 界面体验改进"
+        - "使用与配置问题：脚本安装、跨源授权、大模型/语音配置、环境依赖等"
     validations:
       required: true
 
   - type: textarea
     id: problem_detail
     attributes:
-      label: "1.1 具体说明（必填）"
+      label: "1.2 具体说明（必填）"
     validations:
       required: true
 
   - type: dropdown
     id: reproduce_rate
     attributes:
-      label: "1.2 复现情况（选填）"
+      label: "1.3 复现情况（选填）"
       options:
         - "每次都能复现"
         - "偶尔出现，重复几次才遇到"
@@ -52,8 +62,9 @@ body:
   - type: textarea
     id: logs
     attributes:
-      label: "3. 报错与日志（选填）"
-      placeholder: 贴报错前后 20 行（去掉账号和 api_key）
+      label: "3. 报错日志与页面结构快照（选填）"
+      description: "油猴版建议在工作台「日志」页点击「导出」和「导出结构」（已自动脱敏）并直接拖入附件，或粘贴报错前后 20 行。"
+      placeholder: 贴报错前后 20 行（注意去除账号和 api_key）
       render: shell
     validations:
       required: false
@@ -61,8 +72,8 @@ body:
   - type: input
     id: script_version
     attributes:
-      label: "3.1 脚本版本（选填）"
-      placeholder: v3.8.0
+      label: "3.1 脚本版本号与浏览器（选填）"
+      placeholder: 例如：Userscript v1.0.0-rc.1（Edge + Tampermonkey）或 Desktop v3.9.23
     validations:
       required: false
 

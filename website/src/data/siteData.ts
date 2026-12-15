@@ -5,8 +5,8 @@
 
 export const site = {
   name: 'UnipusAI-Helper',
-  version: 'v0.2.0',
-  versionLabel: 'v0.2.0 Beta',
+  version: 'v1.0.0-rc.1',
+  versionLabel: 'v1.0.0-rc.1',
   desktopVersion: 'v3.9.23',
   license: 'AGPLv3',
   repoUrl: 'https://github.com/YSJohnson/UnipusAI-Helper',
@@ -36,12 +36,12 @@ export const navItems = [
 ] as const;
 
 export const heroCopy = {
-  status: 'Userscript v0.2.0',
+  status: 'Userscript v1.0.0-rc.1',
   titleLineOne: 'UnipusAI-Helper',
   titleLineTwoBefore: 'U 校园全自动',
   titleGradient: '学习助手',
   titleLineTwoAfter: '',
-  subtitle: '官方答案直填、AI 作答与虚拟麦克风跟读，装上油猴脚本，打开网页即刻运行。',
+  subtitle: '把繁琐的题目交给它，把时间还给自己。',
   primaryCta: '一键安装 (.user.js)',
   secondaryCta: '安装指南',
 } as const;
@@ -54,13 +54,8 @@ export interface ReadmeBadge {
 
 export const readmeBadges: readonly ReadmeBadge[] = [
   {
-    alt: 'Userscript v0.2.0 Beta',
-    src: 'https://img.shields.io/badge/userscript-v0.2.0%20Beta-007AFF',
-    href: site.releasesUrl,
-  },
-  {
-    alt: 'Desktop v3.9.23',
-    src: 'https://img.shields.io/badge/desktop-v3.9.23-2561C7',
+    alt: 'Userscript v1.0.0-rc.1',
+    src: 'https://img.shields.io/badge/userscript-v1.0.0--rc.1-007AFF',
     href: site.releasesUrl,
   },
   {
@@ -191,8 +186,8 @@ export interface ComparisonRow {
 export const comparisonRows: ComparisonRow[] = [
   {
     label: '定位',
-    js: '未来主线，零门槛',
-    python: '过渡期同步维护',
+    js: '唯一主线，零门槛',
+    python: '维护模式（离线语音专用）',
   },
   {
     label: '环境',
@@ -235,7 +230,14 @@ export const questionCategories: QuestionCategory[] = [
     id: 'objective',
     label: '客观选择与判断',
     strategy: '自动解析并点击作答',
-    items: ['单选', '多选', '判断', '独立单元测试'],
+    items: [
+      '单选',
+      '多选',
+      '判断 / 判断改错',
+      '听力 / 视频选择',
+      '词汇测试',
+      '独立单元测试 / iTest',
+    ],
   },
   {
     id: 'fill',
@@ -243,10 +245,12 @@ export const questionCategories: QuestionCategory[] = [
     strategy: '结合上下文分批作答',
     items: [
       '普通填空',
+      '听力填空 / 听写',
       '选词填空',
-      '下拉填空',
-      '首字母搭配填空',
+      '下拉 / 图片下拉',
+      '首字母填空',
       '中文括注填空',
+      '词汇闪卡',
     ],
   },
   {
@@ -254,7 +258,7 @@ export const questionCategories: QuestionCategory[] = [
     label: '匹配与排序',
     strategy: '识别关系并拖拽排序',
     items: [
-      '人物信息匹配',
+      '人物 / 信息匹配',
       '段落信息匹配',
       '拖拽排序',
       'React Flow 连线匹配',
@@ -266,11 +270,13 @@ export const questionCategories: QuestionCategory[] = [
     strategy: '生成答案并写入页面',
     items: [
       '阅读问答',
+      'My Voice 文本回答',
       '翻译',
       '写作',
       '看视频写 Summary',
       '讨论区发帖',
-      '自评量表 / 清单',
+      '量表 / 滑块 / 星级自评',
+      '自评清单',
     ],
   },
   {
@@ -278,11 +284,13 @@ export const questionCategories: QuestionCategory[] = [
     label: '音视频与口语录音',
     strategy: '原声直注与多模态',
     items: [
-      '纯音视频学习',
-      '词汇卡 / 句子 / 段落跟读',
-      '主观口语录音',
+      '音视频学习与弹窗题',
+      '词汇 / 句子 / 段落跟读',
+      '视频逐句配音',
+      '对话挖空口语',
       '角色扮演',
-      '分页 / 带图口语题',
+      '开放 / 限时自主口语',
+      '带图口语',
     ],
   },
 ];

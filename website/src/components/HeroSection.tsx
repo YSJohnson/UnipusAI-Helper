@@ -98,9 +98,9 @@ export function HeroSection({ onNavigate }: HeroSectionProps) {
               transition={{ duration: 0.48, delay: 0.1, ease: EASE }}
               className="mt-4 max-w-[430px] text-[15.5px] leading-[1.68] text-[#475569] sm:mt-5 sm:text-[17px]"
             >
-              官方答案直填、AI 作答与虚拟麦克风跟读，
+              把繁琐的题目交给它，
               <br className="hidden sm:inline" />
-              装上油猴脚本，打开网页即刻运行。
+              把时间还给自己。
             </motion.p>
 
             <motion.div

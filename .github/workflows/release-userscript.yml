@@ -13,6 +13,11 @@ on:
         description: "可选：指定 Release Tag（留空则自动使用 userscript-v<package.json version>）"
         required: false
         type: string
+      overwrite_asset:
+        description: "覆盖已存在 Release 的脚本附件（注意：会清零该附件的 GitHub 下载量）"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -61,6 +66,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           INPUT_TAG: ${{ inputs.tag }}
+          OVERWRITE_ASSET: ${{ inputs.overwrite_asset || false }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
           APP_VERSION=$(node -p "require('./userscript/package.json').version")
@@ -83,8 +90,17 @@ jobs:
           fi
 
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            echo "Release ${TAG} exists; uploading updated unipus-ai-helper.user.js..."
-            gh release upload "${TAG}" dist/unipus-ai-helper.user.js --clobber
+            if [ "${EVENT_NAME}" != "workflow_dispatch" ]; then
+              echo "Release ${TAG} already exists; skipping release update on push."
+              echo "Bump userscript/package.json version to publish a new release, or trigger workflow_dispatch manually."
+              exit 0
+            fi
+            if [ "${OVERWRITE_ASSET}" = "true" ]; then
+              echo "Release ${TAG} exists; overwrite_asset=true specified, uploading updated unipus-ai-helper.user.js..."
+              gh release upload "${TAG}" dist/unipus-ai-helper.user.js --clobber
+            else
+              echo "Release ${TAG} already exists; keeping existing asset to preserve GitHub download_count."
+            fi
             if [ "${HAS_NOTES}" = "true" ]; then
               echo "Updating release notes for ${TAG} from CHANGELOG.md..."
               gh release edit "${TAG}" \

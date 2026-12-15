@@ -17,7 +17,7 @@ export const USERSCRIPT_BANNER = `// ==UserScript==
 // @name         UnipusAI-Helper (U校园 AI 版全功能助手)
 // @namespace    https://github.com/YSJohnson/UnipusAI-Helper
 // @version      ${appVersion}
-// @description  轻量级 U 校园 AI 版油猴/脚本猫自动化学习助手：支持双代播放器(course-v2/v3)、官方答案接口、OpenAI 兼容大模型、全题型自动作答、虚拟麦克风口语注入、目标正确率控分与磨砂悬浮工作台。
+// @description  U 校园 AI 版自动化学习助手：支持双代播放器(course-v2/v3)、官方答案接口、OpenAI 兼容大模型、全题型自动作答、虚拟麦克风口语注入、学习时长模式与悬浮工作台。
 // @author       YSJohnson
 // @license      AGPL-3.0-or-later
 // @homepageURL  https://github.com/YSJohnson/UnipusAI-Helper
