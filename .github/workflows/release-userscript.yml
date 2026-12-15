@@ -151,7 +151,28 @@ jobs:
           trap 'rm -rf "${STAGE_DIR}"' EXIT
 
           cp dist/unipus-ai-helper.readable.user.js "${STAGE_DIR}/unipus-ai-helper.user.js"
-          cp README.md "${STAGE_DIR}/README.md"
+          STAGE_README="${STAGE_DIR}/README.md" REPO="${GITHUB_REPOSITORY}" node -e '
+            const fs = require("node:fs");
+            const repo = process.env.REPO;
+            const imgBase = `https://cdn.jsdelivr.net/gh/${repo}@main/`;
+            const blobBase = `https://github.com/${repo}/blob/main/`;
+            const isRel = (u) => u && !/^(https?:\/\/|#|mailto:|data:)/i.test(u);
+            const norm = (u) => u.replace(/^\.\//, "");
+            let md = fs.readFileSync("README.md", "utf8");
+            md = md.replace(/(<img\b[^>]*?\bsrc=["\x27])([^"\x27]+)(["\x27])/gi, (m, a, u, b) =>
+              isRel(u) ? `${a}${imgBase}${norm(u)}${b}` : m
+            );
+            md = md.replace(/(!\[[^\]]*\]\()([^)\s]+)(\))/g, (m, a, u, b) =>
+              isRel(u) ? `${a}${imgBase}${norm(u)}${b}` : m
+            );
+            md = md.replace(/(<a\b[^>]*?\bhref=["\x27])([^"\x27]+)(["\x27])/gi, (m, a, u, b) =>
+              isRel(u) ? `${a}${blobBase}${norm(u)}${b}` : m
+            );
+            md = md.replace(/((?<!!)\[[^\]]+\]\()([^)\s]+)(\))/g, (m, a, u, b) =>
+              isRel(u) ? `${a}${blobBase}${norm(u)}${b}` : m
+            );
+            fs.writeFileSync(process.env.STAGE_README, md, "utf8");
+          '
 
           if git ls-remote --exit-code --heads origin "${DIST_BRANCH}" >/dev/null 2>&1; then
             git fetch --depth=1 origin "${DIST_BRANCH}"
