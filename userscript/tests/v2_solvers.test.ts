@@ -2821,6 +2821,49 @@ describe('mediaSolvers · round-5 regressions', () => {
     expect(logs).toContain('   视频首次播放被拒绝，进入停滞自愈重试');
     expect(logs).toContain('   视频播放完成');
   });
+
+  it('keeps waiting when duration metadata loads after playback starts (mixed page)', async () => {
+    const { doc, video, state } = makeVideo(`
+      <div class="layoutBody-container"><video src="https://cdn/v.mp4"></video></div>
+    `);
+    const meta = { duration: 0 };
+    Object.defineProperty(video, 'duration', {
+      configurable: true,
+      get: () => meta.duration,
+    });
+    Object.defineProperty(video, 'playbackRate', {
+      configurable: true,
+      get: () => 2,
+      set: () => undefined,
+    });
+    video.play = async () => undefined;
+    const clock = fakeClock();
+    let ticks = 0;
+    const logs: string[] = [];
+    const result = await solveVideoQuestion(
+      {
+        number: 1,
+        text: '',
+        q_type: QuestionType.VIDEO,
+        element: doc.querySelector('.layoutBody-container'),
+      },
+      {
+        now: clock.now,
+        log: (m) => logs.push(m),
+        sleepFn: async (ms: number) => {
+          await clock.sleepFn(ms);
+          ticks += 1;
+          // 元数据 2s 后才就绪：旧实现会在 60s 兜底处误判超时。
+          if (ticks === 4) meta.duration = 200;
+          state.current = Math.min(200, state.current + 1);
+          if (state.current >= 200) state.ended = true;
+        },
+      },
+    );
+    expect(result).toBe(true);
+    expect(logs).toContain('   视频播放完成');
+    expect(logs.some((line) => line.includes('视频时长 200s'))).toBe(true);
+  });
 });
 
 describe('_waitMyVoiceUpload · round-5 regressions', () => {
