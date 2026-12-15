@@ -29,6 +29,8 @@ import { resetGmMemoryForTest, setGmAdapterForTest } from '../src/core/gm';
 
 const BUNDLE_PATH = path.resolve(__dirname, '../../dist/unipus-ai-helper.user.js');
 const BUNDLE_CODE = readFileSync(BUNDLE_PATH, 'utf8');
+const READABLE_BUNDLE_PATH = path.resolve(__dirname, '../../dist/unipus-ai-helper.readable.user.js');
+const READABLE_BUNDLE_CODE = readFileSync(READABLE_BUNDLE_PATH, 'utf8');
 
 const TOP_URL = 'https://ucloud.unipus.cn/app/cmgt/resource-detail/20000980824';
 const IFRAME_URL = 'https://ipub.unipus.cn/book/1';
@@ -292,6 +294,26 @@ describe('dist/unipus-ai-helper.user.js · 语法合法性', () => {
   it('compiles without syntax errors', () => {
     expect(() => new Script(BUNDLE_CODE, { filename: 'unipus-ai-helper.user.js' })).not.toThrow();
     expect(() => new Function(BUNDLE_CODE)).not.toThrow();
+  });
+});
+
+describe('dist/unipus-ai-helper.readable.user.js · 第三方脚本站分发包', () => {
+  it('has valid metadata without external update/download URLs and stays under 2 MiB', () => {
+    expect(READABLE_BUNDLE_CODE.startsWith('// ==UserScript==')).toBe(true);
+    expect(READABLE_BUNDLE_CODE).toContain('// ==/UserScript==');
+    expect(READABLE_BUNDLE_CODE.match(/^\/\/ @version\s+(\S+)\s*$/m)?.[1]).toBe(version);
+    expect(READABLE_BUNDLE_CODE).toMatch(/^\/\/ @license\s+AGPL-3\.0-or-later\s*$/m);
+    expect(/^\/\/ @downloadURL\b/m.test(READABLE_BUNDLE_CODE)).toBe(false);
+    expect(/^\/\/ @updateURL\b/m.test(READABLE_BUNDLE_CODE)).toBe(false);
+    // Greasy Fork 要求未压缩可读源码且单文件不超过 2 MiB
+    expect(READABLE_BUNDLE_CODE.split('\n').length).toBeGreaterThan(200);
+    expect(Buffer.byteLength(READABLE_BUNDLE_CODE, 'utf8')).toBeLessThan(2 * 1024 * 1024);
+  });
+
+  it('compiles without syntax errors', () => {
+    expect(
+      () => new Script(READABLE_BUNDLE_CODE, { filename: 'unipus-ai-helper.readable.user.js' }),
+    ).not.toThrow();
   });
 });
 
