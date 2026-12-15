@@ -1810,6 +1810,62 @@ describe('media and speaking solvers', () => {
     expect(outcome).toBe('skipped_no_ai');
   });
 
+  it.each([true, false])('handles a timed personal speaking task (auto recording: %s)', async (startsRecording) => {
+    const { win, doc } = createWindow(`
+      <div class="layout-direction-container">
+        You will have 45 seconds to prepare and one minute to talk about it.
+      </div>
+      <div class="layoutBody-container has-reply"><div class="question-common-abs-reply">
+        <div class="p-oral-personal-state">
+          <div class="oral-personal-state-sentence-container">
+            <div class="component-htmlview">Talk about why you chose your major.</div>
+          </div>
+          <div class="p-oral-personal-state-flow-wrapper"><div class="button-start">start</div></div>
+        </div>
+      </div></div>
+    `);
+    const parser = new V2QuestionParser({ win });
+    const [question] = parser.parseAll(doc);
+    expect(parser.incomplete).toBe(false);
+    expect(question).toMatchObject({
+      q_type: QuestionType.RECORD,
+      speaking_intent: 'answer',
+      record_items: [{ prompt: 'Talk about why you chose your major.' }],
+    });
+    const root = question.element!;
+    const mic = fakeVirtualMic();
+    (win as unknown as { __ucRec: unknown }).__ucRec = mic;
+    const start = vi.fn(() => {
+      expect(mic.armed).toBe(true);
+      root.innerHTML = '<div class="count-down-time">00:45</div>';
+    });
+    root.querySelector('.button-start')!.addEventListener('click', start);
+    const stop = vi.fn(() => {
+      root.innerHTML = '<span class="score_layout">90</span>';
+    });
+    const clock = fakeClock();
+    const loadAudioBytes = vi.fn(async (_bytes: unknown, _pad: number, _maxSeconds: number) =>
+      ({ ok: true, dur: 1.8, srcDur: 1.8 }));
+    mic.loadAudioBytes = loadAudioBytes;
+    expect(await solveRecordQuestion(question, {
+      win, now: clock.now, oralTimeoutMs: 50000,
+      aiClient: { ask: async () => 'I chose engineering because I enjoy solving problems.' },
+      synthesizer: { synthesize: async () => new Uint8Array([1]).buffer },
+      sleepFn: (ms) => clock.sleepFn(ms, () => {
+        if (startsRecording && clock.now() === 48000) {
+          root.innerHTML = '<button class="button-record"><svg><rect fill="currentColor"/></svg></button>';
+          root.querySelector('button')!.addEventListener('click', stop);
+        }
+      }),
+    })).toBe(startsRecording ? 'done' : 'failed');
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(stop).toHaveBeenCalledTimes(startsRecording ? 1 : 0);
+    expect(loadAudioBytes).toHaveBeenCalledTimes(1);
+    expect(loadAudioBytes.mock.calls[0][2]).toBeGreaterThan(45);
+    expect(loadAudioBytes.mock.calls[0][2]).toBeLessThan(60);
+    expect(mic.armed).toBe(false);
+  });
+
   it('uses the personal speaking prompt for script generation instead of reading the recorder text', async () => {
     const { win, doc } = createWindow(`
       <div class="p-oral-personal-state"><div class="oral-personal-state-wrapper">

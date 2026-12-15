@@ -1166,7 +1166,11 @@ export async function solveRecordItems(
   const win = resolveWin(deps);
   const root = question.element;
   if (!root) return 'failed';
-  const buttons = queryAll(root, RECORD_BUTTON_SELECTOR, win);
+  const recordButtons = queryAll(root, RECORD_BUTTON_SELECTOR, win);
+  const timedStart = !recordButtons.length && root.matches('.p-oral-personal-state')
+    ? first(root, ['.p-oral-personal-state-flow-wrapper .button-start'], win)
+    : null;
+  const buttons = timedStart ? [timedStart] : recordButtons;
   if (!buttons.length) return 'failed';
   const items = recordItems(question);
 
@@ -1393,7 +1397,8 @@ export async function solveRecordItems(
     const target = targets[index];
     const button = target.button;
     const item = target.item;
-    const row = recordRowOf(button);
+    if (timedStart && !timedStart.isConnected) return false;
+    const row = timedStart ? root : recordRowOf(button);
     let source = resolvedSources[index];
     const limit = limits[index];
     const label = `   第 ${index + 1} 句`;
@@ -1436,7 +1441,7 @@ export async function solveRecordItems(
     let bytes = !clip && source.mediaUrl
       ? await (deps.fetchAudio ?? fetchAudioBytes)(source.mediaUrl)
       : synthesizedCache.get(index);
-    let attempts = 2;
+    let attempts = timedStart ? 1 : 2;
     for (let attempt = 0; attempt < attempts; attempt += 1) {
       const pad = attempt === 0 ? RECORD_LEAD_PAD : RECORD_RETRY_PAD;
       if (deps.signal?.aborted) return false;
@@ -1484,12 +1489,17 @@ export async function solveRecordItems(
         }
         if (deps.signal?.aborted) return false;
         safeClick(button, win);
+        if (timedStart && !await waitFor(deps, () => rowState(row).stop, deps.oralTimeoutMs ?? 120000, 250)) {
+          log(`${label}等待自动录音超时，保留未完成`);
+          return false;
+        }
         let scoreCleared = baseline.score === null || rowState(row).score === null;
         await sleepFn(Math.max(0, duration + 1.0) * 1000);
         // 仅当仍在录音态时才点停止（避免把第二次点击当成新的开始录音）
         const during = rowState(row);
         if (during.score === null) scoreCleared = true;
-        if (during.stop) safeClick(button, win) || jsMouseClick(button, win);
+        const stop = timedStart ? first(root, [RECORD_BUTTON_SELECTOR], win) : button;
+        if (during.stop && stop) safeClick(stop, win) || jsMouseClick(stop, win);
 
         const timeout = deps.recordFinishTimeoutMs ?? clamp(duration * 1.2, 30, 120) * 1000;
         const now = nowDeps(deps);
@@ -1526,6 +1536,7 @@ export async function solveRecordItems(
         disarmVirtualMic(win);
       }
       if (deps.signal?.aborted) return false;
+      if (timedStart) return false;
       if (score !== null && !dub && !blankMode && !button.closest('.dialog-follow-question-wrapper')) {
         if (reviewed.has(index)) return false;
         reviewed.add(index);
@@ -1568,7 +1579,7 @@ export async function solveRecordItems(
     const missing = results
       .map((value, index) => (value ? -1 : index))
       .filter((index) => index >= 0 && !reviewed.has(index));
-    if (missing.length) {
+    if (missing.length && !timedStart) {
       log(`   有 ${missing.length} 条没有录制结果，补录: ${missing.map((i) => i + 1).join(',')}`);
       for (const index of missing) {
         if (deps.signal?.aborted) return 'failed';

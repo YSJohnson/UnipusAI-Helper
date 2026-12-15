@@ -16,7 +16,8 @@ export function recordingLimit(root: Element, directions: string): number | unde
     const seconds = clock && Number(clock[1]) * 60 + Number(clock[2]);
     if (seconds) return seconds;
   }
-  const match = /(?:no more than|up to|within|at most|limited to|(?:speak|talk|record) for|不超过|限时|录音时长)\s*[:：]?\s*(one|two|three|\d+(?:\.\d+)?)\s*(minutes?|mins?|seconds?|secs?|分钟|秒)/i.exec(directions);
+  const match = /(?:no more than|up to|within|at most|limited to|(?:speak|talk|record) for|不超过|限时|录音时长)\s*[:：]?\s*(one|two|three|\d+(?:\.\d+)?)\s*(minutes?|mins?|seconds?|secs?|分钟|秒)/i.exec(directions) ??
+    /\b(one|two|three|\d+(?:\.\d+)?)\s*(minutes?|mins?|seconds?|secs?)\s+to\s+(?:speak|talk|record)\b/i.exec(directions);
   if (!match) return undefined;
   const amount = Number(match[1]) || ['one', 'two', 'three'].indexOf(match[1].toLowerCase()) + 1;
   return amount * (/^m|分钟/i.test(match[2]) ? 60 : 1) || undefined;

@@ -732,6 +732,8 @@ const RECORD_BUTTON_SELECTOR = [
   '[class*="record"][class*="btn"]',
 ].join(', ');
 
+const PERSONAL_STATE_START = '.p-oral-personal-state-flow-wrapper .button-start';
+
 const VIDEO_CONTROL_SELECTOR = [
   'textarea',
   'input:not([type="hidden"]):not([type="range"])',
@@ -1190,6 +1192,12 @@ export class V2QuestionParser {
   private _findRecordContainers(doc: Document): Element[] {
     const out: Element[] = [];
     const seen = new Set<Element>();
+    for (const root of queryAll(doc, '.p-oral-personal-state', this.win)) {
+      if (this._visible(root, PERSONAL_STATE_START).length) {
+        seen.add(root);
+        out.push(root);
+      }
+    }
     for (const button of queryAll(doc, RECORD_BUTTON_SELECTOR, this.win)) {
       let node: Element | null = button.closest(
         '.oral-study-sentence, .oral-paragraph-container, .p-oral-personal-state, .dialog-follow-question-wrapper, .question-video-dub-pc .question-common-abs-reply > .item',
@@ -1565,10 +1573,29 @@ export class V2QuestionParser {
 
   private _parseRecord(container: Element): ParseResult {
     const buttons = this._visible(container, RECORD_BUTTON_SELECTOR);
-    if (!buttons.length) return null;
     const personalPrompt = container.querySelector(
       '.oral-personal-state-sentence-container, .oral-personal-state-oral-container',
     );
+    if (!buttons.length) {
+      if (!container.matches('.p-oral-personal-state') ||
+          !this._visible(container, PERSONAL_STATE_START).length) return null;
+      const prompt = textOf(personalPrompt?.querySelector('.component-htmlview'));
+      if (!prompt) {
+        this._markIncomplete('限时口语题缺少题干');
+        return null;
+      }
+      return {
+        number: 0,
+        text: prompt,
+        q_type: QuestionType.RECORD,
+        element: container,
+        directions: directionTextOf(container.ownerDocument),
+        record_items: [{ text: '', url: '', prompt }],
+        blank_count: 1,
+        speaking_intent: 'answer',
+        needs_speech_script: true,
+      };
+    }
     // P1-12：只有真存在 `.vocabulary-wrapper` 时才打词汇标，不能仅凭 class 名含 vocabulary
     const vocabWrapper = matchesAny(container, '.vocabulary-wrapper')
       ? container
