@@ -1453,3 +1453,41 @@ describe('elementText media fallback stripping (#123)', () => {
     expect(elementText(mixed).trim()).toBe('Hello world');
   });
 });
+
+describe('isReallyVisible with display: contents under real layout', () => {
+  it('treats display: contents wrapper as visible when a child has client rects', () => {
+    const { win, doc } = createWindow(`
+      <div id="wrap" style="display: contents">
+        <div id="child">visible child</div>
+      </div>
+      <div id="hidden-wrap" style="display: contents">
+        <div id="hidden-child" style="display: none">hidden child</div>
+      </div>
+    `);
+    const proto = win.Element.prototype as unknown as {
+      getBoundingClientRect: () => DOMRect;
+      getClientRects: () => DOMRectList;
+    };
+    const origRect = proto.getBoundingClientRect;
+    const origRects = proto.getClientRects;
+    proto.getBoundingClientRect = function (this: Element) {
+      if (this.id === 'wrap' || this.id === 'hidden-wrap' || this.id === 'hidden-child') {
+        return { width: 0, height: 0, left: 0, top: 0, right: 0, bottom: 0 } as DOMRect;
+      }
+      return { width: 100, height: 20, left: 0, top: 0, right: 100, bottom: 20 } as DOMRect;
+    };
+    proto.getClientRects = function (this: Element) {
+      if (this.id === 'wrap' || this.id === 'hidden-wrap' || this.id === 'hidden-child') {
+        return [] as unknown as DOMRectList;
+      }
+      return [{ width: 100, height: 20 }] as unknown as DOMRectList;
+    };
+    try {
+      expect(isReallyVisible(doc.getElementById('wrap'), win)).toBe(true);
+      expect(isReallyVisible(doc.getElementById('hidden-wrap'), win)).toBe(false);
+    } finally {
+      proto.getBoundingClientRect = origRect;
+      proto.getClientRects = origRects;
+    }
+  });
+});

@@ -4450,3 +4450,463 @@ describe('Issue #175 · v3 作用域得分与已提交题组', () => {
     expect(logs.join('\n')).toContain('当前任务题组均已提交');
   });
 });
+
+describe('Edge v3 日志报错回归测试', () => {
+  it('fill_blanks_group binds separate answer_answerInput boxes with placeholder="请输入" instead of falling back to span blanks', async () => {
+    const { win, doc } = createWindow(`
+      <div data-ipublish-question-group-type="fill_blanks_group" id="u5g528">
+        <div data-question-id="q1" data-ipublish-question-type="fill_blanks">
+          <div class="editor-content">
+            The offshore <span data-dig-empty-id="b1"><span class="digEmptyIndexIcon">(1)</span></span>
+            uses <span data-dig-empty-id="b2"><span class="digEmptyIndexIcon">(2)</span></span> materials.
+          </div>
+          <div class="answer-list">
+            <input class="answer_answerInput__x" placeholder="请输入" id="in1" />
+            <input class="answer_answerInput__x" placeholder="请输入" id="in2" />
+          </div>
+        </div>
+      </div>
+    `);
+    const p = parser(win);
+    const group = groupOf(doc, 'u5g528');
+    const questions = p.parseGroup(group);
+    expect(questions).toHaveLength(1);
+    expect(questions[0].inputs?.map((el) => (el as Element).id)).toEqual(['in1', 'in2']);
+    const exec = new PublishAnswerExecutor({ win });
+    expect(await exec.executeGroup(group, questions, ['1.turbine\n2.advanced'])).toBe(true);
+    expect((doc.getElementById('in1') as HTMLInputElement).value).toBe('turbine');
+    expect((doc.getElementById('in2') as HTMLInputElement).value).toBe('advanced');
+  });
+
+  it('fill_blanks_choice_group handles placeholder="请输入" without chips and supports click-to-fill word-bank fallback when no inputs exist', async () => {
+    // 1) 无 data-option-value 词库芯片 + placeholder="请输入" 的输入框
+    const caseA = createWindow(`
+      <div data-ipublish-question-group-type="fill_blanks_choice_group" id="g-syn">
+        <div data-question-id="qs1" data-ipublish-question-type="fill_blanks_choice">
+          <div class="editor-content">Synonym of fast:</div>
+          <input class="answer_answerInput__x" placeholder="请输入" id="syn-in1" />
+        </div>
+      </div>
+    `);
+    const qa = parser(caseA.win).parseGroup(groupOf(caseA.doc, 'g-syn'));
+    expect(qa).toHaveLength(1);
+    const execA = new PublishAnswerExecutor({ win: caseA.win });
+    expect(await execA.executeGroup(groupOf(caseA.doc, 'g-syn'), qa, ['rapid'])).toBe(true);
+    expect((caseA.doc.getElementById('syn-in1') as HTMLInputElement).value).toBe('rapid');
+
+    // 2) 无原生输入框：点击空位 + 点击词库芯片填词兜底
+    const caseB = createWindow(`
+      <div data-ipublish-question-group-type="fill_blanks_choice_group" id="u6g759">
+        <div class="word-bank">
+          <span data-question-id="q1" data-option-value="transform" id="chip1">transform</span>
+          <span data-question-id="q1" data-option-value="bias" id="chip2">bias</span>
+        </div>
+        <div data-question-id="q1" data-ipublish-question-type="fill_blanks_choice">
+          <div class="editor-content">
+            AI tools <span data-dig-empty-id="bc1" id="blank1"><span class="digEmptyIndexIcon">(1)</span><span class="slot-val"></span></span>
+            and reduce <span data-dig-empty-id="bc2" id="blank2"><span class="digEmptyIndexIcon">(2)</span><span class="slot-val"></span></span>.
+          </div>
+        </div>
+      </div>
+    `);
+    let activeBlank: Element | null = null;
+    for (const b of caseB.doc.querySelectorAll('[data-dig-empty-id]')) {
+      b.addEventListener('click', () => {
+        activeBlank = b;
+      });
+    }
+    for (const c of caseB.doc.querySelectorAll('[data-option-value]')) {
+      c.addEventListener('click', () => {
+        if (activeBlank) {
+          activeBlank.querySelector('.slot-val')!.textContent = c.getAttribute('data-option-value');
+        }
+      });
+    }
+    const qb = parser(caseB.win).parseGroup(groupOf(caseB.doc, 'u6g759'));
+    expect(qb).toHaveLength(1);
+    const execB = new PublishAnswerExecutor({ win: caseB.win, ...fakeClock() });
+    expect(await execB.executeGroup(groupOf(caseB.doc, 'u6g759'), qb, ['1.transform\n2.bias'])).toBe(
+      true,
+    );
+    expect(caseB.doc.querySelector('#blank1 .slot-val')?.textContent).toBe('transform');
+    expect(caseB.doc.querySelector('#blank2 .slot-val')?.textContent).toBe('bias');
+  });
+
+  it('translation_group keeps textarea with placeholder="请输入" when no other textarea exists, while skipping explanation textarea otherwise', async () => {
+    const { win, doc } = createWindow(`
+      <div data-ipublish-question-group-type="translation_group" id="g-trans">
+        <div data-question-id="qt1" data-ipublish-question-type="translation">
+          <div class="editor-content">Translate into Chinese: Room-temperature superconductors.</div>
+          <textarea id="ta-trans" placeholder="请输入"></textarea>
+        </div>
+      </div>
+      <div data-ipublish-question-group-type="short_answer_group" id="g-mixed-ta">
+        <div data-question-id="qt2" data-ipublish-question-type="short_answer">
+          <div class="editor-content">Answer the question.</div>
+          <textarea id="ta-answer" placeholder="Write your answer"></textarea>
+          <textarea id="ta-explain" placeholder="请输入"></textarea>
+        </div>
+      </div>
+    `);
+    const p = parser(win);
+    const transQuestions = p.parseGroup(groupOf(doc, 'g-trans'));
+    expect(transQuestions).toHaveLength(1);
+    expect(p.hasExistingAnswer(doc.getElementById('g-trans')!, 'text')).toBe(false);
+
+    const exec = new PublishAnswerExecutor({ win });
+    expect(await exec.executeGroup(groupOf(doc, 'g-trans'), transQuestions, ['室温超导体。'])).toBe(
+      true,
+    );
+    expect((doc.getElementById('ta-trans') as HTMLTextAreaElement).value).toBe('室温超导体。');
+    expect(p.hasExistingAnswer(doc.getElementById('g-trans')!, 'text')).toBe(true);
+
+    // 当同时存在作答框与「请输入」解释框时，仍只选中作答框
+    const mixedQuestions = p.parseGroup(groupOf(doc, 'g-mixed-ta'));
+    expect(mixedQuestions).toHaveLength(1);
+    expect(mixedQuestions[0].inputs?.map((el) => (el as Element).id)).toEqual(['ta-answer']);
+  });
+
+  it('strips noise from groupDirection, marks scored locked groups as submitted, and links nodes even when getClientRects is empty pre-scroll', async () => {
+    // 1) 已锁定满分题组（u5g551：无待提交按钮、标题含「得分：100 分」）应直接判定为已提交
+    const locked = createWindow(`
+      <div data-ipublish-question-group-type="text_match_group" id="u5g551">
+        <div class="title-content">自动判题 计分 得分： 100 分</div>
+        <div class="react-flow__node" data-id="p1"><div class="react-flow__handle" data-handlepos="right"></div>1. term</div>
+        <div class="react-flow__node" data-id="o1"><div class="react-flow__handle" data-handlepos="left"></div>A. def</div>
+      </div>
+    `);
+    const lp = parser(locked.win);
+    expect(lp.groupDirection(locked.doc.getElementById('u5g551')!)).toBe('');
+    expect(lp.groupSubmitted(locked.doc.getElementById('u5g551')!)).toBe(true);
+
+    // 2) 未提交连线题（u6g769：得分后无数字 + 提交按钮存在）：标题去噪，且 _reactFlowNodes 不受 getClientRects=0 影响
+    const link = createWindow(`
+      <div data-ipublish-question-group-type="text_match_group" id="u6g769">
+        <div class="title-content">Read the passage and match each part with its corresponding heading. 自动判题 计分 得分：</div>
+        <div class="react-flow__node" data-id="p1"><div class="react-flow__handle react-flow__handle-right" data-handlepos="right"></div>1. Intro</div>
+        <div class="react-flow__node" data-id="o1"><div class="react-flow__handle react-flow__handle-left" data-handlepos="left"></div>A. Overview</div>
+        <button data-ipublish-event-type="question-submit">提交</button>
+      </div>
+    `);
+    const rp = parser(link.win);
+    const groupEl = link.doc.getElementById('u6g769')!;
+    expect(rp.groupSubmitted(groupEl)).toBe(false);
+    expect(rp.groupDirection(groupEl)).toBe(
+      'Read the passage and match each part with its corresponding heading.',
+    );
+
+    // 模拟真实布局环境下节点在滚动前 getClientRects() 为空
+    const proto = link.win.Element.prototype as unknown as {
+      getBoundingClientRect: () => DOMRect;
+      getClientRects: () => DOMRectList;
+    };
+    const origRect = proto.getBoundingClientRect;
+    const origRects = proto.getClientRects;
+    proto.getBoundingClientRect = function (this: Element) {
+      return { width: 100, height: 24, left: 10, top: 10, right: 110, bottom: 34 } as DOMRect;
+    };
+    proto.getClientRects = function (this: Element) {
+      if (this.classList.contains('react-flow__node')) return [] as unknown as DOMRectList;
+      return [{ width: 100, height: 24 }] as unknown as DOMRectList;
+    };
+    try {
+      const targetHandle = groupEl.querySelector('.react-flow__handle-left')!;
+      targetHandle.addEventListener('mouseup', () => {
+        const edge = link.doc.createElement('div');
+        edge.className = 'react-flow__edge';
+        edge.setAttribute('data-source', 'p1');
+        edge.setAttribute('data-target', 'o1');
+        groupEl.appendChild(edge);
+      });
+      const qs = rp.parseGroup(groupOf(link.doc, 'u6g769'));
+      const exec = new PublishAnswerExecutor({ win: link.win, ...fakeClock() });
+      expect(await exec.executeGroup(groupOf(link.doc, 'u6g769'), qs, ['1.A'])).toBe(true);
+    } finally {
+      proto.getBoundingClientRect = origRect;
+      proto.getClientRects = origRects;
+    }
+  });
+
+  it('skips optionless lazy-rendered choice groups so C-24 waits for options instead of calling AI with an empty prompt', async () => {
+    const { win, doc } = createWindow(`
+      <div data-ipublish-question-group-type="single_choice_group" id="g-lazy-choice">
+        <div class="title-content">自动判题 计分</div>
+        <div data-question-id="qc1" data-ipublish-question-type="single_choice"></div>
+      </div>
+    `);
+    const p = parser(win);
+    // 选项未挂载前必须返回空数组，而不是空选项占位题
+    expect(p.parseGroup(groupOf(doc, 'g-lazy-choice'))).toEqual([]);
+
+    const clock = fakeClock();
+    let polls = 0;
+    const ask = vi.fn(async (_prompt: string) => 'A');
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      aiClient: { enabled: true, ask },
+      answerProvider: null,
+      now: clock.now,
+      sleepFn: async (ms) => {
+        await clock.sleepFn(ms);
+        polls += 1;
+        if (polls === 2) {
+          const qNode = doc.querySelector('[data-question-id="qc1"]')!;
+          qNode.innerHTML =
+            '<div class="editor-content">What is AI?</div>' +
+            '<div class="strongListView"><span class="strongItem">A</span><div class="editor-content">Tech</div></div>' +
+            '<div class="strongListView"><span class="strongItem">B</span><div class="editor-content">Food</div></div>';
+        }
+      },
+    });
+    const result = await orchestrator.solveV3InDocument({
+      doc,
+      win,
+      scope: new PublishTaskScope({}),
+      autoSubmit: false,
+      groupRenderTimeoutMs: 1000,
+    });
+    expect(result.outcome).toBe('done');
+    expect(ask).toHaveBeenCalledTimes(1);
+    expect(String(ask.mock.calls[0][0])).toContain('What is AI?');
+  });
+
+  it('selects single-question record group despite nested question-id and fails fast before AI when TTS is off', async () => {
+    // 1) 单口语题含嵌套 data-question-id 时仍能直接选中，不报「无法切换到目标口语小题」
+    const single = createWindow(`
+      <div data-ipublish-question-group-type="oral_personal_state_group" id="g-oral-nested">
+        <div data-question-id="r1" data-ipublish-question-type="oral_personal_state">
+          <div class="editor-content">Discuss AI bias.</div>
+          <div data-question-id="r1-inner">nested child</div>
+          <button class="i-record_record-wave-wrapper">record</button>
+        </div>
+      </div>
+    `);
+    const sp = parser(single.win);
+    const sq = sp.parseGroup(groupOf(single.doc, 'g-oral-nested'));
+    expect(sq).toHaveLength(1);
+    const exec = new PublishAnswerExecutor({ win: single.win, ...fakeClock() });
+    // _selectRecordQuestion 为私有方法，经 executeGroup 验证不因切题失败而打印「无法切换到目标口语小题」
+    const logs: string[] = [];
+    const execWithLog = new PublishAnswerExecutor({
+      win: single.win,
+      ...fakeClock(),
+      log: (m) => logs.push(m),
+      synthesizer: { synthesize: async () => null },
+    });
+    await execWithLog.executeGroup(groupOf(single.doc, 'g-oral-nested'), sq, ['My answer.']);
+    expect(logs.join('\n')).not.toContain('无法切换到目标口语小题');
+    expect(exec).toBeTruthy();
+
+    // 2) TTS 关闭时无样音自主口语直接快速失败，零 AI 调用
+    const ask = vi.fn(async () => 'Long generated script...');
+    const orchestrator = new TaskOrchestrator({
+      config: config({ tts_engine: 'off' }),
+      win: single.win,
+      aiClient: { enabled: true, ask },
+      answerProvider: null,
+      ...fakeClock(),
+    });
+    const res = await orchestrator.solveV3InDocument({
+      doc: single.doc,
+      win: single.win,
+      scope: new PublishTaskScope({}),
+      autoSubmit: false,
+    });
+    expect(res.outcome).toBe('error');
+    expect(res.reason).toContain('未开启 TTS');
+    expect(ask).not.toHaveBeenCalled();
+  });
+
+  it('wakes lazy video player by prioritizing inner play trigger over outer wrapper and recovers replaced wrapper', async () => {
+    const { win, doc } = createWindow(`
+      <div id="host">
+        <div data-lexical-node-type="insert-video" data-video-url="https://cdn.example/v.mp4" id="vid-wrap">
+          <div class="i-adaptive-video_container" id="outer-box">
+            <button class="playBtn" id="inner-play">Play</button>
+          </div>
+        </div>
+      </div>
+      <div data-ipublish-question-group-type="single_choice_group" id="u6g708">
+        <div data-question-id="q1" data-ipublish-question-type="single_choice">
+          <div class="editor-content">Pick A</div>
+          <div data-option-value="A" class="answer_option">Alpha</div>
+          <div data-option-value="B" class="answer_option">Beta</div>
+        </div>
+      </div>
+    `);
+    let outerClicks = 0;
+    let innerClicks = 0;
+    doc.getElementById('outer-box')!.addEventListener('click', (e) => {
+      if (e.target === e.currentTarget) outerClicks += 1;
+    });
+    doc.getElementById('inner-play')!.addEventListener('click', () => {
+      innerClicks += 1;
+      // 模拟 React 点击后替换整个 insert-video 节点并挂载 <video>
+      const replaced = doc.createElement('div');
+      replaced.setAttribute('data-lexical-node-type', 'insert-video');
+      replaced.setAttribute('data-video-url', 'https://cdn.example/v.mp4');
+      const video = doc.createElement('video') as HTMLVideoElement;
+      Object.defineProperty(video, 'ended', { configurable: true, value: true });
+      Object.defineProperty(video, 'currentTime', { configurable: true, writable: true, value: 5 });
+      video.play = () => Promise.resolve();
+      video.pause = () => undefined;
+      replaced.appendChild(video);
+      doc.getElementById('vid-wrap')!.replaceWith(replaced);
+    });
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      aiClient: { enabled: true, ask: async () => 'A' },
+      answerProvider: null,
+      ...fakeClock(),
+    });
+    const res = await orchestrator.solveV3InDocument({
+      doc,
+      win,
+      scope: new PublishTaskScope({}),
+      autoSubmit: false,
+      skipTranscription: true,
+    });
+    expect(res.outcome).toBe('done');
+    expect(innerClicks).toBeGreaterThanOrEqual(1);
+    expect(outerClicks).toBe(0);
+  });
+
+  it('completes horizontal carousel multi-round quiz without confirm modal and clicks 成绩提交 to finalize', async () => {
+    const { win, doc } = createWindow(`
+      <div class="quiz-header">要求本轮得分80分及以上方可过关</div>
+      <div data-ipublish-question-group-type="single_choice_group" id="q-g1">
+        <div data-question-id="qq1" data-ipublish-question-type="single_choice">
+          <div class="editor-content">Question 1</div>
+          <div class="strongListView"><span class="strongItem">A</span><div class="editor-content">Yes</div></div>
+          <div class="strongListView"><span class="strongItem">B</span><div class="editor-content">No</div></div>
+        </div>
+      </div>
+      <div data-ipublish-question-group-type="single_choice_group" id="q-g2">
+        <div data-question-id="qq2" data-ipublish-question-type="single_choice">
+          <div class="editor-content">Question 2</div>
+          <div class="strongListView"><span class="strongItem">A</span><div class="editor-content">One</div></div>
+          <div class="strongListView"><span class="strongItem">B</span><div class="editor-content">Two</div></div>
+        </div>
+      </div>
+      <button id="quiz-submit">提交</button>
+      <div id="quiz-result"></div>
+    `);
+    let finalizedClicked = false;
+    let modalConfirmed = false;
+    doc.getElementById('quiz-submit')!.addEventListener('click', () => {
+      // 模拟 Activating subject knowledge：点击提交无确认弹窗，直接展示本轮得分与「成绩提交」
+      doc.getElementById('quiz-submit')!.style.display = 'none';
+      const resultBox = doc.getElementById('quiz-result')!;
+      resultBox.innerHTML =
+        '<div>本轮得分：100 分</div><div>共答对 2/2 题</div><button id="score-submit">成绩提交</button>';
+      resultBox.querySelector('#score-submit')!.addEventListener('click', () => {
+        finalizedClicked = true;
+        const modal = doc.createElement('div');
+        modal.className = 'ant-modal';
+        modal.setAttribute('role', 'dialog');
+        modal.innerHTML =
+          '<div class="ant-modal-footer"><button id="modal-confirm">确认</button></div>';
+        modal.querySelector('#modal-confirm')!.addEventListener('click', () => {
+          modalConfirmed = true;
+          modal.remove();
+          resultBox.innerHTML = '<div>最终得分：100 分</div>';
+        });
+        doc.body.appendChild(modal);
+      });
+    });
+
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      aiClient: { enabled: true, ask: async () => 'A' },
+      answerProvider: null,
+      ...fakeClock(),
+    });
+    const ok = await orchestrator.solvePublishQuizInDocument({
+      doc,
+      win,
+      quizDocument: doc,
+      publishQuiz: true,
+      confirmTimeoutMs: 500,
+      quizTimeoutMs: 1000,
+      quizPollMs: 20,
+    });
+    expect(ok).toBe(true);
+    expect(orchestrator.lastQuizOutcome).toBe('done');
+    expect(finalizedClicked).toBe(true);
+    expect(modalConfirmed).toBe(true);
+  });
+
+  it('slides horizontal carousel via 下一题 when later quiz group starts off-right of viewport', async () => {
+    const { win, doc } = createWindow(`
+      <div data-ipublish-question-group-type="single_choice_group" id="car-g1">
+        <div data-question-id="cq1" data-ipublish-question-type="single_choice">
+          <div class="editor-content">Slide 1</div>
+          <div class="strongListView"><span class="strongItem">A</span><div class="editor-content">Yes</div></div>
+        </div>
+      </div>
+      <div data-ipublish-question-group-type="single_choice_group" id="car-g2">
+        <div data-question-id="cq2" data-ipublish-question-type="single_choice">
+          <div class="editor-content">Slide 2</div>
+          <div class="strongListView"><span class="strongItem">A</span><div class="editor-content">Ok</div></div>
+        </div>
+      </div>
+      <button id="next-slide">下一题</button>
+      <button id="car-submit">提交</button>
+      <div id="car-result"></div>
+    `);
+    let slideIndex = 0;
+    let nextClicks = 0;
+    doc.getElementById('next-slide')!.addEventListener('click', () => {
+      nextClicks += 1;
+      slideIndex += 1;
+    });
+    doc.getElementById('car-submit')!.addEventListener('click', () => {
+      doc.getElementById('car-submit')!.style.display = 'none';
+      doc.getElementById('car-result')!.textContent = '本次得分：100 分';
+    });
+
+    Object.defineProperty(win, 'innerWidth', { configurable: true, value: 1000 });
+    const proto = win.Element.prototype as unknown as {
+      getBoundingClientRect: () => DOMRect;
+      getClientRects: () => DOMRectList;
+    };
+    const origRect = proto.getBoundingClientRect;
+    const origRects = proto.getClientRects;
+    proto.getBoundingClientRect = function (this: Element) {
+      if (this.id === 'car-g2') {
+        const left = slideIndex === 0 ? 1050 : 20;
+        return { width: 800, height: 200, left, top: 20, right: left + 800, bottom: 220 } as DOMRect;
+      }
+      return { width: 800, height: 200, left: 20, top: 20, right: 820, bottom: 220 } as DOMRect;
+    };
+    proto.getClientRects = function () {
+      return [{ width: 800, height: 200 }] as unknown as DOMRectList;
+    };
+    try {
+      const orchestrator = new TaskOrchestrator({
+        config: config(),
+        win,
+        aiClient: { enabled: true, ask: async () => 'A' },
+        answerProvider: null,
+        ...fakeClock(),
+      });
+      const ok = await orchestrator.solvePublishQuizInDocument({
+        doc,
+        win,
+        quizDocument: doc,
+        publishQuiz: true,
+        confirmTimeoutMs: 500,
+        quizTimeoutMs: 1000,
+        quizPollMs: 20,
+      });
+      expect(ok).toBe(true);
+      expect(nextClicks).toBe(1);
+    } finally {
+      proto.getBoundingClientRect = origRect;
+      proto.getClientRects = origRects;
+    }
+  });
+});
