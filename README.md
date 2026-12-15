@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="website/public/favicon.svg" alt="UnipusAI-Helper" width="88" height="88" />
+  <img src="https://cdn.jsdelivr.net/gh/YSJohnson/UnipusAI-Helper@main/website/public/favicon.svg" alt="UnipusAI-Helper" width="88" height="88" />
 </p>
 
 <h1 align="center">UnipusAI-Helper</h1>
@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="https://github.com/YSJohnson/UnipusAI-Helper/releases"><img alt="Userscript" src="https://img.shields.io/badge/userscript-v1.0.0--rc.1-007AFF"></a>
-  <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-AGPLv3-blue.svg"></a>
+  <a href="https://github.com/YSJohnson/UnipusAI-Helper/blob/main/LICENSE"><img alt="License" src="https://img.shields.io/badge/license-AGPLv3-blue.svg"></a>
   <img alt="Release 下载量" src="https://img.shields.io/github/downloads/YSJohnson/UnipusAI-Helper/total?label=Release%20%E4%B8%8B%E8%BD%BD%E9%87%8F&color=brightgreen">
   <img alt="jsDelivr 加载量" src="https://img.shields.io/jsdelivr/gh/hy/YSJohnson/UnipusAI-Helper?label=jsDelivr%20%E5%8A%A0%E8%BD%BD%E9%87%8F&color=blue">
 </p>
@@ -21,14 +21,14 @@
   <a href="#快速开始">快速开始</a> ·
   <a href="#支持题型">支持题型</a> ·
   <a href="#常见问题">常见问题</a> ·
-  <a href="CHANGELOG.md">更新日志</a>
+  <a href="https://github.com/YSJohnson/UnipusAI-Helper/blob/main/CHANGELOG.md">更新日志</a>
 </p>
 
 <br />
 
 | 任务页 | 日志页 | 设置页 | 学习时长 |
 | :---: | :---: | :---: | :---: |
-| <img src="docs/images/js1.png" alt="任务页" width="210" /> | <img src="docs/images/js2.png" alt="日志页" width="210" /> | <img src="docs/images/js3.png" alt="设置页" width="210" /> | <img src="docs/images/js4.png" alt="学习时长" width="210" /> |
+| <img src="https://cdn.jsdelivr.net/gh/YSJohnson/UnipusAI-Helper@main/docs/images/js1.png" alt="任务页" width="210" /> | <img src="https://cdn.jsdelivr.net/gh/YSJohnson/UnipusAI-Helper@main/docs/images/js2.png" alt="日志页" width="210" /> | <img src="https://cdn.jsdelivr.net/gh/YSJohnson/UnipusAI-Helper@main/docs/images/js3.png" alt="设置页" width="210" /> | <img src="https://cdn.jsdelivr.net/gh/YSJohnson/UnipusAI-Helper@main/docs/images/js4.png" alt="学习时长" width="210" /> |
 
 <p align="center">
   <sub>安装前可直接访问 <a href="https://ysjohnson.github.io/UnipusAI-Helper/">在线交互体验</a> 预览完整工作台。</sub>
@@ -56,7 +56,7 @@ Edge / Chrome 首次使用需打开 `edge://extensions/`（或 `chrome://extensi
 
 | ① 打开篡改猴「详细信息」 | ② 开启「允许用户脚本」 |
 | :---: | :---: |
-| ![点击篡改猴详细信息](docs/images/tampermonkey1.png) | ![勾选允许用户脚本](docs/images/tampermonkey2.png) |
+| ![点击篡改猴详细信息](https://cdn.jsdelivr.net/gh/YSJohnson/UnipusAI-Helper@main/docs/images/tampermonkey1.png) | ![勾选允许用户脚本](https://cdn.jsdelivr.net/gh/YSJohnson/UnipusAI-Helper@main/docs/images/tampermonkey2.png) |
 
 ### 2. 安装脚本
 
@@ -73,7 +73,7 @@ Edge / Chrome 首次使用需打开 `edge://extensions/`（或 `chrome://extensi
   cd userscript && npm install && npm run build
   # 产物输出至 dist/unipus-ai-helper.user.js
   ```
-  开发架构、配置项与调试说明见 [userscript/README.md](userscript/README.md)。
+  开发架构、配置项与调试说明见 [userscript/README.md](https://github.com/YSJohnson/UnipusAI-Helper/blob/main/userscript/README.md)。
 
 </details>
 
@@ -84,7 +84,7 @@ Edge / Chrome 首次使用需打开 `edge://extensions/`（或 `chrome://extensi
 3. 客观题可免配置直接运行；主观题需在工作台 **「设置」** 填写大模型 API 并保存。在课程目录页扫描勾选即可批量处理，也可单页作答或切换至「学习时长」模式。
 
 <p align="center">
-  <img src="docs/images/tampermonkey3.png" alt="油猴跨源资源访问提示：点击总是允许全部域名" width="660" />
+  <img src="https://cdn.jsdelivr.net/gh/YSJohnson/UnipusAI-Helper@main/docs/images/tampermonkey3.png" alt="油猴跨源资源访问提示：点击总是允许全部域名" width="660" />
 </p>
 
 > [!NOTE]
@@ -127,7 +127,7 @@ Edge / Chrome 首次使用需打开 `edge://extensions/`（或 `chrome://extensi
 
 很高兴向大家宣布，**UnipusAI-Helper userscript版今天正式发布 `v1.0.0-rc.1`**！经过十余个早期版本的持续迭代与社区反馈，userscript版已正式成为项目唯一主线，原 Python 桌面版同步转入维护模式。欢迎升级体验并反馈细节问题，一起把 `v1.0.0` 正式版打磨完善。
 
-完整历史见 [CHANGELOG.md](CHANGELOG.md)
+完整历史见 [CHANGELOG.md](https://github.com/YSJohnson/UnipusAI-Helper/blob/main/CHANGELOG.md)
 - `[feat]` 适配 `course-v2` 限时自主口语题，支持识别录音时限与自动启停录音
 - `[fix]` 修复开放口语题复读题干并反复重录的问题，按指令区分跟读与自主回答并复核低分录音（[#180](https://github.com/YSJohnson/UnipusAI-Helper/issues/180)）
 - `[fix]` 适配角色扮演题的录音图标点击与整页自动提交
@@ -145,7 +145,7 @@ Python 桌面版（`v3.9.23`）已转入维护模式，不再同步新特性，�
 <br />
 
 <p align="center">
-  <img src="docs/images/1.png" alt="Python 桌面工作台" width="760" />
+  <img src="https://cdn.jsdelivr.net/gh/YSJohnson/UnipusAI-Helper@main/docs/images/1.png" alt="Python 桌面工作台" width="760" />
 </p>
 
 ### 环境要求
@@ -174,7 +174,7 @@ bash scripts/UnipusAI-Helper.command
 
 ### 配置文件（`config.json`）
 
-首次启动自动弹出配置界面，完整模板见 [config.example.json](config.example.json)：
+首次启动自动弹出配置界面，完整模板见 [config.example.json](https://github.com/YSJohnson/UnipusAI-Helper/blob/main/config.example.json)：
 
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -187,10 +187,10 @@ bash scripts/UnipusAI-Helper.command
 
 ### 界面与常见问题
 
-![工作台就绪](docs/images/2.png)
-![课程目录](docs/images/5.png)
-![单页作答](docs/images/7.png)
-![答题小结](docs/images/3.png)
+![工作台就绪](https://cdn.jsdelivr.net/gh/YSJohnson/UnipusAI-Helper@main/docs/images/2.png)
+![课程目录](https://cdn.jsdelivr.net/gh/YSJohnson/UnipusAI-Helper@main/docs/images/5.png)
+![单页作答](https://cdn.jsdelivr.net/gh/YSJohnson/UnipusAI-Helper@main/docs/images/7.png)
+![答题小结](https://cdn.jsdelivr.net/gh/YSJohnson/UnipusAI-Helper@main/docs/images/3.png)
 
 - **`edge-tts` 无声或 403**：升级至 `edge-tts >= 7.3.1`，必要时配置 `tts_proxy` 或改用 `tts_engine: "sapi"`。
 - **首次听力转写较慢**：会自动下载本地 Whisper `base` 模型（约 140 MB）并缓存。
@@ -221,7 +221,7 @@ bash scripts/UnipusAI-Helper.command
 
 ## License
 
-本项目采用 [AGPLv3](LICENSE) 协议开源；修改版、衍生作品及作为网络服务（SaaS）运行时均须以相同协议开源完整源码。
+本项目采用 [AGPLv3](https://github.com/YSJohnson/UnipusAI-Helper/blob/main/LICENSE) 协议开源；修改版、衍生作品及作为网络服务（SaaS）运行时均须以相同协议开源完整源码。
 
 > [!WARNING]
 > 本项目仅用于自动化、Web 交互、语音识别与大模型接口接入的学习研究，请遵守学校、平台规则与相关法律法规。
