@@ -705,11 +705,15 @@ export const WORKBENCH_STYLES = String.raw`
   line-height: 1.35;
 }
 
-.uph-study-mute {
+.uph-study-mute,
+.uph-study-submit {
   flex: 0 0 auto;
-  margin-left: auto;
   color: var(--muted);
   font-size: 10.5px;
+}
+
+.uph-study-mute {
+  margin-left: auto;
 }
 
 .uph-study-resume {
