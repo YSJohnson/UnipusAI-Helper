@@ -404,7 +404,7 @@ export function extractDirectionsFromPage(doc: Document): string {
 }
 
 /** 阅读材料：`.layout-material-container` / `.material-container` 内的富文本块。 */
-export function extractReadingPassages(doc: Document): string {
+export function extractReadingPassages(doc: Element | Document): string {
   const selectors = [
     '.layout-material-container .component-htmlview',
     '.layout-material-container p',
@@ -987,6 +987,12 @@ export class V2QuestionParser {
   findContainers(doc?: Document | null): Element[] {
     const target = this._doc(doc);
     if (!target) return [];
+    const homeworkQuestions = queryAll(
+      target,
+      '.question-common-abs-question-container .unipus-test-layout .question-abs-question',
+      this.win,
+    );
+    if (homeworkQuestions.length) return homeworkQuestions;
     const containers: Element[][] = [];
 
     // 1. 角色扮演
