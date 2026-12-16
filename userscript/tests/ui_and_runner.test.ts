@@ -816,6 +816,25 @@ describe('WorkbenchUI', () => {
     expect(pause.disabled).toBe(true);
     expect(pause.textContent).toBe('作答提交中…');
     expect(skip.hidden).toBe(true);
+
+    // 最后一段挂满但待提交停止后：上次进度提示「待作答提交」而非「剩 00:00」
+    runner.state.study = makeStudyPlan({
+      kind: 'batch',
+      ids: ['task-0'],
+      totalMs: 60_000,
+      elapsedMs: 60_000,
+      submitAfterSegment: true,
+      segments: [{ taskId: 'task-0', targetMs: 60_000, elapsedMs: 60_000, submitState: 'pending' }],
+    });
+    runner.state.studyRunning = false;
+    runner.state.studySubmitting = false;
+    runner.state.studyCanResume = true;
+    runner.state.busy = false;
+    runner.state.operation = null;
+    runner.emit();
+    expect(shadow.querySelector<HTMLElement>('.uph-study-resume-text')!.textContent).toBe(
+      '上次进度 01:00 / 01:00（待作答提交）',
+    );
     ui.destroy();
   });
 
@@ -3366,6 +3385,158 @@ describe('AppRunner', () => {
         .snapshot()
         .logs.some((entry) => entry.message.includes('学习时长计划完成')),
     ).toBe(true);
+    runner.dispose();
+    dom.window.close();
+  });
+
+  it('keeps a paused pending study submit paused after reload and submits only after unpause', async () => {
+    const { win, doc, dom } = createWindow(
+      '<!doctype html><html><body></body></html>',
+      'https://ucontent.unipus.cn/pc.html?courseResourceId=555#/course-v2:abc',
+    );
+    markDocumentReady(doc);
+    const session = new SessionStore();
+    session.setTasks([makeTask({ id: 'task-0', l1_title: 'Paused Pending', status: 'todo' })]);
+    session.startBatch(
+      'https://ucloud.unipus.cn/app/cmgt/resource-detail/20000980824',
+      buildStudyPlan({
+        kind: 'batch',
+        ids: ['task-0'],
+        totalMs: 60_000,
+        submitAfterSegment: true,
+      }),
+    );
+    session.setActiveTask('task-0');
+    session.claimOwnership('tab-a');
+    session.recordStudyTime('task-0', 'tab-a', 60_000);
+    session.setStudyPaused(true);
+
+    const orchestrator = new FakeOrchestrator({
+      v2: [{ outcome: 'done', score: 92, question_types: ['SINGLE_CHOICE'] }],
+    });
+    let pausedTicks = 0;
+    const runner = new AppRunner({
+      win,
+      doc,
+      session,
+      tabId: 'tab-a',
+      config: makeConfig(),
+      orchestratorFactory: () => orchestrator,
+      sleepFn: () =>
+        new Promise<void>((resolve) =>
+          setTimeout(() => {
+            pausedTicks += 1;
+            resolve();
+          }, 0),
+        ),
+      studyTickMs: 1,
+      studyFlushMs: 0,
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+    });
+
+    const readyPromise = runner.onPageReady();
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    // 暂停态绝不能绕过检查直接提交
+    expect(pausedTicks).toBeGreaterThan(0);
+    expect(orchestrator.v2Calls).toBe(0);
+    expect(session.load().study?.segments[0].submitState).toBe('pending');
+
+    runner.pauseStudy(false);
+    await readyPromise;
+    expect(orchestrator.v2Calls).toBe(1);
+    expect(session.load().study?.segments[0].submitState).toBe('done');
+    expect(session.load().study?.currentIndex).toBe(1);
+    runner.dispose();
+    dom.window.close();
+  });
+
+  it('waits for playerReadyDelayMs before resuming a pending study submit', async () => {
+    const { win, doc, dom } = createWindow(
+      '<!doctype html><html><body></body></html>',
+      'https://ucontent.unipus.cn/pc.html?courseResourceId=555#/course-v2:abc',
+    );
+    markDocumentReady(doc);
+    const session = new SessionStore();
+    session.setTasks([makeTask({ id: 'task-0', l1_title: 'Ready Delay', status: 'todo' })]);
+    session.startBatch(
+      'https://ucloud.unipus.cn/app/cmgt/resource-detail/20000980824',
+      buildStudyPlan({
+        kind: 'batch',
+        ids: ['task-0'],
+        totalMs: 60_000,
+        submitAfterSegment: true,
+      }),
+    );
+    session.setActiveTask('task-0');
+    session.claimOwnership('tab-a');
+    session.recordStudyTime('task-0', 'tab-a', 60_000);
+
+    const delays: number[] = [];
+    const orchestrator = new FakeOrchestrator({
+      v2: [{ outcome: 'done', score: 100, question_types: ['SINGLE_CHOICE'] }],
+    });
+    const runner = new AppRunner({
+      win,
+      doc,
+      session,
+      tabId: 'tab-a',
+      config: makeConfig(),
+      orchestratorFactory: () => orchestrator,
+      sleepFn: async (ms) => {
+        delays.push(ms);
+      },
+      studyTickMs: 1,
+      studyFlushMs: 0,
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 450,
+    });
+
+    await runner.onPageReady();
+    expect(delays).toEqual([450]);
+    expect(orchestrator.v2Calls).toBe(1);
+    expect(session.load().study?.segments[0].submitState).toBe('done');
+    runner.dispose();
+    dom.window.close();
+  });
+
+  it('forces autoSubmit=true for study + submit even when config.auto_submit is false', async () => {
+    const { win, doc, dom } = createWindow(
+      '<!doctype html><html><body></body></html>',
+      'https://ucontent.unipus.cn/pc.html?courseResourceId=555#/course-v2:abc',
+    );
+    markDocumentReady(doc);
+    const orchestrator = new FakeOrchestrator({
+      v2: [{ outcome: 'done', score: 100, question_types: ['SINGLE_CHOICE'] }],
+    });
+    const receivedConfigs: boolean[] = [];
+    let clock = 1_000_000;
+    const runner = new AppRunner({
+      win,
+      doc,
+      config: makeConfig({ auto_submit: false }),
+      orchestratorFactory: (ctx) => {
+        receivedConfigs.push(ctx.config.auto_submit);
+        return orchestrator;
+      },
+      now: () => clock,
+      sleepFn: async () => {
+        clock += 1000;
+      },
+      studyTickMs: 1,
+      studyFlushMs: 0,
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+    });
+
+    const result = await runner.startStudy(1, [], { currentPageOnly: true, submit: true });
+    expect(result.ok).toBe(true);
+    expect(orchestrator.v2Calls).toBe(1);
+    expect(orchestrator.v2Options[0].autoSubmit).toBe(true);
+    expect(receivedConfigs).toEqual([true]);
     runner.dispose();
     dom.window.close();
   });

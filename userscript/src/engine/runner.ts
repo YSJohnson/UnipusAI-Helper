@@ -2320,7 +2320,9 @@ export class AppRunner {
       `${studySubmit ? '开始作答提交' : '开始处理'}：${task.l1_title || task.display}`,
     );
     while (!signal?.aborted && !this._disposed) {
-      const result = await this._solveCurrentPage(signal);
+      const result = await this._solveCurrentPage(signal, {
+        forceAutoSubmit: studySubmit,
+      });
       if (signal?.aborted || this._stopRequested) return;
 
       if (result.outcome === 'rate_limited') {
@@ -2485,12 +2487,6 @@ export class AppRunner {
     // 进入页面不要立刻保活：第一轮只做状态探测，等满一个随机间隔再动鼠标 / 滚动。
     let nextKeepAliveAt = this._nowFn() + this._nextStudyKeepAliveDelay();
     try {
-      // 「学习时长 + 提交」：刷新 / 断点续挂后当前段已挂满且待提交 → 直接进入提交阶段
-      const initial = this._session.load();
-      if (this._pendingStudySubmit(initial.study, id)) {
-        await this._submitAndAdvance(id);
-        return;
-      }
       while (!this._disposed && !this._abort?.signal.aborted) {
         const state = this._session.load();
         const plan = state.study;
@@ -2575,6 +2571,25 @@ export class AppRunner {
 
         const now = this._nowFn();
         if (status === 'ready') {
+          if (this._pendingStudySubmit(plan, id)) {
+            // 「学习时长 + 提交」：刷新 / 断点续挂待提交 → 在确认运行权、非暂停且页面就绪后原地续交
+            if (this._playerReadyDelayMs > 0) {
+              this._logger.info(`${this._playerReadyDelayMs} ms 后开始作答提交…`);
+              await this._sleepFn(this._playerReadyDelayMs);
+              if (this._disposed || this._abort?.signal.aborted) return;
+              const latest = this._session.load();
+              if (
+                !latest.running ||
+                latest.ownerTabId !== this.tabId ||
+                latest.study?.paused ||
+                !this._pendingStudySubmit(latest.study, id)
+              ) {
+                continue;
+              }
+            }
+            await this._submitAndAdvance(id);
+            return;
+          }
           waitingSince = null;
           if (last !== null) {
             const delta = now - last;
@@ -2668,7 +2683,7 @@ export class AppRunner {
         await this._executeAndRecord(task, signal, { studySubmit: true });
       } else {
         this._logger.info(`开始作答并提交当前页面：${title}`);
-        const result = await this._solveCurrentPage(signal);
+        const result = await this._solveCurrentPage(signal, { forceAutoSubmit: true });
         if (signal?.aborted || this._disposed) return;
         if (result.outcome === 'rate_limited') {
           this._error = result.reason || '平台限制提交频率';
@@ -3106,18 +3121,23 @@ export class AppRunner {
     }
   }
 
-  private async _solveCurrentPage(signal?: AbortSignal): Promise<SolveTaskResult> {
+  private async _solveCurrentPage(
+    signal?: AbortSignal,
+    options?: { forceAutoSubmit?: boolean },
+  ): Promise<SolveTaskResult> {
+    const forceAutoSubmit = options?.forceAutoSubmit === true;
     switch (this._pageKind) {
       case 'player_v2':
-        return this._solveV2(signal);
+        return this._solveV2(signal, { forceAutoSubmit });
       case 'player_v3_shell':
-        return this._solveV3Shell(signal);
+        return this._solveV3Shell(signal, { forceAutoSubmit });
       case 'player_v3_frame':
       case 'player_v3_quiz_frame': {
         const doc = this._doc;
         if (!doc) return { outcome: 'error', reason: '无法定位当前文档' };
-        return this._solveV3Document(doc, this._win, signal);
-      }      default:
+        return this._solveV3Document(doc, this._win, signal, { forceAutoSubmit });
+      }
+      default:
         return {
           outcome: 'error',
           reason: `当前页面（${PAGE_LABELS[this._pageKind] ?? this._pageKind}）不支持作答`,
@@ -3125,10 +3145,18 @@ export class AppRunner {
     }
   }
 
-  private async _solveV2(signal?: AbortSignal): Promise<SolveTaskResult> {
+  private async _solveV2(
+    signal?: AbortSignal,
+    options?: { forceAutoSubmit?: boolean },
+  ): Promise<SolveTaskResult> {
     const doc = this._doc;
     if (!doc) return { outcome: 'error', reason: '无法定位当前文档' };
-    const orchestrator = this._createOrchestrator(doc, this._win, signal);
+    const forceAutoSubmit = options?.forceAutoSubmit === true;
+    const autoSubmit = forceAutoSubmit ? true : this._config.auto_submit;
+    const effectiveConfig = forceAutoSubmit
+      ? { ...this._config, auto_submit: true }
+      : { ...this._config };
+    const orchestrator = this._createOrchestrator(doc, this._win, signal, forceAutoSubmit);
     const url = currentHref(this._win);
     const result = await orchestrator.solveV2Task({
       doc,
@@ -3137,7 +3165,7 @@ export class AppRunner {
       urlCandidates: uniqueUrls([url]),
       openId: liveOpenId(this._win),
       signal,
-      autoSubmit: this._config.auto_submit,
+      autoSubmit,
       retryHint: this._session.state.activeTaskRetryHint,
       onUnitTestFrame: async (frame) => {
         let frameWin: Window | null = null;
@@ -3158,10 +3186,10 @@ export class AppRunner {
           frameWin,
           'solveUnitTest',
           {
-            config: { ...this._config },
+            config: effectiveConfig,
             urlCandidates: uniqueUrls([url, frame.getAttribute('src') ?? '']),
             openId: liveOpenId(this._win),
-            autoSubmit: this._config.auto_submit,
+            autoSubmit,
             retryHint: this._session.state.activeTaskRetryHint,
           },
           { timeoutMs: BRIDGE_SOLVE_TIMEOUT_MS, signal },
@@ -3295,9 +3323,13 @@ export class AppRunner {
     return '';
   }
 
-  private async _solveV3Shell(signal?: AbortSignal): Promise<SolveTaskResult> {
+  private async _solveV3Shell(
+    signal?: AbortSignal,
+    options?: { forceAutoSubmit?: boolean },
+  ): Promise<SolveTaskResult> {
     const doc = this._doc;
     if (!doc) return { outcome: 'error', reason: '无法定位当前文档' };
+    const forceAutoSubmit = options?.forceAutoSubmit === true;
     // P0-2：真实 U 校园 v3 外壳是 SPA，内容 iframe 常在外壳就绪后 2–5s 才插入。
     // 必须等它挂载并完成初始文档加载，否则会拿空外壳文档去跑作答。
     const frame = await this._waitPublishIframe(signal);
@@ -3310,6 +3342,7 @@ export class AppRunner {
       // 外壳文档本身就带题组（老版章节页 / 脚本 @match 覆盖的内容页）
       return this._solveV3Document(doc, this._win, signal, {
         plan: this._scopePlanFor(null),
+        forceAutoSubmit,
       });
     }
     const plan = this._scopePlanFor(frame);
@@ -3338,6 +3371,7 @@ export class AppRunner {
         plan,
         urlCandidates,
         openId,
+        forceAutoSubmit,
       });
     }
     if (frameWin) {
@@ -3345,6 +3379,7 @@ export class AppRunner {
         plan,
         urlCandidates,
         openId,
+        forceAutoSubmit,
       });
     }
     this._logger.warn('无法读取 v3 内容 iframe，也未拿到可通信窗口');
@@ -3457,6 +3492,7 @@ export class AppRunner {
       plan?: ScopePlan;
       urlCandidates?: readonly string[];
       openId?: string;
+      forceAutoSubmit?: boolean;
     } = {},
   ): Promise<SolveTaskResult> {
     const host = this._ensureBridgeHost();
@@ -3464,6 +3500,11 @@ export class AppRunner {
     const plan = extra.plan ?? this._scopePlanFor(null);
     const urlCandidates =
       extra.urlCandidates ?? this._v3UrlCandidates(null, frameWin);
+    const forceAutoSubmit = extra.forceAutoSubmit === true;
+    const autoSubmit = forceAutoSubmit ? true : this._config.auto_submit;
+    const effectiveConfig = forceAutoSubmit
+      ? { ...this._config, auto_submit: true }
+      : { ...this._config };
     this._activeFrameWindow = frameWin;
     try {
       // P0-3：先握手。子 iframe 的 FrameBridgeChild 在 DOMContentLoaded 才注册，
@@ -3479,8 +3520,8 @@ export class AppRunner {
         frameWin,
         'solvePublishTask',
         {
-          config: { ...this._config },
-          autoSubmit: this._config.auto_submit,
+          config: effectiveConfig,
+          autoSubmit,
           publishQuiz: false,
           scopeMode: plan.mode,
           scopeAnchor: plan.anchor,
@@ -3507,16 +3548,20 @@ export class AppRunner {
   private async _solveQuizFrameThroughBridge(
     frameWin: Window,
     signal?: AbortSignal,
+    forceAutoSubmit = false,
   ): Promise<boolean> {
     const host = this._ensureBridgeHost();
     if (!host) return false;
     const plan = this._scopePlanFor(findPublishIframe(this._doc));
+    const effectiveConfig = forceAutoSubmit
+      ? { ...this._config, auto_submit: true }
+      : { ...this._config };
     try {
       const result = await host.call<BridgeSolveResult>(
         frameWin,
         'solvePublishQuiz',
         {
-          config: { ...this._config },
+          config: effectiveConfig,
           scopeMode: plan.mode,
           scopeAnchor: plan.anchor,
           taskName: plan.taskName,
@@ -3565,6 +3610,7 @@ export class AppRunner {
       plan?: ScopePlan;
       urlCandidates?: readonly string[];
       openId?: string;
+      forceAutoSubmit?: boolean;
     } = {},
   ): Promise<SolveTaskResult> {
     const plan = extra.plan ?? this._scopePlanFor(extra.frame ?? null);
@@ -3584,16 +3630,17 @@ export class AppRunner {
       this._logger.error(`无法确认当前任务范围：${message}`);
       return { outcome: 'error', reason: message };
     }
-    const orchestrator = this._createOrchestrator(doc, win, signal);
+    const forceAutoSubmit = extra.forceAutoSubmit === true;
+    const orchestrator = this._createOrchestrator(doc, win, signal, forceAutoSubmit);
     const result = await orchestrator.solveV3InDocument({
       doc,
       win,
       scope,
       signal,
-      autoSubmit: this._config.auto_submit,
+      autoSubmit: forceAutoSubmit ? true : this._config.auto_submit,
       retryHint: this._session.state.activeTaskRetryHint,
       onCrossOriginQuizFrame: (frameWin) =>
-        this._solveQuizFrameThroughBridge(frameWin, signal),
+        this._solveQuizFrameThroughBridge(frameWin, signal, forceAutoSubmit),
       confirmInParent: () => this._confirmQuizInShell(),
       urlCandidates:
         extra.urlCandidates && extra.urlCandidates.length
@@ -3626,9 +3673,13 @@ export class AppRunner {
     doc: Document | null,
     win: Window | null,
     signal?: AbortSignal,
+    forceAutoSubmit = false,
   ): RunnerOrchestratorLike {
+    const config = forceAutoSubmit
+      ? { ...this._config, auto_submit: true }
+      : { ...this._config };
     return this._orchestratorFactory({
-      config: { ...this._config },
+      config,
       logger: this._logger,
       doc,
       win,

@@ -22,7 +22,7 @@ import type {
   SnapshotListener,
 } from '../engine/runner';
 import type { SelectTasksMode } from '../engine/sessionStore';
-import { buildStudyPlan } from '../engine/sessionStore';
+import { buildStudyPlan, studyHasPendingSubmit } from '../engine/sessionStore';
 import type { PageStructureSnapshot } from '../browser/domSnapshot';
 import type {
   CatalogTask,
@@ -2120,9 +2120,12 @@ export class WorkbenchUI {
     // 上次进度
     if (this._studyResumeText && snapshot.studyCanResume && plan) {
       const remaining = Math.max(0, plan.totalMs - plan.elapsedMs);
+      const suffix =
+        remaining <= 0 && studyHasPendingSubmit(plan)
+          ? '（待作答提交）'
+          : `（剩 ${formatStudyClock(remaining)}）`;
       this._studyResumeText.textContent =
-        `上次进度 ${formatStudyClock(plan.elapsedMs)} / ${formatStudyClock(plan.totalMs)}` +
-        `（剩 ${formatStudyClock(remaining)}）`;
+        `上次进度 ${formatStudyClock(plan.elapsedMs)} / ${formatStudyClock(plan.totalMs)}${suffix}`;
     }
 
     // 主按钮：目录里勾了题就批量挂题，否则在播放器页上只能「仅挂当前页」
