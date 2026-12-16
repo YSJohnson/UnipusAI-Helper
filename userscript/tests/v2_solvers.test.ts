@@ -3263,6 +3263,7 @@ describe('v2 reading Q&A · 8 道问答题的题干与材料上下文', () => {
       materialMessages.push({ role: 'user', content: `【阅读材料 1】\n\n${text}` });
       return true;
     });
+    const forceReset = vi.fn();
     const ask = vi.fn(async (prompt: string) => {
       prompts.push(String(prompt));
       return AI_RESPONSE;
@@ -3271,7 +3272,7 @@ describe('v2 reading Q&A · 8 道问答题的题干与材料上下文', () => {
     const orchestrator = new TaskOrchestrator({
       config: baseConfig({ api_key: 'k', base_url: 'https://api.test/v1', model: 'm' }),
       win,
-      aiClient: { enabled: true, ask, addPassageIfNew, materialMessages },
+      aiClient: { enabled: true, ask, addPassageIfNew, materialMessages, forceReset },
       answerProvider: {
         active: true,
         enabled: true,
@@ -3296,6 +3297,8 @@ describe('v2 reading Q&A · 8 道问答题的题干与材料上下文', () => {
     expect(materialMessages[0].content).toContain('Connection or conversation');
 
     expect(prompts).toHaveLength(1);
+    expect(forceReset).toHaveBeenCalledTimes(2);
+    expect(forceReset).toHaveBeenLastCalledWith(expect.stringContaining('#question-group-1'));
     const prompt = prompts[0];
     READING_STEMS.forEach((stem, index) => {
       expect(prompt).toContain(stem);

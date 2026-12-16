@@ -1290,6 +1290,7 @@ export class TaskOrchestrator {
             question.group?.classList.contains('itest-ques-set')
               ? question.group
               : question.element?.closest('.question-abs-question') ??
+                question.element?.closest('.layoutBody-container') ??
                 question.element ??
                 doc.body ??
                 doc.documentElement;
