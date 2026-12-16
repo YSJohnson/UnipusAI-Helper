@@ -452,14 +452,33 @@ export async function solveVideoQuestion(
       });
   }
 
-  const configuredMax =
-    deps.maxWaitSeconds ??
-    (mediaValue(video, 'duration') > 0
-      ? mediaValue(video, 'duration') / 2 + 30
-      : 60);
-  const maxWaitMs = Math.max(1000, configuredMax * 1000);
   const stallAbortMs = Math.max(1000, (deps.stallAbortSeconds ?? STALL_ABORT_SECONDS) * 1000);
   const popupCapMs = POPUP_PAUSE_CAP_SECONDS * 1000;
+  const fixedMaxWaitMs =
+    typeof deps.maxWaitSeconds === 'number'
+      ? Math.max(1000, deps.maxWaitSeconds * 1000)
+      : null;
+  let loggedDuration = 0;
+  // 混合页会在 `<video>` 元数据加载前就开始播放：这里每轮按实时 duration 重算总上限，
+  // 避免沿用初始 60s 兜底把仍在播放的长视频误判为超时（与 `_playMediaElement` 同口径）。
+  const computeMaxWaitMs = (): number => {
+    if (fixedMaxWaitMs !== null) return fixedMaxWaitMs;
+    const duration = mediaValue(video, 'duration');
+    const observedRate = mediaValue(video, 'playbackRate');
+    const effectiveRate = Math.min(4, Math.max(0.25, observedRate || rate));
+    if (Number.isFinite(duration) && duration > 0) {
+      if (Math.abs(duration - loggedDuration) > 1) {
+        loggedDuration = duration;
+        log(
+          `   视频时长 ${Math.round(duration)}s，按 ${effectiveRate}x 预计 ` +
+            `${Math.round(duration / effectiveRate)}s 播完`,
+        );
+      }
+      return Math.max(60000, (duration / effectiveRate) * 1000 + 90000);
+    }
+    // 元数据未就绪：卡死的情况会被 90s 停滞判定先收口，仍在推进则继续等待。
+    return Math.max(60000, stallAbortMs + 60000);
+  };
 
   const start = now();
   let popupTotal = 0;
@@ -537,7 +556,7 @@ export async function solveVideoQuestion(
     }
 
     const effectiveElapsed = tick - start - popupTotal;
-    if (effectiveElapsed >= maxWaitMs) {
+    if (effectiveElapsed >= computeMaxWaitMs()) {
       log('   等待视频播放完成超时');
       return false;
     }
