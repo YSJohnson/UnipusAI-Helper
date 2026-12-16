@@ -83,6 +83,14 @@ export interface ExecuteOptions {
 
 type AnyInput = HTMLInputElement | HTMLTextAreaElement;
 
+interface DiscussionAttempt {
+  route: string;
+  countBefore: number | null;
+  confirmed: boolean;
+}
+
+const discussionAttempts = new WeakMap<Document, Map<string, DiscussionAttempt>>();
+
 function isElement(value: unknown): value is Element {
   return Boolean(value) && typeof value === 'object' && (value as Node).nodeType === 1;
 }
@@ -383,9 +391,6 @@ export class V2AnswerExecutor {
   private readonly _flashcardStartDelayMs: number;
   private readonly _flashcardStepDelayMs: number;
   private readonly _pdfFilename?: string;
-  /** B-15：同一文档只发一次讨论区，防止重复题目 / 重试造成重复发帖。 */
-  private readonly _postedDiscussionDocs = new WeakSet<Document>();
-
   constructor(options: V2ExecutorOptions = {}) {
     this.log = loggerOf(options.log, options.logger);
     this.win = options.win ?? null;
@@ -1743,26 +1748,41 @@ export class V2AnswerExecutor {
     if (!text.trim()) return false;
 
     const doc = textarea.ownerDocument;
-    if (this._postedDiscussionDocs.has(doc)) {
-      this.log('  讨论区本页已发布过，跳过重复发帖');
-      return true;
+    const board = textarea.closest('.discussion-course-page-sdk, .discussion-view') ?? root;
+    const editor = textarea.closest('.ds-discussion-bottom') ?? board;
+    const route = doc.URL;
+    const boardId = textarea.closest('[id^="uai-bbs-"]')?.id ?? '';
+    const boardTitle = textOf(board.querySelector('.discussion-title, .ds-discussion-title')).slice(0, 120);
+    const key = `${route}\u0000${boardId}\u0000${boardTitle}`;
+    const attempts = discussionAttempts.get(doc) ?? new Map<string, DiscussionAttempt>();
+    discussionAttempts.set(doc, attempts);
+    const checkPublished = (attempt: DiscussionAttempt): boolean => {
+      if (doc.URL !== attempt.route || !textarea.isConnected) return false;
+      const count = this._commentCount(board);
+      return attempt.countBefore !== null && count !== null
+        ? count > attempt.countBefore
+        : !textarea.value.trim();
+    };
+    const previous = attempts.get(key);
+    if (previous) {
+      previous.confirmed ||= checkPublished(previous);
+      this.log(
+        previous.confirmed
+          ? '  讨论区本页已确认发布，跳过重复发帖'
+          : '  讨论区上次发布尚未确认，保留未完成',
+      );
+      return previous.confirmed;
     }
-    const countRe = /全部评论[（(]\s*(\d+)\s*[）)]/g;
-    const countBefore = this._commentCount(doc, countRe);
     if (!fillTextInputVerified(textarea, text, this.win)) return false;
 
-    const buttons = queryAll(
-      root,
-      'button.submit-btn, button.uai-bbs-ant-btn, .submit-btn, .uai-bbs-ant-btn, ' +
-        '.btns-submit button, .ds-discussion-bottom-btns button, ' +
-        '.ds-discussion-bottom button, button.ant-btn-default, button, a.btn',
-      this.win,
+    const buttons = [
+      ...queryAll(editor, 'button, a.btn', this.win),
+      ...queryAll(board, '.ds-discussion-bottom-btns button', this.win),
+    ];
+    const labels = ['发布', '发布评论', '发表', '提交', '回复', '发送', 'submit', 'submitcomment', 'post'];
+    const publish = buttons.find((button) =>
+      labels.includes(normalizeComparable(textOf(button))),
     );
-    // 按钮文本必须去空白归一化：平台渲染成「发 布」（字间空格）。
-    const labels = ['发布', '发表', '提交', '回复', '发送', 'submit', 'post'];
-    const publish =
-      buttons.find((button) => labels.some((label) => normalizeComparable(textOf(button)) === label)) ??
-      buttons.find((button) => labels.some((label) => normalizeComparable(textOf(button)).includes(label)));
     if (!publish) {
       this.log('  未找到讨论区发布按钮，保留未完成');
       return false;
@@ -1774,41 +1794,23 @@ export class V2AnswerExecutor {
       100,
       signal,
     );
-    if (!enabled) this.log('  讨论区发布按钮仍为禁用态，尝试直接点击');
-    this._postedDiscussionDocs.add(doc);
+    if (!enabled || signal?.aborted || doc.URL !== route || !textarea.isConnected) return false;
+    const attempt: DiscussionAttempt = { route, countBefore: this._commentCount(board), confirmed: false };
+    attempts.set(key, attempt);
     if (!safeClick(publish, this.win) && !jsMouseClick(publish, this.win)) {
-      this._postedDiscussionDocs.delete(doc);
+      attempts.delete(key);
       return false;
     }
-
-    const start = this._now();
-    let attempts = 0;
-    for (;;) {
-      attempts += 1;
-      if (signal?.aborted) return false;
-      const countAfter = this._commentCount(doc, countRe);
-      if (countBefore !== null && countAfter !== null && countAfter > countBefore) return true;
-      if (!String(textarea.value ?? '').trim()) return true;
-      if (attempts > 10000 || this._now() - start >= this._discussionTimeout) break;
-      try {
-        await this._sleepMs(100, signal);
-      } catch {
-        return false;
-      }
-    }
-    this.log('  讨论区发布后未检测到评论数增加或输入框清空，保留未完成');
-    return false;
+    attempt.confirmed = await this._waitUntil(() => checkPublished(attempt), this._discussionTimeout, 100, signal);
+    if (!attempt.confirmed) this.log('  讨论区发布后未检测到页面确认，保留未完成');
+    return attempt.confirmed;
   }
 
-  private _commentCount(doc: Document, re: RegExp): number | null {
-    const text = `${doc.body?.innerText ?? doc.body?.textContent ?? ''}`;
-    re.lastIndex = 0;
-    let match: RegExpExecArray | null;
-    let last: number | null = null;
-    while ((match = re.exec(text)) !== null) {
-      last = Number(match[1]);
-    }
-    return last;
+  private _commentCount(root: Document | Element): number | null {
+    const counter = root.querySelector('.discussion-cloud-recordList-title');
+    const text = counter ? textOf(counter) : root.textContent ?? '';
+    const match = /全部评论\s*[（(]\s*(\d+)\s*条?\s*[）)]/.exec(text);
+    return match ? Number(match[1]) : null;
   }
 
   /** 按钮是否已解除禁用（`disabled` 属性 / disabled 类 / `aria-disabled`）。 */

@@ -1255,7 +1255,7 @@ export class TaskOrchestrator {
 
       const providerNeeded = textQuestionsToAnswer.some(
         (question) =>
-          !['SELF_CHECK', 'CHECKLIST', 'VOCABULARY_FLASHCARD', 'EVALUATION'].includes(
+          !['SELF_CHECK', 'CHECKLIST', 'VOCABULARY_FLASHCARD', 'EVALUATION', 'DISCUSSION_BOARD'].includes(
             questionTypeName(question),
           ),
       );

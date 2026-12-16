@@ -847,6 +847,151 @@ describe('V2AnswerExecutor', () => {
     expect(doc.body.textContent).toContain('全部评论（2）');
   });
 
+  it('keeps single-choice questions when hidden or unloaded discussion shells are present', () => {
+    const cases = [
+      '<div hidden class="discussion-title">A discussion on another tab</div>',
+      '<div aria-hidden="true" class="discussion-view"><div class="discussion-title">Hidden topic</div><textarea placeholder="评论"></textarea></div>',
+      // 可见讨论区外壳已渲染但评论框尚未加载：绝不能短路同页的普通选择题
+      '<div class="discussion-view"><div class="discussion-title">Visible empty shell</div><div class="discussion-course-page-sdk"></div></div>',
+    ];
+    for (const discussionHtml of cases) {
+      const { win, doc } = createWindow(`
+        ${discussionHtml}
+        <div class="layoutBody-container"><div class="question-common-abs-reply">
+          <div class="question-common-abs-choice">
+            <div class="ques-title">1. Pick one</div>
+            <div class="option-wrap">
+              <div class="option"><span class="caption">A</span><div class="component-htmlview content">Alpha</div></div>
+              <div class="option"><span class="caption">B</span><div class="component-htmlview content">Beta</div></div>
+            </div>
+          </div>
+        </div></div>
+      `);
+      const parser = new V2QuestionParser({ win });
+      expect(parser.parseAll(doc).map((question) => question.q_type)).toEqual([
+        QuestionType.SINGLE_CHOICE,
+      ]);
+      expect(parser.pageNeedsAnswer(doc).needsAnswer).toBe(true);
+    }
+  });
+
+  it('supports legacy comment counts with 条, spaced 发布 label, and prevents duplicate posts on retry', async () => {
+    const { win, doc } = createWindow(`
+      <div class="discussion-view" id="uai-bbs-99">
+        <div class="discussion-title">Discuss China</div>
+        <div class="discussion-course-page-sdk">
+          <div class="ds-discussion-bottom">
+            <textarea class="uai-bbs-ant-input" placeholder="我来评论"></textarea>
+            <div class="ds-discussion-bottom-btns"><button class="uai-bbs-ant-btn">发 布</button></div>
+          </div>
+          <div class="discussion-cloud-recordList-title">全部评论 （ 13 条）</div>
+        </div>
+      </div>
+    `);
+    const textarea = doc.querySelector('textarea')!;
+    const button = doc.querySelector('button')!;
+    const counter = doc.querySelector('.discussion-cloud-recordList-title')!;
+    let clicks = 0;
+    button.addEventListener('click', () => {
+      clicks += 1;
+    });
+    const question: Question = {
+      number: 1,
+      text: 'Discuss China',
+      q_type: QuestionType.DISCUSSION_BOARD,
+      element: doc.querySelector('.discussion-view'),
+      inputs: [textarea],
+    };
+    const clock = fakeClock();
+    const exec = executor(win, {
+      now: clock.now,
+      discussionTimeoutMs: 250,
+      sleepFn: (ms: number) => clock.sleepFn(ms),
+    });
+
+    // 首次发布超时未确认：返回 false
+    expect(await exec.execute(question, 'Great cultural heritage.')).toBe(false);
+    expect(clicks).toBe(1);
+    // 仍未确认时重试：绝不重复点击发布，保持 false
+    expect(await exec.execute(question, 'Great cultural heritage.')).toBe(false);
+    expect(clicks).toBe(1);
+    // 页面稍后刷新出评论数 +1：再次重试识别已发布并跳过重复点击
+    counter.textContent = '全部评论 （ 14 条）';
+    expect(await exec.execute(question, 'Great cultural heritage.')).toBe(true);
+    expect(clicks).toBe(1);
+  });
+
+  it('waits for delayed v2 discussion editor to mount and keeps task failed on timeout', async () => {
+    const html = `
+      <div class="layout-container">
+        <div class="discussion-view" id="uai-bbs-delay">
+          <div class="discussion-title">After you listen - Discussion 2</div>
+          <div class="discussion-course-page-sdk">
+            <div class="discussion-cloud-recordList-title">全部评论（2 条）</div>
+          </div>
+        </div>
+      </div>
+    `;
+    const { win, doc } = createWindow(html);
+    const clock = fakeClock();
+    let ticks = 0;
+    let posted = 0;
+    const providerPrepare = vi.fn(async () => true);
+    const orchestrator = new TaskOrchestrator({
+      config: baseConfig({ api_key: 'k', base_url: 'https://api.test/v1', model: 'm' }),
+      win,
+      aiClient: { enabled: true, ask: vi.fn(async () => 'I agree with the speaker.') },
+      answerProvider: {
+        active: false,
+        enabled: true,
+        prepare: providerPrepare,
+        answersFor: () => null,
+        peekAligned: () => null,
+      },
+      now: clock.now,
+      sleepFn: async (ms: number) => {
+        await clock.sleepFn(ms);
+        ticks += 1;
+        if (ticks === 2) {
+          const sdk = doc.querySelector('.discussion-course-page-sdk')!;
+          sdk.insertAdjacentHTML(
+            'afterbegin',
+            '<div class="ds-discussion-bottom"><textarea class="uai-bbs-ant-input" placeholder="我来评论"></textarea><button class="submit-btn">发 布</button></div>',
+          );
+          sdk.querySelector('button')!.addEventListener('click', () => {
+            posted += 1;
+            doc.querySelector('.discussion-cloud-recordList-title')!.textContent = '全部评论（3 条）';
+          });
+        }
+      },
+    });
+    const okResult = await orchestrator.solveV2Task({
+      doc,
+      win,
+      readyTimeoutMs: 2000,
+    });
+    expect(okResult.outcome).toBe('done');
+    expect(posted).toBe(1);
+    expect(providerPrepare).not.toHaveBeenCalled();
+
+    // 评论框始终未挂载：等待超时后保留未完成，不误判为无需作答跳过
+    const timedOut = createWindow(html);
+    const timeoutClock = fakeClock();
+    const timeoutOrchestrator = new TaskOrchestrator({
+      config: baseConfig({ api_key: 'k', base_url: 'https://api.test/v1', model: 'm' }),
+      win: timedOut.win,
+      aiClient: { enabled: true, ask: vi.fn(async () => 'reply') },
+      now: timeoutClock.now,
+      sleepFn: (ms: number) => timeoutClock.sleepFn(ms),
+    });
+    const failResult = await timeoutOrchestrator.solveV2Task({
+      doc: timedOut.doc,
+      win: timedOut.win,
+      readyTimeoutMs: 300,
+    });
+    expect(failResult.outcome).toBe('error');
+  });
+
   it('clicks self-check rows and flashcard next until disabled', async () => {
     const selfCheck = createWindow(`
       <div class="layoutBody-container"><table><tbody class="ant-table-tbody">
