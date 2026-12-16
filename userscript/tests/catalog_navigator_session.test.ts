@@ -38,6 +38,7 @@ import {
   buildStudyPlan,
   studyBoundary,
   studyCurrentSegment,
+  studyHasPendingSubmit,
   studyRemainingSegmentMs,
   STUDY_CURRENT_TASK_ID,
 } from '../src/engine/sessionStore';
@@ -1622,6 +1623,93 @@ describe('SessionStore', () => {
     expect(store.load().study?.elapsedMs).toBe(600_000);
     expect(store.state.completedCount).toBe(3);
     expect(store.tasks.map((task) => [task.status, task.score])).toEqual(original);
+  });
+
+  it('study + submit keeps the segment pending until submit completes, then advances', () => {
+    const store = new SessionStore();
+    store.setTasks(buildTasks());
+    store.setSelection(['task-0', 'task-2'], true);
+    const plan = buildStudyPlan({
+      kind: 'batch',
+      ids: ['task-0', 'task-2'],
+      totalMs: 600_000,
+      submitAfterSegment: true,
+      rng: () => 0.5,
+    });
+    expect(plan.submitAfterSegment).toBe(true);
+    store.startBatch('directory', plan);
+    store.claimOwnership('tab');
+    store.setActiveTask('task-0');
+
+    // 时长没满：不进入待提交
+    expect(store.recordStudyTime('task-0', 'tab', 100_000).segmentDone).toBe(false);
+    // 挂满：停留在当前段等待提交，不推进 currentIndex / completedCount
+    const filled = store.recordStudyTime('task-0', 'tab', 500_000);
+    expect(filled.segmentDone).toBe(true);
+    expect(store.state.study?.segments[0].submitState).toBe('pending');
+    expect(store.state.study?.currentIndex).toBe(0);
+    expect(store.state.completedCount).toBe(0);
+    expect(store.state.activeTaskId).toBe('task-0');
+    expect(studyHasPendingSubmit(store.state.study)).toBe(true);
+    // 提交阶段不再累计时长
+    store.recordStudyTime('task-0', 'tab', 5_000);
+    expect(store.state.study?.elapsedMs).toBe(300_000);
+
+    // 重新读盘后开关与待提交状态保留（刷新 / 断点续挂依赖）
+    const reloaded = new SessionStore();
+    expect(reloaded.state.study?.submitAfterSegment).toBe(true);
+    expect(reloaded.state.study?.segments[0].submitState).toBe('pending');
+    expect(studyHasPendingSubmit(reloaded.state.study)).toBe(true);
+
+    // 提交完成：记录成绩并推进到下一段；勾选不变、进度不重复累加
+    store.completeStudySubmit('task-0', 'done', 96);
+    const state = store.state;
+    expect(state.study?.segments[0].submitState).toBe('done');
+    expect(state.study?.currentIndex).toBe(1);
+    expect(state.completedCount).toBe(1);
+    expect(state.activeTaskId).toBe('');
+    expect(state.tasks.find((task) => task.id === 'task-0')?.status).toBe('done');
+    expect(state.tasks.find((task) => task.id === 'task-0')?.session_score).toBe(96);
+    expect(state.selectedIds).toEqual(['task-0', 'task-2']);
+    expect(studyHasPendingSubmit(state.study)).toBe(false);
+
+    // 失败 / 跳过同样推进分段，但不把任务标成完成
+    store.setActiveTask('task-2');
+    store.recordStudyTime('task-2', 'tab', 300_000);
+    expect(studyHasPendingSubmit(store.state.study)).toBe(true);
+    store.completeStudySubmit('task-2', 'failed');
+    expect(store.state.study?.segments[1].submitState).toBe('failed');
+    expect(store.state.study?.currentIndex).toBe(2);
+    expect(store.state.completedCount).toBe(2);
+    expect(store.state.failedIds).toContain('task-2');
+    expect(store.state.tasks.find((task) => task.id === 'task-2')?.status).not.toBe('done');
+  });
+
+  it('resumeStudyPlan allows a pending submit even on the last fully-elapsed segment', () => {
+    const store = new SessionStore();
+    store.setTasks(buildTasks());
+    const plan = buildStudyPlan({
+      kind: 'batch',
+      ids: ['task-0'],
+      totalMs: 60_000,
+      submitAfterSegment: true,
+    });
+    store.startBatch('directory', plan);
+    store.claimOwnership('tab');
+    store.setActiveTask('task-0');
+    store.recordStudyTime('task-0', 'tab', 60_000);
+    expect(store.state.study?.elapsedMs).toBe(60_000);
+    expect(studyHasPendingSubmit(store.state.study)).toBe(true);
+    store.stop();
+    expect(store.resumeStudyPlan('directory')).toBe(true);
+    expect(store.running).toBe(true);
+    expect(studyHasPendingSubmit(store.state.study)).toBe(true);
+
+    // 提交完成后（无待提交）才拒绝恢复
+    store.claimOwnership('tab');
+    store.completeStudySubmit('task-0', 'done', 100);
+    store.stop();
+    expect(store.resumeStudyPlan('directory')).toBe(false);
   });
 
   it('buildStudyPlan keeps the jittered segment total strictly equal to totalMs', () => {
