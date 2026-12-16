@@ -8118,6 +8118,7 @@ ${text}
     "#backlayer iframe",
     'iframe[src*="uexercise.unipus.cn"]'
   ];
+  var UCLOUD_HOMEWORK_TEST_SELECTOR = ".question-common-abs-question-container .unipus-test-layout .question-abs-question";
   var V3_MARKER_SELECTOR = '[data-ipublish-question-group-type], [data-ipublish-event-type="question-submit"]';
   var V3_QUIZ_MARKER_SELECTOR = '[data-lexical-node-type="quiz-paper-link"], .quiz-paper-link';
   var DIRECTORY_CONTAINER_SELECTOR = '[class*="unitTabScrollContainer"], [class*="taskItemInnerLayout"], [class*="nodeItemInnerLayout"]';
@@ -8236,6 +8237,9 @@ ${text}
     }
     if (host === "uai.unipus.cn" || host === "ucloud.unipus.cn") {
       if (hasDirectoryContainers(target)) return "ucloud_directory";
+      if (host === "ucloud.unipus.cn" && /^\/app\/homework\/my-homework\/do\/[^/]+$/i.test(parsed.pathname) && hasAny(target, UCLOUD_HOMEWORK_TEST_SELECTOR)) {
+        return "player_v2";
+      }
       if (hasLoginForm(target)) return "sso";
       if (DIRECTORY_ROUTE_RE.test(parsed.pathname)) return "ucloud_directory";
       return "ucloud_home";
@@ -11774,6 +11778,12 @@ ${wordBank}`);
     findContainers(doc) {
       const target = this._doc(doc);
       if (!target) return [];
+      const homeworkQuestions = queryAll(
+        target,
+        ".question-common-abs-question-container .unipus-test-layout .question-abs-question",
+        this.win
+      );
+      if (homeworkQuestions.length) return homeworkQuestions;
       const containers = [];
       containers.push(
         queryAll(target, ".layoutBody-container", this.win).filter(
@@ -12170,44 +12180,48 @@ ${letters.map((letter, index) => `${letter}. ${statements[inputs.length + index]
         directions: directionTextOf(container.ownerDocument)
       };
     }
-    _isDiscussionBoard(doc) {
-      const markers = [
-        ".discussion-course-page-sdk",
-        ".discussion-title",
-        ".discussion-view",
-        ".ds-discussion-bottom-textArea-container",
-        ".ds-discussion-bottom",
-        ".discussion-cloud-recordList",
-        ".uai-bbs-ant-input-textarea"
-      ];
-      return markers.reduce((count, selector) => count + (doc.querySelector(selector) ? 1 : 0), 0) >= 2;
+    _visibleDiscussionNodes(root, selector) {
+      return this._visible(root, selector).filter(
+        (node) => !node.closest('[hidden], [aria-hidden="true"], [inert]')
+      );
     }
-    _parseDiscussionBoard(container) {
-      if (!this._isDiscussionBoard(container.ownerDocument)) return null;
-      return this._buildDiscussionBoard(container);
-    }
-    /** 页级讨论板：整页只产出 1 道题，避免多个 layout 容器重复发帖。 */
-    _parseDiscussionBoardPage(doc) {
-      if (!this._isDiscussionBoard(doc)) return null;
-      const element = doc.querySelector(".discussion-course-page-sdk, .discussion-title")?.closest(
-        ".layout-container, .layoutBody-container"
-      ) ?? doc.body;
-      return this._buildDiscussionBoard(element ?? doc.body, doc);
-    }
-    _buildDiscussionBoard(container, docArg) {
-      const doc = docArg ?? container.ownerDocument;
-      const textarea = first(doc, [
+    _discussionEditor(root) {
+      const editors = [
         ".ds-discussion-bottom textarea.uai-bbs-ant-input",
         "textarea.uai-bbs-ant-input",
         ".discussion-view textarea",
         ".ds-discussion-bottom textarea",
         'textarea[placeholder*="评论"]',
         ".ds-discussion-reply textarea"
-      ]);
+      ];
+      for (const selector of editors) {
+        const editor = this._visibleDiscussionNodes(root, selector)[0];
+        if (editor) return editor;
+      }
+      return null;
+    }
+    _discussionState(doc) {
+      for (const scope of this._visibleDiscussionNodes(doc, ".discussion-view, .discussion-course-page-sdk")) {
+        const editor = this._discussionEditor(scope);
+        const marker = this._visibleDiscussionNodes(
+          scope,
+          ".discussion-title, .ds-discussion-title, .discussion-course-page-sdk, .ds-discussion-bottom, .discussion-cloud-recordList"
+        )[0];
+        if (editor || marker) return { scope, editor };
+      }
+      for (const title of this._visibleDiscussionNodes(doc, ".discussion-title, .ds-discussion-title")) {
+        const scope = title.closest(".layout-container, .layoutBody-container") ?? doc.body;
+        if (!scope) continue;
+        const editor = this._discussionEditor(scope);
+        if (editor) return { scope, editor };
+      }
+      return null;
+    }
+    _buildDiscussionBoard(container, textarea) {
       const topics = [];
       const seen = /* @__PURE__ */ new Set();
-      for (const node of queryAllRaw(
-        doc,
+      for (const node of this._visibleDiscussionNodes(
+        container.closest(".layout-container") ?? container,
         ".ds-discussion-title, .discussion-title, .layout-direction-container .component-htmlview, .layout-direction-container, .abs-direction, .component-htmlview, p, .question-common-abs-scoop"
       )) {
         if (node.closest(
@@ -12223,10 +12237,10 @@ ${letters.map((letter, index) => `${letter}. ${statements[inputs.length + index]
       }
       return {
         number: 0,
-        text: topics.join(" ").slice(0, 1200) || textOf2(doc.body ?? container).slice(0, 1200),
+        text: topics.join(" ").slice(0, 1200) || textOf2(container).slice(0, 1200),
         q_type: "DISCUSSION_BOARD" /* DISCUSSION_BOARD */,
         element: container,
-        inputs: textarea ? [textarea] : [],
+        inputs: [textarea],
         blank_count: 1
       };
     }
@@ -13349,7 +13363,6 @@ ${stem}` : stem : ""
         () => this._parseVideoDub(container),
         () => this._parseVideo(container),
         () => this._parseAudio(container),
-        () => this._parseDiscussionBoard(container),
         () => this._parseRecord(container),
         () => this._parseChecklist(container),
         () => this._parseSelfCheck(container),
@@ -13401,8 +13414,9 @@ ${stem}` : stem : ""
         this._markIncomplete("无法定位当前文档");
         return [];
       }
-      const board = this._parseDiscussionBoardPage(target);
-      if (board && !Array.isArray(board)) {
+      const discussion = this._discussionState(target);
+      if (discussion?.editor) {
+        const board = this._buildDiscussionBoard(discussion.scope, discussion.editor);
         board.number = 1;
         return [board];
       }
@@ -13425,6 +13439,8 @@ ${stem}` : stem : ""
     pageNeedsAnswer(doc) {
       const target = this._doc(doc);
       if (!target) return { needsAnswer: false, nonAnswerContainers: 0 };
+      const discussion = this._discussionState(target);
+      if (discussion?.editor) return { needsAnswer: true, nonAnswerContainers: 0 };
       for (const selector of ANSWER_WIDGET_SELECTORS) {
         let elements = [];
         try {
@@ -13439,6 +13455,7 @@ ${stem}` : stem : ""
           }
         }
       }
+      if (discussion) return { needsAnswer: false, nonAnswerContainers: 0 };
       const containers = this.findContainers(target).filter(
         (element) => isReallyVisible(element, this.win)
       );
@@ -18632,6 +18649,7 @@ host:${host}
     if (logger && typeof logger.log === "function") return (message) => logger.log(message);
     return () => void 0;
   }
+  var discussionAttempts = /* @__PURE__ */ new WeakMap();
   function isElement(value) {
     return Boolean(value) && typeof value === "object" && value.nodeType === 1;
   }
@@ -18844,8 +18862,6 @@ host:${host}
     _flashcardStartDelayMs;
     _flashcardStepDelayMs;
     _pdfFilename;
-    /** B-15：同一文档只发一次讨论区，防止重复题目 / 重试造成重复发帖。 */
-    _postedDiscussionDocs = /* @__PURE__ */ new WeakSet();
     constructor(options = {}) {
       this.log = loggerOf3(options.log, options.logger);
       this.win = options.win ?? null;
@@ -19917,20 +19933,36 @@ host:${host}
       const text = cleanDirectTextAnswer(answer).slice(0, 900);
       if (!text.trim()) return false;
       const doc = textarea.ownerDocument;
-      if (this._postedDiscussionDocs.has(doc)) {
-        this.log("  讨论区本页已发布过，跳过重复发帖");
-        return true;
+      const board = textarea.closest(".discussion-course-page-sdk, .discussion-view") ?? root;
+      const editor = textarea.closest(".ds-discussion-bottom") ?? board;
+      const route = doc.URL;
+      const boardId = textarea.closest('[id^="uai-bbs-"]')?.id ?? "";
+      const boardTitle = textOf8(board.querySelector(".discussion-title, .ds-discussion-title")).slice(0, 120);
+      const key = `${route}\0${boardId}\0${boardTitle}`;
+      const attempts = discussionAttempts.get(doc) ?? /* @__PURE__ */ new Map();
+      discussionAttempts.set(doc, attempts);
+      const checkPublished = (attempt2) => {
+        if (doc.URL !== attempt2.route || !textarea.isConnected) return false;
+        const count = this._commentCount(board);
+        return attempt2.countBefore !== null && count !== null ? count > attempt2.countBefore : !textarea.value.trim();
+      };
+      const previous = attempts.get(key);
+      if (previous) {
+        previous.confirmed ||= checkPublished(previous);
+        this.log(
+          previous.confirmed ? "  讨论区本页已确认发布，跳过重复发帖" : "  讨论区上次发布尚未确认，保留未完成"
+        );
+        return previous.confirmed;
       }
-      const countRe = /全部评论[（(]\s*(\d+)\s*[）)]/g;
-      const countBefore = this._commentCount(doc, countRe);
       if (!fillTextInputVerified(textarea, text, this.win)) return false;
-      const buttons = queryAll7(
-        root,
-        "button.submit-btn, button.uai-bbs-ant-btn, .submit-btn, .uai-bbs-ant-btn, .btns-submit button, .ds-discussion-bottom-btns button, .ds-discussion-bottom button, button.ant-btn-default, button, a.btn",
-        this.win
+      const buttons = [
+        ...queryAll7(editor, "button, a.btn", this.win),
+        ...queryAll7(board, ".ds-discussion-bottom-btns button", this.win)
+      ];
+      const labels = ["发布", "发布评论", "发表", "提交", "回复", "发送", "submit", "submitcomment", "post"];
+      const publish = buttons.find(
+        (button) => labels.includes(normalizeComparable(textOf8(button)))
       );
-      const labels = ["发布", "发表", "提交", "回复", "发送", "submit", "post"];
-      const publish = buttons.find((button) => labels.some((label) => normalizeComparable(textOf8(button)) === label)) ?? buttons.find((button) => labels.some((label) => normalizeComparable(textOf8(button)).includes(label)));
       if (!publish) {
         this.log("  未找到讨论区发布按钮，保留未完成");
         return false;
@@ -19941,39 +19973,22 @@ host:${host}
         100,
         signal
       );
-      if (!enabled) this.log("  讨论区发布按钮仍为禁用态，尝试直接点击");
-      this._postedDiscussionDocs.add(doc);
+      if (!enabled || signal?.aborted || doc.URL !== route || !textarea.isConnected) return false;
+      const attempt = { route, countBefore: this._commentCount(board), confirmed: false };
+      attempts.set(key, attempt);
       if (!safeClick(publish, this.win) && !jsMouseClick(publish, this.win)) {
-        this._postedDiscussionDocs.delete(doc);
+        attempts.delete(key);
         return false;
       }
-      const start = this._now();
-      let attempts = 0;
-      for (; ; ) {
-        attempts += 1;
-        if (signal?.aborted) return false;
-        const countAfter = this._commentCount(doc, countRe);
-        if (countBefore !== null && countAfter !== null && countAfter > countBefore) return true;
-        if (!String(textarea.value ?? "").trim()) return true;
-        if (attempts > 1e4 || this._now() - start >= this._discussionTimeout) break;
-        try {
-          await this._sleepMs(100, signal);
-        } catch {
-          return false;
-        }
-      }
-      this.log("  讨论区发布后未检测到评论数增加或输入框清空，保留未完成");
-      return false;
+      attempt.confirmed = await this._waitUntil(() => checkPublished(attempt), this._discussionTimeout, 100, signal);
+      if (!attempt.confirmed) this.log("  讨论区发布后未检测到页面确认，保留未完成");
+      return attempt.confirmed;
     }
-    _commentCount(doc, re) {
-      const text = `${doc.body?.innerText ?? doc.body?.textContent ?? ""}`;
-      re.lastIndex = 0;
-      let match;
-      let last = null;
-      while ((match = re.exec(text)) !== null) {
-        last = Number(match[1]);
-      }
-      return last;
+    _commentCount(root) {
+      const counter = root.querySelector(".discussion-cloud-recordList-title");
+      const text = counter ? textOf8(counter) : root.textContent ?? "";
+      const match = /全部评论\s*[（(]\s*(\d+)\s*条?\s*[）)]/.exec(text);
+      return match ? Number(match[1]) : null;
     }
     /** 按钮是否已解除禁用（`disabled` 属性 / disabled 类 / `aria-disabled`）。 */
     _buttonEnabled(button) {
@@ -20418,10 +20433,26 @@ host:${host}
         transcribeSettled = true;
       });
     }
-    const configuredMax = deps.maxWaitSeconds ?? (mediaValue(video, "duration") > 0 ? mediaValue(video, "duration") / 2 + 30 : 60);
-    const maxWaitMs = Math.max(1e3, configuredMax * 1e3);
     const stallAbortMs = Math.max(1e3, (deps.stallAbortSeconds ?? STALL_ABORT_SECONDS) * 1e3);
     const popupCapMs = POPUP_PAUSE_CAP_SECONDS * 1e3;
+    const fixedMaxWaitMs = typeof deps.maxWaitSeconds === "number" ? Math.max(1e3, deps.maxWaitSeconds * 1e3) : null;
+    let loggedDuration = 0;
+    const computeMaxWaitMs = () => {
+      if (fixedMaxWaitMs !== null) return fixedMaxWaitMs;
+      const duration = mediaValue(video, "duration");
+      const observedRate = mediaValue(video, "playbackRate");
+      const effectiveRate = Math.min(4, Math.max(0.25, observedRate || rate));
+      if (Number.isFinite(duration) && duration > 0) {
+        if (Math.abs(duration - loggedDuration) > 1) {
+          loggedDuration = duration;
+          log(
+            `   视频时长 ${Math.round(duration)}s，按 ${effectiveRate}x 预计 ${Math.round(duration / effectiveRate)}s 播完`
+          );
+        }
+        return Math.max(6e4, duration / effectiveRate * 1e3 + 9e4);
+      }
+      return Math.max(6e4, stallAbortMs + 6e4);
+    };
     const start = now();
     let popupTotal = 0;
     let popupActiveStart = null;
@@ -20493,7 +20524,7 @@ host:${host}
         }
       }
       const effectiveElapsed = tick - start - popupTotal;
-      if (effectiveElapsed >= maxWaitMs) {
+      if (effectiveElapsed >= computeMaxWaitMs()) {
         log("   等待视频播放完成超时");
         return false;
       }
@@ -20622,11 +20653,11 @@ host:${host}
     }
     return completed === audios.length && completed > 0;
   }
-  function extractAudioUrls(doc) {
+  function extractAudioUrls(root) {
     const urls = [];
-    for (const element of doc.querySelectorAll("audio, audio source")) {
+    for (const element of root.querySelectorAll("audio, audio source")) {
       const src = String(element.getAttribute("src") ?? "").trim();
-      if (!src) continue;
+      if (!src || /\/question_num\/question\.mp3(?:[?#]|$)/i.test(src)) continue;
       const key = src.split("#")[0];
       if (key && !urls.includes(key)) urls.push(key);
     }
@@ -20641,35 +20672,35 @@ host:${host}
     '[class*="record"][class*="btn"]',
     '[class*="sentencesToRead--record-circle-player"]'
   ].join(", ");
-  function hasRecords(doc, win) {
-    return queryAll8(doc, RECORD_BUTTON_SELECTOR3, win).length > 0;
+  function hasRecords(root, win) {
+    return queryAll8(root, RECORD_BUTTON_SELECTOR3, win).length > 0;
   }
-  function hasAudioOnPage(doc, win) {
-    if (queryAll8(doc, "audio[src], audio", win).some(
+  function hasAudioOnPage(root, win) {
+    if (queryAll8(root, "audio[src], audio", win).some(
       (audio) => audio.getAttribute("src") || audio.querySelector("source[src]")
     )) {
       return true;
     }
-    if (audioElementsWithSrc(doc).some(
+    if (audioElementsWithSrc(root).some(
       (element) => !element.closest('.paragraphPlayerContainer, .record-button-wrap, [class*="sentencesToRead--"]')
     )) {
       return true;
     }
-    if (doc.querySelector(
+    if (root.querySelector(
       '.audio-material-wrapper, .question-audio, [class*="audio-material--"], [class*="audio--audio-player"]'
     )) {
-      return audioElementsWithSrc(doc).length > 0;
+      return audioElementsWithSrc(root).length > 0;
     }
     const direction = textOf9(
-      doc.querySelector('.layout-direction-container, .abs-direction, [class*="pclayout--direction"]')
+      root.querySelector('.layout-direction-container, .abs-direction, [class*="pclayout--direction"]')
     );
     if (/\b(?:listen|audio|hear|talk|conversation)\b/i.test(direction)) {
-      return audioElementsWithSrc(doc).length > 0;
+      return audioElementsWithSrc(root).length > 0;
     }
     return false;
   }
-  function audioElementsWithSrc(doc) {
-    return [...doc.querySelectorAll("audio, audio source")].filter(
+  function audioElementsWithSrc(root) {
+    return [...root.querySelectorAll("audio, audio source")].filter(
       (element) => String(element.getAttribute("src") ?? "").trim()
     );
   }
@@ -20683,7 +20714,8 @@ host:${host}
       return false;
     }
     const parser = options.parser ?? new V2QuestionParser({ win: options.win, log });
-    if (doc.querySelector("video")) return true;
+    const audioRoot = options.audioRoot ?? doc;
+    if (audioRoot.querySelector("video")) return true;
     if (options.officialAnswerCovered) {
       log("   官方答案已覆盖本页，跳过音频转写");
       return true;
@@ -20692,10 +20724,11 @@ host:${host}
       log("   该页不需要作答，跳过音频转写");
       return true;
     }
-    if (hasRecords(doc, options.win) || parser.isAudioOnlyPage(doc)) return true;
-    if (!hasAudioOnPage(doc, options.win)) return true;
-    const urls = extractAudioUrls(doc);
+    if (hasRecords(audioRoot, options.win) || !options.audioRoot && parser.isAudioOnlyPage(doc)) return true;
+    if (!hasAudioOnPage(audioRoot, options.win)) return true;
+    const urls = extractAudioUrls(audioRoot);
     if (!urls.length) {
+      if (options.audioRoot) return true;
       log("   未找到有效音频URL，停止当前任务");
       return false;
     }
@@ -21508,7 +21541,7 @@ ${clean.slice(0, 2e3)}`;
           (question) => this._questionNeedsAi(question)
         );
         const providerNeeded = textQuestionsToAnswer.some(
-          (question) => !["SELF_CHECK", "CHECKLIST", "VOCABULARY_FLASHCARD", "EVALUATION"].includes(
+          (question) => !["SELF_CHECK", "CHECKLIST", "VOCABULARY_FLASHCARD", "EVALUATION", "DISCUSSION_BOARD"].includes(
             questionTypeName(question)
           )
         );
@@ -21534,26 +21567,54 @@ ${clean.slice(0, 2e3)}`;
           this._log("官方答案接口未覆盖本页题型，本任务后续改用 AI", "warning");
         }
         const buildAiAnswers = async () => {
-          const preprocessed = await this._solvesMedia.preprocessAudioTranscriptIfNeeded({
-            doc,
-            win,
-            aiClient: this.aiClient,
-            transcriber: this.transcriber,
-            skipTranscription: options.skipTranscription ?? (questions.every((question) => RECORD_TYPES.has(questionTypeName(question))) || questions.some((question) => questionTypeName(question) === "VIDEO")),
-            stopRequested: () => this._stop(signal),
-            // 低分重做时禁用预取（onTranscript 会启动预取答案）。
-            onTranscript: retryHint ? void 0 : options.onTranscript,
-            log: this._log,
-            signal,
-            parser: this.v2Parser
-          });
-          if (!preprocessed) return null;
-          await this._preprocessItestAudio(needsAiQuestions, signal);
-          if (!retryHint) this._addPageContext(doc);
-          const aiAnswers = await this._askV2Questions(needsAiQuestions, doc, options, signal);
-          if (!aiAnswers) return null;
+          const groups = /* @__PURE__ */ new Map();
+          for (const question of needsAiQuestions) {
+            const root = question.group?.classList.contains("itest-ques-set") ? question.group : question.element?.closest(".question-abs-question") ?? question.element?.closest(".layoutBody-container") ?? question.element ?? doc.body ?? doc.documentElement;
+            const group = groups.get(root) ?? [];
+            group.push(question);
+            groups.set(root, group);
+          }
           const byQuestion = /* @__PURE__ */ new Map();
-          needsAiQuestions.forEach((question, index) => byQuestion.set(question, aiAnswers[index] ?? ""));
+          let transcriptPrefetched = false;
+          let groupIndex = 0;
+          for (const [questionRoot, groupQuestions] of groups) {
+            if (this._stop(signal)) return null;
+            groupIndex += 1;
+            this.aiClient?.forceReset?.(`${contextKey}#question-group-${groupIndex}`);
+            const audioRoot = questionRoot.querySelector("audio[src], audio source[src]") ? questionRoot : null;
+            await this._preprocessItestAudio(groupQuestions, signal);
+            const isItestGroup = groupQuestions.some(
+              (question) => question.group?.classList.contains("itest-ques-set")
+            );
+            if (!isItestGroup) {
+              const preprocessed = await this._solvesMedia.preprocessAudioTranscriptIfNeeded({
+                doc,
+                win,
+                audioRoot: audioRoot ?? void 0,
+                aiClient: this.aiClient,
+                transcriber: this.transcriber,
+                skipTranscription: !audioRoot || (options.skipTranscription ?? (groupQuestions.every((question) => RECORD_TYPES.has(questionTypeName(question))) || groupQuestions.some((question) => questionTypeName(question) === "VIDEO"))),
+                stopRequested: () => this._stop(signal),
+                // 低分重做时禁用预取（onTranscript 会启动预取答案）。
+                onTranscript: retryHint || transcriptPrefetched || !options.onTranscript ? void 0 : (kind) => {
+                  transcriptPrefetched = true;
+                  options.onTranscript?.(kind);
+                },
+                log: this._log,
+                signal,
+                parser: this.v2Parser
+              });
+              if (!preprocessed) return null;
+            }
+            if (!retryHint && !questionRoot.querySelector("textarea.question-textarea-content")) {
+              this._addPageContext(audioRoot ?? questionRoot);
+            }
+            const aiAnswers = await this._askV2Questions(groupQuestions, doc, options, signal);
+            if (!aiAnswers) return null;
+            groupQuestions.forEach(
+              (question, index) => byQuestion.set(question, aiAnswers[index] ?? "")
+            );
+          }
           let result = textQuestionsToAnswer.map((question) => byQuestion.get(question) ?? "");
           if (this.accuracy.enabled && result.length) {
             const applied = this.accuracy.applyToItems(
@@ -24159,6 +24220,8 @@ ${q.text}`;
     const rawTotal = Number(options?.totalMs);
     const totalMs = Math.max(1, Math.round(Number.isFinite(rawTotal) ? rawTotal : 0));
     const muteMedia = options?.muteMedia !== false;
+    const submitAfterSegment = options?.submitAfterSegment === true;
+    const submitFlag = submitAfterSegment ? { submitAfterSegment: true } : {};
     const rng = options?.rng ?? Math.random;
     if (options?.kind === "current") {
       return {
@@ -24170,6 +24233,7 @@ ${q.text}`;
         elapsedMs: 0,
         paused: false,
         muteMedia,
+        ...submitFlag,
         ...options.currentTitle ? { currentTitle: options.currentTitle } : {}
       };
     }
@@ -24217,7 +24281,8 @@ ${q.text}`;
         totalMs,
         elapsedMs: 0,
         paused: false,
-        muteMedia
+        muteMedia,
+        ...submitFlag
       };
     }
     const weights = order.map(() => Math.max(0.2, 1 + (rng() * 2 - 1) * jitterRatio));
@@ -24244,13 +24309,19 @@ ${q.text}`;
       totalMs,
       elapsedMs: 0,
       paused: false,
-      muteMedia
+      muteMedia,
+      ...submitFlag
     };
   }
   function studyCurrentSegment(plan) {
     if (!plan || !Array.isArray(plan.segments)) return null;
     const index = Math.max(0, Math.trunc(Number(plan.currentIndex) || 0));
     return plan.segments[index] ?? null;
+  }
+  function studyHasPendingSubmit(plan) {
+    if (!plan || !plan.submitAfterSegment) return false;
+    const segment = studyCurrentSegment(plan);
+    return segment?.submitState === "pending";
   }
   function studyRemainingSegmentMs(plan) {
     const segment = studyCurrentSegment(plan);
@@ -24320,6 +24391,8 @@ ${q.text}`;
     const paused = asBoolean(record.paused);
     const kind = record.kind === "current" ? "current" : "batch";
     const muteMedia = record.muteMedia === void 0 ? true : asBoolean(record.muteMedia, true);
+    const submitAfterSegment = record.submitAfterSegment === true;
+    const submitFlag = submitAfterSegment ? { submitAfterSegment: true } : {};
     const currentTitle = typeof record.currentTitle === "string" ? record.currentTitle : "";
     const ids = Array.isArray(record.ids) ? record.ids.filter((id) => typeof id === "string") : [];
     const elapsedMs = Math.min(totalMs, Math.max(0, Math.round(asNumber2(record.elapsedMs))));
@@ -24338,6 +24411,10 @@ ${q.text}`;
           elapsedMs: Math.min(targetMs, Math.max(0, Math.round(asNumber2(segment.elapsedMs))))
         };
         if (segment.skipped === true) normalized.skipped = true;
+        const submitState = segment.submitState;
+        if (submitState === "pending" || submitState === "done" || submitState === "failed" || submitState === "skipped") {
+          normalized.submitState = submitState;
+        }
         segments2.push(normalized);
       }
       if (!segments2.length) return null;
@@ -24353,6 +24430,7 @@ ${q.text}`;
         elapsedMs,
         paused,
         muteMedia,
+        ...submitFlag,
         ...currentTitle ? { currentTitle } : {}
       };
     }
@@ -24665,6 +24743,10 @@ ${q.text}`;
         segment.elapsedMs += credited;
         plan.elapsedMs = Math.min(plan.totalMs, plan.elapsedMs + credited);
         if (segment.elapsedMs >= segment.targetMs) {
+          if (plan.submitAfterSegment) {
+            segment.submitState = "pending";
+            return { segmentDone: true, planDone: false };
+          }
           plan.currentIndex += 1;
           state.completedCount = plan.currentIndex;
           state.activeTaskId = "";
@@ -24674,6 +24756,51 @@ ${q.text}`;
           };
         }
         return { segmentDone: false, planDone: false };
+      });
+    }
+    /**
+     * 「学习时长 + 提交」提交阶段收尾：记录分段提交结果并推进到下一段。
+     *
+     * 学习时长进度由 `StudyPlan` 驱动：只有提交阶段真正结束才 `currentIndex++` /
+     * `completedCount++`，不重复累加，也不改动勾选（勾选只在用户手动操作时变）。
+     */
+    completeStudySubmit(taskId, outcome, score, abnormal = false) {
+      const id = String(taskId ?? "");
+      return this._mutate((state) => {
+        const plan = state.study;
+        const segment = plan ? plan.segments.find(
+          (item, index) => index >= plan.currentIndex && item.taskId === id && item.submitState === "pending"
+        ) : void 0;
+        if (plan && segment) {
+          segment.submitState = outcome;
+          if (plan.segments[plan.currentIndex] === segment) {
+            plan.currentIndex += 1;
+            state.completedCount = plan.currentIndex;
+          }
+        }
+        const task = state.tasks.find((item) => String(item.id) === id);
+        if (task) {
+          if (outcome === "done") {
+            task.status = "done";
+            if (score !== void 0) {
+              task.session_score = score;
+              task.score_abnormal = Boolean(abnormal);
+            } else if (abnormal) {
+              task.score_abnormal = true;
+            }
+            state.failedIds = state.failedIds.filter((item) => item !== id);
+          } else if (outcome === "failed") {
+            if (!state.failedIds.includes(id)) state.failedIds.push(id);
+          } else if (outcome === "skipped" && !task.skip_reason) {
+            task.skip_reason = "study_submit_skipped";
+          }
+        }
+        if (state.activeTaskId === id || state.activeTaskId === STUDY_CURRENT_TASK_ID) {
+          state.activeTaskId = "";
+          state.activeTaskRetries = 0;
+          state.activeTaskRetryHint = "";
+        }
+        return state;
       });
     }
     /**
@@ -24691,6 +24818,7 @@ ${q.text}`;
         const current = plan.segments[plan.currentIndex];
         if (current) {
           current.skipped = true;
+          if (current.submitState === "pending") current.submitState = "skipped";
           unspent += Math.max(0, current.targetMs - current.elapsedMs);
           current.targetMs = current.elapsedMs;
           plan.currentIndex += 1;
@@ -24733,7 +24861,8 @@ ${q.text}`;
     resumeStudyPlan(directoryUrl) {
       return this._mutate((state) => {
         const plan = state.study;
-        if (!plan || plan.elapsedMs >= plan.totalMs || plan.currentIndex >= plan.segments.length) {
+        if (!plan) return false;
+        if ((plan.elapsedMs >= plan.totalMs || plan.currentIndex >= plan.segments.length) && !studyHasPendingSubmit(plan)) {
           return false;
         }
         state.running = true;
@@ -25326,6 +25455,8 @@ ${q.text}`;
     _studySkipRequested = false;
     /** 计时循环是否正在运行（决定跳过请求是循环内处理还是直接续跑）。 */
     _studyLoopActive = false;
+    /** 「学习时长 + 提交」：当前是否处于作答提交阶段（不计时、不可跳过 / 暂停）。 */
+    _studySubmitting = false;
     /** #5：`onPageReady` 幂等键（pageKind + href + activeTaskId），防止路由复检重复拉起同一任务。 */
     _pageReadyKey = "";
     _pageReadyBusy = false;
@@ -25607,8 +25738,9 @@ ${q.text}`;
         version: this.version,
         study,
         studyRunning,
+        studySubmitting: studyRunning && this._studySubmitting,
         studyCanResume: Boolean(
-          !studyRunning && study && study.elapsedMs > 0 && study.elapsedMs < study.totalMs && study.currentIndex < study.segments.length
+          !studyRunning && study && (studyHasPendingSubmit(study) || study.elapsedMs > 0 && study.elapsedMs < study.totalMs && study.currentIndex < study.segments.length)
         ),
         pageKind: this._pageKind,
         status: this._status,
@@ -26084,7 +26216,9 @@ ${q.text}`;
      * 启动「学习时长」计划。
      *
      * - `currentPageOnly`：只挂当前播放器页面，不返回目录；
-     * - 否则按目录已选题目切段，先回目录逐题打开，段内只计时不作答。
+     * - 否则按目录已选题目切段，先回目录逐题打开，段内只计时不作答；
+     * - `submit`：每段挂满后不直接换题，而是在当前页面作答并提交，提交完成后再
+     *   推进到下一段（「学习时长 + 提交」模式）。
      */
     async startStudy(minutes, ids, options) {
       if (this._disposed) return { ok: false, error: "工作台已关闭" };
@@ -26107,7 +26241,9 @@ ${q.text}`;
       this._studySkipRequested = false;
       this._pendingStudyMs = 0;
       this._pendingStudyTaskId = "";
+      this._studySubmitting = false;
       const muteMedia = options?.muteMedia !== false;
+      const submitAfterSegment = options?.submit === true;
       if (options?.currentPageOnly) {
         if (!PLAYER_KINDS.has(this._pageKind)) {
           const message = "当前页面不支持「仅挂当前页」，请先进入题目播放器页面";
@@ -26119,6 +26255,7 @@ ${q.text}`;
           ids: [STUDY_CURRENT_TASK_ID],
           totalMs,
           muteMedia,
+          submitAfterSegment,
           currentTitle: String(this._doc?.title ?? "").trim() || PAGE_LABELS[this._pageKind] || "当前页面"
         });
         if (!this._claimOwnership()) {
@@ -26130,7 +26267,7 @@ ${q.text}`;
         this._ensureRunOperation();
         this._status = "正在处理";
         this._logger.info(
-          `开始学习时长（仅挂当前页）：共 ${Math.round(plan2.totalMs / 6e4)} 分钟`
+          `开始学习时长（仅挂当前页）：共 ${Math.round(plan2.totalMs / 6e4)} 分钟` + (submitAfterSegment ? "（挂满后自动作答提交）" : "")
         );
         this.notify();
         setBackgroundGuardEventAllowance(this._win, false);
@@ -26159,6 +26296,7 @@ ${q.text}`;
         ids: queue,
         totalMs,
         muteMedia,
+        submitAfterSegment,
         rng: this._studyRng
       });
       if (!this._claimOwnership()) {
@@ -26173,7 +26311,7 @@ ${q.text}`;
       const rounds = uniqueCount ? Math.max(1, Math.round(plan.segments.length / uniqueCount)) : 1;
       const hint = plan.segments.length > queue.length ? `（时长较长，分 ${rounds} 轮轮播）` : uniqueCount < queue.length ? `（题目较多，已均匀抽取 ${uniqueCount} 题）` : "";
       this._logger.info(
-        `开始学习时长计划：共 ${Math.round(plan.totalMs / 6e4)} 分钟，${plan.segments.length} 段${hint}`
+        `开始学习时长计划：共 ${Math.round(plan.totalMs / 6e4)} 分钟，${plan.segments.length} 段${hint}` + (submitAfterSegment ? "，挂满后自动作答提交" : "")
       );
       this.notify();
       if (this._pageKind === "ucloud_directory") {
@@ -26190,7 +26328,7 @@ ${q.text}`;
       const state = this._session.load();
       if (this._operation || state.running) return { ok: false, error: "当前操作进行中" };
       const plan = state.study;
-      if (!plan || plan.elapsedMs >= plan.totalMs || plan.currentIndex >= plan.segments.length) {
+      if (!plan || !studyHasPendingSubmit(plan) && (plan.elapsedMs >= plan.totalMs || plan.currentIndex >= plan.segments.length)) {
         return { ok: false, error: "没有可以继续的学习时长进度" };
       }
       this.refreshPageKind();
@@ -26203,6 +26341,7 @@ ${q.text}`;
       this._studySkipRequested = false;
       this._pendingStudyMs = 0;
       this._pendingStudyTaskId = "";
+      this._studySubmitting = false;
       if (plan.kind === "current") {
         if (!PLAYER_KINDS.has(this._pageKind)) {
           const message = "请先进入题目播放器页面再继续当前页计时";
@@ -26248,6 +26387,7 @@ ${q.text}`;
     }
     pauseStudy(paused) {
       if (this._disposed) return;
+      if (paused && this._studySubmitting) return;
       this._flushPendingStudyTime();
       this._session.setStudyPaused(paused);
       if (paused) this._logger.warn("学习时长已暂停");
@@ -26276,6 +26416,9 @@ ${q.text}`;
       this._session.load();
       if (!this._session.running || !this._session.state.study) {
         return { ok: false, error: "学习时长计划未在运行" };
+      }
+      if (this._studySubmitting || studyHasPendingSubmit(this._session.state.study)) {
+        return { ok: false, error: "当前题目已挂满，正在作答提交，无法跳过" };
       }
       const current = studyCurrentSegment(this._session.state.study);
       this._flushPendingStudyTime();
@@ -26595,16 +26738,30 @@ ${q.text}`;
         this._continueAfterTask();
       }
     }
-    async _executeAndRecord(task, signal) {
+    /**
+     * 在当前页面作答并提交，并把结果记入会话。
+     *
+     * `options.studySubmit`：来自「学习时长 + 提交」的提交阶段 —— 结果记到
+     * `StudyPlan` 的分段上（`completeStudySubmit`），不重复累加进度、不做低分重做。
+     */
+    async _executeAndRecord(task, signal, options) {
       const taskId = String(task.id);
-      this._logger.info(`开始处理：${task.l1_title || task.display}`);
+      const studySubmit = options?.studySubmit === true;
+      this._logger.info(
+        `${studySubmit ? "开始作答提交" : "开始处理"}：${task.l1_title || task.display}`
+      );
       while (!signal?.aborted && !this._disposed) {
-        const result = await this._solveCurrentPage(signal);
+        const result = await this._solveCurrentPage(signal, {
+          forceAutoSubmit: studySubmit
+        });
         if (signal?.aborted || this._stopRequested) return;
         if (result.outcome === "rate_limited") {
           this._error = result.reason || "平台限制提交频率";
           this._stopRequested = true;
-          this._finishBatch(`${this._error}。批量任务已停止，已保留勾选，稍后点击「开始处理」继续`, "warning");
+          this._finishBatch(
+            studySubmit ? `${this._error}。学习时长已停止，稍后可点击「继续上次」恢复` : `${this._error}。批量任务已停止，已保留勾选，稍后点击「开始处理」继续`,
+            "warning"
+          );
           return;
         }
         if (result.outcome === "done") {
@@ -26639,7 +26796,7 @@ ${q.text}`;
           const skipScoreCheck = task.is_scored === false || task.is_scored !== true && types.length > 0 && types.every((type) => nonGradedTypes.has(type));
           const abnormal = skipScoreCheck ? false : this._isScoreAbnormal(score, types);
           const retries = this._session.state.activeTaskRetries;
-          if (abnormal && retries < 3) {
+          if (abnormal && retries < 3 && !studySubmit) {
             const hint = result.analysis || readAnswerAnalysis(this._analysisDoc());
             this._session.setActiveTask(taskId, retries + 1, hint);
             this._logger.warn(
@@ -26667,7 +26824,11 @@ ${q.text}`;
             this._navigate(directoryUrl);
             return;
           }
-          this._session.markTaskDone(taskId, score, abnormal);
+          if (studySubmit) {
+            this._session.completeStudySubmit(taskId, "done", score, abnormal);
+          } else {
+            this._session.markTaskDone(taskId, score, abnormal);
+          }
           const scoreText2 = typeof score === "number" ? `，得分 ${score}` : "，本次未读到成绩";
           this._logger.log(
             `已完成：${task.l1_title || task.display}${scoreText2}${abnormal ? "（红标：得分异常）" : ""}`,
@@ -26679,21 +26840,33 @@ ${q.text}`;
         if (result.outcome === "already_done") {
           const v3Page = this._pageKind === "player_v3_frame" || this._pageKind === "player_v3_shell";
           const score = v3Page ? typeof result.score === "number" && Number.isFinite(result.score) ? result.score : null : readPageScore(this._analysisDoc());
-          this._session.markTaskDone(taskId, score, false);
+          if (studySubmit) {
+            this._session.completeStudySubmit(taskId, "done", score, false);
+          } else {
+            this._session.markTaskDone(taskId, score, false);
+          }
           this._logger.success(`已跳过已作答任务：${task.l1_title || task.display}`);
           this.notify();
           return;
         }
         if (String(result.outcome).startsWith("skipped")) {
-          this._session.markTaskSkipped(taskId, String(result.outcome));
+          if (studySubmit) {
+            this._session.completeStudySubmit(taskId, "skipped");
+          } else {
+            this._session.markTaskSkipped(taskId, String(result.outcome));
+          }
           this._logger.warn(
             `已跳过：${task.l1_title || task.display}（${result.reason || result.outcome}）`
           );
           this.notify();
           return;
         }
-        this._session.markTaskFailed(taskId);
-        this._session.setActiveTask("");
+        if (studySubmit) {
+          this._session.completeStudySubmit(taskId, "failed");
+        } else {
+          this._session.markTaskFailed(taskId);
+          this._session.setActiveTask("");
+        }
         this._logger.error(
           `未确认完成，已保留勾选：${task.l1_title || task.display}${result.reason ? `（${result.reason}）` : ""}`
         );
@@ -26785,6 +26958,19 @@ ${q.text}`;
           }
           const now = this._nowFn();
           if (status === "ready") {
+            if (this._pendingStudySubmit(plan, id)) {
+              if (this._playerReadyDelayMs > 0) {
+                this._logger.info(`${this._playerReadyDelayMs} ms 后开始作答提交…`);
+                await this._sleepFn(this._playerReadyDelayMs);
+                if (this._disposed || this._abort?.signal.aborted) return;
+                const latest = this._session.load();
+                if (!latest.running || latest.ownerTabId !== this.tabId || latest.study?.paused || !this._pendingStudySubmit(latest.study, id)) {
+                  continue;
+                }
+              }
+              await this._submitAndAdvance(id);
+              return;
+            }
             waitingSince = null;
             if (last !== null) {
               const delta = now - last;
@@ -26798,6 +26984,11 @@ ${q.text}`;
             if (now - this._lastStudyFlushAt >= this._studyFlushMs || studyRemainingSegmentMs(plan) - this._pendingStudyMs <= 0) {
               const flushed = this._flushPendingStudyTime();
               if (flushed.segmentDone) {
+                if (this._session.state.study?.submitAfterSegment) {
+                  this._logger.success(`本题停留完成，开始作答并提交：${this._taskTitle(id)}`);
+                  await this._submitAndAdvance(id);
+                  return;
+                }
                 this._logger.success(`本题停留完成：${this._taskTitle(id)}`);
                 this._advanceStudyPlan();
                 return;
@@ -26824,6 +27015,77 @@ ${q.text}`;
       } finally {
         this._studyLoopActive = false;
         this._flushPendingStudyTime();
+      }
+    }
+    /** 「学习时长 + 提交」：当前分段是否已挂满、正等待（或正在）作答提交。 */
+    _pendingStudySubmit(plan, id) {
+      if (!plan || !plan.submitAfterSegment) return false;
+      const segment = studyCurrentSegment(plan);
+      return Boolean(segment && segment.taskId === id && segment.submitState === "pending");
+    }
+    /** 提交阶段收尾后：计划仍在运行就推进到下一段，否则保持已停止 / 已结束状态。 */
+    async _submitAndAdvance(id) {
+      await this._submitStudyTask(id);
+      if (this._disposed) return;
+      if (!this._session.running || this._stopRequested || this._abort?.signal.aborted) return;
+      this._advanceStudyPlan();
+    }
+    /**
+     * 「学习时长 + 提交」：当前分段停留已挂满，在当前页面直接作答并提交。
+     *
+     * - 目录批量任务走 `_executeAndRecord(..., { studySubmit: true })`，结果记到
+     *   `StudyPlan` 分段上（`completeStudySubmit`），不重复累加进度、不做低分重做；
+     * - 「仅挂当前页」没有目录任务对象，直接在当前页跑一次作答流水线。
+     *
+     * 提交阶段不累计学习时长；完成后由调用方 `_advanceStudyPlan()` 推进到下一段。
+     */
+    async _submitStudyTask(id) {
+      const title = this._taskTitle(id);
+      const signal = this._abort?.signal;
+      const task = this._session.state.tasks.find((item) => String(item.id) === id) ?? null;
+      this._studySubmitting = true;
+      this.notify();
+      try {
+        if (task) {
+          await this._executeAndRecord(task, signal, { studySubmit: true });
+        } else {
+          this._logger.info(`开始作答并提交当前页面：${title}`);
+          const result = await this._solveCurrentPage(signal, { forceAutoSubmit: true });
+          if (signal?.aborted || this._disposed) return;
+          if (result.outcome === "rate_limited") {
+            this._error = result.reason || "平台限制提交频率";
+            this._stopRequested = true;
+            this._finishBatch(
+              `${this._error}。学习时长已停止，稍后可点击「继续上次」恢复`,
+              "warning"
+            );
+            return;
+          }
+          if (result.outcome === "done") {
+            this._session.completeStudySubmit(id, "done", result.score ?? null, false);
+            const suffix = typeof result.score === "number" ? `，得分 ${result.score}` : "，本次未读到成绩";
+            this._logger.success(`当前页面处理完成${suffix}`);
+          } else if (result.outcome === "already_done") {
+            this._session.completeStudySubmit(id, "done", result.score ?? null, false);
+            this._logger.success("当前页面已提交（解析视图），无需重复处理");
+          } else if (String(result.outcome).startsWith("skipped")) {
+            this._session.completeStudySubmit(id, "skipped");
+            this._logger.warn(`当前页面已跳过（${result.reason || result.outcome}）`);
+          } else {
+            this._session.completeStudySubmit(id, "failed");
+            this._logger.error(`当前页面处理失败：${result.reason || "未确认提交完成"}`);
+          }
+          this.notify();
+        }
+      } catch (error) {
+        if (!signal?.aborted && !this._disposed) {
+          this._logger.error(`作答提交异常：${title}`, error);
+          this._session.completeStudySubmit(id, "failed");
+          this.notify();
+        }
+      } finally {
+        this._studySubmitting = false;
+        this.notify();
       }
     }
     /** 当前段结束后：还有下一段就回目录继续，否则收尾。 */
@@ -27174,17 +27436,18 @@ ${q.text}`;
         this._heartbeatTimer = null;
       }
     }
-    async _solveCurrentPage(signal) {
+    async _solveCurrentPage(signal, options) {
+      const forceAutoSubmit = options?.forceAutoSubmit === true;
       switch (this._pageKind) {
         case "player_v2":
-          return this._solveV2(signal);
+          return this._solveV2(signal, { forceAutoSubmit });
         case "player_v3_shell":
-          return this._solveV3Shell(signal);
+          return this._solveV3Shell(signal, { forceAutoSubmit });
         case "player_v3_frame":
         case "player_v3_quiz_frame": {
           const doc = this._doc;
           if (!doc) return { outcome: "error", reason: "无法定位当前文档" };
-          return this._solveV3Document(doc, this._win, signal);
+          return this._solveV3Document(doc, this._win, signal, { forceAutoSubmit });
         }
         default:
           return {
@@ -27193,10 +27456,13 @@ ${q.text}`;
           };
       }
     }
-    async _solveV2(signal) {
+    async _solveV2(signal, options) {
       const doc = this._doc;
       if (!doc) return { outcome: "error", reason: "无法定位当前文档" };
-      const orchestrator = this._createOrchestrator(doc, this._win, signal);
+      const forceAutoSubmit = options?.forceAutoSubmit === true;
+      const autoSubmit = forceAutoSubmit ? true : this._config.auto_submit;
+      const effectiveConfig = forceAutoSubmit ? { ...this._config, auto_submit: true } : { ...this._config };
+      const orchestrator = this._createOrchestrator(doc, this._win, signal, forceAutoSubmit);
       const url = currentHref3(this._win);
       const result = await orchestrator.solveV2Task({
         doc,
@@ -27205,7 +27471,7 @@ ${q.text}`;
         urlCandidates: uniqueUrls([url]),
         openId: liveOpenId(this._win),
         signal,
-        autoSubmit: this._config.auto_submit,
+        autoSubmit,
         retryHint: this._session.state.activeTaskRetryHint,
         onUnitTestFrame: async (frame) => {
           let frameWin = null;
@@ -27226,10 +27492,10 @@ ${q.text}`;
             frameWin,
             "solveUnitTest",
             {
-              config: { ...this._config },
+              config: effectiveConfig,
               urlCandidates: uniqueUrls([url, frame.getAttribute("src") ?? ""]),
               openId: liveOpenId(this._win),
-              autoSubmit: this._config.auto_submit,
+              autoSubmit,
               retryHint: this._session.state.activeTaskRetryHint
             },
             { timeoutMs: BRIDGE_SOLVE_TIMEOUT_MS, signal }
@@ -27347,9 +27613,10 @@ ${q.text}`;
       }
       return "";
     }
-    async _solveV3Shell(signal) {
+    async _solveV3Shell(signal, options) {
       const doc = this._doc;
       if (!doc) return { outcome: "error", reason: "无法定位当前文档" };
+      const forceAutoSubmit = options?.forceAutoSubmit === true;
       const frame = await this._waitPublishIframe(signal);
       if (!frame) {
         if (!this._shellHasGroups(doc)) {
@@ -27358,7 +27625,8 @@ ${q.text}`;
           return { outcome: "error", reason };
         }
         return this._solveV3Document(doc, this._win, signal, {
-          plan: this._scopePlanFor(null)
+          plan: this._scopePlanFor(null),
+          forceAutoSubmit
         });
       }
       const plan = this._scopePlanFor(frame);
@@ -27386,14 +27654,16 @@ ${q.text}`;
           frame,
           plan,
           urlCandidates,
-          openId
+          openId,
+          forceAutoSubmit
         });
       }
       if (frameWin) {
         return this._solveV3ThroughBridge(frameWin, signal, {
           plan,
           urlCandidates,
-          openId
+          openId,
+          forceAutoSubmit
         });
       }
       this._logger.warn("无法读取 v3 内容 iframe，也未拿到可通信窗口");
@@ -27482,6 +27752,9 @@ ${q.text}`;
       if (!host) return { outcome: "error", reason: "无法建立 iframe 通信桥" };
       const plan = extra.plan ?? this._scopePlanFor(null);
       const urlCandidates = extra.urlCandidates ?? this._v3UrlCandidates(null, frameWin);
+      const forceAutoSubmit = extra.forceAutoSubmit === true;
+      const autoSubmit = forceAutoSubmit ? true : this._config.auto_submit;
+      const effectiveConfig = forceAutoSubmit ? { ...this._config, auto_submit: true } : { ...this._config };
       this._activeFrameWindow = frameWin;
       try {
         const ready = await this._waitBridgeReady(frameWin, signal);
@@ -27495,8 +27768,8 @@ ${q.text}`;
           frameWin,
           "solvePublishTask",
           {
-            config: { ...this._config },
-            autoSubmit: this._config.auto_submit,
+            config: effectiveConfig,
+            autoSubmit,
             publishQuiz: false,
             scopeMode: plan.mode,
             scopeAnchor: plan.anchor,
@@ -27519,16 +27792,17 @@ ${q.text}`;
       }
     }
     /** 跨域单元测试 iframe：复用已注册的 `solvePublishQuiz` bridge handler。 */
-    async _solveQuizFrameThroughBridge(frameWin, signal) {
+    async _solveQuizFrameThroughBridge(frameWin, signal, forceAutoSubmit = false) {
       const host = this._ensureBridgeHost();
       if (!host) return false;
       const plan = this._scopePlanFor(findPublishIframe(this._doc));
+      const effectiveConfig = forceAutoSubmit ? { ...this._config, auto_submit: true } : { ...this._config };
       try {
         const result = await host.call(
           frameWin,
           "solvePublishQuiz",
           {
-            config: { ...this._config },
+            config: effectiveConfig,
             scopeMode: plan.mode,
             scopeAnchor: plan.anchor,
             taskName: plan.taskName,
@@ -27582,15 +27856,16 @@ ${q.text}`;
         this._logger.error(`无法确认当前任务范围：${message}`);
         return { outcome: "error", reason: message };
       }
-      const orchestrator = this._createOrchestrator(doc, win, signal);
+      const forceAutoSubmit = extra.forceAutoSubmit === true;
+      const orchestrator = this._createOrchestrator(doc, win, signal, forceAutoSubmit);
       const result = await orchestrator.solveV3InDocument({
         doc,
         win,
         scope,
         signal,
-        autoSubmit: this._config.auto_submit,
+        autoSubmit: forceAutoSubmit ? true : this._config.auto_submit,
         retryHint: this._session.state.activeTaskRetryHint,
-        onCrossOriginQuizFrame: (frameWin) => this._solveQuizFrameThroughBridge(frameWin, signal),
+        onCrossOriginQuizFrame: (frameWin) => this._solveQuizFrameThroughBridge(frameWin, signal, forceAutoSubmit),
         confirmInParent: () => this._confirmQuizInShell(),
         urlCandidates: extra.urlCandidates && extra.urlCandidates.length ? extra.urlCandidates : this._v3UrlCandidates(extra.frame ?? null),
         openId: extra.openId ?? liveOpenId(this._win)
@@ -27605,9 +27880,10 @@ ${q.text}`;
         analysis
       };
     }
-    _createOrchestrator(doc, win, signal) {
+    _createOrchestrator(doc, win, signal, forceAutoSubmit = false) {
+      const config = forceAutoSubmit ? { ...this._config, auto_submit: true } : { ...this._config };
       return this._orchestratorFactory({
-        config: { ...this._config },
+        config,
         logger: this._logger,
         doc,
         win,
@@ -28875,11 +29151,15 @@ ${q.text}`;
   line-height: 1.35;
 }
 
-.uph-study-mute {
+.uph-study-mute,
+.uph-study-submit {
   flex: 0 0 auto;
-  margin-left: auto;
   color: var(--muted);
   font-size: 10.5px;
+}
+
+.uph-study-mute {
+  margin-left: auto;
 }
 
 .uph-study-resume {
@@ -30717,6 +30997,8 @@ ${q.text}`;
     _studyMetaText = null;
     _studySelectAll = null;
     _studyMute = null;
+    /** 「学习时长 + 提交」：每段挂满后自动作答并提交。 */
+    _studySubmit = null;
     _studyResume = null;
     _studyResumeText = null;
     _studyStart = null;
@@ -31335,7 +31617,19 @@ ${q.text}`;
         this._saveLayout();
       });
       muteLabel.append(mute, this._el("span", void 0, "自动静音"));
-      meta.append(this._studyMetaText, selectAll, muteLabel);
+      const submitLabel = this._el("label", "uph-check uph-study-submit");
+      const submit = this._el("input");
+      this._studySubmit = submit;
+      submit.type = "checkbox";
+      submit.dataset.role = "study-submit";
+      submit.checked = this._layout.studySubmit;
+      submit.addEventListener("change", () => {
+        this._layout.studySubmit = submit.checked;
+        this._saveLayout();
+        this._syncStudyPreview();
+      });
+      submitLabel.append(submit, this._el("span", void 0, "挂满后提交"));
+      meta.append(this._studyMetaText, selectAll, muteLabel, submitLabel);
       root.appendChild(meta);
       const resume = this._el("div", "uph-study-resume");
       resume.hidden = true;
@@ -31471,8 +31765,15 @@ ${q.text}`;
       if (studyRunning && plan) {
         const segment = plan.segments[plan.currentIndex] ?? null;
         const segmentRemaining = segment ? Math.max(0, segment.targetMs - segment.elapsedMs) : 0;
-        text = (plan.paused ? "已暂停：" : "正在停留：") + (snapshot.activeTaskTitle || plan.currentTitle || "正在切换题目");
-        countText = `${formatStudyClock(plan.elapsedMs)} / ${formatStudyClock(plan.totalMs)} · 本题剩 ${formatStudyClock(segmentRemaining)}` + (plan.kind === "batch" ? ` · ${Math.min(plan.currentIndex + 1, plan.segments.length)}/${plan.segments.length}` : "");
+        const submitting = Boolean(snapshot.studySubmitting);
+        const segmentPos = plan.kind === "batch" ? ` · ${Math.min(plan.currentIndex + 1, plan.segments.length)}/${plan.segments.length}` : "";
+        if (submitting) {
+          text = "时长已满，正在作答提交：" + (snapshot.activeTaskTitle || plan.currentTitle || "当前题目");
+          countText = `${formatStudyClock(plan.elapsedMs)} / ${formatStudyClock(plan.totalMs)}` + segmentPos;
+        } else {
+          text = (plan.paused ? "已暂停：" : "正在停留：") + (snapshot.activeTaskTitle || plan.currentTitle || "正在切换题目");
+          countText = `${formatStudyClock(plan.elapsedMs)} / ${formatStudyClock(plan.totalMs)} · 本题剩 ${formatStudyClock(segmentRemaining)}` + segmentPos;
+        }
         indeterminate = false;
         percent = Math.min(100, plan.elapsedMs / Math.max(1, plan.totalMs) * 100);
       }
@@ -32137,6 +32438,7 @@ ${q.text}`;
         }
       }
       if (this._studyMute) this._studyMute.checked = this._layout.studyMuteMedia;
+      if (this._studySubmit) this._studySubmit.checked = this._layout.studySubmit;
       const idle = !running;
       if (this._studyPresets) this._studyPresets.hidden = !idle;
       if (this._studyMeta) this._studyMeta.hidden = !idle;
@@ -32144,14 +32446,20 @@ ${q.text}`;
       if (this._studyResume) this._studyResume.hidden = !idle || !snapshot.studyCanResume;
       if (this._studyRunActions) this._studyRunActions.hidden = idle;
       if (!idle) {
+        const submitting = Boolean(snapshot.studySubmitting);
         if (this._studyPause) {
-          this._studyPause.textContent = plan?.paused ? "继续计时" : "暂停计时";
+          this._studyPause.textContent = submitting ? "作答提交中…" : plan?.paused ? "继续计时" : "暂停计时";
+          this._studyPause.disabled = submitting;
         }
-        if (this._studySkip) this._studySkip.hidden = plan?.kind === "current";
+        if (this._studySkip) {
+          this._studySkip.hidden = plan?.kind === "current" || submitting;
+          this._studySkip.disabled = submitting;
+        }
         return;
       }
       if (this._studyMetaText) {
-        this._studyMetaText.textContent = this._studyPreviewText(snapshot, minutes ?? 0);
+        const preview = this._studyPreviewText(snapshot, minutes ?? 0);
+        this._studyMetaText.textContent = this._layout.studySubmit && minutes !== null && selected > 0 ? `${preview} · 满后自动提交` : preview;
       }
       if (this._studySelectAll) {
         const showSelectAll = selected === 0 && snapshot.tasks.length > 0;
@@ -32162,7 +32470,8 @@ ${q.text}`;
       }
       if (this._studyResumeText && snapshot.studyCanResume && plan) {
         const remaining = Math.max(0, plan.totalMs - plan.elapsedMs);
-        this._studyResumeText.textContent = `上次进度 ${formatStudyClock(plan.elapsedMs)} / ${formatStudyClock(plan.totalMs)}（剩 ${formatStudyClock(remaining)}）`;
+        const suffix = remaining <= 0 && studyHasPendingSubmit(plan) ? "（待作答提交）" : `（剩 ${formatStudyClock(remaining)}）`;
+        this._studyResumeText.textContent = `上次进度 ${formatStudyClock(plan.elapsedMs)} / ${formatStudyClock(plan.totalMs)}${suffix}`;
       }
       if (this._studyStart && this._studyStartLabel) {
         if (selected > 0) {
@@ -32983,12 +33292,14 @@ ${q.text}`;
           const minutes = this._liveStudyMinutes();
           if (minutes === null) break;
           const muteMedia = this._layout.studyMuteMedia;
+          const submit = this._layout.studySubmit;
+          const options = submit ? { muteMedia, submit: true } : { muteMedia };
           if (snapshot.selectedIds.length > 0) {
             const ids = [...snapshot.selectedIds];
-            void this._runAsync(() => runner.startStudy(minutes, ids, { muteMedia }));
+            void this._runAsync(() => runner.startStudy(minutes, ids, options));
           } else if (PLAYER_PAGE_KINDS.has(String(snapshot.pageKind ?? ""))) {
             void this._runAsync(
-              () => runner.startStudy(minutes, [], { muteMedia, currentPageOnly: true })
+              () => runner.startStudy(minutes, [], { ...options, currentPageOnly: true })
             );
           }
           break;
@@ -32999,8 +33310,10 @@ ${q.text}`;
           const minutes = this._liveStudyMinutes();
           if (minutes === null) break;
           const muteMedia = this._layout.studyMuteMedia;
+          const submit = this._layout.studySubmit;
+          const options = submit ? { muteMedia, submit: true } : { muteMedia };
           void this._runAsync(
-            () => runner.startStudy(minutes, [], { muteMedia, currentPageOnly: true })
+            () => runner.startStudy(minutes, [], { ...options, currentPageOnly: true })
           );
           break;
         }
@@ -33446,7 +33759,8 @@ ${q.text}`;
         activeTab,
         workMode,
         studyMinutes,
-        studyMuteMedia: record?.studyMuteMedia !== false
+        studyMuteMedia: record?.studyMuteMedia !== false,
+        studySubmit: record?.studySubmit === true
       };
     }
     _saveLayout() {
@@ -33459,7 +33773,8 @@ ${q.text}`;
         activeTab: this._layout.activeTab,
         workMode: this._layout.workMode,
         studyMinutes: this._layout.studyMinutes,
-        studyMuteMedia: this._layout.studyMuteMedia
+        studyMuteMedia: this._layout.studyMuteMedia,
+        studySubmit: this._layout.studySubmit
       });
     }
     _defaultPosition() {
