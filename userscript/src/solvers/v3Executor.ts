@@ -52,6 +52,22 @@ import {
   virtualMicOf,
 } from './speakingSolvers';
 import { recordingLimit } from './speaking/intent';
+import {
+  V3_DROPDOWN_OPTIONS,
+  V3_DROPDOWN_POPUP,
+  V3_DROPDOWN_TRIGGERS,
+  V3_EVALUATION_RADIOS,
+  V3_REJECTION_CANDIDATES,
+  V3_RECORD_BUTTONS,
+  V3_SAMPLE_AUDIOS,
+  V3_SORT_DOWN_TOKENS,
+  V3_SORT_HANDLES,
+  V3_SORT_MOVE_BUTTONS,
+  V3_SORT_ROWS,
+  V3_SORT_UP_TOKENS,
+  V3_TRUE_FALSE_OPTIONS,
+  firstSelectorGroup,
+} from './v3Selectors';
 
 export type SolverLogLike =
   | ((message: string) => void)
@@ -93,38 +109,12 @@ export type SubmitStatus = 'graded' | 'rejected' | 'failed';
 
 const REJECTION_PATTERN = /正确率未达到|正确率不足|正确率未达|未达到\s*60\s*%|未达到60%/;
 /** 60% 拒绝提示的常见容器（先查候选集合，再回退轻量全扫）。 */
-const REJECTION_CANDIDATE_SELECTOR =
-  '.ant-message-notice-content, .ant-message-notice, .ant-modal-confirm, [class*="toast"], [role="alert"]';
-const RECORD_BUTTON_SELECTORS = [
-  '[class*="i-record_record-wave-wrapper"]',
-  '[class*="result_re-record-wrapper"]',
-  '[class*="i-oral-reply_oral-base-re-record-wrapper"]',
-  '.record-icon.button-record',
-  '.button-record',
-];
-const SAMPLE_AUDIO_SELECTORS = [
-  '[class*="answer_sample-audio-wrapper"] audio',
-  '[class*="q-oral-vocabulary-content_media"] audio',
-];
-const DROPDOWN_TRIGGER_SELECTORS = [
-  '[class*="selectTrigger"]',
-  '[class*="digEmptySelectView"]',
-  '[role="combobox"]',
-  '[class*="select"]',
-  'select',
-];
-const DROPDOWN_POPUP_SELECTORS = [
-  '[class*="digEmptySelectView_dropdownContent"]',
-  '[class*="digEmptySelectView_dropdown"]',
-  '[role="listbox"]',
-  '[class*="dropdown"]',
-];
-const DROPDOWN_OPTION_SELECTORS = [
-  '[class*="optionItem"]',
-  '[role="option"]',
-  '[class*="option"]',
-  'li',
-];
+const REJECTION_CANDIDATE_SELECTOR = V3_REJECTION_CANDIDATES.join(', ');
+const RECORD_BUTTON_SELECTORS = V3_RECORD_BUTTONS;
+const SAMPLE_AUDIO_SELECTORS = V3_SAMPLE_AUDIOS;
+const DROPDOWN_TRIGGER_SELECTORS = V3_DROPDOWN_TRIGGERS;
+const DROPDOWN_POPUP_SELECTORS = V3_DROPDOWN_POPUP;
+const DROPDOWN_OPTION_SELECTORS = V3_DROPDOWN_OPTIONS;
 
 function textOf(element: Element | null | undefined): string {
   return element ? cleanText(elementText(element) || element.textContent || '') : '';
@@ -170,10 +160,32 @@ function isSelectedElement(element: Element): boolean {
 function isEvaluationOptionSelected(optionEl: Element): boolean {
   if (attr(optionEl, 'aria-checked') === 'true') return true;
   if (isSelectedElement(optionEl)) return true;
+  if (
+    optionEl.tagName === 'INPUT' &&
+    (optionEl as HTMLInputElement).checked
+  ) {
+    return true;
+  }
+  if (optionEl.querySelector('input[type="radio"]:checked, input[type="radio"][checked]')) {
+    return true;
+  }
+  const label = optionEl.closest('label');
+  if (label?.querySelector('input[type="radio"]:checked, input[type="radio"][checked]')) {
+    return true;
+  }
   const row = optionEl.closest('li');
   if (!row) return false;
   const cls = row.getAttribute('class') ?? '';
   return /ant-rate-star-full|rc-rate-star-full|star-full/i.test(cls) && !/star-zero/i.test(cls);
+}
+
+/** 量表选项/答案文本归一化：去空白并剥掉 `5分` 这类分值后缀的「分」。 */
+function normalizeEvaluationText(value: unknown): string {
+  return String(value ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .replace(/(\d+)\s*分/g, '$1');
 }
 
 /** 去掉 evaluation 答案里误带的题号前缀（例如 `1. 5` / `1.5` → `5`）。 */
@@ -187,14 +199,11 @@ function stripEvaluationQuestionPrefix(
   if (!prefixed) return text;
   const rest = prefixed[1].trim();
   if (!rest) return text;
-  if (/^\d+$/.test(rest)) return rest;
+  if (/^\d+\s*分?$/.test(rest)) return rest.replace(/分$/, '');
   if (validLetters.some((letter) => letter.toUpperCase() === rest.toUpperCase())) return rest;
-  const lowered = rest.toLowerCase().replace(/\s+/g, ' ');
+  const lowered = normalizeEvaluationText(rest);
   const matchesOption = (question.options ?? []).some((option) => {
-    const body = String(option.text ?? '')
-      .trim()
-      .toLowerCase()
-      .replace(/\s+/g, ' ');
+    const body = normalizeEvaluationText(option.text);
     return Boolean(body) && (body === lowered || body.includes(lowered) || lowered.includes(body));
   });
   return matchesOption ? rest : text;
@@ -205,17 +214,11 @@ function evaluationTextLetters(
   answer: unknown,
   question: PublishQuestion,
 ): string[] {
-  const text = String(answer ?? '')
-    .trim()
-    .toLowerCase()
-    .replace(/\s+/g, ' ');
+  const text = normalizeEvaluationText(answer);
   if (!text) return [];
   const hits: string[] = [];
   for (const option of question.options ?? []) {
-    const body = String(option.text ?? '')
-      .trim()
-      .toLowerCase()
-      .replace(/\s+/g, ' ');
+    const body = normalizeEvaluationText(option.text);
     if (!body) continue;
     if (body === text || body.includes(text) || text.includes(body)) {
       hits.push(String(option.letter).toUpperCase());
@@ -890,7 +893,17 @@ export class PublishAnswerExecutor {
     // C-15：单选题绝不静默地只点第一个字母（`AB` → false）
     if (!multiple && letters.length !== 1) return false;
 
-    if (question.is_evaluation || options.some((option) => attr(option.element, 'role') === 'radio')) {
+    const evaluationLike =
+      question.is_evaluation === true ||
+      options.some((option) => {
+        const element = option.element;
+        if (!element) return false;
+        if (attr(element, 'role') === 'radio') return true;
+        if (element.hasAttribute('aria-posinset')) return true;
+        if (element.tagName === 'INPUT' && attr(element, 'type').toLowerCase() === 'radio') return true;
+        return Boolean(element.querySelector('input[type="radio"]'));
+      });
+    if (evaluationLike) {
       const targetIndex = options.findIndex((option) => option.letter === letters[0]);
       const target = targetIndex >= 0 ? options[targetIndex] : undefined;
       const targetElement = target?.element;
@@ -920,7 +933,15 @@ export class PublishAnswerExecutor {
       );
       // 点击后 DOM 可能慢一拍才反映选中：回退点击前再确认一次，避免把已选星级取消
       if (isEvaluationOptionSelected(targetElement)) return true;
-      jsMouseClick(inner ?? targetElement, this.win);
+      const label =
+        targetElement.closest('label') ?? targetElement.querySelector('label');
+      if (label && label !== targetElement) {
+        safeClick(label, this.win);
+        if (await this._waitUntil(() => isEvaluationOptionSelected(targetElement), 300, 50, signal)) {
+          return true;
+        }
+      }
+      jsMouseClick(inner ?? label ?? targetElement, this.win);
       return this._waitUntil(
         () => isEvaluationOptionSelected(targetElement),
         1200,
@@ -974,15 +995,34 @@ export class PublishAnswerExecutor {
     if (!target?.element) {
       const root = question.element;
       if (!root) return false;
-      const candidates = [...root.querySelectorAll('[data-option-value], [class*="answer_option"]')];
-      const element = candidates.find((candidate) => {
-        const text = textOf(candidate).toUpperCase();
+      let candidates = firstSelectorGroup(root, V3_TRUE_FALSE_OPTIONS, (selector) =>
+        queryAll(root, selector, this.win),
+      );
+      if (!candidates.length) {
+        candidates = firstSelectorGroup(root, V3_TRUE_FALSE_OPTIONS, (selector) => [
+          ...root.querySelectorAll(selector),
+        ]);
+      }
+      const matches = (candidate: Element): boolean => {
+        const labels = [
+          textOf(candidate),
+          attr(candidate, 'aria-label'),
+          attr(candidate, 'title'),
+          attr(candidate, 'data-value'),
+          attr(candidate, 'value'),
+        ]
+          .map((label) => label.trim().toUpperCase())
+          .filter(Boolean);
+        const value = attr(candidate, 'data-option-value').toUpperCase();
         return normalized === 'T'
-          ? /^(TRUE|T|正确|对)$/.test(text) || attr(candidate, 'data-option-value').toUpperCase() === 'T'
-          : /^(FALSE|F|错误|错)$/.test(text) || attr(candidate, 'data-option-value').toUpperCase() === 'F';
-      });
+          ? value === 'T' ||
+              labels.some((label) => /^(TRUE|T|正确|对)$/.test(label) || label === 'TRUE')
+          : value === 'F' ||
+              labels.some((label) => /^(FALSE|F|错误|错)$/.test(label) || label === 'FALSE');
+      };
+      const element = candidates.find(matches);
       if (!element) return false;
-      safeClick(element, this.win);
+      safeClick(element, this.win) || jsMouseClick(element, this.win);
       return true;
     }
     if (isSelectedElement(target.element)) return true;
@@ -1377,9 +1417,79 @@ export class PublishAnswerExecutor {
     const listed = question.sort_rows?.map((row) => row.element) ?? [];
     const rows = listed.length
       ? listed
-      : queryAll(question.element as Element, '[data-optionid][data-index]', this.win);
+      : firstSelectorGroup(question.element, V3_SORT_ROWS, (selector) =>
+          queryAll(question.element as Element, selector, this.win),
+        );
     return [...rows].sort(
       (left, right) => Number(attr(left, 'data-index')) - Number(attr(right, 'data-index')),
+    );
+  }
+
+  /** 排序行内的上移 / 下移按钮（对齐桌面端 `_sorting_move_buttons`）。 */
+  private _sortingMoveButtons(row: Element): { up: Element | null; down: Element | null } {
+    const buttons = queryAll(row, V3_SORT_MOVE_BUTTONS.join(', '), this.win);
+    let up: Element | null = null;
+    let down: Element | null = null;
+    for (const button of buttons) {
+      const text = [
+        textOf(button),
+        attr(button, 'aria-label'),
+        attr(button, 'title'),
+        attr(button, 'class'),
+        attr(button, 'data-ipark-icon'),
+      ]
+        .join(' ')
+        .toLowerCase();
+      const compact = text.replace(/\s+/g, '');
+      if (
+        !up &&
+        (V3_SORT_UP_TOKENS.some((token) => compact.includes(token)) ||
+          compact === 'up' ||
+          compact === '↑' ||
+          compact === '▲')
+      ) {
+        up = button;
+      }
+      if (
+        !down &&
+        (V3_SORT_DOWN_TOKENS.some((token) => compact.includes(token)) ||
+          compact === 'down' ||
+          compact === '↓' ||
+          compact === '▼')
+      ) {
+        down = button;
+      }
+    }
+    return { up, down };
+  }
+
+  /** 拖拽失败后按上移 / 下移按钮逐步重排（对齐桌面端 `_reorder_sorting_with_buttons`）。 */
+  private async _reorderSortingWithButtons(
+    question: PublishQuestion,
+    targetIds: readonly string[],
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    for (let targetIndex = 0; targetIndex < targetIds.length; targetIndex += 1) {
+      const targetId = targetIds[targetIndex];
+      for (let step = 0; step < targetIds.length * 2; step += 1) {
+        if (signal?.aborted) return false;
+        const rows = this._sortRows(question);
+        const current = rows.map((row) => attr(row, 'data-optionid'));
+        if (current.join('|') === targetIds.join('|')) return true;
+        const position = current.indexOf(targetId);
+        if (position < 0) return false;
+        if (position === targetIndex) break;
+        const { up, down } = this._sortingMoveButtons(rows[position]);
+        const button = position > targetIndex ? up : down;
+        if (!button) return false;
+        if (!safeClick(button, this.win) && !jsMouseClick(button, this.win)) return false;
+        await this._sleep(50);
+      }
+    }
+    return (
+      this._sortRows(question)
+        .map((row) => attr(row, 'data-optionid'))
+        .join('|') === targetIds.join('|')
     );
   }
 
@@ -1413,7 +1523,9 @@ export class PublishAnswerExecutor {
       const source = current[sourceIndex];
       const target = current[position];
       const handle =
-        source.querySelector('[class*="q-drag_dragBox"]') ??
+        firstSelectorGroup(source, V3_SORT_HANDLES, (selector) => [
+          ...source.querySelectorAll(selector),
+        ])[0] ??
         source.querySelector('[class*="drag"]') ??
         source;
       const from = centerOf(handle);
@@ -1440,8 +1552,14 @@ export class PublishAnswerExecutor {
     }
     const finalRows = this._sortRows(question);
     const finalIds = finalRows.map((row) => attr(row, 'data-optionid'));
-    const verified = finalIds.join('|') === targetIds.join('|');
-    if (!verified) this.log('  v3 排序未能确认最终顺序');
+    let verified = finalIds.join('|') === targetIds.join('|');
+    if (!verified) {
+      if (await this._reorderSortingWithButtons(question, targetIds, signal)) {
+        this.log('  v3 排序：拖拽未生效，已改用上移/下移按钮完成');
+        return true;
+      }
+      this.log('  v3 排序未能确认最终顺序');
+    }
     return verified;
   }
 
