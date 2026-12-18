@@ -322,18 +322,24 @@ export class PublishQuestionParser {
     } else this.log = () => undefined;
   }
 
+  private _kindFromTypeName(type: string): PublishGroupKind | null {
+    const name = String(type ?? '').trim();
+    if (!name) return null;
+    if (QUESTION_TYPE_KINDS[name]) return QUESTION_TYPE_KINDS[name];
+    if (/choice/i.test(name)) return 'choice';
+    if (/fill/i.test(name)) return 'fill';
+    if (/record|oral/i.test(name)) return 'record';
+    if (/sort|sequence/i.test(name)) return 'sorting';
+    if (/text|writing|translation|short_answer/i.test(name)) return 'text';
+    if (/true_false/i.test(name)) return 'true_false';
+    if (/link|match/i.test(name)) return 'link_match';
+    return null;
+  }
+
   private _kindFromQuestions(groupEl: Element): PublishGroupKind | null {
     const type = attr(groupEl.querySelector('[data-ipublish-question-type]'), 'data-ipublish-question-type') ||
       attr(groupEl, 'data-ipublish-question-type');
-    if (type && QUESTION_TYPE_KINDS[type]) return QUESTION_TYPE_KINDS[type];
-    if (/choice/i.test(type)) return 'choice';
-    if (/fill/i.test(type)) return 'fill';
-    if (/record|oral/i.test(type)) return 'record';
-    if (/sort|sequence/i.test(type)) return 'sorting';
-    if (/text|writing|translation|short_answer/i.test(type)) return 'text';
-    if (/true_false/i.test(type)) return 'true_false';
-    if (/link|match/i.test(type)) return 'link_match';
-    return null;
+    return this._kindFromTypeName(type);
   }
 
   /** 按 DOM 顺序收集题组。 */
@@ -1290,6 +1296,50 @@ export class PublishQuestionParser {
 
   private _parseGroup(groupRef: PublishGroupRef): PublishQuestion[] {
     const group = groupRef;
+    const nodes = topLevelQuestionNodes(group.element);
+    const nodeTypes = nodes
+      .map((node) => attr(node, 'data-ipublish-question-type').trim())
+      .filter(Boolean);
+    const distinctTypes = [...new Set(nodeTypes)];
+    if (nodes.length > 1 && distinctTypes.length > 1) {
+      // 混排组：按每个小题自己的 data-ipublish-question-type 构造单节点代理解析，
+      // 让题目对象携带各自的 group_kind / group_type / q_type。
+      const out: PublishQuestion[] = [];
+      for (const node of nodes) {
+        const nodeType = attr(node, 'data-ipublish-question-type').trim() || group.type;
+        const nodeKind =
+          this._kindFromTypeName(nodeType) ?? group.kind;
+        if (
+          nodeKind === 'unknown' ||
+          nodeKind === 'skip' ||
+          nodeKind === 'upload' ||
+          nodeKind === 'ai_oral'
+        ) {
+          continue;
+        }
+        const proxy: PublishGroupRef = {
+          element: node,
+          type: nodeType,
+          kind: nodeKind,
+          visible: group.visible,
+        };
+        const parsed = this._parseSingleKind(proxy);
+        const questionId = attr(node, 'data-question-id') || undefined;
+        for (const question of parsed) {
+          out.push({
+            ...question,
+            group_kind: nodeKind,
+            group_type: nodeType,
+            question_id: question.question_id ?? questionId,
+          });
+        }
+      }
+      return out;
+    }
+    return this._parseSingleKind(group);
+  }
+
+  private _parseSingleKind(group: PublishGroupRef): PublishQuestion[] {
     switch (group.kind) {
       case 'choice': {
         const nodes = questionNodes(group.element);

@@ -255,6 +255,8 @@ export interface SolveV3Result {
   score?: number | null;
   /** 作用域内题组的答案解析。 */
   analysis?: string;
+  /** 实际解析到的子题题型（混排组按各小题自己的题型汇总）。 */
+  question_types?: string[];
 }
 
 export interface SolveQuizOptions {
@@ -3025,6 +3027,7 @@ export class TaskOrchestrator {
     let skippedGroups = 0;
     let recordSkippedGroups = 0;
     let unparsedGroups = 0;
+    const questionTypes = new Set<string>();
     let idleReveals = 0;
     const submittedKeys = new Set<string>();
     const maxGroups = Math.max(1, Math.min(80, options.maxGroups ?? 80));
@@ -3109,6 +3112,16 @@ export class TaskOrchestrator {
           this._processedGroups.add(key);
           continue;
         }
+        for (const question of questions) {
+          const typeName = questionTypeName(question);
+          if (typeName) questionTypes.add(typeName);
+        }
+        const questionKinds = questions.map(
+          (question) => question.group_kind ?? group.kind,
+        );
+        const allRecordQuestions = questionKinds.every((kind) => kind === 'record');
+        const hasRecordQuestion = questionKinds.includes('record');
+        const hasDropdownQuestion = questionKinds.includes('dropdown');
         // C-10：小题数不符（半解析）绝不提交
         if (group.kind !== 'link_match') {
           const nodes = topLevelQuestionNodes(group.element);
@@ -3127,7 +3140,7 @@ export class TaskOrchestrator {
         }
         // C-12：全部小题都命中 skip_record_mode 的录音组直接跳过
         if (
-          group.kind === 'record' &&
+          allRecordQuestions &&
           questions.every((question) =>
             shouldSkipRecordQuestion(question, this.config.skip_record_mode),
           )
@@ -3138,7 +3151,7 @@ export class TaskOrchestrator {
           continue;
         }
         const direction = this.v3Parser.groupDirection(group.element);
-        if (group.kind === 'link_match') {
+        if (group.kind === 'link_match' || questionKinds.includes('link_match')) {
           const ready = await this.v3Parser.waitLinkNodes(
             group.element,
             options.linkNodeTimeoutMs ?? 12000,
@@ -3147,14 +3160,14 @@ export class TaskOrchestrator {
           );
           if (!ready) this._log('连线题节点文本未在超时内全部渲染，保留空节点占位继续', 'warning');
         }
-        if (group.kind === 'dropdown') {
+        if (group.kind === 'dropdown' || hasDropdownQuestion) {
           await this._peekDropdownInto(questions, group.element);
         }
 
         let answers: string[] = [];
         let exactOfficialMode = false;
         let skippedRecordItems = false;
-        const skipOfficialForKind = group.kind === 'record';
+        const skipOfficialForKind = hasRecordQuestion;
         const groupExternalId = !skipOfficialForKind
           ? String(group.element.id || attrOf(group.element, 'data-group-id') || '').trim()
           : '';
@@ -3215,7 +3228,7 @@ export class TaskOrchestrator {
           }
         }
 
-        if (!answers.length && group.kind === 'record') {
+        if (!answers.length && allRecordQuestions) {
           // C-01：先播放题组内音视频（录音题一般无转写需要，但可能带材料）
           const mediaError = await this._prepareGroupMedia(group.element, {
             scope,
@@ -3304,12 +3317,16 @@ export class TaskOrchestrator {
           if (mediaError) {
             return { outcome: 'error', reason: mediaError, rejected: sawRejected };
           }
+          const promptType = hasDropdownQuestion
+            ? 'fill_blanks_dropdown_group'
+            : group.type;
+          const promptKind = hasDropdownQuestion ? 'dropdown' : group.kind;
           const prompt = this._withRetryHint(
             this.promptBuilder.buildGroupPrompt(
               questions,
               direction,
-              group.type,
-              group.kind,
+              promptType,
+              promptKind,
               { materialCount: this._materialCount(retryHint) },
             ),
             retryHint,
@@ -3320,7 +3337,7 @@ export class TaskOrchestrator {
           if (!answer) return { outcome: 'error', reason: 'AI 未返回答案', rejected: sawRejected };
           const prepared = preparePublishAnswers(questions, answer);
           answers = prepared.map(([, value]) => value);
-        } else if (group.kind !== 'record') {
+        } else if (!hasRecordQuestion) {
           // 官方答案命中：只播放题组音视频，跳过转写
           const mediaError = await this._prepareGroupMedia(group.element, {
             scope,
@@ -3461,6 +3478,7 @@ export class TaskOrchestrator {
         outcome: 'rejected',
         groups: groupsProcessed,
         rejected: true,
+        question_types: [...questionTypes],
         reason: uncompleted
           ? `另有 ${uncompleted} 个题目组未自动完成，保留未完成`
           : '部分题目组因正确率不足被平台拒绝提交',
@@ -3473,17 +3491,18 @@ export class TaskOrchestrator {
         groups: groupsProcessed,
         rejected: false,
         reason: '录音题组已跳过',
+        question_types: [...questionTypes],
       };
     }
     if (groupsProcessed === 0) {
       // 纯媒体任务（视频/音频播放完毕）算完成；否则绝不返回 done
       if (mediaCompleted && uncompleted === 0) {
-        return { outcome: 'done', groups: 0, ...scopedOutcome() };
+        return { outcome: 'done', groups: 0, ...scopedOutcome(), question_types: [...questionTypes] };
       }
       // 作用域内题组均已有提交回执（重新作答/已提交）：不能误报「未找到题目组」
       if (submittedKeys.size > 0 && uncompleted === 0 && recordSkippedGroups === 0) {
         this._log('当前任务题组均已提交，跳过重复作答', 'info');
-        return { outcome: 'already_done', groups: 0, ...scopedOutcome() };
+        return { outcome: 'already_done', groups: 0, ...scopedOutcome(), question_types: [...questionTypes] };
       }
       return {
         outcome: 'error',
@@ -3499,9 +3518,10 @@ export class TaskOrchestrator {
         groups: groupsProcessed,
         rejected: false,
         reason: `另有 ${uncompleted} 个题目组未自动完成，保留未完成`,
+        question_types: [...questionTypes],
       };
     }
-    return { outcome: 'done', groups: groupsProcessed, ...scopedOutcome() };
+    return { outcome: 'done', groups: groupsProcessed, ...scopedOutcome(), question_types: [...questionTypes] };
   }
 
   // ----------------------------------------------------------------------- //
@@ -4263,17 +4283,32 @@ export class TaskOrchestrator {
           return false;
         }
       }
-      if (group.kind === 'fill') {
-        for (const question of questions) {
-          const blanks = question.banked_blanks?.length ?? 0;
-          const inputs = question.actual_inputs ?? 0;
-          if (blanks && inputs && blanks !== inputs) {
-            this._log(`空位数不符：${group.type}（${blanks}/${inputs}）`, 'warning');
-            return false;
-          }
+      const questionKinds = questions.map(
+        (question) => question.group_kind ?? group.kind,
+      );
+      const unsupportedKind = questionKinds.find(
+        (kind) => kind !== 'skip' && !ALLOWED_QUIZ_KINDS.has(kind),
+      );
+      if (unsupportedKind) {
+        this._log(`单元测试暂不支持题型：${group.type}（${unsupportedKind}）`, 'warning');
+        return false;
+      }
+      for (const question of questions) {
+        const kind = question.group_kind ?? group.kind;
+        if (kind !== 'fill') continue;
+        const blanks = question.banked_blanks?.length ?? 0;
+        const inputs = question.actual_inputs ?? 0;
+        if (blanks && inputs && blanks !== inputs) {
+          this._log(`空位数不符：${group.type}（${blanks}/${inputs}）`, 'warning');
+          return false;
         }
       }
-      if (quizParser.hasExistingAnswer(group.element, group.kind)) {
+      const hasExisting = questions.some((question) => {
+        const kind = question.group_kind ?? group.kind;
+        const element = (question.element as Element | null) ?? group.element;
+        return quizParser.hasExistingAnswer(element, kind);
+      });
+      if (hasExisting) {
         this._log(`单元测试题组已有作答，停止：${group.type}`, 'warning');
         return false;
       }
@@ -4314,11 +4349,16 @@ export class TaskOrchestrator {
       }
       const questions = quizParser.parseGroup(group);
       if (!questions.length) continue;
+      const questionKinds = questions.map(
+        (question) => question.group_kind ?? group.kind,
+      );
+      if (questionKinds.some((kind) => !ALLOWED_QUIZ_KINDS.has(kind))) return false;
       if (processed >= maxGroups) break;
       this.aiClient?.forceReset?.('单元测试题组');
       for (const passage of activePassages) this.aiClient?.addPassageIfNew?.(passage);
       const direction = quizParser.groupDirection(group.element);
-      if (group.kind === 'dropdown') {
+      const hasDropdownQuestion = questionKinds.includes('dropdown');
+      if (group.kind === 'dropdown' || hasDropdownQuestion) {
         await this._peekDropdownInto(questions, group.element, quizExecutor);
       }
       const mediaError = await this._prepareGroupMedia(group.element, {
@@ -4330,9 +4370,15 @@ export class TaskOrchestrator {
         return false;
       }
       const prompt = this._withRetryHint(
-        this.promptBuilder.buildGroupPrompt(questions, direction, group.type, group.kind, {
-          materialCount: this._materialCount(retryHint),
-        }),
+        this.promptBuilder.buildGroupPrompt(
+          questions,
+          direction,
+          hasDropdownQuestion ? 'fill_blanks_dropdown_group' : group.type,
+          hasDropdownQuestion ? 'dropdown' : group.kind,
+          {
+            materialCount: this._materialCount(retryHint),
+          },
+        ),
         retryHint,
       );
       const answer = await this.aiClient?.ask(prompt, {
