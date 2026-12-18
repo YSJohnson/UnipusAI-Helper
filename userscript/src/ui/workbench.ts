@@ -103,6 +103,8 @@ export interface WorkbenchRunner {
   /** `GET /models` 拉取模型清单（可选：旧版 runner / 假实现可能未提供）。 */
   fetchApiModels?(overrides?: { base_url?: string; api_key?: string }): Promise<FetchModelsResult>;
   clearAnswerCache(): boolean;
+  /** 清除待上传缓存并恢复任务行状态（可选：测试假实现可能未提供）。 */
+  clearPendingUploads?(): number;
   clearLogs(): void;
   /** 导出当前页面结构快照（可选：旧版 runner / 测试假实现可能未提供）。 */
   exportPageStructure?(): Promise<PageStructureSnapshot | null> | PageStructureSnapshot | null;
@@ -200,6 +202,8 @@ function statusLabel(status: string): string {
       return '未完成';
     case 'done':
       return '已完成';
+    case 'needs_upload':
+      return '待上传';
     default:
       return '未知';
   }
@@ -217,6 +221,7 @@ const STATUS_GLYPHS: Record<string, string> = {
   done: '✓',
   doing: '◐',
   todo: '○',
+  needs_upload: '↑',
   unknown: '?',
 };
 
@@ -421,6 +426,13 @@ export class WorkbenchUI {
   private _logActivity: ActivityBannerRefs | null = null;
   private _taskList: HTMLElement | null = null;
   private _countLabel: HTMLElement | null = null;
+  /** 待上传任务折叠摘要（默认折叠）。 */
+  private _uploadSummary: HTMLElement | null = null;
+  private _uploadSummaryCount: HTMLElement | null = null;
+  private _uploadSummaryToggle: HTMLButtonElement | null = null;
+  private _uploadSummaryDetails: HTMLElement | null = null;
+  private _uploadSummaryClear: HTMLButtonElement | null = null;
+  private _uploadSummaryExpanded = false;
   /** 英雄卡的「自动作答 / 学习时长」分段控件。 */
   private readonly _modeButtons: HTMLButtonElement[] = [];
   private _actions: HTMLElement | null = null;
@@ -1006,6 +1018,7 @@ export class WorkbenchUI {
       ['pending', '未完成'],
       ['doing', '进行中'],
       ['done', '已完成'],
+      ['needs_upload', '待上传'],
       ['unknown', '未知'],
     ] as const) {
       const option = this._el('option', undefined, label);
@@ -1037,6 +1050,32 @@ export class WorkbenchUI {
     quick.appendChild(this._countLabel);
     filterCard.appendChild(quick);
     panel.appendChild(filterCard);
+
+    // ---- 待上传折叠摘要（默认折叠，把纵向空间还给任务列表） ---------------- //
+    const uploadSummary = this._el('div', 'uph-upload-summary');
+    uploadSummary.dataset.role = 'upload-summary';
+    uploadSummary.hidden = true;
+    const uploadHead = this._el('div', 'uph-upload-summary-head');
+    const uploadCount = this._el('span', 'uph-upload-summary-count', '');
+    uploadCount.dataset.role = 'upload-summary-count';
+    const uploadToggle = this._el('button', 'uph-btn is-ghost is-small', '展开明细');
+    uploadToggle.type = 'button';
+    uploadToggle.dataset.action = 'toggle-upload-summary';
+    uploadToggle.setAttribute('aria-expanded', 'false');
+    const uploadClear = this._el('button', 'uph-btn is-ghost is-small', '清除待上传标记');
+    uploadClear.type = 'button';
+    uploadClear.dataset.action = 'clear-pending-uploads';
+    uploadHead.append(uploadCount, uploadToggle, uploadClear);
+    const uploadDetails = this._el('div', 'uph-upload-summary-details');
+    uploadDetails.dataset.role = 'upload-summary-details';
+    uploadDetails.hidden = true;
+    uploadSummary.append(uploadHead, uploadDetails);
+    this._uploadSummary = uploadSummary;
+    this._uploadSummaryCount = uploadCount;
+    this._uploadSummaryToggle = uploadToggle;
+    this._uploadSummaryDetails = uploadDetails;
+    this._uploadSummaryClear = uploadClear;
+    panel.appendChild(uploadSummary);
 
     this._taskList = this._el('div', 'uph-task-list');
     this._taskList.tabIndex = 0;
@@ -2258,9 +2297,10 @@ export class WorkbenchUI {
     return snapshot.tasks.filter((task) => {
       if (snapshot.excludeUngraded && task.is_scored === false) return false;
       const status = String(task.status ?? 'unknown');
-      if (this._statusFilter === 'pending' && status !== 'todo') return false;
+      if (this._statusFilter === 'pending' && status !== 'todo' && status !== 'needs_upload') return false;
       if (this._statusFilter === 'doing' && status !== 'doing') return false;
       if (this._statusFilter === 'done' && status !== 'done') return false;
+      if (this._statusFilter === 'needs_upload' && status !== 'needs_upload') return false;
       if (this._statusFilter === 'unknown' && status !== 'unknown') return false;
       if (!query) return true;
       const haystack = [
@@ -2284,6 +2324,7 @@ export class WorkbenchUI {
       this._countLabel.textContent = `已选 ${snapshot.selectedIds.length} / 共 ${snapshot.tasks.length}`;
     }
     this._renderStats(snapshot);
+    this._renderUploadSummary(snapshot.tasks);
     const excludeInput = this._panel?.querySelector<HTMLInputElement>(
       '[data-role="exclude-ungraded"]',
     );
@@ -2456,7 +2497,48 @@ export class WorkbenchUI {
 
   private _rowStatus(task: CatalogTask): string {
     const rawStatus = String(task.status ?? 'unknown');
-    return rawStatus === 'todo' || rawStatus === 'doing' || rawStatus === 'done' ? rawStatus : 'unknown';
+    return rawStatus === 'todo' || rawStatus === 'doing' || rawStatus === 'done' || rawStatus === 'needs_upload'
+      ? rawStatus
+      : 'unknown';
+  }
+
+  /** 待上传折叠摘要：只统计本次扫描/会话中的待上传任务。 */
+  private _renderUploadSummary(tasks: CatalogTask[]): void {
+    if (!this._uploadSummary || !this._uploadSummaryCount || !this._uploadSummaryDetails) return;
+    const uploadTasks = tasks.filter((task) => task.status === 'needs_upload');
+    this._uploadSummary.hidden = uploadTasks.length === 0;
+    if (!uploadTasks.length) return;
+    this._uploadSummaryCount.textContent = `需你手动上传：${uploadTasks.length} 个任务`;
+    if (this._uploadSummaryToggle) {
+      this._uploadSummaryToggle.textContent = this._uploadSummaryExpanded ? '收起明细' : '展开明细';
+      this._uploadSummaryToggle.setAttribute('aria-expanded', String(this._uploadSummaryExpanded));
+    }
+    this._uploadSummaryDetails.hidden = !this._uploadSummaryExpanded;
+    const items = uploadTasks.map((task) => {
+      const item = this._el('div', 'uph-upload-item');
+      const cached = task.upload_cached ? '（缓存）' : '';
+      item.appendChild(
+        this._el('div', 'uph-upload-item-title', `${taskTitle(task)}${cached}`),
+      );
+      const meta = [
+        taskSubtitle(task, true),
+        task.upload_first_seen_text ? `首次 ${task.upload_first_seen_text}` : '',
+        task.upload_last_seen_text ? `最近 ${task.upload_last_seen_text}` : '',
+      ]
+        .filter(Boolean)
+        .join(' · ');
+      if (meta) item.appendChild(this._el('div', 'uph-upload-item-meta', meta));
+      const notes = Array.isArray(task.upload_notes)
+        ? task.upload_notes.map((note) => String(note ?? '').trim()).filter(Boolean)
+        : [];
+      if (notes.length) {
+        item.appendChild(
+          this._el('div', 'uph-upload-item-notes', `其他未完成原因：${notes.join('；')}`),
+        );
+      }
+      return item;
+    });
+    this._uploadSummaryDetails.replaceChildren(...items);
   }
 
   /** 单条任务行（`inUnit` 时省略重复的单元名）。 */
@@ -3060,6 +3142,19 @@ export class WorkbenchUI {
       case 'scan-unit':
         void this._runAsync(() => this._runner.scan(true));
         break;
+      case 'toggle-upload-summary':
+        this._uploadSummaryExpanded = !this._uploadSummaryExpanded;
+        if (this._snapshot) this._renderUploadSummary(this._snapshot.tasks);
+        break;
+      case 'clear-pending-uploads': {
+        const cleared = this._runner.clearPendingUploads?.() ?? 0;
+        this._toastMessage(
+          cleared > 0 ? `已清除 ${cleared} 个待上传标记` : '待上传清单已清除',
+          'success',
+        );
+        this._render(this._runner.snapshot());
+        break;
+      }
       case 'toggle-unit': {
         const key = (actionEl as HTMLElement).dataset.unitKey ?? '';
         if (!key || !this._snapshot) break;

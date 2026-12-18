@@ -667,7 +667,7 @@ describe('#7 附件上传题', () => {
       ),
       sleepFn: async () => undefined,
     }).solveV2Task({ doc, win, readyTimeoutMs: 0 });
-    expect(result.outcome).toBe('skipped_unsupported');
+    expect(result.outcome).toBe('needs_upload');
     expect(ask).not.toHaveBeenCalled();
     expect(textarea.value).toBe('');
     expect(submitClicks).toBe(0);

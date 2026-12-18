@@ -1346,7 +1346,7 @@ describe('TaskOrchestrator', () => {
     expect(submitted).toBe(false);
   });
 
-  it('keeps upload groups unfinished instead of reporting done', async () => {
+  it('marks upload groups as needs_upload instead of unconfirmed or done', async () => {
     const { win, doc } = createWindow(
       `<div data-ipublish-question-group-type="multi_media_upload_group" id="g-upload">
          <div data-question-id="u1">Upload manually</div>
@@ -1372,9 +1372,9 @@ describe('TaskOrchestrator', () => {
       win,
       scope: new PublishTaskScope({}),
     });
-    // P0-4：跳过 upload 会累加 skipped，任务必须保留未完成
-    expect(result.outcome).toBe('error');
-    expect(result.reason).toContain('未自动完成');
+    // 上传组单独标记为待上传，不再混进「未确认」错误
+    expect(result.outcome).toBe('needs_upload');
+    expect(result.reason).toContain('需要手动上传附件');
     expect(result.groups).toBe(1);
     expect(log.join('\n')).toContain('需要手动上传附件');
     expect(ANSWER_API_ITEM_KINDS.has('choice')).toBe(true);

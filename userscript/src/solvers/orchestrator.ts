@@ -212,6 +212,8 @@ export interface SolveV2Result {
   question_types?: string[];
   pages?: number;
   answered?: number;
+  /** 待上传任务：其他未完成原因摘要（可选）。 */
+  upload_notes?: string[];
 }
 
 export interface SolveV3Options {
@@ -255,6 +257,8 @@ export interface SolveV3Result {
   score?: number | null;
   /** 作用域内题组的答案解析。 */
   analysis?: string;
+  /** 待上传任务：其他未完成原因摘要（可选）。 */
+  upload_notes?: string[];
 }
 
 export interface SolveQuizOptions {
@@ -930,10 +934,10 @@ export class TaskOrchestrator {
         this.v2Parser.isAttachmentUploadQuestion?.(question),
       );
       if (uploadTask) {
-        this._log('检测到附件上传题，不在适配范围内，跳过处理', 'warning');
+        this._log('检测到附件上传题，需要用户手动上传，标记为待上传', 'warning');
         return {
-          outcome: 'skipped_unsupported',
-          reason: '附件上传题不在适配范围内',
+          outcome: 'needs_upload',
+          reason: '附件上传题需要手动上传文件',
           pages,
           question_types: questionTypes,
         };
@@ -3023,6 +3027,7 @@ export class TaskOrchestrator {
     let groupsProcessed = 0;
     let sawRejected = false;
     let skippedGroups = 0;
+    let uploadGroups = 0;
     let recordSkippedGroups = 0;
     let unparsedGroups = 0;
     let idleReveals = 0;
@@ -3052,8 +3057,8 @@ export class TaskOrchestrator {
         }
 
         if (group.kind === 'upload') {
-          this._log(`需要手动上传附件的题目组：${group.type}`, 'warning');
-          skippedGroups += 1;
+          this._log(`需要手动上传附件的题目组，标记为待上传：${group.type}`, 'warning');
+          uploadGroups += 1;
           this._processedGroups.add(key);
           continue;
         }
@@ -3456,6 +3461,21 @@ export class TaskOrchestrator {
     }
 
     const uncompleted = skippedGroups + unparsedGroups;
+    if (uploadGroups > 0) {
+      const notes: string[] = [];
+      if (recordSkippedGroups > 0) notes.push(`${recordSkippedGroups} 个跟读/录音题目组已按配置跳过`);
+      if (skippedGroups > 0) notes.push(`${skippedGroups} 个题目组题型暂不支持或未渲染`);
+      if (unparsedGroups > 0) notes.push(`${unparsedGroups} 个题目组未能解析`);
+      if (sawRejected) notes.push('部分题目组因正确率不足被平台拒绝');
+      return {
+        outcome: 'needs_upload',
+        groups: groupsProcessed,
+        rejected: sawRejected,
+        reason: `另有 ${uploadGroups} 个题目组需要手动上传附件`,
+        upload_notes: notes,
+        ...scopedOutcome(),
+      };
+    }
     if (sawRejected) {
       return {
         outcome: 'rejected',

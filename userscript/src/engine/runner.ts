@@ -27,6 +27,12 @@ import { isAiConfigured, loadConfig, saveConfig, validateConfig } from '../core/
 import { gmRequestArrayBuffer } from '../core/gm';
 import { openIdFromToken, readLiveToken } from '../api/token';
 import { extractConfigSecrets, Logger } from '../core/logger';
+import {
+  forgetNeedsUpload,
+  getDefaultPendingUploadStore,
+  mergePendingUploads,
+  recordNeedsUpload,
+} from '../core/pendingUploads';
 import { sleep } from '../core/py';
 import { installVirtualMicHook, setBackgroundGuardEventAllowance, studyPageStatus } from '../browser/bootstrap';
 import type { StudyPageStatus, StudyPageStatusOptions } from '../browser/bootstrap';
@@ -269,6 +275,7 @@ interface SolveTaskResult {
   reason?: string;
   question_types?: string[];
   analysis?: string;
+  upload_notes?: string[];
 }
 
 interface BridgeSolveResult {
@@ -277,6 +284,7 @@ interface BridgeSolveResult {
   reason?: string;
   question_types?: string[];
   analysis?: string;
+  upload_notes?: string[];
   ok?: boolean;
 }
 
@@ -1471,6 +1479,15 @@ export class AppRunner {
       if (scanned && scanned !== directoryResourceId(currentHref(this._win))) {
         return { ok: false, error: '教材已切换，请重新扫描' };
       }
+      if (tasks.length) {
+        const merged = mergePendingUploads(tasks);
+        if (merged.hit > 0) {
+          this._logger.info(`已从待上传缓存恢复 ${merged.hit} 个待上传任务标记`);
+        }
+        if (merged.removed > 0) {
+          this._logger.info(`已清理 ${merged.removed} 个平台已完成的待上传缓存`);
+        }
+      }
       if (!tasks.length) {
         const pageLabel = PAGE_LABELS[this._pageKind] ?? this._pageKind;
         const currentUrl = currentHref(this._win) || '(空)';
@@ -1549,6 +1566,11 @@ export class AppRunner {
         this._logger.success('当前页面已提交（解析视图），无需重复处理');
         this._status = '就绪';
         return { ok: true };
+      }
+      if (result.outcome === 'needs_upload') {
+        this._logger.warn(`当前页面待上传（${result.reason || '需手动上传录音/文件'}）`);
+        this._status = '就绪';
+        return { ok: true, error: result.reason };
       }
       if (String(result.outcome).startsWith('skipped')) {
         this._logger.warn(`当前页面已跳过（${result.reason || result.outcome}）`);
@@ -2393,6 +2415,7 @@ export class AppRunner {
           if (!directoryUrl) {
             this._logger.warn('无法定位课程目录，无法返回重做；按当前成绩记录异常');
             this._session.markTaskDone(taskId, score, abnormal);
+            forgetNeedsUpload(task);
             this._logger.log(
               `已完成：${task.l1_title || task.display}，得分 ${score}（红标：得分异常）`,
               'warning',
@@ -2415,6 +2438,7 @@ export class AppRunner {
         } else {
           this._session.markTaskDone(taskId, score, abnormal);
         }
+        forgetNeedsUpload(task);
         const scoreText = typeof score === 'number' ? `，得分 ${score}` : '，本次未读到成绩';
         this._logger.log(
           `已完成：${task.l1_title || task.display}${scoreText}${abnormal ? '（红标：得分异常）' : ''}`,
@@ -2438,7 +2462,24 @@ export class AppRunner {
         } else {
           this._session.markTaskDone(taskId, score, false);
         }
+        forgetNeedsUpload(task);
         this._logger.success(`已跳过已作答任务：${task.l1_title || task.display}`);
+        this.notify();
+        return;
+      }
+
+      if (result.outcome === 'needs_upload') {
+        const notes = result.upload_notes ?? [];
+        const entry = recordNeedsUpload(task, notes);
+        if (studySubmit) {
+          this._session.completeStudySubmit(taskId, 'skipped');
+        } else {
+          this._session.markTaskNeedsUpload(taskId, notes, entry);
+        }
+        this._logger.warn(
+          `待上传（助手无法完成，需你手动上传录音/文件）：${task.l1_title || task.display}`,
+        );
+        if (notes.length) this._logger.info(`其他未完成原因：${notes.join('；')}`);
         this.notify();
         return;
       }
@@ -2449,6 +2490,7 @@ export class AppRunner {
         } else {
           this._session.markTaskSkipped(taskId, String(result.outcome));
         }
+        forgetNeedsUpload(task);
         this._logger.warn(
           `已跳过：${task.l1_title || task.display}（${result.reason || result.outcome}）`,
         );
@@ -2702,6 +2744,9 @@ export class AppRunner {
         } else if (result.outcome === 'already_done') {
           this._session.completeStudySubmit(id, 'done', result.score ?? null, false);
           this._logger.success('当前页面已提交（解析视图），无需重复处理');
+        } else if (result.outcome === 'needs_upload') {
+          this._session.completeStudySubmit(id, 'skipped');
+          this._logger.warn(`当前页面待上传（${result.reason || '需手动上传录音/文件'}）`);
         } else if (String(result.outcome).startsWith('skipped')) {
           this._session.completeStudySubmit(id, 'skipped');
           this._logger.warn(`当前页面已跳过（${result.reason || result.outcome}）`);
@@ -2985,6 +3030,24 @@ export class AppRunner {
     );
     this.notify();
     return cleared;
+  }
+
+  /** 清除待上传缓存，并把任务行恢复到合并缓存前的平台状态。 */
+  clearPendingUploads(): number {
+    getDefaultPendingUploadStore().clear();
+    this._session.load();
+    const before = this._session.tasks.filter(
+      (task) =>
+        task.status === 'needs_upload' ||
+        task.upload_cached === true ||
+        task.skip_reason === 'upload',
+    ).length;
+    this._session.restorePendingUploadMarks();
+    this._logger.info(
+      before > 0 ? `已清除 ${before} 个待上传标记` : '已清除待上传清单（当前没有待上传任务）',
+    );
+    this.notify();
+    return before;
   }
 
   clearLogs(): void {
@@ -3274,6 +3337,7 @@ export class AppRunner {
           score: res?.score ?? null,
           reason: res?.reason,
           question_types: res?.question_types ?? [],
+          upload_notes: res?.upload_notes ?? [],
         };
       },
     });
@@ -3287,6 +3351,7 @@ export class AppRunner {
       reason: result.reason,
       question_types: result.question_types ?? [],
       analysis: result.outcome === 'done' ? readAnswerAnalysis(doc) : '',
+      upload_notes: result.upload_notes ?? [],
     };
   }
 
@@ -3538,6 +3603,7 @@ export class AppRunner {
         reason: result.reason,
         question_types: result.question_types ?? [],
         analysis: result.analysis,
+        upload_notes: result.upload_notes ?? [],
       };
     } finally {
       this._activeFrameWindow = null;
@@ -3666,6 +3732,7 @@ export class AppRunner {
       reason: result.reason,
       question_types: [],
       analysis,
+      upload_notes: result.upload_notes ?? [],
     };
   }
 
@@ -4071,6 +4138,7 @@ export function attachIframeWorker(
           : result.outcome === 'done'
             ? readAnswerAnalysis(pageDoc)
             : '',
+        upload_notes: result.upload_notes ?? [],
       };
     } catch (error) {
       logger.error('子页面作答异常', error);
@@ -4162,6 +4230,7 @@ export function attachIframeWorker(
       score: result.score ?? null,
       reason: result.reason,
       question_types: result.question_types ?? [],
+      upload_notes: result.upload_notes ?? [],
     };
   });
 
