@@ -1394,14 +1394,14 @@ describe('TaskOrchestrator', () => {
       win,
       scope: new PublishTaskScope({}),
     });
-    expect(result.outcome).toBe('error');
+    expect(result.outcome).toBe('retry');
     expect(result.reason).toContain('当前任务未找到可处理的题目组');
   });
 
   it.each([
     { mountsInScope: true, otherGroups: 1, outcome: 'skipped_record', chapterCount: 1, rescans: 2 },
     { mountsInScope: true, otherGroups: 2, outcome: 'skipped_record', chapterCount: 1, rescans: 2 },
-    { mountsInScope: false, otherGroups: 1, outcome: 'error', chapterCount: 2, rescans: 1 },
+    { mountsInScope: false, otherGroups: 1, outcome: 'blocked_scope', chapterCount: 2, rescans: 1 },
   ])('rescans Critical thinking by task scope ($mountsInScope, $otherGroups)', async ({
     mountsInScope, otherGroups, outcome, chapterCount, rescans,
   }) => {
