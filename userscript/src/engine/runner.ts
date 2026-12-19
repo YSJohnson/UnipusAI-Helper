@@ -3664,7 +3664,7 @@ export class AppRunner {
       outcome: result.outcome,
       score,
       reason: result.reason,
-      question_types: [],
+      question_types: result.question_types ?? [],
       analysis,
     };
   }
@@ -4071,6 +4071,7 @@ export function attachIframeWorker(
           : result.outcome === 'done'
             ? readAnswerAnalysis(pageDoc)
             : '',
+        question_types: result.question_types ?? [],
       };
     } catch (error) {
       logger.error('子页面作答异常', error);

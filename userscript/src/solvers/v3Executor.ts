@@ -807,13 +807,19 @@ export class PublishAnswerExecutor {
       return false;
     }
 
-    if (groupRef.kind === 'record') {
+    const kinds = prepared.map(([question]) => this._questionKind(groupRef, question));
+    if (kinds.every((kind) => kind === 'record')) {
       return this._executeRecordGroup(groupRef, prepared, options.signal);
     }
 
-    for (const [question, answer] of prepared) {
+    for (let index = 0; index < prepared.length; index += 1) {
+      const [question, answer] = prepared[index];
       if (this.signal?.aborted || options.signal?.aborted) return false;
-      const ok = await this._executeQuestion(groupRef, question, answer, options);
+      const kind = kinds[index];
+      const ok =
+        kind === 'record'
+          ? await this._executeRecordGroup(groupRef, [[question, answer]], options.signal)
+          : await this._executeQuestion(groupRef, question, answer, options);
       if (!ok) {
         this.log(`  v3 题组作答失败：${question.text.slice(0, 80)}`);
         return false;
@@ -822,13 +828,26 @@ export class PublishAnswerExecutor {
     return true;
   }
 
+  /** 题级分派优先使用题目对象携带的 `group_kind`（混排组按子题类型执行）。 */
+  private _questionKind(groupRef: PublishGroupRef, question: PublishQuestion): PublishGroupKind {
+    const own = question.group_kind as PublishGroupKind | undefined;
+    if (
+      own &&
+      ['choice', 'true_false', 'fill', 'dropdown', 'text', 'link_match', 'record', 'sorting'].includes(own)
+    ) {
+      return own;
+    }
+    return groupRef.kind;
+  }
+
   private async _executeQuestion(
     groupRef: PublishGroupRef,
     question: PublishQuestion,
     answer: string,
     options: ExecuteGroupOptions,
   ): Promise<boolean> {
-    switch (groupRef.kind) {
+    const kind = this._questionKind(groupRef, question);
+    switch (kind) {
       case 'choice':
         return this._answerChoice(question, answer, options.signal);
       case 'true_false':
@@ -1903,8 +1922,9 @@ export class PublishAnswerExecutor {
     const questions = prepared.map(([question]) => question);
     const sig = this._recordGroupSignature(groupRef.element);
     const sampleUrls = this._sampleAudioUrls(groupRef.element);
+    const recordType = String(questions[0]?.group_type || groupRef.type || '');
     const vocabularyNoRecord =
-      groupRef.type === 'vocabulary_group' && !this._vocabRecordEnabled;
+      recordType === 'vocabulary_group' && !this._vocabRecordEnabled;
     if (vocabularyNoRecord) {
       this.log('  词汇题已关闭录音：只逐个切换到每个单词，不点击录音按钮');
     }
