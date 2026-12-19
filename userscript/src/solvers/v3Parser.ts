@@ -13,6 +13,12 @@ import { cleanText, elementText, isReallyVisible } from '../browser/domUtils';
 import { sleep } from '../core/py';
 import { isSelectedCssClasses } from './v2Parser';
 import { speakingIntent } from './speaking/intent';
+import {
+  V3_EVALUATION_RADIOS,
+  V3_GROUP_CONTAINERS,
+  V3_SORT_ROWS,
+  firstSelectorGroup,
+} from './v3Selectors';
 
 export type PublishGroupKind =
   | 'choice'
@@ -139,7 +145,7 @@ export const SUBMITTED_KEYWORDS: readonly string[] = [
   '已批改',
 ];
 
-const GROUP_SELECTOR = '[data-ipublish-question-group-type]';
+const GROUP_SELECTOR = V3_GROUP_CONTAINERS[0];
 const QUESTION_NODE_SELECTOR = '[data-question-id]';
 const SAMPLE_AUDIO_SELECTOR =
   '[class*="answer_sample-audio-wrapper"] audio, [class*="q-oral-vocabulary-content_media"] audio';
@@ -231,6 +237,12 @@ export function isDropdownPlaceholder(text: unknown): boolean {
 
 function isSelectedElement(element: Element): boolean {
   if (attr(element, 'aria-checked') === 'true' || attr(element, 'aria-selected') === 'true') {
+    return true;
+  }
+  if (
+    element.tagName === 'INPUT' &&
+    ((element as HTMLInputElement).checked || element.hasAttribute('checked'))
+  ) {
     return true;
   }
   if (isSelectedCssClasses(classOf(element))) return true;
@@ -512,7 +524,8 @@ export class PublishQuestionParser {
     if (kind === 'choice' || kind === 'true_false') {
       const options = [
         ...groupEl.querySelectorAll(
-          '[data-option-value], [class*="answer_option"], [class*="strongItem"], [class*="strongListView"], [role="radio"][aria-posinset], [role="checkbox"]',
+          '[data-option-value], [class*="answer_option"], [class*="strongItem"], [class*="strongListView"], ' +
+            '[role="radio"][aria-posinset], [role="checkbox"], [aria-posinset], input[type="radio"]',
         ),
       ];
       return options.some((option) => isSelectedElement(option));
@@ -729,20 +742,28 @@ export class PublishQuestionParser {
   }
 
   private _parseChoiceQuestion(node: Element, group: PublishGroupRef): PublishQuestion {
+    const hasEvaluationRadio = (root: Element): boolean =>
+      V3_EVALUATION_RADIOS.some((selector) => {
+        try {
+          return root.matches(selector) || Boolean(root.querySelector(selector));
+        } catch {
+          return false;
+        }
+      });
     const evaluation =
       group.type === 'evaluation_group' ||
       /evaluation/i.test(this._questionType(node)) ||
-      Boolean(node.querySelector('[role="radio"][aria-posinset]'));
+      hasEvaluationRadio(node);
     if (evaluation) {
-      const radios = queryAll(
-        node.matches('[role="radio"][aria-posinset]')
-          ? node
-          : node.querySelectorAll('[role="radio"][aria-posinset]').length
-            ? node
-            : group.element,
-        '[role="radio"][aria-posinset], [role="radio"]',
-        this.win,
+      const root = hasEvaluationRadio(node) ? node : group.element;
+      let radios = firstSelectorGroup(root, V3_EVALUATION_RADIOS, (selector) =>
+        queryAll(root, selector, this.win),
       );
+      if (!radios.length) {
+        radios = firstSelectorGroup(root, V3_EVALUATION_RADIOS, (selector) => [
+          ...root.querySelectorAll(selector),
+        ]);
+      }
       // 端点标签可能渲染在小题节点内，也可能只在题组内，两处都要找
       const labelNodes = queryAll(node, '[class*="q-rates_title__"]', this.win);
       const labels = (
@@ -751,8 +772,18 @@ export class PublishQuestionParser {
           : queryAll(group.element, '[class*="q-rates_title__"]', this.win)
       ).map((label) => textOf(label));
       const options: OptionItem[] = radios.map((radio, index) => {
-        const posinset = Number(attr(radio, 'aria-posinset') || index + 1);
-        const rawText = cleanText(textOf(radio));
+        const posinsetAttr = Number(attr(radio, 'aria-posinset') || 0);
+        const posinset = posinsetAttr > 0 ? posinsetAttr : index + 1;
+        const labelElement = radio.closest('label');
+        const rawText =
+          cleanText(textOf(radio)) ||
+          cleanText(labelElement ? textOf(labelElement) : '') ||
+          cleanText(
+            attr(radio, 'aria-label') ||
+              attr(radio, 'title') ||
+              attr(radio, 'data-value') ||
+              attr(radio, 'value'),
+          );
         // AntD Rate 的星星会渲染首/尾两个图标，读出 "5 5"/"55" 这类重复文本；
         // 这种情况用 posinset 作为基础文本，其余保留原文本（兼容测试夹具的 poor/ok/great）。
         const duplicated =
@@ -774,7 +805,10 @@ export class PublishQuestionParser {
           letter: String.fromCharCode(64 + posinset),
           text: cleanText(withLabel),
           element: radio,
-          is_selected: attr(radio, 'aria-checked') === 'true',
+          is_selected:
+            attr(radio, 'aria-checked') === 'true' ||
+            isSelectedElement(radio) ||
+            (radio.tagName === 'INPUT' && (radio as HTMLInputElement).checked),
         };
       });
       return {
@@ -1253,7 +1287,9 @@ export class PublishQuestionParser {
     const nodes = questionNodes(group.element);
     const out: PublishQuestion[] = [];
     for (const node of nodes) {
-      const rows = queryAll(node, '[data-optionid][data-index]', this.win).sort(
+      const rows = firstSelectorGroup(node, V3_SORT_ROWS, (selector) =>
+        queryAll(node, selector, this.win),
+      ).sort(
         (left, right) => Number(attr(left, 'data-index')) - Number(attr(right, 'data-index')),
       );
       if (!rows.length) continue;
