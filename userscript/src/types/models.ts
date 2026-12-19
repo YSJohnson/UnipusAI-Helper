@@ -150,7 +150,7 @@ export function isPhraseMode(question: Question | null | undefined): boolean {
   return phrases / options.length > 0.3;
 }
 
-export type TaskStatus = 'doing' | 'todo' | 'done' | 'unknown';
+export type TaskStatus = 'doing' | 'todo' | 'done' | 'unknown' | 'needs_upload';
 export type TaskOutcome =
   | 'done'
   | 'skipped'
@@ -159,6 +159,8 @@ export type TaskOutcome =
   | 'skipped_no_answer'
   /** 附件上传题等明确不在适配范围内的题型：跳过，不记失败。 */
   | 'skipped_unsupported'
+  /** 需用户手动上传录音/文件：独立状态，不进入未确认。 */
+  | 'needs_upload'
   /** 已提交并停留在解析视图：既不需作答也不应重做。 */
   | 'already_done'
   | 'rejected'
@@ -194,6 +196,16 @@ export interface CatalogTask {
   unit_name?: string;
   skip_reason?: string;
   session_score?: number | null;
+  /** 课程资源 id（待上传清单定位键用；缺省时从 `_directory_url` 解析）。 */
+  _resource_id?: string;
+  /** 合并待上传缓存前的平台原状态，供「清除待上传标记」恢复。 */
+  _platform_status?: string;
+  /** 本次状态来自待上传缓存（而非本轮扫描实时发现）。 */
+  upload_cached?: boolean;
+  /** 需要用户手动上传之外的其他未完成原因摘要。 */
+  upload_notes?: string[];
+  upload_first_seen_text?: string;
+  upload_last_seen_text?: string;
 }
 
 export interface UnitInfo {

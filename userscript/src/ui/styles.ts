@@ -1060,6 +1060,60 @@ export const WORKBENCH_STYLES = String.raw`
   flex: 0 0 auto;
 }
 
+/* ------------------------------------------------------ 待上传折叠摘要 */
+
+.uph-upload-summary {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 12px;
+  background: rgba(255, 149, 0, 0.12);
+  color: #8a5300;
+  font-size: 12px;
+}
+
+.uph-upload-summary-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.uph-upload-summary-count {
+  flex: 1 1 auto;
+  font-weight: 600;
+}
+
+.uph-upload-summary-details {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 180px;
+  overflow: auto;
+}
+
+.uph-upload-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.55);
+}
+
+.uph-upload-item-title {
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.uph-upload-item-meta,
+.uph-upload-item-notes {
+  font-size: 11px;
+  color: var(--muted);
+  word-break: break-word;
+}
+
 .uph-input,
 .uph-select {
   width: 100%;
@@ -1577,6 +1631,12 @@ export const WORKBENCH_STYLES = String.raw`
   background: rgba(118, 118, 128, 0.08);
   color: var(--muted);
   font-weight: 500;
+}
+
+.uph-task-status.is-needs_upload {
+  background: rgba(255, 149, 0, 0.16);
+  color: #9a5b00;
+  font-weight: 600;
 }
 
 /* 计分 / 不计分 / 计分未知 胶囊 */

@@ -1050,6 +1050,12 @@ export class SessionStore {
       if (!stillSelected && task.status === 'done') return state;
       state.selectedIds = state.selectedIds.filter((selected) => selected !== id);
       task.status = 'done';
+      task.skip_reason = '';
+      delete task._platform_status;
+      delete task.upload_cached;
+      delete task.upload_notes;
+      delete task.upload_first_seen_text;
+      delete task.upload_last_seen_text;
       if (score !== undefined) {
         task.session_score = score;
         task.score_abnormal = Boolean(abnormal);
@@ -1078,6 +1084,18 @@ export class SessionStore {
         return state;
       }
       state.selectedIds = state.selectedIds.filter((selected) => selected !== id);
+      if (task.status === 'needs_upload') {
+        const restored = task._platform_status;
+        task.status =
+          restored === 'done' || restored === 'doing' || restored === 'todo' || restored === 'unknown'
+            ? restored
+            : 'unknown';
+        delete task._platform_status;
+      }
+      delete task.upload_cached;
+      delete task.upload_notes;
+      delete task.upload_first_seen_text;
+      delete task.upload_last_seen_text;
       task.skip_reason = String(reason ?? '');
       state.completedCount += 1;
       state.failedIds = state.failedIds.filter((item) => item !== id);
@@ -1085,6 +1103,77 @@ export class SessionStore {
         state.activeTaskId = '';
         state.activeTaskRetries = 0;
         state.activeTaskRetryHint = '';
+      }
+      return state;
+    });
+  }
+
+  /**
+   * 待上传：助手无法完成、需用户手动上传录音/文件。
+   *
+   * 与「跳过」一样取消勾选、completed++，但不进入未确认（不记 failedIds），
+   * 并写入独立的 `needs_upload` 状态与原因摘要。
+   */
+  markTaskNeedsUpload(
+    taskId: string,
+    notes: readonly string[] = [],
+    entry?: {
+      first_seen_text?: string;
+      last_seen_text?: string;
+    } | null,
+  ): PersistedSessionState {
+    const id = String(taskId ?? '');
+    return this._mutate((state) => {
+      const task = state.tasks.find((item) => String(item.id) === id);
+      if (!task) return state;
+      const stillSelected = state.selectedIds.includes(id);
+      if (!stillSelected && task.status === 'needs_upload') return state;
+      state.selectedIds = state.selectedIds.filter((selected) => selected !== id);
+      task.status = 'needs_upload';
+      task.status_text = '待上传';
+      task.skip_reason = 'upload';
+      task.upload_cached = false;
+      const summary = notes.map((note) => String(note ?? '').trim()).filter(Boolean);
+      if (summary.length) task.upload_notes = summary;
+      else delete task.upload_notes;
+      if (entry?.first_seen_text) task.upload_first_seen_text = entry.first_seen_text;
+      if (entry?.last_seen_text) task.upload_last_seen_text = entry.last_seen_text;
+      delete task._platform_status;
+      state.completedCount += 1;
+      state.failedIds = state.failedIds.filter((item) => item !== id);
+      if (state.activeTaskId === id) {
+        state.activeTaskId = '';
+        state.activeTaskRetries = 0;
+        state.activeTaskRetryHint = '';
+      }
+      return state;
+    });
+  }
+
+  /** 清除待上传标记：把任务行恢复到合并缓存前的平台状态。 */
+  restorePendingUploadMarks(): PersistedSessionState {
+    return this._mutate((state) => {
+      for (const task of state.tasks) {
+        const marked =
+          task.status === 'needs_upload' ||
+          task.upload_cached === true ||
+          task.skip_reason === 'upload';
+        if (!marked) continue;
+        const restored = task._platform_status;
+        if (restored === 'done' || restored === 'doing' || restored === 'todo' || restored === 'unknown') {
+          task.status = restored;
+        } else if (task.status === 'needs_upload') {
+          task.status = 'unknown';
+        }
+        if (task.status_text === '待上传（缓存）' || task.status_text === '待上传') {
+          task.status_text = task.status === 'unknown' ? '待确认' : '';
+        }
+        if (task.skip_reason === 'upload') task.skip_reason = '';
+        delete task._platform_status;
+        delete task.upload_cached;
+        delete task.upload_notes;
+        delete task.upload_first_seen_text;
+        delete task.upload_last_seen_text;
       }
       return state;
     });
