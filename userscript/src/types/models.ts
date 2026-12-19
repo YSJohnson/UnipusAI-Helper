@@ -161,6 +161,12 @@ export type TaskOutcome =
   | 'skipped_unsupported'
   /** 已提交并停留在解析视图：既不需作答也不应重做。 */
   | 'already_done'
+  /** 存在题组容器但类型无法识别：保持未确认，绝不静默完成。 */
+  | 'blocked_unrecognized'
+  /** 页面有题组但当前任务范围内 0 个：保持未确认。 */
+  | 'blocked_scope'
+  /** 正文尚未渲染：滚动后重试仍不可用。 */
+  | 'retry'
   | 'rejected'
   | 'rate_limited'
   | 'error'

@@ -2941,6 +2941,87 @@ export class TaskOrchestrator {
     }
   }
 
+  private _v3TaskLooksLikeReading(title: string): boolean {
+    return /reading|viewing|精读|阅读/i.test(String(title ?? ''));
+  }
+
+  /** 正文/内容判定：页面是否存在 Lexical 正文节点（标题、段落、高亮块等）。 */
+  private _v3ContentNodesPresent(doc: Document): boolean {
+    return Boolean(
+      doc.querySelector(
+        '.editor-content [data-lexical-node-type="base-paragraph"], ' +
+          '.editor-content [data-lexical-node-type="highlight-block"], ' +
+          '.editor-content [data-lexical-node-type="collapsible-block"]',
+      ),
+    );
+  }
+
+  private _v3ContentOnlyAllowed(scope: PublishTaskScope, doc: Document): boolean {
+    return this._v3TaskLooksLikeReading(scope.title) || this._v3ContentNodesPresent(doc);
+  }
+
+  /** 打印未识别题组容器的可适配特征（class / 选项节点 / 文本样例）。 */
+  private _logV3Unrecognized(): void {
+    const parser = this.v3Parser;
+    const items = parser.unrecognized_containers ?? [];
+    const total = parser.group_container_total || items.length;
+    const count = parser.missing_group_type_count + parser.group_type_unknown_count;
+    if (!count && !items.length) return;
+    this._log(
+      `检测到 ${total} 个题组容器，其中 ${count} 个类型无法识别（属性缺失/为空/未知值）`,
+      'warning',
+    );
+    for (const info of items.slice(0, 8)) {
+      this._log(
+        `  容器 class=${info.class || '(空)'} 选项节点=${info.has_options ? '有' : '无'} ` +
+          `文本=${info.text || '(空)'}` +
+          (info.type ? ` 类型=${info.type}` : '') +
+          (info.reason ? ` 原因=${info.reason}` : ''),
+        'warning',
+      );
+    }
+    if (items.length > 8) {
+      this._log(`  ... 其余 ${items.length - 8} 个未识别容器已省略`, 'warning');
+    }
+  }
+
+  /** 任务级题组快照：一行聚合摘要，用于区分“真没内容”和“题组被静默跳过”。 */
+  private _logV3GroupSnapshot(
+    scope: PublishTaskScope,
+    allGroups: readonly PublishGroupRef[],
+    scoped: readonly PublishGroupRef[],
+  ): void {
+    const short = (text: unknown, limit: number): string =>
+      String(text ?? '').replace(/\s+/g, ' ').trim().slice(0, limit);
+    const diag = this.v3Parser.last_group_diagnostics;
+    const typeCounts = diag?.type_distribution ?? {};
+    const distribution =
+      Object.entries(typeCounts)
+        .map(([type, count]) => `${type}:${count}`)
+        .join('，') || '无';
+    const details =
+      (diag?.containers ?? [])
+        .map(
+          (item) =>
+            `${item.type}(qid=${item.qid_count},容器=${short(item.id, 60) || '未知'})`,
+        )
+        .join('；') || '无';
+    let anchors = `start=${short(scope.startAnchor, 40) || '无'}`;
+    const title = short(scope.title, 30);
+    if (title) anchors += `(${title})`;
+    if (scope.endAnchor) anchors += `,end=${short(scope.endAnchor, 40)}`;
+    const unrecognized =
+      (diag?.missing_group_type_count ?? 0) + (diag?.group_type_unknown_count ?? 0);
+    const truncated = scoped.length < allGroups.length ? '是' : '否';
+    this._log(
+      `[题组快照] 任务=${short(scope.title, 80) || '未知'} | ` +
+        `题组容器=${diag?.total_containers ?? 0} 未识别类型=${unrecognized} | ` +
+        `题组总数=${allGroups.length} | 类型分布=${distribution} | 明细=${details} | ` +
+        `锚点 ${anchors} | 范围截断=${truncated}（范围 ${scoped.length}/${allGroups.length}）`,
+      'info',
+    );
+  }
+
   async solveV3InDocument(options: SolveV3Options = {}): Promise<SolveV3Result> {
     const doc = resolveDocument(options.doc ?? this._doc, options.win ?? this._win);
     if (!doc) return { outcome: 'error', reason: '无法定位当前文档' };
@@ -2996,10 +3077,86 @@ export class TaskOrchestrator {
       mediaCompleted = played > 0;
     }
 
-    let groups = this.v3Parser.collectGroups(doc);
-    const scoped = scope.select<PublishGroupRef>(doc, groups);
-    if (scoped === null) return { outcome: 'error', reason: '任务范围越界' };
-    groups = scoped;
+    let allGroups = this.v3Parser.collectGroups(doc);
+    let unrecognizedSeen = false;
+    let unrecognizedLogged = false;
+    const unrecognizedCount = (): number =>
+      this.v3Parser.missing_group_type_count + this.v3Parser.group_type_unknown_count;
+    const logUnrecognizedOnce = (): void => {
+      if (unrecognizedLogged) return;
+      unrecognizedLogged = true;
+      this._logV3Unrecognized();
+    };
+    const markUnrecognized = (): void => {
+      if (unrecognizedCount() > 0) {
+        unrecognizedSeen = true;
+        logUnrecognizedOnce();
+      }
+    };
+    markUnrecognized();
+
+    if (!allGroups.length) {
+      if (unrecognizedSeen) {
+        return {
+          outcome: 'blocked_unrecognized',
+          groups: 0,
+          reason:
+            `存在题组容器但类型无法识别（${unrecognizedCount()} 个，属性缺失/为空/未知值）`,
+        };
+      }
+      // 纯媒体任务：播放完（即使没有任何题组、正文为空）也算完成
+      if (mediaCompleted) {
+        return { outcome: 'done', groups: 0, score: null, analysis: '' };
+      }
+      // 正文探针：骨架未渲染时先滚动再重试，避免把懒加载页面误判成“没有内容”
+      if (!this.v3Parser.contentRendered(doc)) {
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          if (this._stop(signal)) return { outcome: 'error', reason: '已停止' };
+          const anchor = scope.startAnchor
+            ? this._findScopeAnchor(doc, scope.startAnchor)
+            : null;
+          const root = doc.querySelector('.editor-content') ?? anchor ?? doc.body;
+          try {
+            (anchor ?? root)?.scrollIntoView({ block: 'start' });
+          } catch {
+            // ignore
+          }
+          this._log('ipublish 正文内容暂未渲染出来，滚动后重试', 'warning');
+          await this.sleepFn(attempt === 0 ? 300 : 600);
+          allGroups = this.v3Parser.collectGroups(doc);
+          markUnrecognized();
+          if (allGroups.length || unrecognizedSeen) break;
+          if (this.v3Parser.contentRendered(doc)) break;
+        }
+      }
+      if (!allGroups.length) {
+        if (unrecognizedSeen) {
+          return {
+            outcome: 'blocked_unrecognized',
+            groups: 0,
+            reason:
+              `存在题组容器但类型无法识别（${unrecognizedCount()} 个，属性缺失/为空/未知值）`,
+          };
+        }
+        if (!this.v3Parser.contentRendered(doc)) {
+          return {
+            outcome: 'retry',
+            reason: '当前任务未找到可处理的题目组（正文内容尚未渲染）',
+          };
+        }
+        this._log('正文已渲染，但页面里没有任何题组', 'info');
+        if (this._v3ContentOnlyAllowed(scope, doc)) {
+          this._log('本任务正文已渲染且无题组，按正文/内容任务判定完成', 'info');
+          return { outcome: 'done', groups: 0, score: null, analysis: '' };
+        }
+        return { outcome: 'error', groups: 0, reason: '当前任务未找到可处理的题目组' };
+      }
+    }
+
+    const initialScoped = scope.select<PublishGroupRef>(doc, allGroups);
+    if (initialScoped === null) return { outcome: 'error', reason: '任务范围越界' };
+    this._logV3GroupSnapshot(scope, allGroups, initialScoped);
+    let groups = initialScoped;
     const passages = this.v3Parser.collectPassages(groups);
     for (const passage of passages) this.aiClient?.addPassageIfNew?.(passage);
 
@@ -3073,6 +3230,8 @@ export class TaskOrchestrator {
           continue;
         }
         if (group.kind === 'unknown') {
+          unrecognizedSeen = true;
+          logUnrecognizedOnce();
           this._log(`暂不支持自动作答的题型：${group.type}`, 'warning');
           skippedGroups += 1;
           this._processedGroups.add(key);
@@ -3455,6 +3614,11 @@ export class TaskOrchestrator {
       if (groupsProcessed >= maxGroups) break;
     }
 
+    // 循环期间懒加载出的未识别容器也要纳入 fail-closed 判定
+    allGroups = this.v3Parser.collectGroups(doc);
+    const latestScoped = scope.select<PublishGroupRef>(doc, allGroups) ?? [];
+    markUnrecognized();
+
     const uncompleted = skippedGroups + unparsedGroups;
     if (sawRejected) {
       return {
@@ -3464,6 +3628,15 @@ export class TaskOrchestrator {
         reason: uncompleted
           ? `另有 ${uncompleted} 个题目组未自动完成，保留未完成`
           : '部分题目组因正确率不足被平台拒绝提交',
+      };
+    }
+    // 已认出并处理了部分题组，但页面仍有类型缺失/未知的容器：绝不误判完成
+    if (unrecognizedSeen && uncompleted === 0) {
+      return {
+        outcome: 'blocked_unrecognized',
+        groups: groupsProcessed,
+        rejected: sawRejected,
+        reason: '页面存在类型无法识别的题组容器，任务保持未确认',
       };
     }
     // 仅命中 skip_record_mode 的录音题组：Python 归为 `skipped_record`
@@ -3485,6 +3658,41 @@ export class TaskOrchestrator {
         this._log('当前任务题组均已提交，跳过重复作答', 'info');
         return { outcome: 'already_done', groups: 0, ...scopedOutcome() };
       }
+      // 页面有题组但当前任务范围内 0 个：非纯正文/讨论任务必须保持未确认
+      if (allGroups.length > 0 && latestScoped.length === 0) {
+        const answerable = allGroups.filter((group) => group.kind !== 'skip');
+        const isReading = this._v3TaskLooksLikeReading(scope.title);
+        if (answerable.length > 0 && !isReading) {
+          this._log(
+            `[范围] 检测到 ${allGroups.length} 个题组，但当前任务范围内 0 个；` +
+              '为避免静默成功，本任务保持未确认',
+            'warning',
+          );
+          return {
+            outcome: 'blocked_scope',
+            groups: 0,
+            rejected: sawRejected,
+            reason: `页面存在 ${allGroups.length} 个题组，但当前任务范围内 0 个`,
+          };
+        }
+      }
+      // 纯正文 / 讨论任务：范围内只有 skip 题组（或阅读类任务范围为空）
+      const contentOnly =
+        latestScoped.length > 0 &&
+        latestScoped.every((group) => group.kind === 'skip');
+      const emptyReadingScope =
+        latestScoped.length === 0 &&
+        allGroups.length > 0 &&
+        (allGroups.every((group) => group.kind === 'skip') ||
+          this._v3TaskLooksLikeReading(scope.title));
+      if (
+        uncompleted === 0 &&
+        (contentOnly || emptyReadingScope) &&
+        this.v3Parser.contentRendered(doc)
+      ) {
+        this._log('本任务仅含正文/讨论内容，按正文/内容任务判定完成', 'info');
+        return { outcome: 'done', groups: 0, ...scopedOutcome() };
+      }
       return {
         outcome: 'error',
         groups: 0,
@@ -3498,7 +3706,17 @@ export class TaskOrchestrator {
         outcome: 'error',
         groups: groupsProcessed,
         rejected: false,
-        reason: `另有 ${uncompleted} 个题目组未自动完成，保留未完成`,
+        reason:
+          `另有 ${uncompleted} 个题目组未自动完成，保留未完成` +
+          (unrecognizedSeen ? '（页面存在类型无法识别的题组容器）' : ''),
+      };
+    }
+    if (unrecognizedSeen) {
+      return {
+        outcome: 'blocked_unrecognized',
+        groups: groupsProcessed,
+        rejected: sawRejected,
+        reason: '页面存在类型无法识别的题组容器，任务保持未确认',
       };
     }
     return { outcome: 'done', groups: groupsProcessed, ...scopedOutcome() };

@@ -140,9 +140,53 @@ export const SUBMITTED_KEYWORDS: readonly string[] = [
 ];
 
 const GROUP_SELECTOR = '[data-ipublish-question-group-type]';
+const GROUP_CONTAINER_FALLBACK_SELECTOR = '[class*="i-question_i-question-container"]';
 const QUESTION_NODE_SELECTOR = '[data-question-id]';
 const SAMPLE_AUDIO_SELECTOR =
   '[class*="answer_sample-audio-wrapper"] audio, [class*="q-oral-vocabulary-content_media"] audio';
+
+/** 识别未识别容器可适配特征时尝试的节点选择器。 */
+const CONTAINER_FEATURE_SELECTORS: readonly string[] = [
+  '[class*="strongListView"]',
+  '[role="radio"]',
+  '[role="checkbox"]',
+  '[data-option-value]',
+  '[data-dig-empty-id]',
+  '[data-optionid][data-index]',
+  'input',
+  'textarea',
+  'select',
+  'button',
+];
+
+export interface UnrecognizedContainerInfo {
+  reason: string;
+  type: string;
+  class: string;
+  has_options: boolean;
+  text: string;
+}
+
+export interface V3GroupContainerDetail {
+  type: string;
+  qid_count: number;
+  id: string;
+  class: string;
+}
+
+export interface V3GroupDiagnostics {
+  total_containers: number;
+  attr_present: number;
+  attr_missing: number;
+  attr_empty: number;
+  missing_group_type_count: number;
+  group_type_unknown_count: number;
+  orphan_question_ids: number;
+  type_distribution: Record<string, number>;
+  question_ids_by_type: Record<string, number>;
+  containers: V3GroupContainerDetail[];
+  unrecognized_containers: UnrecognizedContainerInfo[];
+}
 
 export interface DomTextOptions {
   numbered?: boolean;
@@ -307,6 +351,15 @@ export class PublishQuestionParser {
   readonly signal?: AbortSignal;
   private readonly _sleep: (ms: number) => Promise<void>;
   private readonly _now: () => number;
+  /** 最近一次 `collectGroups` 的容器总数 / 缺类型 / 未知类型计数（对齐桌面端诊断字段）。 */
+  group_container_total = 0;
+  missing_group_type_count = 0;
+  group_type_unknown_count = 0;
+  attr_missing_count = 0;
+  attr_empty_count = 0;
+  orphan_question_ids = 0;
+  unrecognized_containers: UnrecognizedContainerInfo[] = [];
+  last_group_diagnostics: V3GroupDiagnostics | null = null;
 
   constructor(options: PublishParserOptions = {}) {
     this.win = options.win ?? null;
@@ -336,20 +389,174 @@ export class PublishQuestionParser {
     return null;
   }
 
-  /** 按 DOM 顺序收集题组。 */
+  /** 记录未识别容器的可适配特征：class 片段、有无选项/输入节点、文本样例。 */
+  describeContainer(element: Element, reason = '', groupType = ''): UnrecognizedContainerInfo {
+    const cssClass = String(element.getAttribute('class') ?? '').trim().slice(0, 120);
+    let hasOptions = false;
+    for (const selector of CONTAINER_FEATURE_SELECTORS) {
+      try {
+        if (element.matches(selector) || element.querySelector(selector)) {
+          hasOptions = true;
+          break;
+        }
+      } catch {
+        // 忽略非法选择器
+      }
+    }
+    const sampleText = textOf(element).replace(/\s+/g, ' ').trim().slice(0, 60);
+    return {
+      reason,
+      type: groupType || '',
+      class: cssClass,
+      has_options: hasOptions,
+      text: sampleText,
+    };
+  }
+
+  /** 正文渲染探针：骨架/加载提示（很短且无 Lexical/题目节点）视为尚未渲染。 */
+  contentRendered(doc?: Document | null): boolean {
+    const target = doc ?? this.doc ?? this.win?.document ?? null;
+    if (!target) return false;
+    const root = target.querySelector('.editor-content') ?? target.body;
+    if (!root) return false;
+    const text = String(root.textContent ?? '').replace(/\s+/g, ' ').trim();
+    if (root.querySelector('[data-lexical-node-type], [data-question-id]')) return true;
+    return text.length >= 20;
+  }
+
+  /** 按 DOM 顺序收集题组；同时记录缺属性 / 空属性 / 未知类型 / 孤立题目节点诊断。 */
   collectGroups(doc?: Document | null): PublishGroupRef[] {
     const target = doc ?? this.doc ?? this.win?.document ?? null;
-    if (!target) return [];
-    return [...target.querySelectorAll(GROUP_SELECTOR)].map((element) => {
-      const type = attr(element, 'data-ipublish-question-group-type');
+    if (!target) {
+      this._resetDiagnostics();
+      return [];
+    }
+    const typedElements = [...target.querySelectorAll(GROUP_SELECTOR)];
+    const typedSet = new Set(typedElements);
+    const groups: PublishGroupRef[] = [];
+    const unrecognized: UnrecognizedContainerInfo[] = [];
+    let attrPresent = 0;
+    let attrMissing = 0;
+    let attrEmpty = 0;
+    let missingCount = 0;
+    let unknownCount = 0;
+
+    for (const element of typedElements) {
+      attrPresent += 1;
+      const raw = element.getAttribute('data-ipublish-question-group-type');
+      const type = String(raw ?? '').trim();
+      if (!type) {
+        missingCount += 1;
+        if (raw === null) attrMissing += 1;
+        else attrEmpty += 1;
+        unrecognized.push(this.describeContainer(element, raw === null ? '属性缺失' : '属性为空'));
+        continue;
+      }
       const kind = GROUP_KINDS[type] ?? this._kindFromQuestions(element) ?? 'unknown';
-      return {
+      if (kind === 'unknown') {
+        unknownCount += 1;
+        unrecognized.push(this.describeContainer(element, '未知值', type));
+      }
+      groups.push({
         element,
         type,
         kind,
         visible: isReallyVisible(element, this.win),
-      };
-    });
+      });
+    }
+
+    // 有些模板保留容器 class 但丢掉类型属性；按属性是否存在区分，避免重复计数
+    let missingClassOnly = 0;
+    let classElements: Element[] = [];
+    try {
+      classElements = [...target.querySelectorAll(GROUP_CONTAINER_FALLBACK_SELECTOR)];
+    } catch {
+      classElements = [];
+    }
+    for (const element of classElements) {
+      if (typedSet.has(element)) continue;
+      if (element.hasAttribute('data-ipublish-question-group-type')) continue;
+      missingClassOnly += 1;
+      attrMissing += 1;
+      missingCount += 1;
+      unrecognized.push(this.describeContainer(element, '属性缺失'));
+    }
+
+    let orphanCount = 0;
+    if (!typedElements.length && !classElements.length) {
+      // 组容器属性/类名同时改名时，用题目节点兜底告警，避免整页被当成“只有正文”
+      const orphans = [...target.querySelectorAll(QUESTION_NODE_SELECTOR)];
+      orphanCount = orphans.length;
+      for (const node of orphans) {
+        attrMissing += 1;
+        missingCount += 1;
+        unrecognized.push(this.describeContainer(node, '属性缺失（未找到题组容器）'));
+      }
+      this.group_container_total = orphans.length;
+    } else {
+      this.group_container_total = typedElements.length + missingClassOnly;
+    }
+
+    this.attr_missing_count = attrMissing;
+    this.attr_empty_count = attrEmpty;
+    this.missing_group_type_count = missingCount;
+    this.group_type_unknown_count = unknownCount;
+    this.orphan_question_ids = orphanCount;
+    this.unrecognized_containers = unrecognized;
+
+    const typeDistribution: Record<string, number> = {};
+    const qidsByType: Record<string, number> = {};
+    const containers: V3GroupContainerDetail[] = [];
+    for (const group of groups) {
+      typeDistribution[group.type] = (typeDistribution[group.type] ?? 0) + 1;
+      const qidCount = topLevelQuestionNodes(group.element).length;
+      qidsByType[group.type] = (qidsByType[group.type] ?? 0) + qidCount;
+      containers.push({
+        type: group.type,
+        qid_count: qidCount,
+        id:
+          String(group.element.id || attr(group.element, 'data-group-id') || '').trim() ||
+          this.groupKey(group.element, group.type),
+        class: String(group.element.getAttribute('class') ?? '').trim().slice(0, 120),
+      });
+    }
+    this.last_group_diagnostics = {
+      total_containers: this.group_container_total,
+      attr_present: attrPresent,
+      attr_missing: attrMissing,
+      attr_empty: attrEmpty,
+      missing_group_type_count: missingCount,
+      group_type_unknown_count: unknownCount,
+      orphan_question_ids: orphanCount,
+      type_distribution: typeDistribution,
+      question_ids_by_type: qidsByType,
+      containers,
+      unrecognized_containers: unrecognized,
+    };
+    return groups;
+  }
+
+  private _resetDiagnostics(): void {
+    this.group_container_total = 0;
+    this.missing_group_type_count = 0;
+    this.group_type_unknown_count = 0;
+    this.attr_missing_count = 0;
+    this.attr_empty_count = 0;
+    this.orphan_question_ids = 0;
+    this.unrecognized_containers = [];
+    this.last_group_diagnostics = {
+      total_containers: 0,
+      attr_present: 0,
+      attr_missing: 0,
+      attr_empty: 0,
+      missing_group_type_count: 0,
+      group_type_unknown_count: 0,
+      orphan_question_ids: 0,
+      type_distribution: {},
+      question_ids_by_type: {},
+      containers: [],
+      unrecognized_containers: [],
+    };
   }
 
   /** `type:id:questionIds`，无 id 时退化为文本前 120 字。 */
