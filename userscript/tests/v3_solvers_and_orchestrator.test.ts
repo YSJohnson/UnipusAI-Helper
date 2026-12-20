@@ -3800,6 +3800,46 @@ describe('v3 batch-2 parity regressions', () => {
     expect(doc.querySelector('[data-option-value="B"]')?.classList.contains('selected')).toBe(true);
   });
 
+  it.each([false, true])('waits for a late oral question before writing its script (submitted=%s, #193)', async (submitted) => {
+    const { win, doc } = createWindow(`
+      <div data-ipublish-question-group-type="oral_personal_state_group" id="first">
+        <div data-question-id="q1">First topic</div><button>重新作答</button>
+      </div>
+      <div data-ipublish-question-group-type="oral_personal_state_group" id="second">计分</div>
+    `);
+    const clock = fakeClock();
+    const mount = () => {
+      const group = doc.getElementById('second')!;
+      if (!group.querySelector('[data-question-id]')) {
+        const live = group.cloneNode(false) as HTMLElement;
+        live.innerHTML = `<div data-question-id="q2"><div class="editor-content">Second topic</div>
+          <audio src="https://cdn/recording.mp3"></audio></div>
+          <button>${submitted ? '重新作答' : '提交'}</button>`;
+        group.replaceWith(live);
+      }
+    };
+    const ask = vi.fn(async (_prompt: string) => {
+      mount();
+      return 'My answer.';
+    });
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      aiClient: { enabled: true, ask },
+      now: clock.now,
+      sleepFn: async (ms) => {
+        await clock.sleepFn(ms);
+        if (ms === 50) mount();
+      },
+    });
+    const result = await orchestrator.solveV3InDocument({
+      doc, win, scope: new PublishTaskScope({}), autoSubmit: false, groupRenderTimeoutMs: 3000,
+    });
+    expect(result.outcome).toBe(submitted ? 'already_done' : 'done');
+    expect(ask).toHaveBeenCalledTimes(submitted ? 0 : 1);
+    if (!submitted) expect(ask.mock.calls[0][0]).toContain('Second topic');
+  });
+
   it('completes all record subquestions and recovers when DOM nodes re-render mid-recording', async () => {
     const { win, doc } = createWindow(`
       <div id="mount-root">

@@ -3044,7 +3044,7 @@ export class TaskOrchestrator {
         const declaredKind = GROUP_KINDS[group.type];
         if (declaredKind && ANSWER_API_ITEM_KINDS.has(declaredKind)) answerIndex += 1;
         if (group.kind === 'skip') continue;
-        const key = this.v3Parser.groupKey(group.element, group.type);
+        let key = this.v3Parser.groupKey(group.element, group.type);
         if (this.v3Parser.groupSubmitted(group.element)) submittedKeys.add(key);
         if (this._processedGroups.has(key) || this.v3Parser.groupSubmitted(group.element)) {
           this._processedGroups.add(key);
@@ -3079,8 +3079,29 @@ export class TaskOrchestrator {
           continue;
         }
 
-        pending += 1;
         await this._revealGroup(group.element);
+        // 口语题外壳会先于小题挂载，直接解析会把外壳当作无 ID 的整题。
+        if (group.type === 'oral_personal_state_group' && !topLevelQuestionNodes(group.element).length) {
+          const start = this.now();
+          const id = group.element.id;
+          while (!this._stop(signal) && this.now() - start < groupRenderTimeoutMs) {
+            await this.sleepFn(50);
+            if (!group.element.isConnected && id) {
+              const live = doc.getElementById(id);
+              if (live?.getAttribute('data-ipublish-question-group-type') === group.type) {
+                group.element = live;
+              }
+            }
+            if (topLevelQuestionNodes(group.element).length) break;
+          }
+          key = this.v3Parser.groupKey(group.element, group.type);
+          if (this.v3Parser.groupSubmitted(group.element)) submittedKeys.add(key);
+          if (this._processedGroups.has(key) || submittedKeys.has(key)) {
+            this._processedGroups.add(key);
+            continue;
+          }
+        }
+        pending += 1;
         let questions = this.v3Parser.parseGroup(group);
         // C-24：滚动后题组仍未渲染（正文为空）时短轮询等待懒渲染，避免误判为未解析
         if (
