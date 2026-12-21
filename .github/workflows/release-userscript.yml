@@ -18,6 +18,11 @@ on:
         required: false
         default: false
         type: boolean
+      sync_dist:
+        description: "同步未压缩可读版脚本到 userscript-dist 分支（供 Greasy Fork / ScriptCat / OpenUserJS 自动拉取）"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -53,20 +58,23 @@ jobs:
       - name: Verify bundle output
         run: |
           test -s dist/unipus-ai-helper.user.js
-          ls -lh dist/unipus-ai-helper.user.js
+          test -s dist/unipus-ai-helper.readable.user.js
+          ls -lh dist/unipus-ai-helper.user.js dist/unipus-ai-helper.readable.user.js
 
       - name: Upload userscript workflow artifact
         uses: actions/upload-artifact@v4
         with:
           name: unipus-ai-helper-userscript
-          path: dist/unipus-ai-helper.user.js
+          path: dist/*.user.js
           retention-days: 30
 
       - name: Publish or update GitHub Release asset
+        id: release
         env:
           GH_TOKEN: ${{ github.token }}
           INPUT_TAG: ${{ inputs.tag }}
           OVERWRITE_ASSET: ${{ inputs.overwrite_asset || false }}
+          SYNC_DIST: ${{ inputs.sync_dist || false }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
@@ -80,6 +88,8 @@ jobs:
           fi
 
           echo "Target release tag: ${TAG} (appVersion=${APP_VERSION})"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "app_version=${APP_VERSION}" >> "$GITHUB_OUTPUT"
 
           NOTES_FILE="dist/release-notes.md"
           HAS_NOTES="false"
@@ -93,6 +103,7 @@ jobs:
             if [ "${EVENT_NAME}" != "workflow_dispatch" ]; then
               echo "Release ${TAG} already exists; skipping release update on push."
               echo "Bump userscript/package.json version to publish a new release, or trigger workflow_dispatch manually."
+              echo "should_sync_dist=false" >> "$GITHUB_OUTPUT"
               exit 0
             fi
             if [ "${OVERWRITE_ASSET}" = "true" ]; then
@@ -107,6 +118,11 @@ jobs:
                 --title "Userscript v${APP_VERSION}" \
                 --notes-file "${NOTES_FILE}"
             fi
+            if [ "${SYNC_DIST}" = "true" ] || [ "${OVERWRITE_ASSET}" = "true" ]; then
+              echo "should_sync_dist=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "should_sync_dist=false" >> "$GITHUB_OUTPUT"
+            fi
           else
             echo "Release ${TAG} not found; creating new Latest release..."
             if [ "${HAS_NOTES}" = "true" ]; then
@@ -120,4 +136,64 @@ jobs:
                 --generate-notes \
                 --latest
             fi
+            echo "should_sync_dist=true" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Sync readable userscript to userscript-dist branch
+        if: steps.release.outputs.should_sync_dist == 'true'
+        env:
+          APP_VERSION: ${{ steps.release.outputs.app_version }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          DIST_BRANCH: userscript-dist
+        run: |
+          set -euo pipefail
+          STAGE_DIR=$(mktemp -d)
+          trap 'rm -rf "${STAGE_DIR}"' EXIT
+
+          cp dist/unipus-ai-helper.readable.user.js "${STAGE_DIR}/unipus-ai-helper.user.js"
+          STAGE_README="${STAGE_DIR}/README.md" REPO="${GITHUB_REPOSITORY}" node -e '
+            const fs = require("node:fs");
+            const repo = process.env.REPO;
+            const imgBase = `https://cdn.jsdelivr.net/gh/${repo}@main/`;
+            const blobBase = `https://github.com/${repo}/blob/main/`;
+            const isRel = (u) => u && !/^(https?:\/\/|#|mailto:|data:)/i.test(u);
+            const norm = (u) => u.replace(/^\.\//, "");
+            let md = fs.readFileSync("README.md", "utf8");
+            md = md.replace(/(<img\b[^>]*?\bsrc=["\x27])([^"\x27]+)(["\x27])/gi, (m, a, u, b) =>
+              isRel(u) ? `${a}${imgBase}${norm(u)}${b}` : m
+            );
+            md = md.replace(/(!\[[^\]]*\]\()([^)\s]+)(\))/g, (m, a, u, b) =>
+              isRel(u) ? `${a}${imgBase}${norm(u)}${b}` : m
+            );
+            md = md.replace(/(<a\b[^>]*?\bhref=["\x27])([^"\x27]+)(["\x27])/gi, (m, a, u, b) =>
+              isRel(u) ? `${a}${blobBase}${norm(u)}${b}` : m
+            );
+            md = md.replace(/((?<!!)\[[^\]]+\]\()([^)\s]+)(\))/g, (m, a, u, b) =>
+              isRel(u) ? `${a}${blobBase}${norm(u)}${b}` : m
+            );
+            fs.writeFileSync(process.env.STAGE_README, md, "utf8");
+          '
+
+          if git ls-remote --exit-code --heads origin "${DIST_BRANCH}" >/dev/null 2>&1; then
+            git fetch --depth=1 origin "${DIST_BRANCH}"
+            git checkout -B "${DIST_BRANCH}" "origin/${DIST_BRANCH}"
+          else
+            git checkout --orphan "${DIST_BRANCH}"
+            git rm -rf --ignore-unmatch .
+          fi
+
+          cp "${STAGE_DIR}/unipus-ai-helper.user.js" ./unipus-ai-helper.user.js
+          cp "${STAGE_DIR}/README.md" ./README.md
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add unipus-ai-helper.user.js README.md
+
+          if git diff --cached --quiet; then
+            echo "No changes to sync to ${DIST_BRANCH}."
+            exit 0
+          fi
+
+          git commit -m "chore(dist): sync Userscript v${APP_VERSION} (${RELEASE_TAG})"
+          git push origin "HEAD:refs/heads/${DIST_BRANCH}"
+          echo "Synced readable userscript v${APP_VERSION} to ${DIST_BRANCH}."

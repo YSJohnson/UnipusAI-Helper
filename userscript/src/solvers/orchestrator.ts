@@ -1257,7 +1257,7 @@ export class TaskOrchestrator {
 
       const providerNeeded = textQuestionsToAnswer.some(
         (question) =>
-          !['SELF_CHECK', 'CHECKLIST', 'VOCABULARY_FLASHCARD', 'EVALUATION'].includes(
+          !['SELF_CHECK', 'CHECKLIST', 'VOCABULARY_FLASHCARD', 'EVALUATION', 'DISCUSSION_BOARD'].includes(
             questionTypeName(question),
           ),
       );
@@ -1286,29 +1286,74 @@ export class TaskOrchestrator {
       }
 
       const buildAiAnswers = async (): Promise<string[] | null> => {
-        const preprocessed = await this._solvesMedia.preprocessAudioTranscriptIfNeeded({
-          doc,
-          win,
-          aiClient: this.aiClient as never,
-          transcriber: this.transcriber as never,
-          skipTranscription:
-            options.skipTranscription ??
-            (questions.every((question) => RECORD_TYPES.has(questionTypeName(question))) ||
-              questions.some((question) => questionTypeName(question) === 'VIDEO')),
-          stopRequested: () => this._stop(signal),
-          // 低分重做时禁用预取（onTranscript 会启动预取答案）。
-          onTranscript: retryHint ? undefined : options.onTranscript,
-          log: this._log,
-          signal,
-          parser: this.v2Parser,
-        });
-        if (!preprocessed) return null;
-        await this._preprocessItestAudio(needsAiQuestions, signal);
-        if (!retryHint) this._addPageContext(doc);
-        const aiAnswers = await this._askV2Questions(needsAiQuestions, doc, options, signal);
-        if (!aiAnswers) return null;
+        const groups = new Map<Element, Question[]>();
+        for (const question of needsAiQuestions) {
+          const root =
+            question.group?.classList.contains('itest-ques-set')
+              ? question.group
+              : question.element?.closest('.question-abs-question') ??
+                question.element?.closest('.layoutBody-container') ??
+                question.element ??
+                doc.body ??
+                doc.documentElement;
+          const group = groups.get(root) ?? [];
+          group.push(question);
+          groups.set(root, group);
+        }
+
         const byQuestion = new Map<Question, string>();
-        needsAiQuestions.forEach((question, index) => byQuestion.set(question, aiAnswers[index] ?? ''));
+        let transcriptPrefetched = false;
+        let groupIndex = 0;
+        for (const [questionRoot, groupQuestions] of groups) {
+          if (this._stop(signal)) return null;
+          groupIndex += 1;
+          this.aiClient?.forceReset?.(`${contextKey}#question-group-${groupIndex}`);
+          const audioRoot = questionRoot.querySelector('audio[src], audio source[src]')
+            ? questionRoot
+            : null;
+          await this._preprocessItestAudio(groupQuestions, signal);
+          const isItestGroup = groupQuestions.some((question) =>
+            question.group?.classList.contains('itest-ques-set'),
+          );
+          if (!isItestGroup) {
+            const preprocessed = await this._solvesMedia.preprocessAudioTranscriptIfNeeded({
+              doc,
+              win,
+              audioRoot: audioRoot ?? undefined,
+              aiClient: this.aiClient as never,
+              transcriber: this.transcriber as never,
+              skipTranscription:
+                !audioRoot ||
+                (options.skipTranscription ??
+                  (groupQuestions.every((question) => RECORD_TYPES.has(questionTypeName(question))) ||
+                    groupQuestions.some((question) => questionTypeName(question) === 'VIDEO'))),
+              stopRequested: () => this._stop(signal),
+              // 低分重做时禁用预取（onTranscript 会启动预取答案）。
+              onTranscript:
+                retryHint || transcriptPrefetched || !options.onTranscript
+                  ? undefined
+                  : (kind) => {
+                      transcriptPrefetched = true;
+                      options.onTranscript?.(kind);
+                    },
+              log: this._log,
+              signal,
+              parser: this.v2Parser,
+            });
+            if (!preprocessed) return null;
+          }
+          if (
+            !retryHint &&
+            !questionRoot.querySelector('textarea.question-textarea-content')
+          ) {
+            this._addPageContext(audioRoot ?? questionRoot);
+          }
+          const aiAnswers = await this._askV2Questions(groupQuestions, doc, options, signal);
+          if (!aiAnswers) return null;
+          groupQuestions.forEach((question, index) =>
+            byQuestion.set(question, aiAnswers[index] ?? ''),
+          );
+        }
         let result = textQuestionsToAnswer.map((question) => byQuestion.get(question) ?? '');
         if (this.accuracy.enabled && result.length) {
           const applied = this.accuracy.applyToItems(
@@ -1822,7 +1867,7 @@ export class TaskOrchestrator {
     if (added) this.vocabStore.saveToStorage();
   }
 
-  private _addPageContext(doc: Document): void {
+  private _addPageContext(doc: Element | Document): void {
     const passage = extractReadingPassages(doc);
     if (passage) this.aiClient?.addPassageIfNew?.(passage);
   }
@@ -3060,7 +3105,7 @@ export class TaskOrchestrator {
         const declaredKind = GROUP_KINDS[group.type];
         if (declaredKind && ANSWER_API_ITEM_KINDS.has(declaredKind)) answerIndex += 1;
         if (group.kind === 'skip') continue;
-        const key = this.v3Parser.groupKey(group.element, group.type);
+        let key = this.v3Parser.groupKey(group.element, group.type);
         if (this.v3Parser.groupSubmitted(group.element)) submittedKeys.add(key);
         if (this._processedGroups.has(key) || this.v3Parser.groupSubmitted(group.element)) {
           this._processedGroups.add(key);
@@ -3095,13 +3140,34 @@ export class TaskOrchestrator {
           continue;
         }
 
-        pending += 1;
         try {
           group.element.scrollIntoView?.({ block: 'center' });
         } catch {
           // ignore
         }
         await this._revealGroup(group.element);
+        // 口语题外壳会先于小题挂载，直接解析会把外壳当作无 ID 的整题。
+        if (group.type === 'oral_personal_state_group' && !topLevelQuestionNodes(group.element).length) {
+          const start = this.now();
+          const id = group.element.id;
+          while (!this._stop(signal) && this.now() - start < groupRenderTimeoutMs) {
+            await this.sleepFn(50);
+            if (!group.element.isConnected && id) {
+              const live = doc.getElementById(id);
+              if (live?.getAttribute('data-ipublish-question-group-type') === group.type) {
+                group.element = live;
+              }
+            }
+            if (topLevelQuestionNodes(group.element).length) break;
+          }
+          key = this.v3Parser.groupKey(group.element, group.type);
+          if (this.v3Parser.groupSubmitted(group.element)) submittedKeys.add(key);
+          if (this._processedGroups.has(key) || submittedKeys.has(key)) {
+            this._processedGroups.add(key);
+            continue;
+          }
+        }
+        pending += 1;
         let questions = this.v3Parser.parseGroup(group);
         // C-24：滚动后题组仍未渲染（选项/输入框尚未挂载）时短轮询等待懒渲染，避免误判为未解析
         if (!questions.length && groupRenderTimeoutMs > 0) {

@@ -84,6 +84,7 @@ import {
   SessionStore,
   buildStudyPlan,
   studyCurrentSegment,
+  studyHasPendingSubmit,
   studyRemainingSegmentMs,
   STUDY_CURRENT_TASK_ID,
   type SelectTasksMode,
@@ -103,6 +104,8 @@ export interface AppSnapshot {
   /** 学习时长计划（含尚未落盘的实时进度）。 */
   study?: StudyPlan | null;
   studyRunning?: boolean;
+  /** 「学习时长 + 提交」：当前段已挂满，正在作答并提交。 */
+  studySubmitting?: boolean;
   /** 是否有可以继续的未完成学习时长进度。 */
   studyCanResume?: boolean;
   version: string;
@@ -806,6 +809,8 @@ export class AppRunner {
   private _studySkipRequested = false;
   /** 计时循环是否正在运行（决定跳过请求是循环内处理还是直接续跑）。 */
   private _studyLoopActive = false;
+  /** 「学习时长 + 提交」：当前是否处于作答提交阶段（不计时、不可跳过 / 暂停）。 */
+  private _studySubmitting = false;
   /** #5：`onPageReady` 幂等键（pageKind + href + activeTaskId），防止路由复检重复拉起同一任务。 */
   private _pageReadyKey = '';
   private _pageReadyBusy = false;
@@ -1136,12 +1141,14 @@ export class AppRunner {
       version: this.version,
       study,
       studyRunning,
+      studySubmitting: studyRunning && this._studySubmitting,
       studyCanResume: Boolean(
         !studyRunning &&
           study &&
-          study.elapsedMs > 0 &&
-          study.elapsedMs < study.totalMs &&
-          study.currentIndex < study.segments.length,
+          (studyHasPendingSubmit(study) ||
+            (study.elapsedMs > 0 &&
+              study.elapsedMs < study.totalMs &&
+              study.currentIndex < study.segments.length)),
       ),
       pageKind: this._pageKind,
       status: this._status,
@@ -1680,12 +1687,14 @@ export class AppRunner {
    * 启动「学习时长」计划。
    *
    * - `currentPageOnly`：只挂当前播放器页面，不返回目录；
-   * - 否则按目录已选题目切段，先回目录逐题打开，段内只计时不作答。
+   * - 否则按目录已选题目切段，先回目录逐题打开，段内只计时不作答；
+   * - `submit`：每段挂满后不直接换题，而是在当前页面作答并提交，提交完成后再
+   *   推进到下一段（「学习时长 + 提交」模式）。
    */
   async startStudy(
     minutes: number,
     ids?: string[],
-    options?: { muteMedia?: boolean; currentPageOnly?: boolean },
+    options?: { muteMedia?: boolean; currentPageOnly?: boolean; submit?: boolean },
   ): Promise<RunnerActionResult> {
     if (this._disposed) return { ok: false, error: '工作台已关闭' };
     this.refreshPageKind();
@@ -1707,7 +1716,9 @@ export class AppRunner {
     this._studySkipRequested = false;
     this._pendingStudyMs = 0;
     this._pendingStudyTaskId = '';
+    this._studySubmitting = false;
     const muteMedia = options?.muteMedia !== false;
+    const submitAfterSegment = options?.submit === true;
 
     if (options?.currentPageOnly) {
       if (!PLAYER_KINDS.has(this._pageKind)) {
@@ -1720,6 +1731,7 @@ export class AppRunner {
         ids: [STUDY_CURRENT_TASK_ID],
         totalMs,
         muteMedia,
+        submitAfterSegment,
         currentTitle:
           String(this._doc?.title ?? '').trim() ||
           PAGE_LABELS[this._pageKind] ||
@@ -1734,7 +1746,8 @@ export class AppRunner {
       this._ensureRunOperation();
       this._status = '正在处理';
       this._logger.info(
-        `开始学习时长（仅挂当前页）：共 ${Math.round(plan.totalMs / 60_000)} 分钟`,
+        `开始学习时长（仅挂当前页）：共 ${Math.round(plan.totalMs / 60_000)} 分钟` +
+          (submitAfterSegment ? '（挂满后自动作答提交）' : ''),
       );
       this.notify();
       setBackgroundGuardEventAllowance(this._win, false);
@@ -1767,6 +1780,7 @@ export class AppRunner {
       ids: queue,
       totalMs,
       muteMedia,
+      submitAfterSegment,
       rng: this._studyRng,
     });
     if (!this._claimOwnership()) {
@@ -1787,7 +1801,8 @@ export class AppRunner {
           : '';
     this._logger.info(
       `开始学习时长计划：共 ${Math.round(plan.totalMs / 60_000)} 分钟，` +
-        `${plan.segments.length} 段${hint}`,
+        `${plan.segments.length} 段${hint}` +
+        (submitAfterSegment ? '，挂满后自动作答提交' : ''),
     );
     this.notify();
     if (this._pageKind === 'ucloud_directory') {
@@ -1805,7 +1820,12 @@ export class AppRunner {
     const state = this._session.load();
     if (this._operation || state.running) return { ok: false, error: '当前操作进行中' };
     const plan = state.study;
-    if (!plan || plan.elapsedMs >= plan.totalMs || plan.currentIndex >= plan.segments.length) {
+    // 「学习时长 + 提交」：最后一段挂满但尚未提交完成时也允许继续（原地续提交）
+    if (
+      !plan ||
+      (!studyHasPendingSubmit(plan) &&
+        (plan.elapsedMs >= plan.totalMs || plan.currentIndex >= plan.segments.length))
+    ) {
       return { ok: false, error: '没有可以继续的学习时长进度' };
     }
     this.refreshPageKind();
@@ -1818,6 +1838,7 @@ export class AppRunner {
     this._studySkipRequested = false;
     this._pendingStudyMs = 0;
     this._pendingStudyTaskId = '';
+    this._studySubmitting = false;
 
     if (plan.kind === 'current') {
       if (!PLAYER_KINDS.has(this._pageKind)) {
@@ -1866,6 +1887,8 @@ export class AppRunner {
 
   pauseStudy(paused: boolean): void {
     if (this._disposed) return;
+    // 「学习时长 + 提交」：提交阶段不累计时长也不探测页面，暂停按钮不生效
+    if (paused && this._studySubmitting) return;
     this._flushPendingStudyTime();
     this._session.setStudyPaused(paused);
     if (paused) this._logger.warn('学习时长已暂停');
@@ -1906,6 +1929,10 @@ export class AppRunner {
     this._session.load();
     if (!this._session.running || !this._session.state.study) {
       return { ok: false, error: '学习时长计划未在运行' };
+    }
+    // 「学习时长 + 提交」：当前段已挂满进入提交阶段时不允许跳过（避免提交结果记错段）
+    if (this._studySubmitting || studyHasPendingSubmit(this._session.state.study)) {
+      return { ok: false, error: '当前题目已挂满，正在作答提交，无法跳过' };
     }
     const current = studyCurrentSegment(this._session.state.study);
     this._flushPendingStudyTime();
@@ -2279,20 +2306,37 @@ export class AppRunner {
     }
   }
 
+  /**
+   * 在当前页面作答并提交，并把结果记入会话。
+   *
+   * `options.studySubmit`：来自「学习时长 + 提交」的提交阶段 —— 结果记到
+   * `StudyPlan` 的分段上（`completeStudySubmit`），不重复累加进度、不做低分重做。
+   */
   private async _executeAndRecord(
     task: CatalogTask,
     signal?: AbortSignal,
+    options?: { studySubmit?: boolean },
   ): Promise<void> {
     const taskId = String(task.id);
-    this._logger.info(`开始处理：${task.l1_title || task.display}`);
+    const studySubmit = options?.studySubmit === true;
+    this._logger.info(
+      `${studySubmit ? '开始作答提交' : '开始处理'}：${task.l1_title || task.display}`,
+    );
     while (!signal?.aborted && !this._disposed) {
-      const result = await this._solveCurrentPage(signal);
+      const result = await this._solveCurrentPage(signal, {
+        forceAutoSubmit: studySubmit,
+      });
       if (signal?.aborted || this._stopRequested) return;
 
       if (result.outcome === 'rate_limited') {
         this._error = result.reason || '平台限制提交频率';
         this._stopRequested = true;
-        this._finishBatch(`${this._error}。批量任务已停止，已保留勾选，稍后点击「开始处理」继续`, 'warning');
+        this._finishBatch(
+          studySubmit
+            ? `${this._error}。学习时长已停止，稍后可点击「继续上次」恢复`
+            : `${this._error}。批量任务已停止，已保留勾选，稍后点击「开始处理」继续`,
+          'warning',
+        );
         return;
       }
 
@@ -2337,7 +2381,8 @@ export class AppRunner {
             types.every((type) => nonGradedTypes.has(type)));
         const abnormal = skipScoreCheck ? false : this._isScoreAbnormal(score, types);
         const retries = this._session.state.activeTaskRetries;
-        if (abnormal && retries < 3) {
+        // 「学习时长 + 提交」不做低分重做：提交阶段结束即推进到下一段，异常只标红
+        if (abnormal && retries < 3 && !studySubmit) {
           const hint =
             result.analysis || readAnswerAnalysis(this._analysisDoc());
           // P0-7：写回重做次数 + 平台答案解析，并返回课程目录重新点击任务，
@@ -2368,7 +2413,11 @@ export class AppRunner {
           this._navigate(directoryUrl);
           return;
         }
-        this._session.markTaskDone(taskId, score, abnormal);
+        if (studySubmit) {
+          this._session.completeStudySubmit(taskId, 'done', score, abnormal);
+        } else {
+          this._session.markTaskDone(taskId, score, abnormal);
+        }
         const scoreText = typeof score === 'number' ? `，得分 ${score}` : '，本次未读到成绩';
         this._logger.log(
           `已完成：${task.l1_title || task.display}${scoreText}${abnormal ? '（红标：得分异常）' : ''}`,
@@ -2387,14 +2436,22 @@ export class AppRunner {
             ? result.score
             : null
           : readPageScore(this._analysisDoc());
-        this._session.markTaskDone(taskId, score, false);
+        if (studySubmit) {
+          this._session.completeStudySubmit(taskId, 'done', score, false);
+        } else {
+          this._session.markTaskDone(taskId, score, false);
+        }
         this._logger.success(`已跳过已作答任务：${task.l1_title || task.display}`);
         this.notify();
         return;
       }
 
       if (String(result.outcome).startsWith('skipped')) {
-        this._session.markTaskSkipped(taskId, String(result.outcome));
+        if (studySubmit) {
+          this._session.completeStudySubmit(taskId, 'skipped');
+        } else {
+          this._session.markTaskSkipped(taskId, String(result.outcome));
+        }
         this._logger.warn(
           `已跳过：${task.l1_title || task.display}（${result.reason || result.outcome}）`,
         );
@@ -2402,8 +2459,12 @@ export class AppRunner {
         return;
       }
 
-      this._session.markTaskFailed(taskId);
-      this._session.setActiveTask('');
+      if (studySubmit) {
+        this._session.completeStudySubmit(taskId, 'failed');
+      } else {
+        this._session.markTaskFailed(taskId);
+        this._session.setActiveTask('');
+      }
       this._logger.error(
         `未确认完成，已保留勾选：${task.l1_title || task.display}${
           result.reason ? `（${result.reason}）` : ''
@@ -2513,6 +2574,25 @@ export class AppRunner {
 
         const now = this._nowFn();
         if (status === 'ready') {
+          if (this._pendingStudySubmit(plan, id)) {
+            // 「学习时长 + 提交」：刷新 / 断点续挂待提交 → 在确认运行权、非暂停且页面就绪后原地续交
+            if (this._playerReadyDelayMs > 0) {
+              this._logger.info(`${this._playerReadyDelayMs} ms 后开始作答提交…`);
+              await this._sleepFn(this._playerReadyDelayMs);
+              if (this._disposed || this._abort?.signal.aborted) return;
+              const latest = this._session.load();
+              if (
+                !latest.running ||
+                latest.ownerTabId !== this.tabId ||
+                latest.study?.paused ||
+                !this._pendingStudySubmit(latest.study, id)
+              ) {
+                continue;
+              }
+            }
+            await this._submitAndAdvance(id);
+            return;
+          }
           waitingSince = null;
           if (last !== null) {
             const delta = now - last;
@@ -2530,6 +2610,12 @@ export class AppRunner {
           ) {
             const flushed = this._flushPendingStudyTime();
             if (flushed.segmentDone) {
+              if (this._session.state.study?.submitAfterSegment) {
+                // 「学习时长 + 提交」：挂满后留在当前页作答并提交，提交完再推进
+                this._logger.success(`本题停留完成，开始作答并提交：${this._taskTitle(id)}`);
+                await this._submitAndAdvance(id);
+                return;
+              }
               this._logger.success(`本题停留完成：${this._taskTitle(id)}`);
               this._advanceStudyPlan();
               return;
@@ -2562,6 +2648,81 @@ export class AppRunner {
       this._studyLoopActive = false;
       // 退出前把尚未落盘的时长写入会话（stop / dispose 前已 flush 时这里是空操作）
       this._flushPendingStudyTime();
+    }
+  }
+
+  /** 「学习时长 + 提交」：当前分段是否已挂满、正等待（或正在）作答提交。 */
+  private _pendingStudySubmit(plan: StudyPlan | null | undefined, id: string): boolean {
+    if (!plan || !plan.submitAfterSegment) return false;
+    const segment = studyCurrentSegment(plan);
+    return Boolean(segment && segment.taskId === id && segment.submitState === 'pending');
+  }
+
+  /** 提交阶段收尾后：计划仍在运行就推进到下一段，否则保持已停止 / 已结束状态。 */
+  private async _submitAndAdvance(id: string): Promise<void> {
+    await this._submitStudyTask(id);
+    if (this._disposed) return;
+    if (!this._session.running || this._stopRequested || this._abort?.signal.aborted) return;
+    this._advanceStudyPlan();
+  }
+
+  /**
+   * 「学习时长 + 提交」：当前分段停留已挂满，在当前页面直接作答并提交。
+   *
+   * - 目录批量任务走 `_executeAndRecord(..., { studySubmit: true })`，结果记到
+   *   `StudyPlan` 分段上（`completeStudySubmit`），不重复累加进度、不做低分重做；
+   * - 「仅挂当前页」没有目录任务对象，直接在当前页跑一次作答流水线。
+   *
+   * 提交阶段不累计学习时长；完成后由调用方 `_advanceStudyPlan()` 推进到下一段。
+   */
+  private async _submitStudyTask(id: string): Promise<void> {
+    const title = this._taskTitle(id);
+    const signal = this._abort?.signal;
+    const task = this._session.state.tasks.find((item) => String(item.id) === id) ?? null;
+    this._studySubmitting = true;
+    this.notify();
+    try {
+      if (task) {
+        await this._executeAndRecord(task, signal, { studySubmit: true });
+      } else {
+        this._logger.info(`开始作答并提交当前页面：${title}`);
+        const result = await this._solveCurrentPage(signal, { forceAutoSubmit: true });
+        if (signal?.aborted || this._disposed) return;
+        if (result.outcome === 'rate_limited') {
+          this._error = result.reason || '平台限制提交频率';
+          this._stopRequested = true;
+          this._finishBatch(
+            `${this._error}。学习时长已停止，稍后可点击「继续上次」恢复`,
+            'warning',
+          );
+          return;
+        }
+        if (result.outcome === 'done') {
+          this._session.completeStudySubmit(id, 'done', result.score ?? null, false);
+          const suffix =
+            typeof result.score === 'number' ? `，得分 ${result.score}` : '，本次未读到成绩';
+          this._logger.success(`当前页面处理完成${suffix}`);
+        } else if (result.outcome === 'already_done') {
+          this._session.completeStudySubmit(id, 'done', result.score ?? null, false);
+          this._logger.success('当前页面已提交（解析视图），无需重复处理');
+        } else if (String(result.outcome).startsWith('skipped')) {
+          this._session.completeStudySubmit(id, 'skipped');
+          this._logger.warn(`当前页面已跳过（${result.reason || result.outcome}）`);
+        } else {
+          this._session.completeStudySubmit(id, 'failed');
+          this._logger.error(`当前页面处理失败：${result.reason || '未确认提交完成'}`);
+        }
+        this.notify();
+      }
+    } catch (error) {
+      if (!signal?.aborted && !this._disposed) {
+        this._logger.error(`作答提交异常：${title}`, error);
+        this._session.completeStudySubmit(id, 'failed');
+        this.notify();
+      }
+    } finally {
+      this._studySubmitting = false;
+      this.notify();
     }
   }
 
@@ -2965,18 +3126,23 @@ export class AppRunner {
     }
   }
 
-  private async _solveCurrentPage(signal?: AbortSignal): Promise<SolveTaskResult> {
+  private async _solveCurrentPage(
+    signal?: AbortSignal,
+    options?: { forceAutoSubmit?: boolean },
+  ): Promise<SolveTaskResult> {
+    const forceAutoSubmit = options?.forceAutoSubmit === true;
     switch (this._pageKind) {
       case 'player_v2':
-        return this._solveV2(signal);
+        return this._solveV2(signal, { forceAutoSubmit });
       case 'player_v3_shell':
-        return this._solveV3Shell(signal);
+        return this._solveV3Shell(signal, { forceAutoSubmit });
       case 'player_v3_frame':
       case 'player_v3_quiz_frame': {
         const doc = this._doc;
         if (!doc) return { outcome: 'error', reason: '无法定位当前文档' };
-        return this._solveV3Document(doc, this._win, signal);
-      }      default:
+        return this._solveV3Document(doc, this._win, signal, { forceAutoSubmit });
+      }
+      default:
         return {
           outcome: 'error',
           reason: `当前页面（${PAGE_LABELS[this._pageKind] ?? this._pageKind}）不支持作答`,
@@ -2984,10 +3150,18 @@ export class AppRunner {
     }
   }
 
-  private async _solveV2(signal?: AbortSignal): Promise<SolveTaskResult> {
+  private async _solveV2(
+    signal?: AbortSignal,
+    options?: { forceAutoSubmit?: boolean },
+  ): Promise<SolveTaskResult> {
     const doc = this._doc;
     if (!doc) return { outcome: 'error', reason: '无法定位当前文档' };
-    const orchestrator = this._createOrchestrator(doc, this._win, signal);
+    const forceAutoSubmit = options?.forceAutoSubmit === true;
+    const autoSubmit = forceAutoSubmit ? true : this._config.auto_submit;
+    const effectiveConfig = forceAutoSubmit
+      ? { ...this._config, auto_submit: true }
+      : { ...this._config };
+    const orchestrator = this._createOrchestrator(doc, this._win, signal, forceAutoSubmit);
     const url = currentHref(this._win);
     const result = await orchestrator.solveV2Task({
       doc,
@@ -2996,7 +3170,7 @@ export class AppRunner {
       urlCandidates: uniqueUrls([url]),
       openId: liveOpenId(this._win),
       signal,
-      autoSubmit: this._config.auto_submit,
+      autoSubmit,
       retryHint: this._session.state.activeTaskRetryHint,
       onUnitTestFrame: async (frame) => {
         let frameWin: Window | null = null;
@@ -3017,10 +3191,10 @@ export class AppRunner {
           frameWin,
           'solveUnitTest',
           {
-            config: { ...this._config },
+            config: effectiveConfig,
             urlCandidates: uniqueUrls([url, frame.getAttribute('src') ?? '']),
             openId: liveOpenId(this._win),
-            autoSubmit: this._config.auto_submit,
+            autoSubmit,
             retryHint: this._session.state.activeTaskRetryHint,
           },
           { timeoutMs: BRIDGE_SOLVE_TIMEOUT_MS, signal },
@@ -3154,9 +3328,13 @@ export class AppRunner {
     return '';
   }
 
-  private async _solveV3Shell(signal?: AbortSignal): Promise<SolveTaskResult> {
+  private async _solveV3Shell(
+    signal?: AbortSignal,
+    options?: { forceAutoSubmit?: boolean },
+  ): Promise<SolveTaskResult> {
     const doc = this._doc;
     if (!doc) return { outcome: 'error', reason: '无法定位当前文档' };
+    const forceAutoSubmit = options?.forceAutoSubmit === true;
     // P0-2：真实 U 校园 v3 外壳是 SPA，内容 iframe 常在外壳就绪后 2–5s 才插入。
     // 必须等它挂载并完成初始文档加载，否则会拿空外壳文档去跑作答。
     const frame = await this._waitPublishIframe(signal);
@@ -3169,6 +3347,7 @@ export class AppRunner {
       // 外壳文档本身就带题组（老版章节页 / 脚本 @match 覆盖的内容页）
       return this._solveV3Document(doc, this._win, signal, {
         plan: this._scopePlanFor(null),
+        forceAutoSubmit,
       });
     }
     const plan = this._scopePlanFor(frame);
@@ -3197,6 +3376,7 @@ export class AppRunner {
         plan,
         urlCandidates,
         openId,
+        forceAutoSubmit,
       });
     }
     if (frameWin) {
@@ -3204,6 +3384,7 @@ export class AppRunner {
         plan,
         urlCandidates,
         openId,
+        forceAutoSubmit,
       });
     }
     this._logger.warn('无法读取 v3 内容 iframe，也未拿到可通信窗口');
@@ -3316,6 +3497,7 @@ export class AppRunner {
       plan?: ScopePlan;
       urlCandidates?: readonly string[];
       openId?: string;
+      forceAutoSubmit?: boolean;
     } = {},
   ): Promise<SolveTaskResult> {
     const host = this._ensureBridgeHost();
@@ -3323,6 +3505,11 @@ export class AppRunner {
     const plan = extra.plan ?? this._scopePlanFor(null);
     const urlCandidates =
       extra.urlCandidates ?? this._v3UrlCandidates(null, frameWin);
+    const forceAutoSubmit = extra.forceAutoSubmit === true;
+    const autoSubmit = forceAutoSubmit ? true : this._config.auto_submit;
+    const effectiveConfig = forceAutoSubmit
+      ? { ...this._config, auto_submit: true }
+      : { ...this._config };
     this._activeFrameWindow = frameWin;
     try {
       // P0-3：先握手。子 iframe 的 FrameBridgeChild 在 DOMContentLoaded 才注册，
@@ -3338,8 +3525,8 @@ export class AppRunner {
         frameWin,
         'solvePublishTask',
         {
-          config: { ...this._config },
-          autoSubmit: this._config.auto_submit,
+          config: effectiveConfig,
+          autoSubmit,
           publishQuiz: false,
           scopeMode: plan.mode,
           scopeAnchor: plan.anchor,
@@ -3366,16 +3553,20 @@ export class AppRunner {
   private async _solveQuizFrameThroughBridge(
     frameWin: Window,
     signal?: AbortSignal,
+    forceAutoSubmit = false,
   ): Promise<boolean> {
     const host = this._ensureBridgeHost();
     if (!host) return false;
     const plan = this._scopePlanFor(findPublishIframe(this._doc));
+    const effectiveConfig = forceAutoSubmit
+      ? { ...this._config, auto_submit: true }
+      : { ...this._config };
     try {
       const result = await host.call<BridgeSolveResult>(
         frameWin,
         'solvePublishQuiz',
         {
-          config: { ...this._config },
+          config: effectiveConfig,
           scopeMode: plan.mode,
           scopeAnchor: plan.anchor,
           taskName: plan.taskName,
@@ -3424,6 +3615,7 @@ export class AppRunner {
       plan?: ScopePlan;
       urlCandidates?: readonly string[];
       openId?: string;
+      forceAutoSubmit?: boolean;
     } = {},
   ): Promise<SolveTaskResult> {
     const plan = extra.plan ?? this._scopePlanFor(extra.frame ?? null);
@@ -3443,16 +3635,17 @@ export class AppRunner {
       this._logger.error(`无法确认当前任务范围：${message}`);
       return { outcome: 'error', reason: message };
     }
-    const orchestrator = this._createOrchestrator(doc, win, signal);
+    const forceAutoSubmit = extra.forceAutoSubmit === true;
+    const orchestrator = this._createOrchestrator(doc, win, signal, forceAutoSubmit);
     const result = await orchestrator.solveV3InDocument({
       doc,
       win,
       scope,
       signal,
-      autoSubmit: this._config.auto_submit,
+      autoSubmit: forceAutoSubmit ? true : this._config.auto_submit,
       retryHint: this._session.state.activeTaskRetryHint,
       onCrossOriginQuizFrame: (frameWin) =>
-        this._solveQuizFrameThroughBridge(frameWin, signal),
+        this._solveQuizFrameThroughBridge(frameWin, signal, forceAutoSubmit),
       confirmInParent: () => this._confirmQuizInShell(),
       urlCandidates:
         extra.urlCandidates && extra.urlCandidates.length
@@ -3485,9 +3678,13 @@ export class AppRunner {
     doc: Document | null,
     win: Window | null,
     signal?: AbortSignal,
+    forceAutoSubmit = false,
   ): RunnerOrchestratorLike {
+    const config = forceAutoSubmit
+      ? { ...this._config, auto_submit: true }
+      : { ...this._config };
     return this._orchestratorFactory({
-      config: { ...this._config },
+      config,
       logger: this._logger,
       doc,
       win,

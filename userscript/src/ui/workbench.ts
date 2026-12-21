@@ -22,7 +22,7 @@ import type {
   SnapshotListener,
 } from '../engine/runner';
 import type { SelectTasksMode } from '../engine/sessionStore';
-import { buildStudyPlan } from '../engine/sessionStore';
+import { buildStudyPlan, studyHasPendingSubmit } from '../engine/sessionStore';
 import type { PageStructureSnapshot } from '../browser/domSnapshot';
 import type {
   CatalogTask,
@@ -49,6 +49,8 @@ export interface PanelLayoutState {
   studyMinutes: number;
   /** 学习时长模式是否自动静音（默认 true）。 */
   studyMuteMedia: boolean;
+  /** 「学习时长 + 提交」：每段挂满后自动作答并提交（默认 false）。 */
+  studySubmit: boolean;
 }
 
 /** 「学习时长」预设芯片（分钟）。 */
@@ -86,7 +88,7 @@ export interface WorkbenchRunner {
   startStudy?(
     minutes: number,
     ids?: string[],
-    options?: { muteMedia?: boolean; currentPageOnly?: boolean },
+    options?: { muteMedia?: boolean; currentPageOnly?: boolean; submit?: boolean },
   ): Promise<RunnerActionResult>;
   resumeStudy?(): Promise<RunnerActionResult>;
   pauseStudy?(paused: boolean): void;
@@ -429,6 +431,8 @@ export class WorkbenchUI {
   private _studyMetaText: HTMLElement | null = null;
   private _studySelectAll: HTMLButtonElement | null = null;
   private _studyMute: HTMLInputElement | null = null;
+  /** 「学习时长 + 提交」：每段挂满后自动作答并提交。 */
+  private _studySubmit: HTMLInputElement | null = null;
   private _studyResume: HTMLElement | null = null;
   private _studyResumeText: HTMLElement | null = null;
   private _studyStart: HTMLButtonElement | null = null;
@@ -1128,7 +1132,19 @@ export class WorkbenchUI {
       this._saveLayout();
     });
     muteLabel.append(mute, this._el('span', undefined, '自动静音'));
-    meta.append(this._studyMetaText, selectAll, muteLabel);
+    const submitLabel = this._el('label', 'uph-check uph-study-submit');
+    const submit = this._el('input');
+    this._studySubmit = submit;
+    submit.type = 'checkbox';
+    submit.dataset.role = 'study-submit';
+    submit.checked = this._layout.studySubmit;
+    submit.addEventListener('change', () => {
+      this._layout.studySubmit = submit.checked;
+      this._saveLayout();
+      this._syncStudyPreview();
+    });
+    submitLabel.append(submit, this._el('span', undefined, '挂满后提交'));
+    meta.append(this._studyMetaText, selectAll, muteLabel, submitLabel);
     root.appendChild(meta);
 
     // ---- 上次进度 --------------------------------------------------------- //
@@ -1282,15 +1298,27 @@ export class WorkbenchUI {
       const segmentRemaining = segment
         ? Math.max(0, segment.targetMs - segment.elapsedMs)
         : 0;
-      text =
-        (plan.paused ? '已暂停：' : '正在停留：') +
-        (snapshot.activeTaskTitle || plan.currentTitle || '正在切换题目');
-      countText =
-        `${formatStudyClock(plan.elapsedMs)} / ${formatStudyClock(plan.totalMs)}` +
-        ` · 本题剩 ${formatStudyClock(segmentRemaining)}` +
-        (plan.kind === 'batch'
+      const submitting = Boolean(snapshot.studySubmitting);
+      const segmentPos =
+        plan.kind === 'batch'
           ? ` · ${Math.min(plan.currentIndex + 1, plan.segments.length)}/${plan.segments.length}`
-          : '');
+          : '';
+      if (submitting) {
+        text =
+          '时长已满，正在作答提交：' +
+          (snapshot.activeTaskTitle || plan.currentTitle || '当前题目');
+        countText =
+          `${formatStudyClock(plan.elapsedMs)} / ${formatStudyClock(plan.totalMs)}` +
+          segmentPos;
+      } else {
+        text =
+          (plan.paused ? '已暂停：' : '正在停留：') +
+          (snapshot.activeTaskTitle || plan.currentTitle || '正在切换题目');
+        countText =
+          `${formatStudyClock(plan.elapsedMs)} / ${formatStudyClock(plan.totalMs)}` +
+          ` · 本题剩 ${formatStudyClock(segmentRemaining)}` +
+          segmentPos;
+      }
       indeterminate = false;
       percent = Math.min(100, (plan.elapsedMs / Math.max(1, plan.totalMs)) * 100);
     }
@@ -2046,6 +2074,7 @@ export class WorkbenchUI {
       }
     }
     if (this._studyMute) this._studyMute.checked = this._layout.studyMuteMedia;
+    if (this._studySubmit) this._studySubmit.checked = this._layout.studySubmit;
 
     // 运行中只留一行紧凑控制
     const idle = !running;
@@ -2056,16 +2085,29 @@ export class WorkbenchUI {
     if (this._studyRunActions) this._studyRunActions.hidden = idle;
 
     if (!idle) {
+      const submitting = Boolean(snapshot.studySubmitting);
       if (this._studyPause) {
-        this._studyPause.textContent = plan?.paused ? '继续计时' : '暂停计时';
+        this._studyPause.textContent = submitting
+          ? '作答提交中…'
+          : plan?.paused
+            ? '继续计时'
+            : '暂停计时';
+        this._studyPause.disabled = submitting;
       }
-      if (this._studySkip) this._studySkip.hidden = plan?.kind === 'current';
+      if (this._studySkip) {
+        this._studySkip.hidden = plan?.kind === 'current' || submitting;
+        this._studySkip.disabled = submitting;
+      }
       return;
     }
 
     // 预览文案 / 一键全选
     if (this._studyMetaText) {
-      this._studyMetaText.textContent = this._studyPreviewText(snapshot, minutes ?? 0);
+      const preview = this._studyPreviewText(snapshot, minutes ?? 0);
+      this._studyMetaText.textContent =
+        this._layout.studySubmit && minutes !== null && selected > 0
+          ? `${preview} · 满后自动提交`
+          : preview;
     }
     if (this._studySelectAll) {
       const showSelectAll = selected === 0 && snapshot.tasks.length > 0;
@@ -2078,9 +2120,12 @@ export class WorkbenchUI {
     // 上次进度
     if (this._studyResumeText && snapshot.studyCanResume && plan) {
       const remaining = Math.max(0, plan.totalMs - plan.elapsedMs);
+      const suffix =
+        remaining <= 0 && studyHasPendingSubmit(plan)
+          ? '（待作答提交）'
+          : `（剩 ${formatStudyClock(remaining)}）`;
       this._studyResumeText.textContent =
-        `上次进度 ${formatStudyClock(plan.elapsedMs)} / ${formatStudyClock(plan.totalMs)}` +
-        `（剩 ${formatStudyClock(remaining)}）`;
+        `上次进度 ${formatStudyClock(plan.elapsedMs)} / ${formatStudyClock(plan.totalMs)}${suffix}`;
     }
 
     // 主按钮：目录里勾了题就批量挂题，否则在播放器页上只能「仅挂当前页」
@@ -3043,12 +3088,15 @@ export class WorkbenchUI {
         const minutes = this._liveStudyMinutes();
         if (minutes === null) break;
         const muteMedia = this._layout.studyMuteMedia;
+        const submit = this._layout.studySubmit;
+        // 未勾选「挂满后提交」时保持旧调用形态 `{ muteMedia }`，不改变既有行为
+        const options = submit ? { muteMedia, submit: true } : { muteMedia };
         if (snapshot.selectedIds.length > 0) {
           const ids = [...snapshot.selectedIds];
-          void this._runAsync(() => runner.startStudy!(minutes, ids, { muteMedia }));
+          void this._runAsync(() => runner.startStudy!(minutes, ids, options));
         } else if (PLAYER_PAGE_KINDS.has(String(snapshot.pageKind ?? ''))) {
           void this._runAsync(() =>
-            runner.startStudy!(minutes, [], { muteMedia, currentPageOnly: true }),
+            runner.startStudy!(minutes, [], { ...options, currentPageOnly: true }),
           );
         }
         break;
@@ -3059,8 +3107,10 @@ export class WorkbenchUI {
         const minutes = this._liveStudyMinutes();
         if (minutes === null) break;
         const muteMedia = this._layout.studyMuteMedia;
+        const submit = this._layout.studySubmit;
+        const options = submit ? { muteMedia, submit: true } : { muteMedia };
         void this._runAsync(() =>
-          runner.startStudy!(minutes, [], { muteMedia, currentPageOnly: true }),
+          runner.startStudy!(minutes, [], { ...options, currentPageOnly: true }),
         );
         break;
       }
@@ -3534,6 +3584,7 @@ export class WorkbenchUI {
       workMode,
       studyMinutes,
       studyMuteMedia: record?.studyMuteMedia !== false,
+      studySubmit: record?.studySubmit === true,
     };
   }
 
@@ -3548,6 +3599,7 @@ export class WorkbenchUI {
       workMode: this._layout.workMode,
       studyMinutes: this._layout.studyMinutes,
       studyMuteMedia: this._layout.studyMuteMedia,
+      studySubmit: this._layout.studySubmit,
     });
   }
 

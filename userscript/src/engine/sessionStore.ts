@@ -66,6 +66,12 @@ export interface StudySegment {
   elapsedMs: number;
   /** 用户手动跳过 / 打开失败跳过（保留审计用）。 */
   skipped?: boolean;
+  /**
+   * 「学习时长 + 提交」：本段挂满后的提交阶段状态。
+   * - `pending`：停留时长已挂满，正在（或等待）作答提交；
+   * - `done` / `failed` / `skipped`：提交阶段已结束。
+   */
+  submitState?: 'pending' | 'done' | 'failed' | 'skipped';
 }
 
 /**
@@ -86,6 +92,11 @@ export interface StudyPlan {
   paused: boolean;
   muteMedia: boolean;
   currentTitle?: string;
+  /**
+   * 「学习时长 + 提交」：每段停留时长挂满后，在当前页面直接作答并提交，
+   * 提交阶段结束后才推进到下一段。默认 `false`（纯挂时长，不作答）。
+   */
+  submitAfterSegment?: boolean;
 }
 
 export interface BuildStudyPlanOptions {
@@ -96,6 +107,8 @@ export interface BuildStudyPlanOptions {
   muteMedia?: boolean;
   /** `kind === 'current'` 时的页面标题。 */
   currentTitle?: string;
+  /** 每段挂满后自动作答并提交（「学习时长 + 提交」模式）。 */
+  submitAfterSegment?: boolean;
   /** 自然波动幅度，默认 0.18。 */
   jitterRatio?: number;
   /** 单题最短停留时长，默认 45s。 */
@@ -119,6 +132,8 @@ export function buildStudyPlan(options: BuildStudyPlanOptions): StudyPlan {
   const rawTotal = Number(options?.totalMs);
   const totalMs = Math.max(1, Math.round(Number.isFinite(rawTotal) ? rawTotal : 0));
   const muteMedia = options?.muteMedia !== false;
+  const submitAfterSegment = options?.submitAfterSegment === true;
+  const submitFlag = submitAfterSegment ? { submitAfterSegment: true } : {};
   const rng = options?.rng ?? Math.random;
 
   if (options?.kind === 'current') {
@@ -131,6 +146,7 @@ export function buildStudyPlan(options: BuildStudyPlanOptions): StudyPlan {
       elapsedMs: 0,
       paused: false,
       muteMedia,
+      ...submitFlag,
       ...(options.currentTitle ? { currentTitle: options.currentTitle } : {}),
     };
   }
@@ -186,6 +202,7 @@ export function buildStudyPlan(options: BuildStudyPlanOptions): StudyPlan {
       elapsedMs: 0,
       paused: false,
       muteMedia,
+      ...submitFlag,
     };
   }
 
@@ -217,6 +234,7 @@ export function buildStudyPlan(options: BuildStudyPlanOptions): StudyPlan {
     elapsedMs: 0,
     paused: false,
     muteMedia,
+    ...submitFlag,
   };
 }
 
@@ -225,6 +243,18 @@ export function studyCurrentSegment(plan: StudyPlan | null | undefined): StudySe
   if (!plan || !Array.isArray(plan.segments)) return null;
   const index = Math.max(0, Math.trunc(Number(plan.currentIndex) || 0));
   return plan.segments[index] ?? null;
+}
+
+/**
+ * 「学习时长 + 提交」：当前分段是否已挂满、正等待（或正在）作答提交。
+ *
+ * 只要存在待提交分段，即使总时长已全部挂满（`currentIndex` 可能已是最后一段），
+ * 计划仍然可以续跑，用于刷新 / 断点续挂后原地接着提交。
+ */
+export function studyHasPendingSubmit(plan: StudyPlan | null | undefined): boolean {
+  if (!plan || !plan.submitAfterSegment) return false;
+  const segment = studyCurrentSegment(plan);
+  return segment?.submitState === 'pending';
 }
 
 /** 当前分段剩余时长（ms）。 */
@@ -314,6 +344,8 @@ function normalizeStudyPlan(raw: unknown): StudyPlan | null {
   const paused = asBoolean(record.paused);
   const kind: StudyPlan['kind'] = record.kind === 'current' ? 'current' : 'batch';
   const muteMedia = record.muteMedia === undefined ? true : asBoolean(record.muteMedia, true);
+  const submitAfterSegment = record.submitAfterSegment === true;
+  const submitFlag = submitAfterSegment ? { submitAfterSegment: true } : {};
   const currentTitle = typeof record.currentTitle === 'string' ? record.currentTitle : '';
   const ids = Array.isArray(record.ids)
     ? record.ids.filter((id): id is string => typeof id === 'string')
@@ -335,6 +367,15 @@ function normalizeStudyPlan(raw: unknown): StudyPlan | null {
         elapsedMs: Math.min(targetMs, Math.max(0, Math.round(asNumber(segment.elapsedMs)))),
       };
       if (segment.skipped === true) normalized.skipped = true;
+      const submitState = segment.submitState;
+      if (
+        submitState === 'pending' ||
+        submitState === 'done' ||
+        submitState === 'failed' ||
+        submitState === 'skipped'
+      ) {
+        normalized.submitState = submitState;
+      }
       segments.push(normalized);
     }
     if (!segments.length) return null;
@@ -350,6 +391,7 @@ function normalizeStudyPlan(raw: unknown): StudyPlan | null {
       elapsedMs,
       paused,
       muteMedia,
+      ...submitFlag,
       ...(currentTitle ? { currentTitle } : {}),
     };
   }
@@ -710,6 +752,12 @@ export class SessionStore {
       segment.elapsedMs += credited;
       plan.elapsedMs = Math.min(plan.totalMs, plan.elapsedMs + credited);
       if (segment.elapsedMs >= segment.targetMs) {
+        if (plan.submitAfterSegment) {
+          // 「学习时长 + 提交」：停留挂满后先不推进分段，标记待提交并由提交
+          // 阶段收尾（`completeStudySubmit`）；期间刷新 / 断点续挂都能原地续提交。
+          segment.submitState = 'pending';
+          return { segmentDone: true, planDone: false };
+        }
         plan.currentIndex += 1;
         state.completedCount = plan.currentIndex;
         state.activeTaskId = '';
@@ -719,6 +767,62 @@ export class SessionStore {
         };
       }
       return { segmentDone: false, planDone: false };
+    });
+  }
+
+  /**
+   * 「学习时长 + 提交」提交阶段收尾：记录分段提交结果并推进到下一段。
+   *
+   * 学习时长进度由 `StudyPlan` 驱动：只有提交阶段真正结束才 `currentIndex++` /
+   * `completedCount++`，不重复累加，也不改动勾选（勾选只在用户手动操作时变）。
+   */
+  completeStudySubmit(
+    taskId: string,
+    outcome: 'done' | 'failed' | 'skipped',
+    score?: number | null,
+    abnormal = false,
+  ): PersistedSessionState {
+    const id = String(taskId ?? '');
+    return this._mutate((state) => {
+      const plan = state.study;
+      const segment = plan
+        ? plan.segments.find(
+            (item, index) =>
+              index >= plan.currentIndex &&
+              item.taskId === id &&
+              item.submitState === 'pending',
+          )
+        : undefined;
+      if (plan && segment) {
+        segment.submitState = outcome;
+        if (plan.segments[plan.currentIndex] === segment) {
+          plan.currentIndex += 1;
+          state.completedCount = plan.currentIndex;
+        }
+      }
+      const task = state.tasks.find((item) => String(item.id) === id);
+      if (task) {
+        if (outcome === 'done') {
+          task.status = 'done';
+          if (score !== undefined) {
+            task.session_score = score;
+            task.score_abnormal = Boolean(abnormal);
+          } else if (abnormal) {
+            task.score_abnormal = true;
+          }
+          state.failedIds = state.failedIds.filter((item) => item !== id);
+        } else if (outcome === 'failed') {
+          if (!state.failedIds.includes(id)) state.failedIds.push(id);
+        } else if (outcome === 'skipped' && !task.skip_reason) {
+          task.skip_reason = 'study_submit_skipped';
+        }
+      }
+      if (state.activeTaskId === id || state.activeTaskId === STUDY_CURRENT_TASK_ID) {
+        state.activeTaskId = '';
+        state.activeTaskRetries = 0;
+        state.activeTaskRetryHint = '';
+      }
+      return state;
     });
   }
 
@@ -741,6 +845,7 @@ export class SessionStore {
       const current = plan.segments[plan.currentIndex];
       if (current) {
         current.skipped = true;
+        if (current.submitState === 'pending') current.submitState = 'skipped';
         unspent += Math.max(0, current.targetMs - current.elapsedMs);
         current.targetMs = current.elapsedMs;
         plan.currentIndex += 1;
@@ -786,7 +891,12 @@ export class SessionStore {
   resumeStudyPlan(directoryUrl?: string): boolean {
     return this._mutate((state) => {
       const plan = state.study;
-      if (!plan || plan.elapsedMs >= plan.totalMs || plan.currentIndex >= plan.segments.length) {
+      if (!plan) return false;
+      // 「学习时长 + 提交」：最后一段挂满但尚未提交完成时也允许续跑，原地续提交
+      if (
+        (plan.elapsedMs >= plan.totalMs || plan.currentIndex >= plan.segments.length) &&
+        !studyHasPendingSubmit(plan)
+      ) {
         return false;
       }
       state.running = true;

@@ -28,6 +28,9 @@ const UNIT_TEST_FRAME_SELECTORS = [
   'iframe[src*="uexercise.unipus.cn"]',
 ];
 
+const UCLOUD_HOMEWORK_TEST_SELECTOR =
+  '.question-common-abs-question-container .unipus-test-layout .question-abs-question';
+
 const V3_MARKER_SELECTOR =
   '[data-ipublish-question-group-type], [data-ipublish-event-type="question-submit"]';
 
@@ -216,6 +219,13 @@ export function classifyPage(url?: string | null, doc?: Document | null): PageKi
   if (host === 'uai.unipus.cn' || host === 'ucloud.unipus.cn') {
     // Python 完全不看 URL：DOM 里出现目录容器即目录页，URL 仅作提示
     if (hasDirectoryContainers(target)) return 'ucloud_directory';
+    if (
+      host === 'ucloud.unipus.cn' &&
+      /^\/app\/homework\/my-homework\/do\/[^/]+$/i.test(parsed.pathname) &&
+      hasAny(target, UCLOUD_HOMEWORK_TEST_SELECTOR)
+    ) {
+      return 'player_v2';
+    }
     if (hasLoginForm(target)) return 'sso';
     if (DIRECTORY_ROUTE_RE.test(parsed.pathname)) return 'ucloud_directory';
     return 'ucloud_home';

@@ -299,7 +299,7 @@ class FakeRunner implements WorkbenchRunner {
     startStudy: [] as Array<{
       minutes: number;
       ids: string[];
-      options?: { muteMedia?: boolean; currentPageOnly?: boolean };
+      options?: { muteMedia?: boolean; currentPageOnly?: boolean; submit?: boolean };
     }>,
     resumeStudy: 0,
     pauseStudy: [] as boolean[],
@@ -354,7 +354,7 @@ class FakeRunner implements WorkbenchRunner {
   async startStudy(
     minutes: number,
     ids: string[] = [],
-    options?: { muteMedia?: boolean; currentPageOnly?: boolean },
+    options?: { muteMedia?: boolean; currentPageOnly?: boolean; submit?: boolean },
   ): Promise<RunnerActionResult> {
     this.calls.startStudy.push({
       minutes,
@@ -759,6 +759,82 @@ describe('WorkbenchUI', () => {
     expect(runner.calls.startStudy.at(-1)?.minutes).toBe(30);
     expect(runner.calls.startStudy.at(-1)?.ids).toEqual(['task-0', 'task-1', 'task-2']);
     expect(runner.calls.startStudy.at(-1)?.options).toEqual({ muteMedia: true });
+    ui.destroy();
+  });
+
+  it('offers 挂满后提交 in study mode and passes submit to the runner', () => {
+    const adapter = new FakeGmAdapter();
+    setGmAdapterForTest(adapter);
+    const { ui, runner, shadow } = mount();
+    shadow.querySelector<HTMLButtonElement>('[data-work-mode="study"]')!.click();
+
+    const submit = shadow.querySelector<HTMLInputElement>('[data-role="study-submit"]')!;
+    expect(submit).toBeTruthy();
+    expect(submit.checked).toBe(false);
+    expect(submit.closest('.uph-study-meta')).toBeTruthy();
+
+    // 默认不勾选：调用形态保持 `{ muteMedia }`，不改变旧行为
+    shadow.querySelector<HTMLButtonElement>('[data-action="study-start"]')!.click();
+    expect(runner.calls.startStudy.at(-1)?.options).toEqual({ muteMedia: true });
+
+    submit.checked = true;
+    submit.dispatchEvent(new ctx.win.Event('change', { bubbles: true }));
+    expect(ui.layout.studySubmit).toBe(true);
+    expect((adapter.store.get(PANEL_STORAGE_KEY) as { studySubmit?: boolean }).studySubmit).toBe(true);
+    expect(shadow.querySelector<HTMLElement>('.uph-study-meta-text')!.textContent).toContain(
+      '满后自动提交',
+    );
+
+    shadow.querySelector<HTMLButtonElement>('[data-action="study-start"]')!.click();
+    expect(runner.calls.startStudy.at(-1)?.options).toEqual({ muteMedia: true, submit: true });
+
+    // 仅挂当前页同样带上 submit
+    runner.state.selectedIds = [];
+    runner.state.pageKind = 'player_v2';
+    runner.emit();
+    shadow.querySelector<HTMLButtonElement>('[data-action="study-start"]')!.click();
+    expect(runner.calls.startStudy.at(-1)?.options).toEqual({
+      muteMedia: true,
+      submit: true,
+      currentPageOnly: true,
+    });
+
+    // 运行中的提交阶段：横幅显示作答提交，暂停 / 跳过禁用
+    runner.state.study = makeStudyPlan({ submitAfterSegment: true });
+    runner.state.studyRunning = true;
+    runner.state.studySubmitting = true;
+    runner.state.busy = true;
+    runner.state.operation = 'run';
+    runner.state.activeTaskTitle = 'Unit 1 Reading';
+    runner.emit();
+    const banner = shadow.querySelector<HTMLElement>('[data-panel="tasks"] .uph-activity')!;
+    expect(banner.querySelector('.uph-activity-text')!.textContent).toBe(
+      '时长已满，正在作答提交：Unit 1 Reading',
+    );
+    const pause = shadow.querySelector<HTMLButtonElement>('[data-action="study-pause"]')!;
+    const skip = shadow.querySelector<HTMLButtonElement>('[data-action="study-skip"]')!;
+    expect(pause.disabled).toBe(true);
+    expect(pause.textContent).toBe('作答提交中…');
+    expect(skip.hidden).toBe(true);
+
+    // 最后一段挂满但待提交停止后：上次进度提示「待作答提交」而非「剩 00:00」
+    runner.state.study = makeStudyPlan({
+      kind: 'batch',
+      ids: ['task-0'],
+      totalMs: 60_000,
+      elapsedMs: 60_000,
+      submitAfterSegment: true,
+      segments: [{ taskId: 'task-0', targetMs: 60_000, elapsedMs: 60_000, submitState: 'pending' }],
+    });
+    runner.state.studyRunning = false;
+    runner.state.studySubmitting = false;
+    runner.state.studyCanResume = true;
+    runner.state.busy = false;
+    runner.state.operation = null;
+    runner.emit();
+    expect(shadow.querySelector<HTMLElement>('.uph-study-resume-text')!.textContent).toBe(
+      '上次进度 01:00 / 01:00（待作答提交）',
+    );
     ui.destroy();
   });
 
@@ -3109,6 +3185,358 @@ describe('AppRunner', () => {
     expect(result.ok).toBe(false);
     expect(result.error).toContain('仅挂当前页');
     expect(runner.session.running).toBe(false);
+    runner.dispose();
+    dom.window.close();
+  });
+
+  it('submits the current page right after study time is filled (study + submit)', async () => {
+    const { win, doc, dom } = createWindow(
+      '<!doctype html><html><body></body></html>',
+      'https://ucontent.unipus.cn/pc.html?courseResourceId=555#/course-v2:abc',
+    );
+    markDocumentReady(doc);
+    const orchestrator = new FakeOrchestrator({
+      v2: [{ outcome: 'done', score: 100, question_types: ['SINGLE_CHOICE'] }],
+    });
+    let clock = 1_000_000;
+    const runner = new AppRunner({
+      win,
+      doc,
+      config: makeConfig(),
+      orchestratorFactory: () => orchestrator,
+      now: () => clock,
+      sleepFn: async () => {
+        clock += 1000;
+      },
+      studyTickMs: 1,
+      studyFlushMs: 0,
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+    });
+
+    const result = await runner.startStudy(1, [], { currentPageOnly: true, submit: true });
+    expect(result.ok).toBe(true);
+    const snapshot = runner.snapshot();
+    // 停留挂满后才作答：提交一次，且自动提交打开
+    expect(orchestrator.v2Calls).toBe(1);
+    expect(orchestrator.v2Options[0].autoSubmit).toBe(true);
+    expect(snapshot.study?.submitAfterSegment).toBe(true);
+    expect(snapshot.study?.elapsedMs).toBe(60_000);
+    expect(snapshot.study?.segments[0].submitState).toBe('done');
+    expect(snapshot.study?.currentIndex).toBe(1);
+    expect(snapshot.studyRunning).toBe(false);
+    expect(snapshot.studySubmitting).toBe(false);
+    expect(snapshot.progress).toEqual({ completed: 1, total: 1 });
+    const logs = snapshot.logs.map((entry) => entry.message);
+    expect(logs.some((message) => message.includes('本题停留完成，开始作答并提交'))).toBe(true);
+    expect(logs.some((message) => message.includes('当前页面处理完成，得分 100'))).toBe(true);
+    expect(logs.some((message) => message.includes('学习时长计划完成'))).toBe(true);
+    runner.dispose();
+    dom.window.close();
+  });
+
+  it('submits each task after its segment fills in batch study + submit mode', async () => {
+    const { win, doc, dom } = createWindow();
+    const session = new SessionStore();
+    session.setTasks([
+      makeTask({ id: 'task-0', l1_title: 'First', status: 'todo' }),
+      makeTask({ id: 'task-1', l1_title: 'Second', status: 'todo' }),
+    ]);
+    session.setSelection(['task-0', 'task-1'], true);
+    const opened: string[] = [];
+    const visited: string[] = [];
+    const directoryRunner = new AppRunner({
+      win,
+      doc,
+      session,
+      tabId: 'tab-dir',
+      config: makeConfig(),
+      openTaskFn: async (task): Promise<OpenTaskResult> => {
+        opened.push(String(task.id));
+        return 'opened';
+      },
+      navigate: (url) => visited.push(url),
+      studyRng: () => 0.5,
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+    });
+
+    const result = await directoryRunner.startStudy(3, ['task-0', 'task-1'], { submit: true });
+    expect(result.ok).toBe(true);
+    expect(opened).toEqual(['task-0']);
+    expect(session.state.study?.submitAfterSegment).toBe(true);
+    expect(session.state.activeTaskId).toBe('task-0');
+    // 题目已打开但还没挂满：此时绝不能提前作答提交
+    expect(session.state.study?.segments[0].submitState).toBeUndefined();
+
+    // 任务页加载：挂满 task-0 的分段后当场作答并提交，再回目录接力 task-1
+    const player = createWindow(
+      '<!doctype html><html><body></body></html>',
+      'https://ucontent.unipus.cn/pc.html?courseResourceId=555#/course-v2:abc',
+    );
+    markDocumentReady(player.doc);
+    const orchestrator = new FakeOrchestrator({
+      v2: [{ outcome: 'done', score: 100, question_types: ['SINGLE_CHOICE'] }],
+    });
+    let clock = 2_000_000;
+    const playerRunner = new AppRunner({
+      win: player.win,
+      doc: player.doc,
+      session,
+      tabId: 'tab-player',
+      config: makeConfig(),
+      orchestratorFactory: () => orchestrator,
+      navigate: (url) => visited.push(url),
+      now: () => clock,
+      sleepFn: async () => {
+        clock += 1000;
+      },
+      studyTickMs: 1,
+      studyFlushMs: 0,
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+    });
+
+    await playerRunner.onPageReady();
+    expect(orchestrator.v2Calls).toBe(1);
+    expect(orchestrator.v2Options[0].autoSubmit).toBe(true);
+    const state = session.load();
+    expect(state.study?.segments[0].submitState).toBe('done');
+    expect(state.study?.currentIndex).toBe(1);
+    expect(state.study?.segments[1].submitState).toBeUndefined();
+    expect(state.completedCount).toBe(1);
+    expect(state.totalCount).toBe(2);
+    expect(state.tasks.find((task) => task.id === 'task-0')?.status).toBe('done');
+    expect(state.tasks.find((task) => task.id === 'task-0')?.session_score).toBe(100);
+    // 学习时长进度不靠勾选计数：提交后勾选保持原样
+    expect(state.selectedIds).toEqual(['task-0', 'task-1']);
+    expect(state.running).toBe(true);
+    expect(visited).toHaveLength(1);
+    expect(visited[0]).toContain('/app/cmgt/resource-detail/');
+    expect(
+      playerRunner
+        .snapshot()
+        .logs.some((entry) => entry.message.includes('返回课程目录继续下一项')),
+    ).toBe(true);
+    playerRunner.dispose();
+    directoryRunner.dispose();
+    dom.window.close();
+    player.dom.window.close();
+  });
+
+  it('resumes a pending study submit after refresh without re-dwelling or double submitting', async () => {
+    const { win, doc, dom } = createWindow(
+      '<!doctype html><html><body></body></html>',
+      'https://ucontent.unipus.cn/pc.html?courseResourceId=555#/course-v2:abc',
+    );
+    markDocumentReady(doc);
+    const session = new SessionStore();
+    session.setTasks([makeTask({ id: 'task-0', l1_title: 'Pending', status: 'todo' })]);
+    session.startBatch(
+      'https://ucloud.unipus.cn/app/cmgt/resource-detail/20000980824',
+      buildStudyPlan({
+        kind: 'batch',
+        ids: ['task-0'],
+        totalMs: 60_000,
+        submitAfterSegment: true,
+      }),
+    );
+    session.setActiveTask('task-0');
+    session.claimOwnership('tab-a');
+    const recorded = session.recordStudyTime('task-0', 'tab-a', 60_000);
+    expect(recorded.segmentDone).toBe(true);
+    expect(session.state.study?.segments[0].submitState).toBe('pending');
+    expect(session.state.study?.currentIndex).toBe(0);
+
+    const orchestrator = new FakeOrchestrator({
+      v2: [{ outcome: 'done', score: 95, question_types: ['SINGLE_CHOICE'] }],
+    });
+    const runner = new AppRunner({
+      win,
+      doc,
+      session,
+      tabId: 'tab-a',
+      config: makeConfig(),
+      orchestratorFactory: () => orchestrator,
+      // 待提交恢复不应再进入计时循环
+      sleepFn: async () => {
+        throw new Error('pending submit should not dwell again');
+      },
+      studyTickMs: 1,
+      studyFlushMs: 0,
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+    });
+
+    await runner.onPageReady();
+    expect(orchestrator.v2Calls).toBe(1);
+    const after = session.load();
+    expect(after.study?.segments[0].submitState).toBe('done');
+    expect(after.study?.currentIndex).toBe(1);
+    expect(after.study?.elapsedMs).toBe(60_000);
+    expect(after.completedCount).toBe(1);
+    expect(after.tasks.find((task) => task.id === 'task-0')?.status).toBe('done');
+    expect(
+      runner
+        .snapshot()
+        .logs.some((entry) => entry.message.includes('学习时长计划完成')),
+    ).toBe(true);
+    runner.dispose();
+    dom.window.close();
+  });
+
+  it('keeps a paused pending study submit paused after reload and submits only after unpause', async () => {
+    const { win, doc, dom } = createWindow(
+      '<!doctype html><html><body></body></html>',
+      'https://ucontent.unipus.cn/pc.html?courseResourceId=555#/course-v2:abc',
+    );
+    markDocumentReady(doc);
+    const session = new SessionStore();
+    session.setTasks([makeTask({ id: 'task-0', l1_title: 'Paused Pending', status: 'todo' })]);
+    session.startBatch(
+      'https://ucloud.unipus.cn/app/cmgt/resource-detail/20000980824',
+      buildStudyPlan({
+        kind: 'batch',
+        ids: ['task-0'],
+        totalMs: 60_000,
+        submitAfterSegment: true,
+      }),
+    );
+    session.setActiveTask('task-0');
+    session.claimOwnership('tab-a');
+    session.recordStudyTime('task-0', 'tab-a', 60_000);
+    session.setStudyPaused(true);
+
+    const orchestrator = new FakeOrchestrator({
+      v2: [{ outcome: 'done', score: 92, question_types: ['SINGLE_CHOICE'] }],
+    });
+    let pausedTicks = 0;
+    const runner = new AppRunner({
+      win,
+      doc,
+      session,
+      tabId: 'tab-a',
+      config: makeConfig(),
+      orchestratorFactory: () => orchestrator,
+      sleepFn: () =>
+        new Promise<void>((resolve) =>
+          setTimeout(() => {
+            pausedTicks += 1;
+            resolve();
+          }, 0),
+        ),
+      studyTickMs: 1,
+      studyFlushMs: 0,
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+    });
+
+    const readyPromise = runner.onPageReady();
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    // 暂停态绝不能绕过检查直接提交
+    expect(pausedTicks).toBeGreaterThan(0);
+    expect(orchestrator.v2Calls).toBe(0);
+    expect(session.load().study?.segments[0].submitState).toBe('pending');
+
+    runner.pauseStudy(false);
+    await readyPromise;
+    expect(orchestrator.v2Calls).toBe(1);
+    expect(session.load().study?.segments[0].submitState).toBe('done');
+    expect(session.load().study?.currentIndex).toBe(1);
+    runner.dispose();
+    dom.window.close();
+  });
+
+  it('waits for playerReadyDelayMs before resuming a pending study submit', async () => {
+    const { win, doc, dom } = createWindow(
+      '<!doctype html><html><body></body></html>',
+      'https://ucontent.unipus.cn/pc.html?courseResourceId=555#/course-v2:abc',
+    );
+    markDocumentReady(doc);
+    const session = new SessionStore();
+    session.setTasks([makeTask({ id: 'task-0', l1_title: 'Ready Delay', status: 'todo' })]);
+    session.startBatch(
+      'https://ucloud.unipus.cn/app/cmgt/resource-detail/20000980824',
+      buildStudyPlan({
+        kind: 'batch',
+        ids: ['task-0'],
+        totalMs: 60_000,
+        submitAfterSegment: true,
+      }),
+    );
+    session.setActiveTask('task-0');
+    session.claimOwnership('tab-a');
+    session.recordStudyTime('task-0', 'tab-a', 60_000);
+
+    const delays: number[] = [];
+    const orchestrator = new FakeOrchestrator({
+      v2: [{ outcome: 'done', score: 100, question_types: ['SINGLE_CHOICE'] }],
+    });
+    const runner = new AppRunner({
+      win,
+      doc,
+      session,
+      tabId: 'tab-a',
+      config: makeConfig(),
+      orchestratorFactory: () => orchestrator,
+      sleepFn: async (ms) => {
+        delays.push(ms);
+      },
+      studyTickMs: 1,
+      studyFlushMs: 0,
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 450,
+    });
+
+    await runner.onPageReady();
+    expect(delays).toEqual([450]);
+    expect(orchestrator.v2Calls).toBe(1);
+    expect(session.load().study?.segments[0].submitState).toBe('done');
+    runner.dispose();
+    dom.window.close();
+  });
+
+  it('forces autoSubmit=true for study + submit even when config.auto_submit is false', async () => {
+    const { win, doc, dom } = createWindow(
+      '<!doctype html><html><body></body></html>',
+      'https://ucontent.unipus.cn/pc.html?courseResourceId=555#/course-v2:abc',
+    );
+    markDocumentReady(doc);
+    const orchestrator = new FakeOrchestrator({
+      v2: [{ outcome: 'done', score: 100, question_types: ['SINGLE_CHOICE'] }],
+    });
+    const receivedConfigs: boolean[] = [];
+    let clock = 1_000_000;
+    const runner = new AppRunner({
+      win,
+      doc,
+      config: makeConfig({ auto_submit: false }),
+      orchestratorFactory: (ctx) => {
+        receivedConfigs.push(ctx.config.auto_submit);
+        return orchestrator;
+      },
+      now: () => clock,
+      sleepFn: async () => {
+        clock += 1000;
+      },
+      studyTickMs: 1,
+      studyFlushMs: 0,
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+    });
+
+    const result = await runner.startStudy(1, [], { currentPageOnly: true, submit: true });
+    expect(result.ok).toBe(true);
+    expect(orchestrator.v2Calls).toBe(1);
+    expect(orchestrator.v2Options[0].autoSubmit).toBe(true);
+    expect(receivedConfigs).toEqual([true]);
     runner.dispose();
     dom.window.close();
   });

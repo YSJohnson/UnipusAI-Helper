@@ -452,14 +452,33 @@ export async function solveVideoQuestion(
       });
   }
 
-  const configuredMax =
-    deps.maxWaitSeconds ??
-    (mediaValue(video, 'duration') > 0
-      ? mediaValue(video, 'duration') / 2 + 30
-      : 60);
-  const maxWaitMs = Math.max(1000, configuredMax * 1000);
   const stallAbortMs = Math.max(1000, (deps.stallAbortSeconds ?? STALL_ABORT_SECONDS) * 1000);
   const popupCapMs = POPUP_PAUSE_CAP_SECONDS * 1000;
+  const fixedMaxWaitMs =
+    typeof deps.maxWaitSeconds === 'number'
+      ? Math.max(1000, deps.maxWaitSeconds * 1000)
+      : null;
+  let loggedDuration = 0;
+  // 混合页会在 `<video>` 元数据加载前就开始播放：这里每轮按实时 duration 重算总上限，
+  // 避免沿用初始 60s 兜底把仍在播放的长视频误判为超时（与 `_playMediaElement` 同口径）。
+  const computeMaxWaitMs = (): number => {
+    if (fixedMaxWaitMs !== null) return fixedMaxWaitMs;
+    const duration = mediaValue(video, 'duration');
+    const observedRate = mediaValue(video, 'playbackRate');
+    const effectiveRate = Math.min(4, Math.max(0.25, observedRate || rate));
+    if (Number.isFinite(duration) && duration > 0) {
+      if (Math.abs(duration - loggedDuration) > 1) {
+        loggedDuration = duration;
+        log(
+          `   视频时长 ${Math.round(duration)}s，按 ${effectiveRate}x 预计 ` +
+            `${Math.round(duration / effectiveRate)}s 播完`,
+        );
+      }
+      return Math.max(60000, (duration / effectiveRate) * 1000 + 90000);
+    }
+    // 元数据未就绪：卡死的情况会被 90s 停滞判定先收口，仍在推进则继续等待。
+    return Math.max(60000, stallAbortMs + 60000);
+  };
 
   const start = now();
   let popupTotal = 0;
@@ -537,7 +556,7 @@ export async function solveVideoQuestion(
     }
 
     const effectiveElapsed = tick - start - popupTotal;
-    if (effectiveElapsed >= maxWaitMs) {
+    if (effectiveElapsed >= computeMaxWaitMs()) {
       log('   等待视频播放完成超时');
       return false;
     }
@@ -705,6 +724,7 @@ export interface AudioTranscriptState {
 export interface PreprocessAudioOptions {
   doc?: Document | null;
   win?: Window | null;
+  audioRoot?: Element;
   aiClient?: { addAudioTranscriptIfNew(text: string): boolean; materialMessages?: unknown[] } | null;
   transcriber?: {
     enabled?: boolean;
@@ -722,11 +742,11 @@ export interface PreprocessAudioOptions {
   parser?: V2QuestionParser;
 }
 
-function extractAudioUrls(doc: Document): string[] {
+function extractAudioUrls(root: Element | Document): string[] {
   const urls: string[] = [];
-  for (const element of doc.querySelectorAll('audio, audio source')) {
+  for (const element of root.querySelectorAll('audio, audio source')) {
     const src = String(element.getAttribute('src') ?? '').trim();
-    if (!src) continue;
+    if (!src || /\/question_num\/question\.mp3(?:[?#]|$)/i.test(src)) continue;
     const key = src.split('#')[0];
     if (key && !urls.includes(key)) urls.push(key);
   }
@@ -743,13 +763,13 @@ const RECORD_BUTTON_SELECTOR = [
   '[class*="sentencesToRead--record-circle-player"]',
 ].join(', ');
 
-function hasRecords(doc: Document, win?: Window | null): boolean {
-  return queryAll(doc, RECORD_BUTTON_SELECTOR, win).length > 0;
+function hasRecords(root: Element | Document, win?: Window | null): boolean {
+  return queryAll(root, RECORD_BUTTON_SELECTOR, win).length > 0;
 }
 
-function hasAudioOnPage(doc: Document, win?: Window | null): boolean {
+function hasAudioOnPage(root: Element | Document, win?: Window | null): boolean {
   if (
-    queryAll(doc, 'audio[src], audio', win).some(
+    queryAll(root, 'audio[src], audio', win).some(
       (audio) => audio.getAttribute('src') || audio.querySelector('source[src]'),
     )
   ) {
@@ -757,7 +777,7 @@ function hasAudioOnPage(doc: Document, win?: Window | null): boolean {
   }
   // 自定义音频播放器（如 audio--audio-player / audio-material--audio-material）会把原生 <audio> 隐藏（0x0 宽高）
   if (
-    audioElementsWithSrc(doc).some(
+    audioElementsWithSrc(root).some(
       (element) =>
         !element.closest('.paragraphPlayerContainer, .record-button-wrap, [class*="sentencesToRead--"]'),
     )
@@ -765,23 +785,23 @@ function hasAudioOnPage(doc: Document, win?: Window | null): boolean {
     return true;
   }
   if (
-    doc.querySelector(
+    root.querySelector(
       '.audio-material-wrapper, .question-audio, [class*="audio-material--"], [class*="audio--audio-player"]',
     )
   ) {
-    return audioElementsWithSrc(doc).length > 0;
+    return audioElementsWithSrc(root).length > 0;
   }
   const direction = textOf(
-    doc.querySelector('.layout-direction-container, .abs-direction, [class*="pclayout--direction"]'),
+    root.querySelector('.layout-direction-container, .abs-direction, [class*="pclayout--direction"]'),
   );
   if (/\b(?:listen|audio|hear|talk|conversation)\b/i.test(direction)) {
-    return audioElementsWithSrc(doc).length > 0;
+    return audioElementsWithSrc(root).length > 0;
   }
   return false;
 }
 
-function audioElementsWithSrc(doc: Document): Element[] {
-  return [...doc.querySelectorAll('audio, audio source')].filter((element) =>
+function audioElementsWithSrc(root: Element | Document): Element[] {
+  return [...root.querySelectorAll('audio, audio source')].filter((element) =>
     String(element.getAttribute('src') ?? '').trim(),
   );
 }
@@ -804,9 +824,10 @@ export async function preprocessAudioTranscriptIfNeeded(
     return false;
   }
   const parser = options.parser ?? new V2QuestionParser({ win: options.win, log });
+  const audioRoot = options.audioRoot ?? doc;
 
   // 1. 视频优先
-  if (doc.querySelector('video')) return true;
+  if (audioRoot.querySelector('video')) return true;
   // 2. 官方答案已覆盖 / 无需作答
   if (options.officialAnswerCovered) {
     log('   官方答案已覆盖本页，跳过音频转写');
@@ -817,12 +838,13 @@ export async function preprocessAudioTranscriptIfNeeded(
     return true;
   }
   // 3. 录音 / 纯音频页
-  if (hasRecords(doc, options.win) || parser.isAudioOnlyPage(doc)) return true;
+  if (hasRecords(audioRoot, options.win) || (!options.audioRoot && parser.isAudioOnlyPage(doc))) return true;
   // 4. 无音频
-  if (!hasAudioOnPage(doc, options.win)) return true;
+  if (!hasAudioOnPage(audioRoot, options.win)) return true;
   // 5. 提取 URL
-  const urls = extractAudioUrls(doc);
+  const urls = extractAudioUrls(audioRoot);
   if (!urls.length) {
+    if (options.audioRoot) return true;
     log('   未找到有效音频URL，停止当前任务');
     return false;
   }
