@@ -28,6 +28,7 @@ import {
   readPublishGroupScore,
   readPublishGroupsAnalysis,
   readPublishGroupsScore,
+  safeClick,
   setReactInputValue,
   waitForCondition,
 } from '../src/browser/domUtils';
@@ -1451,5 +1452,107 @@ describe('elementText media fallback stripping (#123)', () => {
     Object.defineProperty(mixed, 'innerText', { configurable: true, value: '' });
     expect(elementText(audioOnly).trim()).toBe('');
     expect(elementText(mixed).trim()).toBe('Hello world');
+  });
+});
+
+describe('isReallyVisible with display: contents under real layout', () => {
+  it('treats display: contents wrapper as visible when a child has client rects', () => {
+    const { win, doc } = createWindow(`
+      <div id="wrap" style="display: contents">
+        <div id="child">visible child</div>
+      </div>
+      <div id="hidden-wrap" style="display: contents">
+        <div id="hidden-child" style="display: none">hidden child</div>
+      </div>
+    `);
+    const proto = win.Element.prototype as unknown as {
+      getBoundingClientRect: () => DOMRect;
+      getClientRects: () => DOMRectList;
+    };
+    const origRect = proto.getBoundingClientRect;
+    const origRects = proto.getClientRects;
+    proto.getBoundingClientRect = function (this: Element) {
+      if (this.id === 'wrap' || this.id === 'hidden-wrap' || this.id === 'hidden-child') {
+        return { width: 0, height: 0, left: 0, top: 0, right: 0, bottom: 0 } as DOMRect;
+      }
+      return { width: 100, height: 20, left: 0, top: 0, right: 100, bottom: 20 } as DOMRect;
+    };
+    proto.getClientRects = function (this: Element) {
+      if (this.id === 'wrap' || this.id === 'hidden-wrap' || this.id === 'hidden-child') {
+        return [] as unknown as DOMRectList;
+      }
+      return [{ width: 100, height: 20 }] as unknown as DOMRectList;
+    };
+    try {
+      expect(isReallyVisible(doc.getElementById('wrap'), win)).toBe(true);
+      expect(isReallyVisible(doc.getElementById('hidden-wrap'), win)).toBe(false);
+    } finally {
+      proto.getBoundingClientRect = origRect;
+      proto.getClientRects = origRects;
+    }
+  });
+
+  it('installVirtualMicHook reports virtual audioinput and granted microphone permission when armed', async () => {
+    const { win } = createWindow('<div>mic</div>');
+    const nav = win.navigator as unknown as {
+      mediaDevices?: { enumerateDevices?: () => Promise<MediaDeviceInfo[]> };
+      permissions?: { query?: (desc: PermissionDescriptor) => Promise<PermissionStatus> };
+    };
+    nav.mediaDevices = {
+      enumerateDevices: async () => [],
+    };
+    nav.permissions = {
+      query: async () => ({ name: 'microphone', state: 'denied' } as PermissionStatus),
+    };
+    const mic = installVirtualMicHook(win);
+    expect(mic).not.toBeNull();
+    // 未武装时保持原行为
+    expect(await nav.mediaDevices.enumerateDevices!()).toEqual([]);
+    expect((await nav.permissions.query!({ name: 'microphone' } as PermissionDescriptor)).state).toBe('denied');
+    // 武装后提供虚拟 audioinput 与 granted 权限
+    mic!.arm(true);
+    const devices = await nav.mediaDevices.enumerateDevices!();
+    expect(devices.some((d) => d.kind === 'audioinput')).toBe(true);
+    const perm = await nav.permissions.query!({ name: 'microphone' } as PermissionDescriptor);
+    expect(perm.state).toBe('granted');
+    mic!.arm(false);
+  });
+
+  it('dismissKnownPopups closes 本单元学习规则 popup even with hashed non-modal wrapper classes', () => {
+    const { doc } = createWindow(`
+      <div class="overlay_wrap__9xA1">
+        <div class="card_box__k2P0">
+          <div class="title">本单元学习规则</div>
+          <table>
+            <tr><th>是否必修</th><th>单元有效期</th><th>过关条件</th></tr>
+            <tr><td>必修</td><td>2026/09/21 - 12/31</td><td>无限制</td></tr>
+          </table>
+          <div class="footer_wrap__z1">
+            <div id="know-btn" class="pill_ok__3mQ"><span>我知道了</span></div>
+          </div>
+        </div>
+      </div>
+    `);
+    let clicked = false;
+    doc.getElementById('know-btn')!.addEventListener('click', () => {
+      clicked = true;
+    });
+    expect(dismissKnownPopups(doc)).toBe(1);
+    expect(clicked).toBe(true);
+  });
+
+  it('safeClick dispatches a bubbling click event on SVGElement without native .click()', () => {
+    const { win, doc } = createWindow(`
+      <span id="wave-wrap"><svg id="wave-svg"></svg></span>
+    `);
+    const wrap = doc.getElementById('wave-wrap')!;
+    const svg = doc.getElementById('wave-svg')!;
+    let clicks = 0;
+    wrap.addEventListener('click', () => {
+      clicks += 1;
+    });
+    expect(typeof (svg as unknown as { click?: unknown }).click).toBe('undefined');
+    expect(safeClick(svg, win)).toBe(true);
+    expect(clicks).toBe(1);
   });
 });

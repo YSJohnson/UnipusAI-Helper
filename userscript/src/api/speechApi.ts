@@ -651,6 +651,19 @@ export class SpeechSynthesizer {
     return this.cache.size;
   }
 
+  get enabled(): boolean {
+    const engine = String(this._config.tts_engine ?? 'off');
+    if (engine === 'custom') {
+      return Boolean(String(this._config.tts_custom_url ?? '').trim());
+    }
+    if (engine === 'openai') {
+      return Boolean(
+        baseUrlOf(this._config.tts_base_url) && String(this._config.tts_api_key ?? '').trim(),
+      );
+    }
+    return false;
+  }
+
   clearCache(): void {
     this.cache.clear();
   }

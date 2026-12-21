@@ -6495,3 +6495,74 @@ describe('Issue #175 · v3 scoped score preservation', () => {
     expect(await runOnce(null)).toEqual({ session_score: null, status: 'done' });
   });
 });
+
+describe('FrameBridge cross-origin confirmQuizInShell RPC', () => {
+  it('clicks the top-shell confirm modal when child iframe worker invokes confirmInParent', async () => {
+    const host = createWindow(
+      '<!doctype html><html><body>' +
+        '<iframe id="ipublish-pc-book-easy-iframe" src="https://ipub.unipus.cn/learner/course-v3/abc"></iframe>' +
+        '<div class="ant-modal" role="dialog"><div class="ant-modal-footer"><button id="shell-confirm">确 定</button></div></div>' +
+        '</body></html>',
+      'https://ucontent.unipus.cn/publishpc_default/pc.html',
+    );
+    const child = createWindow(
+      '<!doctype html><html><body><div id="g1" data-ipublish-question-group-type="single_choice_group"></div></body></html>',
+      'https://ipub.unipus.cn/learner/course-v3/abc',
+    );
+    linkWindows(host, child);
+    const frame = host.doc.querySelector('iframe') as HTMLIFrameElement;
+    Object.defineProperty(frame, 'contentDocument', { configurable: true, get: () => null });
+    Object.defineProperty(frame, 'contentWindow', { configurable: true, get: () => child.win });
+    // 模拟跨域父文档不可读（访问 child.win.parent.document 抛 SecurityError，但 postMessage source 仍为 host.win）
+    const crossParent = Object.create(host.win);
+    Object.defineProperty(crossParent, 'document', {
+      configurable: true,
+      get() {
+        throw new Error('SecurityError: cross-origin');
+      },
+    });
+    Object.defineProperty(child.win, 'parent', {
+      configurable: true,
+      get: () => crossParent,
+    });
+
+    let shellConfirmClicked = false;
+    host.doc.getElementById('shell-confirm')!.addEventListener('click', () => {
+      shellConfirmClicked = true;
+    });
+
+    let confirmResult = false;
+    const childOrchestrator: FakeOrchestrator = new FakeOrchestrator();
+    childOrchestrator.solveV3InDocument = async (options) => {
+      childOrchestrator.v3Calls += 1;
+      confirmResult = (await options?.confirmInParent?.()) === true;
+      return { outcome: 'done', groups: 1 };
+    };
+
+    const worker = attachIframeWorker(child.win, child.doc, {
+      parent: host.win,
+      config: makeConfig(),
+      sleepFn: async () => undefined,
+      orchestratorFactory: () => childOrchestrator,
+    });
+    const runner = new AppRunner({
+      win: host.win,
+      doc: host.doc,
+      config: makeConfig(),
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+    });
+    try {
+      const res = await runner.quickSolve();
+      expect(res.ok).toBe(true);
+      expect(confirmResult).toBe(true);
+      expect(shellConfirmClicked).toBe(true);
+    } finally {
+      runner.dispose();
+      worker.dispose();
+      host.dom.window.close();
+      child.dom.window.close();
+    }
+  });
+});
