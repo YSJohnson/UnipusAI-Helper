@@ -28,6 +28,7 @@ import {
   readPublishGroupScore,
   readPublishGroupsAnalysis,
   readPublishGroupsScore,
+  safeClick,
   setReactInputValue,
   waitForCondition,
 } from '../src/browser/domUtils';
@@ -1489,5 +1490,69 @@ describe('isReallyVisible with display: contents under real layout', () => {
       proto.getBoundingClientRect = origRect;
       proto.getClientRects = origRects;
     }
+  });
+
+  it('installVirtualMicHook reports virtual audioinput and granted microphone permission when armed', async () => {
+    const { win } = createWindow('<div>mic</div>');
+    const nav = win.navigator as unknown as {
+      mediaDevices?: { enumerateDevices?: () => Promise<MediaDeviceInfo[]> };
+      permissions?: { query?: (desc: PermissionDescriptor) => Promise<PermissionStatus> };
+    };
+    nav.mediaDevices = {
+      enumerateDevices: async () => [],
+    };
+    nav.permissions = {
+      query: async () => ({ name: 'microphone', state: 'denied' } as PermissionStatus),
+    };
+    const mic = installVirtualMicHook(win);
+    expect(mic).not.toBeNull();
+    // 未武装时保持原行为
+    expect(await nav.mediaDevices.enumerateDevices!()).toEqual([]);
+    expect((await nav.permissions.query!({ name: 'microphone' } as PermissionDescriptor)).state).toBe('denied');
+    // 武装后提供虚拟 audioinput 与 granted 权限
+    mic!.arm(true);
+    const devices = await nav.mediaDevices.enumerateDevices!();
+    expect(devices.some((d) => d.kind === 'audioinput')).toBe(true);
+    const perm = await nav.permissions.query!({ name: 'microphone' } as PermissionDescriptor);
+    expect(perm.state).toBe('granted');
+    mic!.arm(false);
+  });
+
+  it('dismissKnownPopups closes 本单元学习规则 popup even with hashed non-modal wrapper classes', () => {
+    const { doc } = createWindow(`
+      <div class="overlay_wrap__9xA1">
+        <div class="card_box__k2P0">
+          <div class="title">本单元学习规则</div>
+          <table>
+            <tr><th>是否必修</th><th>单元有效期</th><th>过关条件</th></tr>
+            <tr><td>必修</td><td>2026/09/21 - 12/31</td><td>无限制</td></tr>
+          </table>
+          <div class="footer_wrap__z1">
+            <div id="know-btn" class="pill_ok__3mQ"><span>我知道了</span></div>
+          </div>
+        </div>
+      </div>
+    `);
+    let clicked = false;
+    doc.getElementById('know-btn')!.addEventListener('click', () => {
+      clicked = true;
+    });
+    expect(dismissKnownPopups(doc)).toBe(1);
+    expect(clicked).toBe(true);
+  });
+
+  it('safeClick dispatches a bubbling click event on SVGElement without native .click()', () => {
+    const { win, doc } = createWindow(`
+      <span id="wave-wrap"><svg id="wave-svg"></svg></span>
+    `);
+    const wrap = doc.getElementById('wave-wrap')!;
+    const svg = doc.getElementById('wave-svg')!;
+    let clicks = 0;
+    wrap.addEventListener('click', () => {
+      clicks += 1;
+    });
+    expect(typeof (svg as unknown as { click?: unknown }).click).toBe('undefined');
+    expect(safeClick(svg, win)).toBe(true);
+    expect(clicks).toBe(1);
   });
 });

@@ -11,7 +11,7 @@
  */
 
 import { getPageWindow } from '../core/gm';
-import { isReallyVisible, resolveWindow, type AnyWindow } from './domUtils';
+import { isReallyVisible, resolveWindow, safeClick, type AnyWindow } from './domUtils';
 import { elementText } from './domUtils';
 
 // --------------------------------------------------------------------------- //
@@ -651,6 +651,16 @@ export function installVirtualMicHook(win?: Window | null): VirtualMicController
     }
     try {
       mediaDevices[name] = impl;
+      if (mediaDevices[name] === impl) return;
+    } catch {
+      // ignore
+    }
+    try {
+      Object.defineProperty(mediaDevices, name, {
+        configurable: true,
+        writable: true,
+        value: impl,
+      });
     } catch {
       // ignore
     }
@@ -775,7 +785,25 @@ export function installVirtualMicHook(win?: Window | null): VirtualMicController
       source.buffer = buffer;
       const destination = ctx.createMediaStreamDestination();
       source.connect(destination);
-      source.start();
+      let sourceStarted = false;
+      const startSource = (): void => {
+        if (sourceStarted) return;
+        sourceStarted = true;
+        try {
+          source.start();
+        } catch {
+          // ignore
+        }
+      };
+      if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+        try {
+          void ctx.resume().then(startSource, startSource);
+        } catch {
+          startSource();
+        }
+      } else {
+        startSource();
+      }
       api.calls += 1;
       api.dur = buffer.duration;
       return destination.stream;
@@ -914,6 +942,171 @@ export function installVirtualMicHook(win?: Window | null): VirtualMicController
     'getDisplayMedia',
     getDisplayMedia as typeof navigator.mediaDevices.getDisplayMedia,
   );
+
+  // 兼容通过 MediaDevices.prototype.getUserMedia 调用的录音 SDK
+  try {
+    const mdProto = (page as unknown as { MediaDevices?: { prototype?: MediaDevices } })
+      .MediaDevices?.prototype;
+    if (mdProto && typeof mdProto.getUserMedia === 'function') {
+      const protoNative = mdProto.getUserMedia;
+      const protoHook = function protoGetUserMedia(
+        this: MediaDevices,
+        ...args: unknown[]
+      ): Promise<MediaStream> {
+        if (api.armed && (api.buf || api.rolePlayQueue.length > 0)) {
+          try {
+            return PagePromise.resolve(api.stream());
+          } catch (error) {
+            return PagePromise.reject(error);
+          }
+        }
+        return (protoNative as (...rest: unknown[]) => Promise<MediaStream>).apply(this, args);
+      };
+      try {
+        Object.defineProperty(mdProto, 'getUserMedia', {
+          configurable: true,
+          writable: true,
+          value: protoHook,
+        });
+      } catch {
+        // ignore
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  // 兼容旧版回调式 navigator.getUserMedia / webkitGetUserMedia
+  for (const legacyName of ['getUserMedia', 'webkitGetUserMedia'] as const) {
+    try {
+      const navRecord = nav as unknown as Record<string, unknown>;
+      const nativeLegacy =
+        typeof navRecord[legacyName] === 'function'
+          ? (navRecord[legacyName] as (...a: unknown[]) => unknown).bind(nav)
+          : null;
+      const legacyImpl = function legacyGetUserMedia(
+        constraints: unknown,
+        onSuccess?: (stream: MediaStream) => void,
+        onError?: (err: unknown) => void,
+      ): void {
+        if (api.armed && (api.buf || api.rolePlayQueue.length > 0)) {
+          try {
+            onSuccess?.(api.stream());
+          } catch (error) {
+            onError?.(error);
+          }
+          return;
+        }
+        if (nativeLegacy) {
+          nativeLegacy(constraints, onSuccess, onError);
+          return;
+        }
+        onError?.(new Error(`${legacyName} is not available`));
+      };
+      Object.defineProperty(navRecord, legacyName, {
+        configurable: true,
+        writable: true,
+        value: legacyImpl,
+      });
+    } catch {
+      // ignore
+    }
+  }
+
+  // 武装虚拟麦期间，确保 enumerateDevices 至少报告一个可用 audioinput（防止无物理麦时页面直接拦截录音）
+  try {
+    const nativeEnumerate =
+      typeof mediaDevices.enumerateDevices === 'function'
+        ? mediaDevices.enumerateDevices.bind(mediaDevices)
+        : null;
+    const virtualAudioInput = {
+      deviceId: 'default',
+      kind: 'audioinput' as MediaDeviceKind,
+      label: 'Virtual Microphone',
+      groupId: 'unipus-virtual-mic',
+      toJSON() {
+        return {
+          deviceId: 'default',
+          kind: 'audioinput',
+          label: 'Virtual Microphone',
+          groupId: 'unipus-virtual-mic',
+        };
+      },
+    };
+    const enumerateDevices = function enumerateDevices(): Promise<MediaDeviceInfo[]> {
+      if (!api.armed) {
+        return nativeEnumerate ? nativeEnumerate() : PagePromise.resolve([]);
+      }
+      const ensureMic = (list: MediaDeviceInfo[]): MediaDeviceInfo[] => {
+        const hasAudioInput = Array.isArray(list) && list.some((d) => d?.kind === 'audioinput');
+        return hasAudioInput ? list : [...(Array.isArray(list) ? list : []), virtualAudioInput];
+      };
+      if (!nativeEnumerate) return PagePromise.resolve([virtualAudioInput]);
+      try {
+        return nativeEnumerate().then(ensureMic, () => [virtualAudioInput]);
+      } catch {
+        return PagePromise.resolve([virtualAudioInput]);
+      }
+    };
+    Object.defineProperty(mediaDevices, 'enumerateDevices', {
+      configurable: true,
+      writable: true,
+      value: enumerateDevices,
+    });
+  } catch {
+    // ignore
+  }
+
+  // 武装虚拟麦期间，permissions.query({ name: 'microphone' }) 直接返回 granted，避免页面前置拒绝
+  try {
+    const perms = (nav as Navigator & { permissions?: Permissions }).permissions;
+    if (perms && typeof perms.query === 'function') {
+      const nativeQuery = perms.query.bind(perms);
+      const queryImpl = function permissionsQuery(
+        descriptor: PermissionDescriptor,
+      ): Promise<PermissionStatus> {
+        if (api.armed && descriptor && String(descriptor.name) === 'microphone') {
+          const fakeStatus = {
+            name: 'microphone',
+            state: 'granted',
+            onchange: null,
+            addEventListener() {},
+            removeEventListener() {},
+            dispatchEvent() {
+              return false;
+            },
+          } as unknown as PermissionStatus;
+          return PagePromise.resolve(fakeStatus);
+        }
+        return nativeQuery(descriptor);
+      };
+      Object.defineProperty(perms, 'query', {
+        configurable: true,
+        writable: true,
+        value: queryImpl,
+      });
+    }
+  } catch {
+    // ignore
+  }
+
+  // 在任意真实用户手势时提前唤醒挂起的 AudioContext，避免自动录音输出静音
+  try {
+    const resumeOnGesture = (): void => {
+      try {
+        if (api.ctx && api.ctx.state === 'suspended') {
+          void api.ctx.resume();
+        }
+      } catch {
+        // ignore
+      }
+    };
+    for (const evt of ['pointerdown', 'click', 'keydown'] as const) {
+      page.addEventListener?.(evt, resumeOnGesture, { capture: true, passive: true });
+    }
+  } catch {
+    // ignore
+  }
 
   page.__ucRec = api;
   return api;
@@ -1134,27 +1327,68 @@ function clickIfVisible(el: Element, win: Window | null): boolean {
   }
 }
 
+function isRulesPopupText(text: string): boolean {
+  if (text.includes('单元学习规则')) return true;
+  return text.includes('是否必修') && text.includes('过关条件');
+}
+
+function findRulesPopupButton(scope: ParentNode, win: Window | null): Element | null {
+  const isCandidate = (el: Element): boolean => {
+    if (!isReallyVisible(el, win)) return false;
+    if ((el as HTMLButtonElement).disabled) return false;
+    return RULE_POPUP_LABELS.has(compactText(el));
+  };
+  const primary = [...scope.querySelectorAll('button, [role="button"], [class*="btn" i], a')].filter(
+    isCandidate,
+  );
+  if (primary.length) return primary[0];
+  const fallback = [...scope.querySelectorAll('span, div')].filter(isCandidate);
+  // 取最深层节点（不包含其他命中子节点），确保点击事件向上冒泡触发外层容器监听
+  return (
+    fallback.find((el) => !fallback.some((other) => other !== el && el.contains(other))) ??
+    fallback[0] ??
+    null
+  );
+}
+
 function dismissRulesPopup(doc: Document, win: Window | null): number {
-  let clicked = 0;
   const modals = doc.querySelectorAll(
-    '.ipublish-modal, [role="dialog"], [class*="modal"], [class*="dialog"]',
+    '.ipublish-modal, [role="dialog"], [class*="modal" i], [class*="dialog" i], [class*="popup" i], [class*="rule" i]',
   );
   for (const modal of modals) {
     if (!isReallyVisible(modal, win)) continue;
-    if (!compactText(modal).includes('单元学习规则')) continue;
-    const buttons = modal.querySelectorAll(
-      'button, [role="button"], [class*="btn"], a, span, div',
-    );
-    for (const button of buttons) {
-      if (!isReallyVisible(button, win)) continue;
-      if ((button as HTMLButtonElement).disabled) continue;
-      if (!RULE_POPUP_LABELS.has(compactText(button))) continue;
-      if (clickIfVisible(button, win)) clicked += 1;
-      break;
+    if (!isRulesPopupText(compactText(modal))) continue;
+    const button = findRulesPopupButton(modal, win);
+    if (button && (safeClick(button, win) || clickIfVisible(button, win))) {
+      return 1;
     }
-    if (clicked) break;
   }
-  return clicked;
+  // 兜底：部分版本「本单元学习规则」弹窗类名不含 modal/dialog（或带随机哈希），按「我知道了」向上核对容器文案
+  const knowLabels = new Set(['我知道了', '知道了']);
+  const knowCandidates = [
+    ...doc.querySelectorAll('button, [role="button"], [class*="btn" i], a, span, div'),
+  ].filter(
+    (el) =>
+      isReallyVisible(el, win) &&
+      !(el as HTMLButtonElement).disabled &&
+      knowLabels.has(compactText(el)),
+  );
+  for (const candidate of knowCandidates) {
+    if (knowCandidates.some((other) => other !== candidate && candidate.contains(other))) {
+      continue;
+    }
+    let ancestor: Element | null = candidate.parentElement;
+    while (ancestor && ancestor !== doc.documentElement) {
+      if (isReallyVisible(ancestor, win) && isRulesPopupText(compactText(ancestor))) {
+        if (safeClick(candidate, win) || clickIfVisible(candidate, win)) {
+          return 1;
+        }
+        break;
+      }
+      ancestor = ancestor.parentElement;
+    }
+  }
+  return 0;
 }
 
 /**

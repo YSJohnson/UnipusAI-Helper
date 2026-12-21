@@ -4949,4 +4949,528 @@ describe('Edge v3 日志报错回归测试', () => {
       proto.getClientRects = origRects;
     }
   });
+
+  it('waits for ant-spin hydration on fill_blanks_group and skips as already_done when 重新作答 / answerPreview mounts', async () => {
+    const { win, doc } = createWindow(`
+      <div class="ant-spin-nested-loading">
+        <div class="ant-spin ant-spin-spinning" id="spin"></div>
+        <div class="ant-spin-container">
+          <div data-ipublish-question-group-type="fill_blanks_group" id="u5g493">
+            <div data-question-id="q1" data-ipublish-question-type="fill_blanks">
+              <div class="editor-content">
+                Utilize <span data-dig-empty-id="b1"><span class="digEmptyIndexIcon">(1)</span></span> now.
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    `);
+    const clock = fakeClock();
+    let polls = 0;
+    const ask = vi.fn(async () => 'should not be called');
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      aiClient: { enabled: true, ask },
+      answerProvider: null,
+      now: clock.now,
+      sleepFn: async (ms) => {
+        await clock.sleepFn(ms);
+        polls += 1;
+        if (polls === 2) {
+          doc.getElementById('spin')?.remove();
+          const blank = doc.querySelector('[data-dig-empty-id="b1"]')!;
+          blank.innerHTML =
+            '<span class="digEmptyIndexIcon">(1)</span>' +
+            '<span class="answerPreview_userAnswersView__x"><span class="answerPreview_userAnswersTxt__y">existing tech</span></span>';
+          const btn = doc.createElement('div');
+          btn.setAttribute('data-ipublish-event-type', 'question-submit');
+          btn.textContent = '重新作答';
+          doc.getElementById('u5g493')!.appendChild(btn);
+        }
+      },
+    });
+    const res = await orchestrator.solveV3InDocument({
+      doc,
+      win,
+      scope: new PublishTaskScope({}),
+      autoSubmit: false,
+      groupRenderTimeoutMs: 1000,
+    });
+    expect(res.outcome).toBe('already_done');
+    expect(ask).not.toHaveBeenCalled();
+  });
+
+  it('detects submitted group via answerPreview_userAnswersView and skips when group hydrates to submitted during official answer lookup', async () => {
+    const { win, doc } = createWindow(`
+      <div data-ipublish-question-group-type="fill_blanks_group" id="u5g496">
+        <div data-question-id="q1" data-ipublish-question-type="fill_blanks">
+          <div class="editor-content">
+            They function at <span data-dig-empty-id="b1"><span class="digEmptyIndexIcon">(1)</span></span>.
+          </div>
+        </div>
+      </div>
+    `);
+    const provider: AnswerProviderLike = {
+      enabled: true,
+      active: true,
+      answersFor: () => null,
+      peekAligned: () => null,
+      fetchGroupAnswers: async () => {
+        // 模拟官方答案请求期间，页面异步水合完成并切换为已提交回显态
+        const blank = doc.querySelector('[data-dig-empty-id="b1"]')!;
+        blank.innerHTML =
+          '<span class="digEmptyIndexIcon">(1)</span>' +
+          '<span class="answerPreview_userAnswersView__x"><span class="answerPreview_userAnswersTxt__y">low temperatures</span></span>';
+        return { node: 'u5g496', items: [{ children: [{ answers: ['low temperatures'] }] }] };
+      },
+    };
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      aiClient: { enabled: true, ask: async () => 'x' },
+      answerProvider: provider,
+      ...fakeClock(),
+    });
+    const res = await orchestrator.solveV3InDocument({
+      doc,
+      win,
+      scope: new PublishTaskScope({}),
+      autoSubmit: false,
+      groupRenderTimeoutMs: 0,
+    });
+    expect(res.outcome).toBe('already_done');
+  });
+
+  it('supports contenteditable="true" in translation_group while ignoring readonly editor-content stems', async () => {
+    const { win, doc } = createWindow(`
+      <div data-ipublish-question-group-type="translation_group" id="g-ce-trans">
+        <div data-question-id="qce" data-ipublish-question-type="translation">
+          <div class="editor-content" contenteditable="false" role="textbox">Translate: AI bias.</div>
+          <div id="ce-box" contenteditable="true" role="textbox"></div>
+        </div>
+      </div>
+    `);
+    const p = parser(win);
+    const qs = p.parseGroup(groupOf(doc, 'g-ce-trans'));
+    expect(qs).toHaveLength(1);
+    expect(qs[0].inputs?.map((el) => (el as Element).id)).toEqual(['ce-box']);
+    const exec = new PublishAnswerExecutor({ win });
+    expect(await exec.executeGroup(groupOf(doc, 'g-ce-trans'), qs, ['人工智能偏见。'])).toBe(true);
+    expect(doc.getElementById('ce-box')!.textContent).toBe('人工智能偏见。');
+  });
+
+  it('records late-mounted already-submitted group in empty-scope recovery instead of reporting 未找到可处理的题目组', async () => {
+    const { win, doc } = createWindow(`
+      <h2 data-lexical-node-anchor="bank-anchor" id="bank-anchor">Banked cloze</h2>
+      <div id="mount-point"></div>
+    `);
+    const clock = fakeClock();
+    let sleeps = 0;
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      aiClient: { enabled: true, ask: async () => 'x' },
+      answerProvider: null,
+      now: clock.now,
+      sleepFn: async (ms) => {
+        await clock.sleepFn(ms);
+        sleeps += 1;
+        if (sleeps === 1) {
+          doc.getElementById('mount-point')!.innerHTML = `
+            <div data-ipublish-question-group-type="fill_blanks_choice_group" id="g-late-bank">
+              <div data-ipublish-event-type="question-submit">重新作答</div>
+              <div data-question-id="qb1">done</div>
+            </div>
+          `;
+        }
+      },
+    });
+    const res = await orchestrator.solveV3InDocument({
+      doc,
+      win,
+      scope: new PublishTaskScope({ startAnchor: 'bank-anchor' }),
+      autoSubmit: false,
+    });
+    expect(res.outcome).toBe('already_done');
+  });
+
+  it('recognizes bare 本轮得分 100 (without colon or 分) after confirm click and finalizes 成绩提交', async () => {
+    const { win, doc } = createWindow(`
+      <div class="quiz-header">要求本轮得分 80 分及以上方可过关</div>
+      <div data-ipublish-question-group-type="single_choice_group" id="bare-g1">
+        <div data-question-id="bq1" data-ipublish-question-type="single_choice">
+          <div class="editor-content">Q1</div>
+          <div class="strongListView"><span class="strongItem">A</span><div class="editor-content">Alpha</div></div>
+        </div>
+      </div>
+      <button id="bare-submit">提交</button>
+      <div id="bare-modal"></div>
+      <div id="bare-result"></div>
+    `);
+    let scoreSubmitClicked = false;
+    doc.getElementById('bare-submit')!.addEventListener('click', () => {
+      // 模拟确认弹窗弹出后点击「确定」，页面渲染「本轮得分 100」（无冒号、无「分」）且旧「提交」按钮仍在 DOM 中
+      doc.getElementById('bare-modal')!.innerHTML =
+        '<div class="ant-modal" role="dialog"><div class="ant-modal-footer"><button id="bare-ok">确定</button></div></div>';
+      doc.getElementById('bare-ok')!.addEventListener('click', () => {
+        doc.getElementById('bare-modal')!.innerHTML = '';
+        doc.getElementById('bare-result')!.innerHTML =
+          '<div>本轮得分 100</div><button id="bare-score-submit">成绩提交</button>';
+        doc.getElementById('bare-score-submit')!.addEventListener('click', () => {
+          scoreSubmitClicked = true;
+          doc.getElementById('bare-result')!.innerHTML = '<div>最终得分 100</div>';
+        });
+      });
+    });
+
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      aiClient: { enabled: true, ask: async () => 'A' },
+      answerProvider: null,
+      ...fakeClock(),
+    });
+    const ok = await orchestrator.solvePublishQuizInDocument({
+      doc,
+      win,
+      quizDocument: doc,
+      publishQuiz: true,
+      confirmTimeoutMs: 500,
+      quizTimeoutMs: 1000,
+      quizPollMs: 20,
+    });
+    expect(ok).toBe(true);
+    expect(orchestrator.lastQuizOutcome).toBe('done');
+    expect(scoreSubmitClicked).toBe(true);
+  });
+
+  it('does not click off-left 下一题 before clicking a right-aligned 提交 button inside the viewport', async () => {
+    const { win, doc } = createWindow(`
+      <div data-ipublish-question-group-type="single_choice_group" id="ra-g1">
+        <div data-question-id="raq1" data-ipublish-question-type="single_choice">
+          <div class="editor-content">Last slide</div>
+          <div class="strongListView"><span class="strongItem">A</span><div class="editor-content">Yes</div></div>
+        </div>
+      </div>
+      <button id="offleft-next">下一题</button>
+      <button id="right-submit">提交</button>
+      <div id="ra-result"></div>
+    `);
+    let offLeftNextClicks = 0;
+    let submitClicks = 0;
+    doc.getElementById('offleft-next')!.addEventListener('click', () => {
+      offLeftNextClicks += 1;
+    });
+    doc.getElementById('right-submit')!.addEventListener('click', () => {
+      submitClicks += 1;
+      doc.getElementById('ra-result')!.textContent = '本轮得分 100';
+    });
+
+    Object.defineProperty(win, 'innerWidth', { configurable: true, value: 1000 });
+    const proto = win.Element.prototype as unknown as {
+      getBoundingClientRect: () => DOMRect;
+      getClientRects: () => DOMRectList;
+    };
+    const origRect = proto.getBoundingClientRect;
+    const origRects = proto.getClientRects;
+    proto.getBoundingClientRect = function (this: Element) {
+      if (this.id === 'offleft-next') {
+        return { width: 80, height: 32, left: -400, top: 400, right: -320, bottom: 432 } as DOMRect;
+      }
+      if (this.id === 'right-submit') {
+        // 位于视口右半区（left = 820 >= vw * 0.5），但仍在视口内（< vw - 8）
+        return { width: 80, height: 32, left: 820, top: 400, right: 900, bottom: 432 } as DOMRect;
+      }
+      return { width: 800, height: 200, left: 20, top: 20, right: 820, bottom: 220 } as DOMRect;
+    };
+    proto.getClientRects = function () {
+      return [{ width: 80, height: 32 }] as unknown as DOMRectList;
+    };
+    try {
+      const orchestrator = new TaskOrchestrator({
+        config: config(),
+        win,
+        aiClient: { enabled: true, ask: async () => 'A' },
+        answerProvider: null,
+        ...fakeClock(),
+      });
+      const ok = await orchestrator.solvePublishQuizInDocument({
+        doc,
+        win,
+        quizDocument: doc,
+        publishQuiz: true,
+        confirmTimeoutMs: 500,
+        quizTimeoutMs: 1000,
+        quizPollMs: 20,
+      });
+      expect(ok).toBe(true);
+      expect(offLeftNextClicks).toBe(0);
+      expect(submitClicks).toBe(1);
+    } finally {
+      proto.getBoundingClientRect = origRect;
+      proto.getClientRects = origRects;
+    }
+  });
+
+  it('clicks i-button_default-container for quiz submit and treats quiz iframe closing as done', async () => {
+    const { win: outerWin, doc: outerDoc } = createWindow(`
+      <div data-lexical-node-type="quiz-paper-link">Start Quiz</div>
+      <iframe id="quiz-frame" src="https://ucontent.unipus.cn/learner/testing/paper1"></iframe>
+    `);
+    const { win: innerWin, doc: innerDoc } = createWindow(`
+      <div data-ipublish-question-group-type="single_choice_group" id="close-g1">
+        <div data-question-id="clq1" data-ipublish-question-type="single_choice">
+          <div class="editor-content">Q1</div>
+          <div class="strongListView"><span class="strongItem">A</span><div class="editor-content">Yes</div></div>
+        </div>
+      </div>
+      <div id="submit-wrap" class="i-button_default-container__cnPj6">
+        <span class="i-button_btn-text__jiMYT">提交</span>
+      </div>
+    `);
+    const iframe = outerDoc.getElementById('quiz-frame') as HTMLIFrameElement;
+    Object.defineProperty(iframe, 'contentDocument', { configurable: true, get: () => innerDoc });
+    Object.defineProperty(iframe, 'contentWindow', { configurable: true, get: () => innerWin });
+
+    let clickedTargetId = '';
+    innerDoc.getElementById('submit-wrap')!.addEventListener('click', (ev) => {
+      clickedTargetId = (ev.target as Element)?.id ?? '';
+      // 模拟点击「提交」后测验 iframe 正常关闭（从外层移除）
+      iframe.remove();
+    });
+
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win: outerWin,
+      doc: outerDoc,
+      aiClient: { enabled: true, ask: async () => 'A' },
+      answerProvider: null,
+      ...fakeClock(),
+    });
+    const ok = await orchestrator.solvePublishQuizInDocument({
+      doc: outerDoc,
+      win: outerWin,
+      confirmTimeoutMs: 500,
+      quizTimeoutMs: 1000,
+      quizPollMs: 20,
+    });
+    expect(ok).toBe(true);
+    expect(orchestrator.lastQuizOutcome).toBe('done');
+    expect(clickedTargetId).toBe('submit-wrap');
+  });
+
+  it('scrolls unmounted question-block in empty scope to trigger lazy group mount', async () => {
+    const { win, doc } = createWindow(`
+      <h3 data-lexical-node-anchor="wb-anchor" id="wb-anchor">Word building</h3>
+      <p>Long tutorial content...</p>
+      <div data-lexical-node-type="question-block" id="lazy-qb"></div>
+    `);
+    let blockScrolled = false;
+    const qb = doc.getElementById('lazy-qb')!;
+    qb.scrollIntoView = () => {
+      blockScrolled = true;
+      qb.innerHTML = `
+        <div data-ipublish-question-group-type="translation_group" id="g-lazy-tr">
+          <div data-ipublish-event-type="question-submit">重新作答</div>
+          <div data-question-id="qt1">done</div>
+        </div>
+      `;
+    };
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      doc,
+      aiClient: { enabled: true, ask: async () => 'x' },
+      answerProvider: null,
+      ...fakeClock(),
+    });
+    const res = await orchestrator.solveV3InDocument({
+      doc,
+      win,
+      scope: new PublishTaskScope({ startAnchor: 'wb-anchor' }),
+      autoSubmit: false,
+    });
+    expect(blockScrolled).toBe(true);
+    expect(res.outcome).toBe('already_done');
+  });
+
+  it('retries missed carousel quiz group without extra AI calls when 问题 progress is incomplete and submit is disabled', async () => {
+    const { win, doc } = createWindow(`
+      <div id="prog">第 1 轮 问题 0 / 2</div>
+      <div data-ipublish-question-group-type="single_choice_group" id="miss-g1">
+        <div data-question-id="mq1" data-ipublish-question-type="single_choice">
+          <div class="editor-content">Q1</div>
+          <div class="strongListView"><span id="opt-m1" class="strongItem">A</span><div class="editor-content">One</div></div>
+        </div>
+      </div>
+      <div data-ipublish-question-group-type="single_choice_group" id="miss-g2">
+        <div data-question-id="mq2" data-ipublish-question-type="single_choice">
+          <div class="editor-content">Q2</div>
+          <div class="strongListView"><span id="opt-m2" class="strongItem">A</span><div class="editor-content">Two</div></div>
+        </div>
+      </div>
+      <div id="miss-submit" class="i-button_default-container__x i-button_disabled__y">
+        <span class="i-button_btn-text__z">提交</span>
+      </div>
+      <div id="miss-result"></div>
+    `);
+    let q1Clicks = 0;
+    let q2Selected = false;
+    let q1Selected = false;
+    const syncProgress = (): void => {
+      const done = (q1Selected ? 1 : 0) + (q2Selected ? 1 : 0);
+      doc.getElementById('prog')!.textContent = `第 1 轮 问题 ${done} / 2`;
+      if (done === 2) {
+        doc.getElementById('miss-submit')!.className = 'i-button_default-container__x';
+      }
+    };
+    doc.getElementById('opt-m1')!.addEventListener('click', () => {
+      q1Clicks += 1;
+      // 首次点击模拟轮播过渡期丢点击；第二次补答正常选中
+      if (q1Clicks >= 2) {
+        q1Selected = true;
+        doc.getElementById('opt-m1')!.classList.add('selected');
+      }
+      syncProgress();
+    });
+    doc.getElementById('opt-m2')!.addEventListener('click', () => {
+      q2Selected = true;
+      doc.getElementById('opt-m2')!.classList.add('selected');
+      syncProgress();
+    });
+    doc.getElementById('miss-submit')!.addEventListener('click', () => {
+      if (!doc.getElementById('miss-submit')!.className.includes('disabled')) {
+        doc.getElementById('miss-result')!.textContent = '本轮得分 100';
+      }
+    });
+
+    const ask = vi.fn(async () => 'A');
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      doc,
+      aiClient: { enabled: true, ask },
+      answerProvider: null,
+      ...fakeClock(),
+    });
+    const ok = await orchestrator.solvePublishQuizInDocument({
+      doc,
+      win,
+      quizDocument: doc,
+      publishQuiz: true,
+      confirmTimeoutMs: 500,
+      quizTimeoutMs: 1000,
+      quizPollMs: 20,
+    });
+    expect(ok).toBe(true);
+    expect(ask).toHaveBeenCalledTimes(2);
+    expect(q1Clicks).toBe(2);
+  });
+
+  it('clicks 下一题 to advance from 问题 4/5 to 问题 5/5 when all groups are selected but 提交 is still disabled', async () => {
+    const { win, doc } = createWindow(`
+      <div id="slide-prog">第 2 轮 问题4 / 5</div>
+      <div data-ipublish-question-group-type="single_choice_group" id="sl-g1">
+        <div data-question-id="slq1" data-ipublish-question-type="single_choice">
+          <div class="editor-content">Q1</div>
+          <div class="strongListView"><span id="sl-opt1" class="strongItem">A</span><div class="editor-content">Yes</div></div>
+        </div>
+      </div>
+      <div id="sl-next" class="i-button_default-container__x"><span class="i-button_btn-text__z">下一题</span></div>
+      <div id="sl-submit" class="i-button_default-container__x i-button_disabled__y"><span class="i-button_btn-text__z">提交</span></div>
+      <div id="sl-result"></div>
+    `);
+    let nextClicks = 0;
+    doc.getElementById('sl-opt1')!.addEventListener('click', () => {
+      doc.getElementById('sl-opt1')!.classList.add('selected');
+    });
+    doc.getElementById('sl-next')!.addEventListener('click', () => {
+      nextClicks += 1;
+      doc.getElementById('slide-prog')!.textContent = '第 2 轮 问题5 / 5';
+      doc.getElementById('sl-submit')!.className = 'i-button_default-container__x';
+    });
+    doc.getElementById('sl-submit')!.addEventListener('click', () => {
+      if (!doc.getElementById('sl-submit')!.className.includes('disabled')) {
+        doc.getElementById('sl-result')!.textContent = '本轮得分 100';
+      }
+    });
+
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      doc,
+      aiClient: { enabled: true, ask: async () => 'A' },
+      answerProvider: null,
+      ...fakeClock(),
+    });
+    const ok = await orchestrator.solvePublishQuizInDocument({
+      doc,
+      win,
+      quizDocument: doc,
+      publishQuiz: true,
+      confirmTimeoutMs: 500,
+      quizTimeoutMs: 1000,
+      quizPollMs: 20,
+    });
+    expect(ok).toBe(true);
+    expect(nextClicks).toBe(1);
+    expect(orchestrator.lastQuizOutcome).toBe('done');
+  });
+
+  it('does not falsely treat newly opened quiz iframe without link paper-id as closed, and clicks 成绩提交', async () => {
+    const { win: outerWin, doc: outerDoc } = createWindow(`
+      <div data-lexical-node-type="quiz-paper-link" id="anon-link">
+        <div class="decorator_coverContainer__x">Start</div>
+      </div>
+    `);
+    const { win: innerWin, doc: innerDoc } = createWindow(`
+      <div id="r-head">第 1 轮 问题 0 / 1</div>
+      <div data-ipublish-question-group-type="single_choice_group" id="anon-g1">
+        <div data-question-id="aq1" data-ipublish-question-type="single_choice">
+          <div class="editor-content">Q1</div>
+          <div class="strongListView"><span id="aopt1" class="strongItem">A</span><div class="editor-content">Yes</div></div>
+        </div>
+      </div>
+      <div id="asubmit" class="i-button_default-container__x"><span class="i-button_btn-text__z">提交</span></div>
+      <div id="aresult"></div>
+    `);
+    let scoreSubmitClicked = false;
+    outerDoc.querySelector('.decorator_coverContainer__x')!.addEventListener('click', () => {
+      if (outerDoc.getElementById('late-quiz-frame')) return;
+      const iframe = outerDoc.createElement('iframe');
+      iframe.id = 'late-quiz-frame';
+      iframe.setAttribute('src', 'https://ucontent.unipus.cn/learner/testing/anon-paper');
+      Object.defineProperty(iframe, 'contentDocument', { configurable: true, get: () => innerDoc });
+      Object.defineProperty(iframe, 'contentWindow', { configurable: true, get: () => innerWin });
+      outerDoc.body.appendChild(iframe);
+    });
+    innerDoc.getElementById('asubmit')!.addEventListener('click', () => {
+      innerDoc.getElementById('asubmit')!.style.display = 'none';
+      innerDoc.getElementById('aresult')!.innerHTML =
+        '<div>本轮得分 100</div><div id="ascore-btn" class="i-button_default-container__x"><span>成绩提交</span></div>';
+      innerDoc.getElementById('ascore-btn')!.addEventListener('click', () => {
+        scoreSubmitClicked = true;
+        innerDoc.getElementById('aresult')!.innerHTML = '<div>最终得分 100</div>';
+      });
+    });
+
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win: outerWin,
+      doc: outerDoc,
+      aiClient: { enabled: true, ask: async () => 'A' },
+      answerProvider: null,
+      ...fakeClock(),
+    });
+    const ok = await orchestrator.solvePublishQuizInDocument({
+      doc: outerDoc,
+      win: outerWin,
+      confirmTimeoutMs: 500,
+      quizTimeoutMs: 1000,
+      quizPollMs: 20,
+    });
+    expect(ok).toBe(true);
+    expect(scoreSubmitClicked).toBe(true);
+  });
 });

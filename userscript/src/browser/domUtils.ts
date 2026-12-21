@@ -219,8 +219,12 @@ export function safeClick(el: Element | null | undefined, win?: Window | null): 
     dispatchMouse(el, resolved, type, point);
   }
   try {
-    (el as HTMLElement).click?.();
-    return true;
+    const htmlEl = el as HTMLElement;
+    if (typeof htmlEl.click === 'function') {
+      htmlEl.click();
+      return true;
+    }
+    return dispatchMouse(el, resolved, 'click', point);
   } catch {
     return false;
   }

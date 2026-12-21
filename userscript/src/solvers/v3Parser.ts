@@ -430,13 +430,20 @@ export class PublishQuestionParser {
     });
     if (hasSubmittedStatusNode) return true;
     // 无待提交按钮且题组标题已显示明确数值分数（如「得分：100 分」，常见于已锁定的判分题组）
-    return [...element.querySelectorAll('[class*="title-content"], [class*="titleContent"]')].some(
-      (title) => {
-        if (title.closest(QUESTION_NODE_SELECTOR)) return false;
-        if (!this._isVisibleWithin(title, element)) return false;
-        return /得分\s*[：:]\s*\d+(?:\.\d+)?\s*分/.test(textOf(title));
-      },
-    );
+    const hasHeaderScore = [
+      ...element.querySelectorAll('[class*="title-content"], [class*="titleContent"]'),
+    ].some((title) => {
+      if (title.closest(QUESTION_NODE_SELECTOR)) return false;
+      if (!this._isVisibleWithin(title, element)) return false;
+      return /得分\s*[：:]\s*\d+(?:\.\d+)?\s*分/.test(textOf(title));
+    });
+    if (hasHeaderScore) return true;
+    // 无待提交按钮且已渲染提交后的作答回显节点（answerPreview_userAnswersView / answerPreview_userAnswersTxt）
+    return [
+      ...element.querySelectorAll(
+        '[class*="answerPreview_userAnswersView"], [class*="answerPreview_userAnswersTxt"]',
+      ),
+    ].some((el) => this._isVisibleWithin(el, element));
   }
 
   /**
@@ -1126,6 +1133,18 @@ export class PublishQuestionParser {
       let rawFields = queryAll(node, 'textarea, input:not([type="hidden"])', this.win);
       if (!rawFields.length && !perNode && node !== group.element) {
         rawFields = queryAll(group.element, 'textarea, input:not([type="hidden"])', this.win);
+      }
+      if (!rawFields.length) {
+        // 兜底：部分新版翻译/简答题使用显式 contenteditable="true" 富文本编辑框（排除只读题干 contenteditable="false"）
+        const editableScope = !perNode && node !== group.element ? [node, group.element] : [node];
+        for (const root of editableScope) {
+          rawFields = queryAll(
+            root,
+            '[contenteditable="true"]:not([aria-readonly="true"])',
+            this.win,
+          ).filter((el) => !el.closest('[class*="q-answer-and-analysis"]'));
+          if (rawFields.length) break;
+        }
       }
       const filtered = rawFields.filter((field) => attr(field, 'placeholder') !== '请输入');
       // 对齐 Python `_answer_textareas`：`return answer_areas or areas`，

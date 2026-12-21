@@ -1168,11 +1168,19 @@ export class PublishAnswerExecutor {
     const filteredFallback = rawFallback.filter(
       (field) => attr(field, 'placeholder') !== '请输入',
     );
-    const fields = declaredFields.length
+    const nativeFields = declaredFields.length
       ? declaredFields
       : filteredFallback.length
         ? filteredFallback
         : rawFallback;
+    const editableFields = nativeFields.length
+      ? []
+      : declared.filter(
+          (el) =>
+            el.getAttribute('contenteditable') === 'true' &&
+            el.getAttribute('aria-readonly') !== 'true',
+        );
+    const fields: Array<Element> = nativeFields.length ? nativeFields : editableFields;
     if (!fields.length) return false;
     const count = fields.length;
     const numbered = extractAnswerByNumber(answer, question.number);
@@ -1189,7 +1197,25 @@ export class PublishAnswerExecutor {
     if (values.length !== count || values.some((value) => !value.trim())) return false;
     for (let index = 0; index < fields.length; index += 1) {
       if (signal?.aborted) return false;
-      if (!fillTextInputVerified(fields[index], values[index], this.win)) return false;
+      const targetField = fields[index];
+      if (targetField.tagName === 'INPUT' || targetField.tagName === 'TEXTAREA') {
+        if (
+          !fillTextInputVerified(
+            targetField as HTMLInputElement | HTMLTextAreaElement,
+            values[index],
+            this.win,
+          )
+        ) {
+          return false;
+        }
+      } else {
+        const written = setReactInputValue(
+          targetField as unknown as HTMLInputElement,
+          values[index],
+          this.win,
+        );
+        if (cleanText(written) !== cleanText(values[index])) return false;
+      }
     }
     return true;
   }
@@ -1707,9 +1733,12 @@ export class PublishAnswerExecutor {
     if (typeof question.prep_seconds === 'number' && question.prep_seconds > 0) {
       return question.prep_seconds;
     }
-    const text = textOf(groupEl.querySelector('[class*="i-record-count-down_title-wrapper"]'));
-    const match = /准备时长\s*(\d{2})\s*:\s*(\d{2})/.exec(text);
-    return match ? Number(match[1]) * 60 + Number(match[2]) : 0;
+    for (const box of groupEl.querySelectorAll('[class*="i-record-count-down_title-wrapper"]')) {
+      const compact = textOf(box).replace(/\s+/g, '');
+      const match = /准备时长(\d{2}):(\d{2})/.exec(compact);
+      if (match) return Number(match[1]) * 60 + Number(match[2]);
+    }
+    return 0;
   }
 
   private _recordButton(root: Element | null): Element | null {
@@ -1845,7 +1874,12 @@ export class PublishAnswerExecutor {
       .map((item) => String(item.url ?? ''))
       .filter(Boolean);
     const answer = question.speaking_intent === 'answer';
-    if (question.speaking_intent === 'unknown' || (answer && !scriptAnswer?.trim())) return false;
+    if (question.speaking_intent === 'unknown' || (answer && !scriptAnswer?.trim())) {
+      this.log(
+        `  v3 录音题意图或口语稿缺失（intent=${String(question.speaking_intent ?? '')}，scriptLen=${String(scriptAnswer ?? '').trim().length}）`,
+      );
+      return false;
+    }
     const audioUrls = answer ? [] : (itemUrls.length || question.speaking_intent === 'read' ? itemUrls : sampleUrls);
     await this._playSample(audioUrls, signal);
 
@@ -1881,9 +1915,15 @@ export class PublishAnswerExecutor {
     liveNode = this._resolveLiveRecordNode(liveGroup, question) ?? liveNode;
     const prep = this._prepSeconds(liveGroup, question);
     const initialButton = this._recordButton(liveNode);
-    if (!initialButton) return false;
+    if (!initialButton) {
+      this.log('  v3 录音题未找到录音按钮');
+      return false;
+    }
     const mic = virtualMicOf(win);
-    if (!mic) return false;
+    if (!mic) {
+      this.log('  v3 录音题虚拟麦克风不可用');
+      return false;
+    }
     const beforeCalls = mic.calls;
     const beforeUploaded = new Set(
       [...liveGroup.querySelectorAll('audio[src]')]
@@ -1895,7 +1935,10 @@ export class PublishAnswerExecutor {
       const limit = recordingLimit(liveNode ?? liveGroup, '') ?? recordingLimit(liveGroup, question.directions ?? '');
       const maxSeconds = answer && limit ? Math.max(1, Math.min(105, limit - 1.8)) : 105;
       const loaded = await loadAudioIntoVirtualMic(win, bytes, prep + 0.8, synthesized ? maxSeconds : 0);
-      if (!loaded.ok) return false;
+      if (!loaded.ok) {
+        this.log(`  v3 虚拟麦克风加载音频失败：${loaded.error ?? '未知原因'}`);
+        return false;
+      }
       const clip = loaded.dur ?? 0;
       const source = synthesized ? (scriptAnswer ? `AI 写稿 + TTS（${scriptAnswer.split(/\s+/).length} 词）` : '原文朗读 + TTS') : '原声';
       this.log(`  v3 录音来源：${source}，音频 ${(loaded.srcDur ?? clip - prep - 0.8).toFixed(1)} 秒${limit ? `，录音上限 ${limit} 秒` : ''}`);
@@ -1904,26 +1947,81 @@ export class PublishAnswerExecutor {
       const startButton =
         (initialButton.isConnected ? initialButton : this._recordButton(liveNode)) ??
         initialButton;
-      safeClick(startButton, win) || jsMouseClick(startButton, win);
+      const clickRecordTrigger = (btn: Element): void => {
+        // 模拟真实鼠标点中图标中心：避开无 .click() 的内层 <svg>，优先命中有冒泡点击能力的 button / img / 外层容器
+        const inner = btn.querySelector('button, img, [class*="recording-wrapper"]');
+        const target = inner && isReallyVisible(inner, win) ? inner : btn;
+        safeClick(target, win) || jsMouseClick(target, win);
+      };
+      clickRecordTrigger(startButton);
+      let fallbackClicked = false;
+      const clickAt = this._now();
       const started = await this._waitUntil(
-        () => mic.calls > beforeCalls,
+        () => {
+          if (mic.calls > beforeCalls) return true;
+          if (!fallbackClicked && this._now() - clickAt >= 1500) {
+            fallbackClicked = true;
+            liveGroup = this._resolveLiveRecordGroup(liveGroup, sig, targetId);
+            liveNode = this._resolveLiveRecordNode(liveGroup, question) ?? liveNode;
+            const area =
+              liveNode?.querySelector('[class*="i-oral-reply_oral-block-view-oral"]') ??
+              liveGroup.querySelector('[class*="i-oral-reply_oral-block-view-oral"]');
+            const labelEl = area?.querySelector('[class*="text-record"]');
+            const labelText = textOf(labelEl ?? area);
+            if (area && /点击开始|开始录音|点击录音/.test(labelText)) {
+              const alt = labelEl && isReallyVisible(labelEl, win) ? labelEl : area;
+              safeClick(alt, win) || jsMouseClick(alt, win);
+            }
+          }
+          return false;
+        },
         (prep + 15) * 1000,
         100,
         signal,
       );
-      if (!started) return false;
+      if (!started) {
+        const recordView =
+          liveNode?.querySelector('[class*="record-view"], [class*="oral-block-view"]') ?? liveNode;
+        const uiState = textOf(recordView).slice(0, 80);
+        const doc = liveGroup.ownerDocument;
+        const noticeText = doc
+          ? [...doc.querySelectorAll('.ant-message-notice, .ant-modal-body, [role="alert"]')]
+              .filter((el) => isReallyVisible(el, win))
+              .map((el) => textOf(el))
+              .filter(Boolean)
+              .join(' | ')
+              .slice(0, 100)
+          : '';
+        this.log(
+          `  v3 点击录音后未触发麦克风调用（等待 ${prep + 15}s 超时，calls=${mic.calls}/${beforeCalls}，btn=${startButton.tagName.toLowerCase()}.${String(startButton.getAttribute('class') ?? '').trim().split(/\s+/)[0] ?? ''}，状态="${uiState}"${noticeText ? `，提示="${noticeText}"` : ''}）`,
+        );
+        return false;
+      }
+      if (mic.ctx?.state === 'suspended') {
+        this.log('  v3 警告：AudioContext 处于 suspended，尝试再次 resume（建议保持页面有一次用户点击交互）');
+        try {
+          void mic.ctx.resume();
+        } catch {
+          // ignore
+        }
+      }
       await this._sleep(Math.max(0, clip + 1) * 1000);
       liveGroup = this._resolveLiveRecordGroup(liveGroup, sig, targetId);
       liveNode = this._resolveLiveRecordNode(liveGroup, question) ?? liveNode;
       const stopButton =
         this._recordButton(liveNode) ?? (initialButton.isConnected ? initialButton : null);
-      if (!stopButton) return false;
-      safeClick(stopButton, win) || jsMouseClick(stopButton, win);
+      if (!stopButton) {
+        this.log('  v3 录音结束时未找到停止按钮');
+        return false;
+      }
+      clickRecordTrigger(stopButton);
+      const stopAt = this._now();
+      let stopRetries = 0;
       const timeout = clamp(clip, 30, 120) * 1000;
-      return this._waitUntil(
+      const uploaded = await this._waitUntil(
         () => {
           liveGroup = this._resolveLiveRecordGroup(liveGroup, sig, targetId);
-          return [...liveGroup.querySelectorAll('audio[src]')].some((audio) => {
+          const hasAudio = [...liveGroup.querySelectorAll('audio[src]')].some((audio) => {
             const src = attr(audio, 'src');
             return (
               /^https?:\/\//i.test(src) &&
@@ -1932,11 +2030,48 @@ export class PublishAnswerExecutor {
               !beforeUploaded.has(src)
             );
           });
+          if (hasAudio) return true;
+          // 停录点击偶发未生效（仍停在录音中/点击结束）：在 3.5s / 8s 各补点一次停止触发区
+          const elapsed = this._now() - stopAt;
+          if ((stopRetries === 0 && elapsed >= 3500) || (stopRetries === 1 && elapsed >= 8000)) {
+            stopRetries += 1;
+            liveNode = this._resolveLiveRecordNode(liveGroup, question) ?? liveNode;
+            const area =
+              liveNode?.querySelector('[class*="i-oral-reply_oral-block-view-oral"]') ??
+              liveGroup.querySelector('[class*="i-oral-reply_oral-block-view-oral"]');
+            const areaText = textOf(area ?? liveNode);
+            if (/点击结束|结束录音|停止录音|录音中|完成录音/.test(areaText)) {
+              const retryBtn = this._recordButton(liveNode);
+              if (retryBtn) {
+                // 优先直接点外层 wave-wrapper / 内部 img，避免点到无监听器的兄弟文案 div「点击结束」
+                if (stopRetries === 1) {
+                  safeClick(retryBtn, win) || jsMouseClick(retryBtn, win);
+                } else {
+                  clickRecordTrigger(retryBtn);
+                }
+              } else if (area) {
+                safeClick(area, win) || jsMouseClick(area, win);
+              }
+            }
+          }
+          return false;
         },
         Math.min(timeout, this._recordTimeout),
         250,
         signal,
       );
+      if (!uploaded) {
+        const audios = [...liveGroup.querySelectorAll('audio[src]')].map((a) =>
+          attr(a, 'src').slice(0, 48),
+        );
+        const recordView =
+          liveNode?.querySelector('[class*="record-view"], [class*="oral-block-view"]') ?? liveNode;
+        const uiState = textOf(recordView).slice(0, 80);
+        this.log(
+          `  v3 录音停止后等待音频上传超时（audio数=${audios.length}，ctx=${mic.ctx?.state ?? 'none'}，状态="${uiState}"，样例=[${audios.slice(0, 2).join(', ')}]）`,
+        );
+      }
+      return uploaded;
     } finally {
       disarmVirtualMic(win);
     }
