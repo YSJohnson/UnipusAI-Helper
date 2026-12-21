@@ -261,6 +261,13 @@ describe('dist/unipus-ai-helper.user.js · UserScript Header', () => {
     expect(BUNDLE_CODE).toMatch(/^\/\/ @name\s+\S+/m);
     expect(BUNDLE_CODE.match(/^\/\/ @version\s+(\S+)\s*$/m)?.[1]).toBe(version);
     expect(BUNDLE_CODE).toMatch(/^\/\/ @run-at\s+document-start\s*$/m);
+    // 油猴脚本列表中的图标由内联 SVG Data URI 的 @icon 提供，避免外部图标失效导致列表留空。
+    const icons = headerUrls('icon');
+    expect(icons).toHaveLength(1);
+    expect(icons[0]).toMatch(/^data:image\/svg\+xml;base64,[A-Za-z0-9+/=]+$/);
+    const decodedSvg = Buffer.from(icons[0].slice('data:image/svg+xml;base64,'.length), 'base64').toString('utf8');
+    expect(decodedSvg).toContain('<svg');
+    expect(decodedSvg).toContain('</svg>');
   });
 
   it('matches every required host', () => {

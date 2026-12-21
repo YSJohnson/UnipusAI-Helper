@@ -11,6 +11,9 @@ const outFile = path.join(distDir, 'unipus-ai-helper.user.js');
 const readableOutFile = path.join(distDir, 'unipus-ai-helper.readable.user.js');
 
 const pkg = JSON.parse(await readFile(path.join(projectRoot, 'package.json'), 'utf8'));
+const faviconSvgPath = path.join(repoRoot, 'website', 'public', 'favicon.svg');
+const faviconSvg = (await readFile(faviconSvgPath, 'utf8')).replace(/>\s+</g, '><').trim();
+const appIconDataUri = `data:image/svg+xml;base64,${Buffer.from(faviconSvg, 'utf8').toString('base64')}`;
 
 const appVersion = pkg.version;
 
@@ -31,6 +34,7 @@ function buildBanner({ includeExternalUpdateUrls }) {
       '// @description  U 校园 AI 版自动化学习助手：支持双代播放器(course-v2/v3)、官方答案接口、OpenAI 兼容大模型、全题型自动作答、虚拟麦克风口语注入、学习时长模式与悬浮工作台。',
       '// @author       YSJohnson',
       '// @license      AGPL-3.0-or-later',
+      `// @icon         ${appIconDataUri}`,
       '// @homepageURL  https://github.com/YSJohnson/UnipusAI-Helper',
       '// @supportURL   https://github.com/YSJohnson/UnipusAI-Helper/issues',
       ...updateUrlLines,

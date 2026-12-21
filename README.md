@@ -288,6 +288,8 @@ bash scripts/UnipusAI-Helper.command
 
 [![Star History Chart](https://api.star-history.com/svg?repos=YSJohnson/UnipusAI-Helper&type=Date)](https://www.star-history.com/#YSJohnson/UnipusAI-Helper&Date)
 
+![访问量](https://api.visitorbadge.io/api/visitors?path=YSJohnson%2FUnipusAI-Helper&label=%E8%AE%BF%E9%97%AE%E9%87%8F&countColor=%23007AFF&style=flat)
+
 ---
 
 ## License
