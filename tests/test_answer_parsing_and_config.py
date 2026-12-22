@@ -89,6 +89,148 @@ class ConfigAndTokenTests(unittest.TestCase):
         self.assertEqual(json.loads(legacy_str), legacy_obj)
         self.assertEqual(m._parse_auth_token("not-a-jwt"), (None, None))
 
+    def test_login_prefers_configured_token_over_account_form(self):
+        bot = m.UCampusBot.__new__(m.UCampusBot)
+        bot.config = SimpleNamespace(
+            token_full="hdr.pay.sig", url="https://example.invalid/sso",
+            username="alice", password="pw",
+        )
+        bot.driver = MagicMock()
+        bot._shutdown_event = MagicMock()
+        bot._shutdown_event.is_set.return_value = False
+        bot.anti_anti_cheat = MagicMock()
+        bot._token_login = MagicMock(return_value=True)
+        bot._open_login_form = MagicMock(return_value=True)
+        bot._submit_login_form = MagicMock()
+
+        # 跳过登录成功后的两个可选公告弹窗等待
+        with patch.object(m, "WebDriverWait", side_effect=Exception("skip optional popups")), \
+                patch.object(m.gui_log_queue, "put"):
+            self.assertTrue(bot._login())
+
+        # 配了 Token 就先走 Token，成功时不再提交账号密码表单
+        bot._token_login.assert_called_once_with(None, "hdr.pay.sig")
+        bot._open_login_form.assert_not_called()
+        bot._submit_login_form.assert_not_called()
+        bot.anti_anti_cheat.assert_called_once_with(True)
+
+    def test_login_falls_back_to_account_form_when_token_fails(self):
+        bot = m.UCampusBot.__new__(m.UCampusBot)
+        bot.config = SimpleNamespace(
+            token_full="hdr.pay.sig", url="https://example.invalid/sso",
+            username="alice", password="pw",
+        )
+        bot.driver = MagicMock()
+        bot._shutdown_event = MagicMock()
+        bot._shutdown_event.is_set.return_value = False
+        bot.anti_anti_cheat = MagicMock()
+        bot._token_login = MagicMock(return_value=False)
+        bot._open_login_form = MagicMock(return_value=True)
+        bot._submit_login_form = MagicMock()
+
+        with patch.object(m, "WebDriverWait", side_effect=Exception("skip optional popups")), \
+                patch.object(m.gui_log_queue, "put"):
+            self.assertTrue(bot._login())
+
+        bot._token_login.assert_called_once()
+        bot._open_login_form.assert_called_once_with()
+        bot._submit_login_form.assert_called_once_with()
+        bot.anti_anti_cheat.assert_called_once_with(False)
+
+    def test_login_uses_account_form_when_token_missing(self):
+        bot = m.UCampusBot.__new__(m.UCampusBot)
+        bot.config = SimpleNamespace(
+            token_full="", url="https://example.invalid/sso",
+            username="alice", password="pw",
+        )
+        bot.driver = MagicMock()
+        bot._shutdown_event = MagicMock()
+        bot._shutdown_event.is_set.return_value = False
+        bot.anti_anti_cheat = MagicMock()
+        bot._token_login = MagicMock(return_value=False)
+        bot._open_login_form = MagicMock(return_value=True)
+        bot._submit_login_form = MagicMock()
+
+        with patch.object(m, "WebDriverWait", side_effect=Exception("skip optional popups")), \
+                patch.object(m.gui_log_queue, "put"):
+            self.assertTrue(bot._login())
+
+        bot._token_login.assert_not_called()
+        bot._open_login_form.assert_called_once_with()
+        bot._submit_login_form.assert_called_once_with()
+        bot.anti_anti_cheat.assert_called_once_with(False)
+
+    def test_login_waits_for_manual_login_when_nothing_configured(self):
+        bot = m.UCampusBot.__new__(m.UCampusBot)
+        bot.config = SimpleNamespace(token_full="", url="", username="", password="")
+        bot.driver = MagicMock()
+        bot._shutdown_event = MagicMock()
+        bot._shutdown_event.is_set.return_value = False
+        bot.anti_anti_cheat = MagicMock()
+        bot._manual_login_fallback = MagicMock(return_value=False)
+
+        with patch.object(m, "WebDriverWait", side_effect=Exception("skip optional popups")), \
+                patch.object(m.gui_log_queue, "put"):
+            self.assertFalse(bot._login())
+
+        bot._manual_login_fallback.assert_called_once()
+        bot.anti_anti_cheat.assert_not_called()
+
+    def test_submit_login_form_requires_login_button(self):
+        bot = m.UCampusBot.__new__(m.UCampusBot)
+        bot.config = SimpleNamespace(username="alice", password="pw")
+        bot.driver = MagicMock()
+        bot.driver.find_element.return_value = MagicMock()
+
+        with patch.object(m, "WebDriverWait") as wait_cls, \
+                patch.object(m.gui_log_queue, "put"):
+            wait_cls.return_value.until.return_value = MagicMock(is_selected=lambda: True)
+            with self.assertRaises(RuntimeError):
+                bot._submit_login_form()
+
+    def test_token_auth_writes_cookie_then_localstorage_on_ucloud_origin(self):
+        bot = m.UCampusBot.__new__(m.UCampusBot)
+        bot.config = SimpleNamespace(token_full="hdr.pay.sig")
+        bot.driver = MagicMock()
+        bot._sync_auth_state = MagicMock(return_value={"source": "configured"})
+
+        with patch.object(m, "WebDriverWait") as wait_cls:
+            wait_cls.return_value.until.side_effect = [True]
+            self.assertTrue(bot._token_login(None, "hdr.pay.sig"))
+
+        # Cookie 必须先落到 .unipus.cn，localStorage 只能在 ucloud 源写入
+        bot.driver.add_cookie.assert_called_once()
+        cookie = bot.driver.add_cookie.call_args.args[0]
+        self.assertEqual((cookie["name"], cookie["domain"]), ("jwt", ".unipus.cn"))
+        urls = [call.args[0] for call in bot.driver.get.call_args_list]
+        self.assertEqual(urls, [m.UCLOUD_HOME_URL, m.UCLOUD_HOME_URL])
+        self.assertEqual(bot._sync_auth_state.call_count, 1)
+
+    def test_token_login_restores_previous_session_when_home_never_ready(self):
+        bot = m.UCampusBot.__new__(m.UCampusBot)
+        bot.config = SimpleNamespace(token_full="hdr.pay.sig")
+        bot.driver = MagicMock()
+        bot.driver.get_cookie.return_value = {}
+        bot._sync_auth_state = MagicMock(return_value={"source": "configured"})
+
+        with patch.object(m, "WebDriverWait") as wait_cls, \
+                patch.object(m.gui_log_queue, "put"):
+            wait_cls.return_value.until.side_effect = [
+                m.TimeoutException("home not ready"),
+                m.TimeoutException("home not ready"),
+            ]
+            self.assertFalse(bot._token_login(None, "hdr.pay.sig"))
+
+        # 失败要退回登录页，并把原来没有 Cookie 的状态还原（清掉注入的 jwt）
+        bot.driver.delete_cookie.assert_called_once_with("jwt")
+
+    def test_config_editor_keeps_account_required_and_token_optional(self):
+        qml_path = Path(m.__file__).resolve().parent / "unipus_helper" / "qml" / "ConfigEditor.qml"
+        content = qml_path.read_text(encoding="utf-8")
+        self.assertIn("Token（优先登录）", content)
+        self.assertIn("账号 *", content)
+        self.assertLess(content.index('{ key: "username"'), content.index("id: tokenInput"))
+
 
 class AnswerExecutorParsingTests(unittest.TestCase):
     def setUp(self):
@@ -255,6 +397,28 @@ class AnswerExecutorParsingTests(unittest.TestCase):
             ex._match_to_option("having something to do with", ["have ... to do with"], True),
             "having something to do with",
         )
+
+    def test_strip_markdown_emphasis_from_text_answer(self):
+        # 纯文本 textarea 不能渲染 Markdown：加粗/斜体/代码/标题标记必须还原为正文
+        raw = ('简答题: 1. **"Top Methods to Help Tomasz Improve His English Fast"**\n\n'
+               '**Introduction**\n- Tomasz wants *fast* progress.\n- Use `apps` and **media**.\n\n'
+               '## Method 1\n> quoted line\n2. 14.5 million / 9:30 / 16:9 / 99%')
+        out = m.AnswerExecutor._strip_text_markdown(raw)
+        self.assertNotIn('**', out)
+        self.assertNotIn('*fast*', out)
+        self.assertNotIn('`', out)
+        self.assertNotIn('##', out)
+        self.assertNotIn('> ', out)
+        self.assertIn('"Top Methods to Help Tomasz Improve His English Fast"', out)
+        self.assertIn('Introduction', out)
+        self.assertIn('Tomasz wants fast progress.', out)
+        self.assertIn('Use apps and media.', out)
+        self.assertIn('Method 1', out)
+        self.assertIn('quoted line', out)
+        # 小数/时钟/比例/百分号不能被误伤
+        self.assertIn('14.5 million / 9:30 / 16:9 / 99%', out)
+        self.assertEqual(m.AnswerExecutor._strip_text_markdown(''), '')
+        self.assertEqual(m.AnswerExecutor._strip_text_markdown('plain answer'), 'plain answer')
 
 
 class PromptNumberingFormatTests(unittest.TestCase):

@@ -155,6 +155,9 @@ class TaskCompletionTests(QuietTests):
         executor.RECORD_LEAD_PAD = 0.8
         executor.RECORD_RETRY_PAD = 1.3
         executor.RECORD_MIN_SCORE = 60
+        executor.RECORD_MAX_SECONDS = 105.0
+        executor.RECORD_SCORE_SETTLE = 0.0
+        executor._record_score_seen = {}
         executor._download_record_audio.return_value = b'video'
         executor._wait_record_finish.return_value = {'score': 92}
         driver.execute_async_script.return_value = {'ok': True, 'dur': 5.8}
@@ -163,6 +166,41 @@ class TaskCompletionTests(QuietTests):
         executor._download_record_audio.assert_called_once_with(url)
         executor._speech_audio.assert_not_called()
         driver.execute_async_script.assert_called_once_with(m.RECORD_MIC_JS, 'dmlkZW8=', 0.8, 0.0, cue)
+
+    def test_record_item_with_visible_score_is_not_rerecorded(self):
+        # 平台已经把分数存下来的行：再录一次会把成绩冲掉，必须直接沿用。
+        executor = MagicMock(spec=m.AnswerExecutor)
+        executor.RECORD_MIN_SCORE = 60
+        executor.RECORD_SCORE_SETTLE = 0.0
+        executor.RECORD_SAVE_CONFIRM = 0.0
+        executor._record_score_seen = {}
+        executor._row_state.return_value = {'score': 88, 'uploaded': 1}
+        question = m.Question(1, 'Dub', m.QuestionType.RECORD, None,
+                              record_items=[{'url': 'https://a.test/v.mp4', 'text': 'hi'}])
+        self.assertTrue(m.AnswerExecutor._record_one_item(executor, question, 0))
+        executor._download_record_audio.assert_not_called()
+        executor._remember_score.assert_called_once_with(0, 88)
+
+    def test_vanished_score_is_rerecorded_once(self):
+        # 出了分又消失、且没有上传回执：补录一次，替用户把手动的重复做掉。
+        executor = MagicMock(spec=m.AnswerExecutor)
+        executor.driver = MagicMock()
+        executor.driver.execute_async_script.return_value = {'ok': True}
+        executor.RECORD_SCORE_SETTLE = 0.0
+        executor._record_score_seen = {}
+        executor._record_row_baseline = {}
+        executor._latch_score.side_effect = lambda idx: 90
+        executor._row_evidence.return_value = False
+        executor._row_state.return_value = {}
+        executor._record_speech_texts.return_value = ['']
+        calls = []
+        executor._record_one_item.side_effect = (
+            lambda q, i, texts=None, force=False: calls.append((i, force)) or True)
+        question = m.Question(1, 'Dub', m.QuestionType.RECORD, None,
+                              record_items=[{'url': 'https://a.test/v.mp4', 'text': 'hi'}])
+        with patch.object(m.time, 'sleep', return_value=None):
+            self.assertTrue(m.AnswerExecutor._answer_record(executor, question, ''))
+        self.assertIn((0, True), calls)
 
     def test_incomplete_parse_prevents_answering_and_submission(self):
         solver = solver_stub()
@@ -234,7 +272,7 @@ class TaskCompletionTests(QuietTests):
                 self.assertTrue(solver.processed_hashes)
                 self.assertEqual(solver._last_tab_outcome, 'done')
 
-    def test_display_only_sample_page_is_classified_as_skipped(self):
+    def test_display_only_sample_page_is_completed(self):
         parser = m.QuestionParser(MagicMock())
         parser._is_discussion_board_page = lambda: False
         sample_container = MagicMock()
@@ -251,16 +289,79 @@ class TaskCompletionTests(QuietTests):
         solver = solver_stub()
         solver.parser = parser
         solver._page_needs_answer.return_value = False
-        self.assertFalse(self.process(solver))
-        self.assertEqual(solver._last_tab_outcome, 'skipped')
-        self.assertFalse(solver.processed_hashes)
+        solver.presentation_dwell_seconds = 0
+        # Learning objectives / Wrapping up 这类纯展示页无作答控件：先停留让平台
+        # 记账（这里把停留设为 0），再按平台行状态收尾。
+        self.assertTrue(self.process(solver))
+        self.assertEqual(solver._last_tab_outcome, 'done')
+        self.assertTrue(solver.processed_hashes)
 
-        solver._process_tab_with_accumulation.return_value = False
+        solver._process_tab_with_accumulation.return_value = True
         solver._get_level1_tabs.return_value = [{'title': 'Sample', 'element': object()}]
         with patch.object(m.WebDriverHelper, 'safe_click', return_value=True):
             status = m.AISolver._process_selected_tab(
                 solver, {'l1_idx': 0, 'l2_idx': -1, 'l1_title': 'Sample'}, 0, 1, 'Ch', 'url')
-        self.assertEqual(status, 'skipped_no_answer')
+        self.assertEqual(status, 'done')
+
+    def test_talk_with_ai_titles_are_recognized(self):
+        from unipus_helper.skip_rules import is_talk_with_ai_title
+        for text in ('Talk with AI', 'TALK TO AI', 'talk-with-ai', 'Talk with A.I.',
+                     '[必修] · Unit 1 · Talk with AI · 未开始 · 计分'):
+            self.assertTrue(is_talk_with_ai_title(text), text)
+        for text in ('Talk with Air', 'Talk about AI in class', 'My Voice', '', None,
+                     'passage ' * 40 + 'talk with ai'):
+            self.assertFalse(is_talk_with_ai_title(text), text)
+
+    def test_talk_with_ai_task_is_not_selectable(self):
+        from unipus_helper.task_grading import selectable_task
+        self.assertFalse(selectable_task({'l1_title': 'Talk with AI', 'is_scored': True}))
+        self.assertTrue(selectable_task({'l1_title': 'Viewing China', 'is_scored': True}))
+
+    def test_talk_with_ai_task_is_skipped_without_opening(self):
+        solver = solver_stub()
+        tab = {'l1_idx': 0, 'l2_idx': -1, 'l1_title': 'Talk with AI',
+               'display': '[必修] · Unit 1 · Talk with AI · 未开始 · 计分', 'status': 'todo'}
+        status = m.AISolver._process_selected_tab(
+            solver, tab, 0, 1, 'Unit 1', 'https://example.test/home')
+        self.assertEqual(status, 'skipped_talk_with_ai')
+        solver.driver.get.assert_not_called()
+
+    def test_batch_marks_talk_with_ai_task_skipped(self):
+        solver = solver_stub()
+        solver.driver.current_url = 'https://example.test/course'
+        solver._process_selected_tab.side_effect = (
+            lambda *args, **kwargs: m.AISolver._process_selected_tab(solver, *args, **kwargs))
+        solver._ensure_active_window.return_value = True
+        tab = {'id': 'task-0', 'l1_title': 'Talk with AI', 'display': 'Talk with AI'}
+        skipped = []
+        m.AISolver.process_selected_tabs(solver, [tab], on_task_skipped=lambda t: skipped.append(t))
+        self.assertEqual(len(skipped), 1)
+        self.assertEqual(skipped[0]['skip_reason'], 'talk_with_ai')
+        solver.driver.get.assert_not_called()
+
+    def test_page_named_talk_with_ai_is_skipped(self):
+        solver = solver_stub()
+        solver.driver = MagicMock()
+        solver.driver.current_url = 'https://ucontent.unipus.cn/#/course-v2:book/courseware/task'
+        solver.parser.parse_all.return_value = ([], '')
+        solver.parser.incomplete = False
+        solver._answer_api_covers_current_page.return_value = True
+        ok = m.AISolver._process_current_tab_content(solver, 'Unit 1', 'Talk with AI', 0, 0)
+        self.assertFalse(ok)
+        self.assertEqual(solver._last_tab_outcome, 'skipped_talk_with_ai')
+        solver.parser.parse_all.assert_not_called()
+
+    def test_presentation_dwell_respects_stop_and_default(self):
+        solver = solver_stub()
+        solver.presentation_dwell_seconds = 0
+        self.assertEqual(m.AISolver._presentation_dwell_seconds(solver), 0.0)
+        solver.presentation_dwell_seconds = None
+        self.assertEqual(m.AISolver._presentation_dwell_seconds(solver),
+                         m.PRESENTATION_DWELL_SECONDS)
+        solver._should_stop.return_value = True
+        solver.driver.execute_script = MagicMock()
+        m.AISolver._dwell_presentation_page(solver, 5)
+        solver.driver.execute_script.assert_not_called()
 
     def test_batch_continues_after_skipped_and_failed_tasks_and_unchecks_sample(self):
         solver = solver_stub()
@@ -512,6 +613,38 @@ class TaskCompletionTests(QuietTests):
         self.assertEqual(tabs[0]['_leaf_summary']['basis'], 'platform')
         self.assertEqual(tabs[0]['_leaf_summary']['rowStatusText'], '进行中')
         self.assertFalse(tabs[0]['_leaf_summary']['confirmed'])
+
+    def test_leaf_verdicts_require_platform_confirmation_for_ungraded_pages(self):
+        """不计分/访问即完成页（Exercise 1、Learning objectives 等）也要平台确认：
+        平台仍是“未开始/进行中”时不能本地判完成，否则任务会消失、重扫又出现。"""
+        solver = solver_stub()
+        tabs = [
+            # 平台行状态 todo -> 待确认（页面停留不够，平台没记账）
+            {'l1_title': 'Exercise 1', 'display': 'Exercise 1', 'section': 'Sec',
+             '_unit_id': 'u1', 'is_scored': False,
+             '_leaf_nodes': [{'nodeId': 'a', 'tabType': 'text', 'finishProgress': None}]},
+            # 平台状态取不到（unknown）-> 沿用本地判定
+            {'l1_title': 'Learning objectives', 'display': 'Learning objectives',
+             'section': 'Sec', '_unit_id': 'u1', 'is_scored': False,
+             '_leaf_nodes': [{'nodeId': 'b', 'tabType': 'text', 'finishProgress': 0}]},
+            # 平台明确 doing（进行中）：即使不计分也应保守拦下
+            {'l1_title': 'Learning objectives 2', 'display': 'Learning objectives 2',
+             'section': 'Sec', '_unit_id': 'u1', 'is_scored': False,
+             '_leaf_nodes': [{'nodeId': 'c', 'tabType': 'text', 'finishProgress': None}]},
+        ]
+        solver._read_row_statuses_from_platform.return_value = {
+            ('u1', ('sec',), 'exercise 1'): 'todo',
+            ('u1', ('sec',), 'learning objectives'): 'unknown',
+            ('u1', ('sec',), 'learning objectives 2'): 'doing',
+        }
+        solver._read_leaf_progress_from_platform.return_value = None
+        verdicts = m.AISolver._leaf_verdicts(
+            solver, tabs, 'https://ucloud.unipus.cn/app/cmgt/resource-detail/1')
+        self.assertEqual([v['confirmed'] for v in verdicts], [False, True, False])
+        self.assertEqual(tabs[0]['_leaf_summary']['basis'], 'platform')
+        self.assertFalse(tabs[0]['_leaf_summary']['confirmed'])
+        self.assertEqual(tabs[1]['_leaf_summary']['basis'], 'ungraded')
+        self.assertTrue(tabs[2]['_leaf_summary']['confirmed'] is False)
 
     def test_stop_before_platform_check_marks_all_unconfirmed(self):
         solver = solver_stub()
@@ -784,11 +917,10 @@ class QuestionIntegrityTests(QuietTests):
 
     def test_dropdown_verification_error_is_not_success(self):
         driver = MagicMock()
-        option = MagicMock()
-        option.text = 'alpha'
-        driver.find_elements.return_value = [option]
         wrapper = MagicMock()
-        wrapper.find_element.side_effect = [MagicMock(), NoSuchElementException('answer missing')]
+        wrapper.find_element.side_effect = NoSuchElementException('answer missing')
+        # D 组实现改用 execute_script 读显示文本做验证：统一返回空串模拟「选不上/读不到」。
+        driver.execute_script.return_value = ''
         question = m.Question(1, 'Select', m.QuestionType.DROPDOWN_SELECT, None,
                               banked_blanks=[{'element': wrapper}])
         with patch.object(m, 'ActionChains'), patch.object(m, 'WebDriverWait'):

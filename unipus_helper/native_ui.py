@@ -30,6 +30,9 @@ from .workbench_controller import (WorkbenchController, api_error_body, api_erro
                                    rejects_max_tokens_field)
 
 
+TALK_WITH_AI_HINT = "Talk with AI 任务：需要和 AI 实时对话，助手不支持，已自动跳过"
+
+
 DEFAULT_CONFIG = {
     "username": "",
     "password": "",
@@ -48,10 +51,31 @@ DEFAULT_CONFIG = {
     "tts_engine": "auto",
     "tts_voice": "",
     "tts_proxy": "",
+    "cosyvoice_url": "http://127.0.0.1:8001",
+    "cosyvoice_python": "",
+    "cosyvoice_server": "",
+    "cosyvoice_prompt_wav": "",
+    "cosyvoice_male_wav": "",
+    "cosyvoice_default_voice": "male",
+    "cosyvoice_custom_voice": False,
+    "cosyvoice_custom_wav": "",
+    "cosyvoice_custom_txt": "",
+    "cosyvoice_autostart": True,
+    "cosyvoice_cache_enabled": True,
+    "cosyvoice_cache_dir": "",
+    "cosyvoice_cache_max_mb": 1024,
     "browser": "edge",
+    "mute_web": True,
     "screenshot": False,
     "answer_api_enabled": True,
     "update_check": True,
+    # 刷学习时长：留空 = 用程序内默认值；cycle 默认 0（关闭定时重启）
+    "study_time_target": 100,
+    "study_time_rate": 1,
+    "study_time_poll": 120,
+    "study_time_max_hours": 0,
+    "study_time_rotate_minutes": 20,
+    "study_time_cycle_minutes": 0,
 }
 
 
@@ -398,13 +422,17 @@ class ConfigEditor(QObject):
         data = dict(self.cfg)
         data.update(values)
         for key in DEFAULT_CONFIG:
-            if key in ("debug_mode", "screenshot", "answer_api_enabled", "update_check"):
+            if key in ("debug_mode", "screenshot", "answer_api_enabled", "update_check", "mute_web",
+                       "cosyvoice_custom_voice", "cosyvoice_autostart",
+                       "cosyvoice_cache_enabled", "cosyvoice_cache_max_mb"):
                 continue
             if key in data:
                 data[key] = str(data[key]).strip()
-        missing = [label for key, label in (("username", "账号"), ("password", "密码")) if not data.get(key)]
+        missing = [label for key, label in (("username", "账号"), ("password", "密码"))
+                   if not str(data.get(key) or "").strip()]
         if missing:
-            self.saved.emit("请填写必填项：" + "、".join(missing), False)
+            self.saved.emit("请填写必填项：" + "、".join(missing)
+                            + "（Token 只能用于接口，不能替代网页登录）", False)
             return
         ai_fields = (("api_key", "API Key"), ("base_url", "API 地址"), ("model", "模型名称"))
         filled_ai = [key for key, _ in ai_fields if data.get(key)]
@@ -416,6 +444,31 @@ class ConfigEditor(QObject):
         data["screenshot"] = bool(data.get("screenshot", False))
         data["answer_api_enabled"] = config_bool(data.get("answer_api_enabled", True), True)
         data["update_check"] = config_bool(data.get("update_check", True), True)
+        data["mute_web"] = config_bool(data.get("mute_web", True), True)
+        data["cosyvoice_custom_voice"] = config_bool(data.get("cosyvoice_custom_voice"), False)
+        data["cosyvoice_autostart"] = config_bool(data.get("cosyvoice_autostart"), True)
+        data["cosyvoice_cache_enabled"] = config_bool(data.get("cosyvoice_cache_enabled"), True)
+        try:
+            data["cosyvoice_cache_max_mb"] = max(
+                64, int(float(str(data.get("cosyvoice_cache_max_mb") or 1024).strip())))
+        except (TypeError, ValueError):
+            data["cosyvoice_cache_max_mb"] = 1024
+        if data["cosyvoice_custom_voice"]:
+            # 自选音色必须成对：参考音频 + 逐字文本，缺一个合成就会走样
+            picks = (("参考音频", str(data.get("cosyvoice_custom_wav") or "").strip(), ".wav"),
+                     ("逐字文本", str(data.get("cosyvoice_custom_txt") or "").strip(), ".txt"))
+            missing = [label for label, path, _ in picks if not path]
+            if missing:
+                self.saved.emit("自选音色需要同时选择参考音频（.wav）和逐字文本（.txt），缺少："
+                                + "、".join(missing), False)
+                return
+            for label, path, suffix in picks:
+                if not path.lower().endswith(suffix):
+                    self.saved.emit(f"{label}必须是 {suffix} 文件：{path}", False)
+                    return
+                if not os.path.exists(path):
+                    self.saved.emit(f"{label}不存在：{path}", False)
+                    return
         try:
             data["max_tokens"] = int(data["max_tokens"])
         except (ValueError, TypeError):
@@ -447,6 +500,28 @@ class ConfigEditor(QObject):
         except ValueError as exc:
             self.saved.emit(str(exc), False)
             return
+        # 刷学习时长：留空回落默认值，填了就必须是合法数字，别等到运行时才静默夹取
+        for key, label, low, high in (
+            ("study_time_target", "学习时长目标得分", 0.0, 100.0),
+            ("study_time_rate", "播放倍速", 0.25, 16.0),
+            ("study_time_poll", "读分轮询间隔", 10.0, 86400.0),
+            ("study_time_max_hours", "墙钟上限小时数", 0.0, 100000.0),
+            ("study_time_rotate_minutes", "轮换间隔", 1.0, 100000.0),
+            ("study_time_cycle_minutes", "定时重启间隔", 0.0, 100000.0),
+        ):
+            raw = str(data.get(key, "") or "").strip()
+            if raw == "":
+                data[key] = ""
+                continue
+            try:
+                value = float(raw)
+            except (TypeError, ValueError):
+                self.saved.emit(f"{label}必须是数字（留空用默认值）", False)
+                return
+            if not low <= value <= high:
+                self.saved.emit(f"{label}需在 {low:g}–{high:g} 之间", False)
+                return
+            data[key] = value
         try:
             save_config(self.path, data)
         except Exception as exc:
@@ -487,7 +562,7 @@ def configure_ui_font(app):
 class TaskListModel(QAbstractListModel):
     fields = ("taskId", "title", "isRequired", "status", "chosen", "scored", "statusName",
               "sectionHeader", "selectable", "scoreText", "scoreAbnormal",
-              "leaves", "leafSummary")
+              "leaves", "leafSummary", "skipHint")
     roles = {Qt.UserRole + i + 1: name.encode() for i, name in enumerate(fields)}
 
     def __init__(self, parent=None):
@@ -699,7 +774,9 @@ class NativeBridge(QObject):
                      statusName=statuses.get(t["status"], "待确认"),
                      scoreText=f'{score_text(t.get("score"))} 分' if t.get("score") is not None else "",
                      scoreAbnormal=bool(t.get("score_abnormal")),
-                     selectable=not (state["excludeUngraded"] and t["scored"] is False))
+                     skipHint=(TALK_WITH_AI_HINT if t.get("skipReason") == "talk_with_ai" else ""),
+                     selectable=not (state["excludeUngraded"] and t["scored"] is False)
+                                 and t.get("skipReason") != "talk_with_ai")
                 for t in visible]
         previous_group = None
         for row in rows:
@@ -710,7 +787,8 @@ class NativeBridge(QObject):
             previous_group = group
         self.task_model.update(rows)
         selected = [t for t in tasks if t["selected"]]
-        selectable = [t for t in visible if not (state["excludeUngraded"] and t["scored"] is False)]
+        selectable = [t for t in visible if not (state["excludeUngraded"] and t["scored"] is False)
+                      and t.get("skipReason") != "talk_with_ai"]
         selected_visible = sum(t["selected"] for t in visible)
         leaf_done = leaf_pending = leaf_total = leaf_excluded = 0
         leaf_confirmed_rows = leaf_unconfirmed_rows = 0
@@ -957,8 +1035,13 @@ class UiReloader(QObject):
 
     @staticmethod
     def _dispose_engine(engine):
+        """旧 engine 只交给 Qt 延迟析构，绝不在这里 shiboken 硬删。
+
+        硬删（delete_qt_object）会连带销毁仍被 QML 对象/信号引用的子对象，
+        Qt6 在 Windows 上会以 0xc0000409 fail-fast 直接终止进程。
+        """
         try:
-            delete_qt_object(engine)
+            engine.deleteLater()
         except Exception:  # noqa: BLE001
             pass
 
@@ -988,6 +1071,10 @@ class NativeModernGUI(WorkbenchController):
         app = QGuiApplication.instance() or QGuiApplication(sys.argv[:1])
         app.setApplicationName("UnipusAI-Helper")
         app.setOrganizationName("UnipusAI-Helper")
+        # 别让「窗口暂时全部不可见」被当成退出信号：热重载/重建窗口时会先隐藏旧窗口，
+        # 默认的 quitOnLastWindowClosed=True 会在那一瞬间 app.quit()，进程直接没了。
+        # 真正的退出交给 Main.qml 的 onClosing -> Qt.quit()。
+        app.setQuitOnLastWindowClosed(False)
         app.setWindowIcon(QIcon(str(QML_DIR / "icons" / "app.svg")))
         app.styleHints().setColorScheme(Qt.ColorScheme.Dark)
         configure_ui_font(app)
@@ -1009,8 +1096,12 @@ class NativeModernGUI(WorkbenchController):
         engine = QQmlApplicationEngine()
         bridge = NativeBridge(self)
         config_editor = ConfigEditor(PROJECT_ROOT / "config.json")
+        # 热重载只是开发期便利：它会销毁旧 QML engine 再建新窗口，
+        # 而销毁带活动 QML 对象的 engine 在 Windows/PySide6 上会原生崩溃
+        # （Qt6Gui.dll 0xc0000409，进程直接消失、Python 来不及记日志）。
+        # 所以默认关闭，需要时显式设 UNIPUS_UI_AUTORELOAD=1 打开。
         auto_reload = (not getattr(sys, "frozen", False)
-                       and os.environ.get("UNIPUS_UI_AUTORELOAD", "1") != "0")
+                       and os.environ.get("UNIPUS_UI_AUTORELOAD", "0") == "1")
         reloader = UiReloader(engine, bridge, config_editor, QML_DIR / "Main.qml",
                               watch=auto_reload)
         self.check_for_update()

@@ -8,3 +8,5 @@ requests>=2.28.0
 pycryptodome>=3.20
 # Native Qt Quick interface. Essentials includes QML/Quick/Controls without WebEngine.
 PySide6-Essentials>=6.8,<7
+# 可选：刷学习时长用独立 CDP 连接在后台读分/发真实点击（缺了就回退切换标签，功能仍可用）
+websocket-client>=1.6

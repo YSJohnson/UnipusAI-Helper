@@ -18,6 +18,7 @@ Item {
     required property bool scoreAbnormal
     required property var leaves
     required property var leafSummary
+    required property string skipHint
     property bool editable: true
     property bool leavesExpanded: false
     readonly property var summaryInfo: row.leafSummary || ({})
@@ -170,7 +171,9 @@ Item {
             }
         }
         ToolTip.visible: hovered && (!row.selectable || taskTitle.truncated)
-        ToolTip.text: row.selectable ? row.title : "已排除不计分题目，关闭底部选项后可勾选"
+        ToolTip.text: row.selectable ? row.title
+                                      : (row.skipHint !== "" ? row.skipHint
+                                                              : "已排除不计分题目，关闭底部选项后可勾选")
         ToolTip.delay: 650
     }
     Rectangle {
