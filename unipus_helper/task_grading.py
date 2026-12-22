@@ -2,6 +2,8 @@
 import re
 from collections import Counter, defaultdict
 
+from .skip_rules import is_talk_with_ai_title
+
 
 READ_GRADING_JS = """
     const resource = arguments[0], units = arguments[1];
@@ -462,6 +464,9 @@ def grading_text(scored):
 
 
 def selectable_task(task, exclude_ungraded=False):
+    # Talk with AI 是 AI 口语对话练习，脚本做不了：不参与勾选、不让进入刷题队列。
+    if is_talk_with_ai_title(task.get('l1_title')) or is_talk_with_ai_title(task.get('display')):
+        return False
     return not (exclude_ungraded and task.get('is_scored') is False)
 
 

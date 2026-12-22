@@ -1,4 +1,4 @@
-import hashlib, html, ipaddress, json, logging, os, sys, random, re, tempfile, threading, time, base64
+import hashlib, html, ipaddress, json, logging, os, sys, random, re, tempfile, threading, time, base64, difflib
 try:
     import winsound
 except ImportError:
@@ -24,6 +24,7 @@ from typing import List, Optional, Dict, Any, Tuple, Callable
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from unipus_helper.paths import PROJECT_ROOT
+from qwen_chunks import MAX_CHUNK_WEIGHT, merge_wav_bytes, split_text_for_tts
 
 BASE_DIR = str(PROJECT_ROOT)
 
@@ -82,6 +83,7 @@ from unipus_helper.course_catalog import describe_directory_page_state, select_c
 from unipus_helper.record_skip import (normalize_skip_record_mode,
                                        should_skip_publish_group_fast,
                                        should_skip_record_question)
+from unipus_helper.skip_rules import is_talk_with_ai_task, is_talk_with_ai_title
 from unipus_helper.task_grading import (READ_GRADING_JS, build_leaf_index, leaf_detail_rows,
                                         leaf_excluded_text, leaf_pending_text, row_status_text,
                                         summarize_automatable_completion,
@@ -111,14 +113,19 @@ logger = logging.getLogger('UCampusBot')
 
 def setup_logging():
 
-    def clean_all_logs(log_dir):
+    def clean_all_logs(log_dir, keep=20):
+        """只清掉最老的日志，保留最近 keep 份。
+
+        以前这里会把 ucampus_*.log 全删——一旦程序崩溃/自己退出，
+        上一次的现场（最后的日志行）就被下次启动顺手抹掉了，等于自毁证据。
+        """
         try:
-            log_pattern = os.path.join(log_dir, 'ucampus_*.log')
-            log_files = glob(log_pattern)
-            for old_file in log_files:
+            log_files = sorted(glob(os.path.join(log_dir, 'ucampus_*.log')),
+                               key=lambda p: os.path.getmtime(p), reverse=True)
+            for old_file in log_files[keep:]:
                 try:
                     os.remove(old_file)
-                except:
+                except Exception:
                     pass
         except Exception:
             pass
@@ -195,6 +202,41 @@ def _as_bool(value: Any, default: bool = False) -> bool:
     return text not in ("0", "false", "no", "off", "disabled", "disable")
 
 
+def _normalize_default_voice(value: Any) -> str:
+    """默认音色：male（黄义威英文男声）/ female（蠢沫沫女声）。"""
+    text = str(value or "").strip().lower()
+    if text in ("male", "m", "man", "boy", "男", "男声", "男生"):
+        return "male"
+    if text in ("female", "f", "woman", "women", "女", "女声", "女生"):
+        return "female"
+    return "male"
+
+
+def _cache_cap_mb(value: Any, default: float = 1024.0) -> float:
+    """配音缓存上限（MB）：低于 64 按 64 算，非法值回默认。"""
+    try:
+        return max(64.0, float(value if value not in (None, "") else default))
+    except (TypeError, ValueError):
+        return default
+
+
+def _as_float(value: Any, default: float, low: float = None, high: float = None) -> float:
+    """把配置里的数字（含 "120" 这种字符串）收敛到 [low, high]；留空/非法回默认。"""
+    if value in (None, ""):
+        return default
+    try:
+        number = float(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+    if number != number:  # NaN
+        return default
+    if low is not None:
+        number = max(low, number)
+    if high is not None:
+        number = min(high, number)
+    return number
+
+
 @dataclass(frozen=True)
 class Config:
     url: str
@@ -209,8 +251,23 @@ class Config:
     tts_engine: str = "auto"
     tts_voice: str = ""
     tts_proxy: str = ""
+    cosyvoice_url: str = ""
+    cosyvoice_python: str = ""
+    cosyvoice_server: str = ""
+    cosyvoice_prompt_wav: str = ""
+    cosyvoice_male_wav: str = ""
+    cosyvoice_default_voice: str = "male"
+    cosyvoice_custom_voice: bool = False
+    cosyvoice_custom_wav: str = ""
+    cosyvoice_custom_txt: str = ""
+    cosyvoice_autostart: bool = True
+    cosyvoice_cache_enabled: bool = True
+    cosyvoice_cache_dir: str = ""
+    cosyvoice_cache_max_mb: float = 1024
     screenshot: bool = False
     browser: str = DEFAULT_BROWSER
+    # 静音网页：刷题与刷时长共用同一浏览器，开启后整个标签页静音（--mute-audio）
+    mute_web: bool = True
     record_score_threshold: float = 70
     score_threshold: float = 80
     target_accuracy: str = "100"
@@ -224,6 +281,19 @@ class Config:
     answer_api_host: str = ""
     answer_api_timeout: float = 30.0
     update_check: bool = True
+    # —— 刷学习时长（与答题无关，单独一组）——
+    # 目标百分制得分，达到即停
+    study_time_target: float = 100.0
+    # 播放倍速；平台按真实播放秒记时，倍率只影响「多快放完一集」
+    study_time_rate: float = 1.0
+    # 读分轮询间隔（秒）；平台分档写入，太短没意义
+    study_time_poll: float = 120.0
+    # 墙钟兜底小时数，0 = 不限（纯靠 target 停）
+    study_time_max_hours: float = 0.0
+    # 名义轮换间隔（分钟）：视频播完立即切；没播完也会到点切，避免单单元畸高
+    study_time_rotate_minutes: float = 20.0
+    # 定时重启进程续刷（分钟），0 = 关闭。默认关闭，避免新用户被动进入循环模式
+    study_time_cycle_minutes: float = 0.0
 
     @property
     def ai_configured(self) -> bool:
@@ -266,8 +336,22 @@ class Config:
             tts_engine=(data.get("tts_engine") or "auto").strip(),
             tts_voice=(data.get("tts_voice") or "").strip(),
             tts_proxy=(data.get("tts_proxy") or "").strip(),
+            cosyvoice_url=(data.get("cosyvoice_url") or "").strip(),
+            cosyvoice_python=(data.get("cosyvoice_python") or "").strip(),
+            cosyvoice_server=(data.get("cosyvoice_server") or "").strip(),
+            cosyvoice_prompt_wav=(data.get("cosyvoice_prompt_wav") or "").strip(),
+            cosyvoice_male_wav=(data.get("cosyvoice_male_wav") or "").strip(),
+            cosyvoice_default_voice=_normalize_default_voice(data.get("cosyvoice_default_voice")),
+            cosyvoice_custom_voice=_as_bool(data.get("cosyvoice_custom_voice"), False),
+            cosyvoice_custom_wav=(data.get("cosyvoice_custom_wav") or "").strip(),
+            cosyvoice_custom_txt=(data.get("cosyvoice_custom_txt") or "").strip(),
+            cosyvoice_autostart=_as_bool(data.get("cosyvoice_autostart"), True),
+            cosyvoice_cache_enabled=_as_bool(data.get("cosyvoice_cache_enabled"), True),
+            cosyvoice_cache_dir=(data.get("cosyvoice_cache_dir") or "").strip(),
+            cosyvoice_cache_max_mb=_cache_cap_mb(data.get("cosyvoice_cache_max_mb")),
             screenshot=bool(data.get("screenshot", False)),
             browser=normalize_browser(data.get("browser")),
+            mute_web=_as_bool(data.get("mute_web"), True),
             record_score_threshold=data["record_score_threshold"],
             score_threshold=data["score_threshold"],
             target_accuracy=acc_text,
@@ -281,6 +365,12 @@ class Config:
             answer_api_host=(data.get("answer_api_host") or "").strip(),
             answer_api_timeout=answer_api_timeout,
             update_check=_as_bool(data.get("update_check"), True),
+            study_time_target=_as_float(data.get("study_time_target"), 100.0, 0.0, 100.0),
+            study_time_rate=_as_float(data.get("study_time_rate"), 1.0, 0.25, 16.0),
+            study_time_poll=_as_float(data.get("study_time_poll"), 120.0, 10.0),
+            study_time_max_hours=_as_float(data.get("study_time_max_hours"), 0.0, 0.0),
+            study_time_rotate_minutes=_as_float(data.get("study_time_rotate_minutes"), 20.0, 1.0),
+            study_time_cycle_minutes=_as_float(data.get("study_time_cycle_minutes"), 0.0, 0.0),
         )
 
 
@@ -1308,6 +1398,7 @@ class QuestionParser:
         self.stop_requested = stop_requested
         self.incomplete = False
         self.non_answer_containers = 0
+        self.talk_with_ai_skipped = 0
         self.strategies: List[QuestionParserStrategy] = [
             RolePlayStrategy(),
             ParagraphMatchingStrategy(),
@@ -1430,6 +1521,7 @@ class QuestionParser:
     def _parse_all_once(self) -> Tuple[List[Question], str]:
         self.incomplete = False
         self.non_answer_containers = 0
+        self.talk_with_ai_skipped = 0
         if self._is_discussion_board_page():
             print("     检测到讨论板页面，交给发帖处理器")
             try:
@@ -1459,6 +1551,12 @@ class QuestionParser:
             try:
                 if not self._is_really_visible(container):
                     print(f"      容器 {idx} 不可见，跳过")
+                    continue
+
+                if self._container_is_talk_with_ai(container):
+                    print(f"      容器 {idx} 是 Talk with AI 题目，按规则跳过")
+                    self.non_answer_containers += 1
+                    self.talk_with_ai_skipped += 1
                     continue
 
                 question = self._parse_single(container, idx, directions)
@@ -1496,6 +1594,32 @@ class QuestionParser:
         selector = ', '.join(ANSWER_WIDGET_SELECTORS)
         return any(element.is_displayed()
                    for element in container.find_elements(By.CSS_SELECTOR, selector))
+
+    # Talk with AI 的题目标题通常长在这些节点上，不影响正文里的普通段落
+    CONTAINER_TITLE_SELECTORS = (
+        '.layout-direction-container .component-htmlview',
+        '.abs-direction .content',
+        '.direction-container',
+        '[class*="component-title"]',
+        '[class*="question-title"]',
+    )
+
+    def _container_is_talk_with_ai(self, container) -> bool:
+        for selector in self.CONTAINER_TITLE_SELECTORS:
+            try:
+                nodes = container.find_elements(By.CSS_SELECTOR, selector)
+            except Exception:
+                continue
+            if not isinstance(nodes, (list, tuple)):
+                continue
+            for node in nodes[:2]:
+                try:
+                    text = node.text
+                except Exception:
+                    continue
+                if isinstance(text, str) and is_talk_with_ai_title(text):
+                    return True
+        return False
 
     def _is_discussion_board_page(self) -> bool:
         try:
@@ -1572,8 +1696,9 @@ class QuestionParser:
                 if 'got it' not in text:
                     continue
                 has_table = container.find_elements(By.CSS_SELECTOR, 'table, .ant-table-tbody')
-                has_icon = container.find_elements(By.CSS_SELECTOR, '.anticon-border, [aria-label="border"]')
-                if has_table and has_icon and container.is_displayed():
+                # 已勾选的清单图标不再是 anticon-border，不能因此漏判为「找到 0 个容器」。
+                # got it 文本 + 表格已足够表征自评清单，是否有未勾图标交给 Handler 判断。
+                if has_table and container.is_displayed():
                     checklist_containers.append(container)
             except Exception:
                 continue
@@ -2512,6 +2637,40 @@ def find_record_buttons(driver, scope=None) -> List[Any]:
     return []
 
 
+# 页面顶部/题目头部常见的标题节点：整页是 Talk with AI 时靠它们识别
+PAGE_TITLE_SELECTORS = (
+    '.layout-direction-container .component-htmlview',
+    '.abs-direction .content',
+    '.direction-container',
+    '.component-title',
+    '[class*="chapterName"]',
+    '[class*="taskName"]',
+    '[class*="question-title"]',
+    '.course-task-name',
+)
+
+
+def page_looks_like_talk_with_ai(driver) -> bool:
+    """当前页面本身就是 Talk with AI（AI 对话口语）：连录音/对话按钮都不去碰。"""
+    for selector in PAGE_TITLE_SELECTORS:
+        try:
+            nodes = driver.find_elements(By.CSS_SELECTOR, selector)
+        except Exception:
+            continue
+        if not isinstance(nodes, (list, tuple)):
+            continue
+        for node in nodes[:4]:
+            try:
+                if not node.is_displayed():
+                    continue
+                text = node.text
+            except Exception:
+                continue
+            if isinstance(text, str) and is_talk_with_ai_title(text):
+                return True
+    return False
+
+
 VOCAB_PAIRS_JS = r"""
 return (function () {
   const out = [];
@@ -2955,9 +3114,33 @@ return (function (root, idx, selectors) {
       outer.querySelectorAll(sel).length === 1) {
     scope = outer;
   }
-  const node = row.querySelector('.score_layout') ||
+  let node = row.querySelector('.score_layout') ||
     (row.matches && row.matches('.item') ? row.querySelector('.score') : null) ||
     scope.querySelector('.score_layout');
+  // 视频配音 / 逐句跟读：分数不在 .item 里，而在父级列表的同序号节点上。
+  // 按行索引或纵向位置就近取，避免「屏幕上明明有分、脚本读成没有」。
+  if (!node && row.parentElement) {
+    const picked = Array.from(
+      row.parentElement.querySelectorAll('.score_layout, .score')).filter(function (el) {
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      });
+    if (picked.length === rows.length) {
+      node = picked[idx] || null;
+    } else if (picked.length === 1) {
+      node = picked[0];
+    } else if (picked.length > 1) {
+      const base = row.getBoundingClientRect();
+      const mid = base.top + base.height / 2;
+      let best = null, gap = 1e9;
+      picked.forEach(function (el) {
+        const rect = el.getBoundingClientRect();
+        const dist = Math.abs(rect.top + rect.height / 2 - mid);
+        if (dist < gap) { gap = dist; best = el; }
+      });
+      node = best;
+    }
+  }
   const text = node ? ((node.innerText || node.textContent || '').trim()) : '';
   const match = text.match(/(\d{1,3})/);
   const icon = row.querySelector(sel);
@@ -3032,8 +3215,28 @@ class TTSEngine:
     CACHE_LIMIT = 16
     WORDS_PER_SECOND = 2.4
     SAPI_RATE = 0
+    # 本地 Qwen3-TTS 服务（兼容 cosyvoice_* 配置项名）
+    LOCAL_ENGINE = "qwen"
+    COSY_DEFAULT_URL = "http://127.0.0.1:8001"
+    COSY_DEFAULT_PYTHON = ""
+    COSY_DEFAULT_SERVER = ""
+    COSY_DEFAULT_PROMPT = ""
+    COSY_DEFAULT_MALE = ""
+    COSY_FFMPEG_BIN = ""
+    COSY_BOOT_TIMEOUT = 240.0
+    COSY_TIMEOUT = 600
+    # 本地配音缓存：同一道题（或同一段文稿）再次运行直接复用，2 分钟长录音不必重合成
+    COSY_CACHE_MAX_MB = 1024
+    COSY_CACHE_SIMILARITY = 0.8
+    COSY_CACHE_VERSION = "qwen3-chunk10-noise-v1"
 
-    def __init__(self, engine: str = "auto", voice: str = "", proxy: str = "", rate: str = "+0%"):
+    def __init__(self, engine: str = "auto", voice: str = "", proxy: str = "", rate: str = "+0%",
+                 cosyvoice_url: str = "", cosyvoice_python: str = "", cosyvoice_server: str = "",
+                 cosyvoice_prompt_wav: str = "", cosyvoice_custom_voice: bool = False,
+                  cosyvoice_male_wav: str = "", cosyvoice_default_voice: str = "male",
+                 cosyvoice_custom_wav: str = "", cosyvoice_custom_txt: str = "",
+                 cosyvoice_autostart: bool = True, cosyvoice_cache_enabled: bool = True,
+                 cosyvoice_cache_dir: str = "", cosyvoice_cache_max_mb: float = 1024):
         self.engine = (engine or "auto").strip().lower()
         self.voice = (voice or "").strip()
         self.proxy = (proxy or os.environ.get("UNIPUS_TTS_PROXY", "") or "").strip()
@@ -3041,12 +3244,34 @@ class TTSEngine:
         self.last_error = ""
         self._edge_failures = 0
         self._cache: Dict[str, Tuple[str, bytes]] = {}
+        self.cosy_url = (cosyvoice_url or self.COSY_DEFAULT_URL).strip().rstrip("/")
+        self.cosy_python = (cosyvoice_python or self.COSY_DEFAULT_PYTHON).strip()
+        self.cosy_server = (cosyvoice_server or self.COSY_DEFAULT_SERVER).strip()
+        self.cosy_prompt_wav = (cosyvoice_prompt_wav or self.COSY_DEFAULT_PROMPT).strip()
+        self.cosy_male_wav = (cosyvoice_male_wav or self.COSY_DEFAULT_MALE).strip()
+        self.cosy_default_voice = (cosyvoice_default_voice or "male").strip().lower()
+        self.cosy_custom_voice = bool(cosyvoice_custom_voice)
+        self.cosy_custom_wav = (cosyvoice_custom_wav or "").strip()
+        self.cosy_custom_txt = (cosyvoice_custom_txt or "").strip()
+        self.cosy_autostart = bool(cosyvoice_autostart)
+        self._cosy_state = ""
+        self._cosy_lock = threading.Lock()
+        self.cosy_cache_enabled = bool(cosyvoice_cache_enabled)
+        self.cosy_cache_dir = (cosyvoice_cache_dir or "").strip() or \
+            os.path.join(str(PROJECT_ROOT), "voices_cache")
+        try:
+            self.cosy_cache_max_mb = max(64.0, float(cosyvoice_cache_max_mb or self.COSY_CACHE_MAX_MB))
+        except (TypeError, ValueError):
+            self.cosy_cache_max_mb = float(self.COSY_CACHE_MAX_MB)
+        self._voice_fp: Dict[Tuple[str, int, int], str] = {}
+        self._disk_lock = threading.Lock()
 
     @property
     def enabled(self) -> bool:
         return self.engine not in ("off", "none", "disable", "disabled")
 
-    def synthesize(self, text: str, max_seconds: float = 110.0) -> Tuple[str, bytes]:
+    def synthesize(self, text: str, max_seconds: float = 110.0,
+                   cache_tag: str = "") -> Tuple[str, bytes]:
         if not self.enabled:
             self.last_error = "TTS 已在配置里关闭"
             return "", b""
@@ -3056,20 +3281,34 @@ class TTSEngine:
             self.last_error = "没有可朗读的英文文本"
             return "", b""
 
-        key = hashlib.md5(f"{spoken}|{self.voice}|{self.rate}".encode()).hexdigest()
+        order = self._engine_order()
+        variant = self._prompt_wav_path() if order[:1] == (self.LOCAL_ENGINE,) else ""
+        key = hashlib.md5(f"{spoken}|{self.voice}|{self.rate}|{variant}|{self.COSY_CACHE_VERSION}".encode()).hexdigest()
         cached = self._cache.get(key)
         if cached:
             print(f"    TTS 复用缓存（{len(spoken.split())} 词）")
             return cached
 
+        if order[:1] == (self.LOCAL_ENGINE,):
+            disk, reason = self._cache_lookup(spoken, variant, cache_tag)
+            if disk:
+                if len(self._cache) >= self.CACHE_LIMIT:
+                    self._cache.clear()
+                self._cache[key] = ("wav", disk)
+                print("    命中本地配音缓存（%s，%d 字节），跳过合成"
+                      % (reason, len(disk)))
+                return "wav", disk
+
         errors = []
-        for name in self._engine_order():
+        for name in order:
             fmt, data = self._run_engine(name, spoken)
             if data:
                 if len(self._cache) >= self.CACHE_LIMIT:
                     self._cache.clear()
                 self._cache[key] = (fmt, data)
                 print(f"    TTS({name}) 合成 {len(spoken.split())} 词 / {len(data)} 字节")
+                if name == self.LOCAL_ENGINE:
+                    self._cache_store(spoken, variant, cache_tag, data)
                 return fmt, data
             errors.append(f"{name}: {self.last_error}")
         self.last_error = "; ".join(e for e in errors if e)
@@ -3078,14 +3317,350 @@ class TTSEngine:
     def _engine_order(self) -> Tuple[str, ...]:
         if self.engine in ("sapi", "system", "windows"):
             return ("sapi",)
-        if self.engine == "edge":
+        if self.engine in ("edge", "edge-tts", "edgetts"):
             return ("edge",)
-        return ("edge", "sapi")
+        if self.engine in ("qwen", "qwen3", "qwen3-tts", "qwen3tts",
+                           "cosyvoice", "cosyvoice2", "cosy", "cv"):
+            return (self.LOCAL_ENGINE, "edge", "sapi")
+        # auto：本机装好 Qwen3-TTS 就优先用，否则沿用 edge → sapi
+        return ((self.LOCAL_ENGINE, "edge", "sapi") if self._cosy_installed()
+                else ("edge", "sapi"))
+
+    def _default_prompt_wav(self) -> str:
+        """未勾选自选音色时用的默认参考音频：女声（蠢沫沫）或男声（黄义威英文）。"""
+        if self.cosy_default_voice in ("male", "m", "man", "boy", "男", "男声", "男生"):
+            return (self.cosy_male_wav or self.COSY_DEFAULT_MALE).strip()
+        return self.cosy_prompt_wav
+
+    def _prompt_wav_path(self) -> str:
+        """本次合成使用的参考音频：勾选自选音色且文件存在时用它，否则按默认音色（女/男）。"""
+        if self.cosy_custom_voice:
+            path = (self.cosy_custom_wav or "").strip()
+            if path and os.path.exists(path):
+                return path
+        return self._default_prompt_wav()
+
+    def _cosy_installed(self) -> bool:
+        prompt = self._prompt_wav_path()
+        return bool(self.cosy_server and os.path.exists(self.cosy_server)
+                    and prompt and os.path.exists(prompt))
+
+    @staticmethod
+    def _read_text_file(path: str) -> str:
+        if not path or not os.path.exists(path):
+            return ""
+        for encoding in ("utf-8-sig", "utf-8", "gbk"):
+            try:
+                with open(path, "r", encoding=encoding) as handle:
+                    return handle.read().strip()
+            except UnicodeDecodeError:
+                continue
+            except OSError:
+                return ""
+        return ""
+
+    def _prompt_text_for(self, wav_path: str) -> str:
+        """参考音频的逐字文本：自选音色优先用手选 txt，其余读同名 .txt，最后交给服务端兜底。"""
+        if self.cosy_custom_voice and (self.cosy_custom_wav or "").strip() == wav_path:
+            text = self._read_text_file(self.cosy_custom_txt)
+            if text:
+                return text
+        return self._read_text_file(os.path.splitext(wav_path)[0] + ".txt")
+
+    def _cosy_port(self) -> int:
+        try:
+            return urlsplit(self.cosy_url).port or 8001
+        except ValueError:
+            return 8001
+
+    def _cosy_health(self, timeout: float = 2.0) -> bool:
+        try:
+            with urllib.request.urlopen(self.cosy_url + "/health", timeout=timeout) as response:
+                payload = json.loads(response.read(4096).decode("utf-8", "replace"))
+            return bool(payload.get("ok")) and payload.get("backend") == "qwen3-tts"
+        except Exception:
+            return False
+
+    # ---------- 本地配音缓存（按音色 + 文稿存盘） ----------
+    def _voice_fingerprint(self, wav_path: str) -> str:
+        """参考音频的内容指纹：同一段音频即使换路径/换名字也算同一个音色。"""
+        try:
+            stat = os.stat(wav_path)
+        except OSError:
+            return ""
+        memo = (os.path.abspath(wav_path), stat.st_size, int(stat.st_mtime))
+        known = self._voice_fp.get(memo)
+        if known:
+            return known
+        digest = hashlib.sha1()
+        try:
+            with open(wav_path, "rb") as handle:
+                for chunk in iter(lambda: handle.read(1 << 20), b""):
+                    digest.update(chunk)
+        except OSError:
+            return ""
+        value = digest.hexdigest()[:16]
+        self._voice_fp[memo] = value
+        return value
+
+    @staticmethod
+    def _cache_key(*parts: str) -> str:
+        return hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()[:24]
+
+    def _cache_paths(self, digest: str) -> Tuple[str, str]:
+        base = os.path.join(self.cosy_cache_dir, digest)
+        return base + ".wav", base + ".json"
+
+    def _ref_path(self, digest: str) -> str:
+        return os.path.join(self.cosy_cache_dir, digest + ".ref")
+
+    def _read_cache_meta(self, digest: str) -> Dict[str, Any]:
+        _, meta_path = self._cache_paths(digest)
+        try:
+            with open(meta_path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _load_cached_audio(self, digest: str) -> Optional[bytes]:
+        wav_path, meta_path = self._cache_paths(digest)
+        if not (os.path.exists(wav_path) and os.path.exists(meta_path)):
+            return None
+        try:
+            with open(wav_path, "rb") as handle:
+                data = handle.read()
+            os.utime(wav_path, None)  # 命中即刷新，配合按时间淘汰
+            return data or None
+        except OSError:
+            return None
+
+    def _cache_lookup(self, spoken: str, variant: str, cache_tag: str) -> Tuple[Optional[bytes], str]:
+        """先按文稿精确命中；再按题目标识命中，同题直接复用，不要求文稿相似度。"""
+        if not (self.cosy_cache_enabled and variant):
+            return None, ""
+        voice_fp = self._voice_fingerprint(variant)
+        if not voice_fp:
+            return None, ""
+        exact = self._cache_key(self.COSY_CACHE_VERSION, voice_fp, self.rate, spoken)
+        data = self._load_cached_audio(exact)
+        if data:
+            return data, "同一文稿"
+        tag = (cache_tag or "").strip()
+        if not tag:
+            return None, ""
+        # 同一题保留同一份配音：题目标识优先于文稿相似度，换个说法也直接复用。
+        ref_keys = (
+            self._cache_key(self.COSY_CACHE_VERSION + "-q", voice_fp, self.rate, tag),
+            self._cache_key(self.COSY_CACHE_VERSION + "-q", voice_fp, tag),
+        )
+        for ref_key in ref_keys:
+            target = ""
+            try:
+                with open(self._ref_path(ref_key), "r", encoding="utf-8") as handle:
+                    target = handle.read().strip()
+            except OSError:
+                continue
+            if not target:
+                continue
+            data = self._load_cached_audio(target)
+            if not data:
+                continue
+            cached_text = str(self._read_cache_meta(target).get("text") or "")
+            if cached_text and cached_text != spoken:
+                ratio = difflib.SequenceMatcher(None, cached_text, spoken).ratio()
+                return data, "同题复用（文稿相似度 %.0f%%）" % (ratio * 100)
+            return data, "同题复用"
+        return None, ""
+
+    def _cache_store(self, spoken: str, variant: str, cache_tag: str, data: bytes) -> None:
+        if not (self.cosy_cache_enabled and variant and data):
+            return
+        voice_fp = self._voice_fingerprint(variant)
+        if not voice_fp:
+            return
+        digest = self._cache_key(self.COSY_CACHE_VERSION, voice_fp, self.rate, spoken)
+        wav_path, meta_path = self._cache_paths(digest)
+        try:
+            os.makedirs(self.cosy_cache_dir, exist_ok=True)
+            with self._disk_lock:
+                with open(wav_path, "wb") as handle:
+                    handle.write(data)
+                meta = {"text": spoken, "voice": variant, "voice_id": voice_fp,
+                        "engine": "qwen3-tts", "tag": (cache_tag or ""),
+                        "created": time.strftime("%Y-%m-%d %H:%M:%S"),
+                        "seconds": round(len(data) / 48000.0, 1), "bytes": len(data)}
+                with open(meta_path, "w", encoding="utf-8") as handle:
+                    json.dump(meta, handle, ensure_ascii=False, indent=2)
+                tag = (cache_tag or "").strip()
+                if tag:
+                    ref_keys = (
+                        self._cache_key(self.COSY_CACHE_VERSION + "-q", voice_fp, self.rate, tag),
+                        self._cache_key(self.COSY_CACHE_VERSION + "-q", voice_fp, tag),
+                    )
+                    for ref_key in ref_keys:
+                        with open(self._ref_path(ref_key), "w", encoding="utf-8") as handle:
+                            handle.write(digest)
+            print("    已存入本地配音缓存（%s，%.0f MB 上限）"
+                  % (self.cosy_cache_dir, self.cosy_cache_max_mb))
+            self._prune_cache()
+        except OSError as exc:
+            print("    配音缓存写入失败（不影响作答）：%s" % exc)
+
+    def _prune_cache(self) -> None:
+        """按最后使用时间淘汰，总量超过上限就删最旧的。"""
+        try:
+            names = os.listdir(self.cosy_cache_dir)
+        except OSError:
+            return
+        cap = self.cosy_cache_max_mb * 1024 * 1024
+        files = [os.path.join(self.cosy_cache_dir, name) for name in names
+                 if name.endswith((".wav", ".json", ".ref"))]
+        try:
+            total = sum(os.path.getsize(path) for path in files if os.path.exists(path))
+        except OSError:
+            return
+        if total <= cap:
+            return
+        wavs = [path for path in files if path.endswith(".wav") and os.path.exists(path)]
+        for path in sorted(wavs, key=os.path.getmtime):
+            if total <= cap:
+                break
+            base = path[:-4]
+            freed = 0
+            for target in (path, base + ".json"):
+                if os.path.exists(target):
+                    try:
+                        freed += os.path.getsize(target)
+                        os.remove(target)
+                    except OSError:
+                        pass
+            total -= freed
+        # 清掉指向已删除音频的 ref
+        for name in names:
+            if not name.endswith(".ref"):
+                continue
+            ref_path = os.path.join(self.cosy_cache_dir, name)
+            try:
+                with open(ref_path, "r", encoding="utf-8") as handle:
+                    target = handle.read().strip()
+                if not target or not os.path.exists(self._cache_paths(target)[0]):
+                    os.remove(ref_path)
+            except OSError:
+                pass
+
+    def _start_cosyvoice(self) -> bool:
+        python, script = self.cosy_python, self.cosy_server
+        if not (python and os.path.exists(python)):
+            self.last_error = "找不到 Qwen3-TTS 的 Python：%s" % (python or "(空)")
+            return False
+        if not (script and os.path.exists(script)):
+            self.last_error = "找不到 Qwen3-TTS 服务脚本：%s" % (script or "(空)")
+            return False
+        env = dict(os.environ)
+        if os.path.isdir(self.COSY_FFMPEG_BIN):
+            env["PATH"] = self.COSY_FFMPEG_BIN + os.pathsep + env.get("PATH", "")
+        log_path = os.path.join(tempfile.gettempdir(), "unipus_qwen_tts_server.log")
+        try:
+            with open(log_path, "a", encoding="utf-8", errors="replace") as handle:
+                handle.write("\n===== %s 拉起 Qwen3-TTS 服务 =====\n"
+                             % time.strftime("%Y-%m-%d %H:%M:%S"))
+                handle.flush()
+                flags = 0x08000000 if os.name == "nt" else 0
+                proc = subprocess.Popen([python, "-u", script, "--port", str(self._cosy_port())],
+                                        cwd=os.path.dirname(script), env=env,
+                                        stdin=subprocess.DEVNULL, stdout=handle,
+                                        stderr=subprocess.STDOUT, creationflags=flags,
+                                        close_fds=True)
+        except Exception as exc:
+            self.last_error = "拉起 Qwen3-TTS 服务失败：%s" % (str(exc)[:160])
+            return False
+        print("    正在加载本地 Qwen3-TTS 模型（首次约 20–90 秒，请稍候）…")
+        started = time.time()
+        noted = 0.0
+        while time.time() - started < self.COSY_BOOT_TIMEOUT:
+            if self._cosy_health(2.0):
+                print("    Qwen3-TTS 服务就绪（%.0f 秒）" % (time.time() - started))
+                return True
+            if proc.poll() is not None:
+                self.last_error = ("Qwen3-TTS 服务启动失败（退出码 %s），详见日志 %s"
+                                   % (proc.returncode, log_path))
+                return False
+            if time.time() - noted > 20:
+                noted = time.time()
+                print("    仍在加载模型… %ds" % int(time.time() - started))
+            time.sleep(2.0)
+        self.last_error = ("Qwen3-TTS 服务启动超时（%d 秒），详见日志 %s"
+                           % (int(self.COSY_BOOT_TIMEOUT), log_path))
+        return False
+
+    def _ensure_cosyvoice(self) -> bool:
+        """服务没起就拉起来；模型只加载一次，切音色靠每次请求带参考音频，不重载。"""
+        with self._cosy_lock:
+            if self._cosy_state == "ready" and self._cosy_health(1.5):
+                return True
+            if self._cosy_health(1.5):
+                self._cosy_state = "ready"
+                return True
+            if not self.cosy_autostart:
+                self.last_error = "Qwen3-TTS 服务未启动：%s（可打开自动启动）" % self.cosy_url
+                return False
+            self._cosy_state = "starting"
+            ok = self._start_cosyvoice()
+            self._cosy_state = "ready" if ok else "error"
+            return ok
+
+    def _synth_cosyvoice(self, text: str) -> Tuple[str, bytes]:
+        """约 10 秒一段逐段带底噪合成，再在本地拼回一条 WAV 交给录音。"""
+        wav = self._prompt_wav_path()
+        if not wav:
+            self.last_error = "没有可用的 Qwen3-TTS 参考音频"
+            return "", b""
+        if not os.path.exists(wav):
+            self.last_error = "参考音频不存在：%s" % wav
+            return "", b""
+        if not self._ensure_cosyvoice():
+            return "", b""
+        chunks = split_text_for_tts(text)
+        if not chunks:
+            self.last_error = "没有可合成的文本"
+            return "", b""
+        base: Dict[str, Any] = {"prompt_wav": wav}
+        prompt_text = self._prompt_text_for(wav)
+        if prompt_text:
+            base["prompt_text"] = prompt_text
+        if len(chunks) > 1:
+            print("    Qwen 分段合成：%d 段，约 10 秒/段，完成后本地合并" % len(chunks))
+        parts: List[bytes] = []
+        try:
+            for index, chunk in enumerate(chunks, 1):
+                payload = {"text": chunk, "max_chars": MAX_CHUNK_WEIGHT, **base}
+                request = urllib.request.Request(
+                    self.cosy_url + "/tts", data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                    method="POST", headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(request, timeout=self.COSY_TIMEOUT) as response:
+                    part = response.read()
+                if not part:
+                    raise RuntimeError("第 %d 段返回空音频" % index)
+                parts.append(part)
+                if len(chunks) > 1:
+                    print("      [%d/%d] 已合成 %d 字符" % (index, len(chunks), len(chunk)))
+            return "wav", merge_wav_bytes(parts)
+        except Exception as exc:
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", "replace")[:200]
+            except Exception:
+                detail = str(exc)[:160]
+            self.last_error = "Qwen3-TTS 合成失败：%s" % (detail or type(exc).__name__)
+            return "", b""
 
     def _run_engine(self, name: str, text: str) -> Tuple[str, bytes]:
         try:
             if name == "edge":
                 return self._synth_edge(text)
+            if name == self.LOCAL_ENGINE:
+                return self._synth_cosyvoice(text)
             return self._synth_sapi(text)
         except Exception as exc:
             self.last_error = f"{name} 合成异常: {str(exc)[:120]}"
@@ -4662,8 +5237,9 @@ class ChecklistStrategy(QuestionParserStrategy):
         if 'got it' not in text:
             return False
         has_table = bool(container.find_elements(By.CSS_SELECTOR, 'table, .ant-table-tbody'))
-        has_icons = bool(container.find_elements(By.CSS_SELECTOR, '.anticon-border, [aria-label="border"]'))
-        return has_table and has_icons
+        # 全部勾完后图标不再是 anticon-border；不能因没有未勾图标就判为无法解析。
+        # 是否还有未勾项由 SelfCheckHandler.handle 逐行比对图标 class 决定。
+        return has_table
 
     def parse(self, container, driver, question_number: int, directions: str = "") -> Optional[Question]:
         rows = []
@@ -5223,7 +5799,7 @@ class PromptBuilder:
             suffix = "请按题号分别编号输出" if multi_item else "不要保留原文或题号"
             lines.append(f"   （翻译题：请按题目指示完成翻译，只输出译文，{suffix}）")
         else:
-            lines.append("   （请提供简洁准确的回答，如果不是翻译题，那么只用英文回答）")
+            lines.append("   （请提供简洁准确的回答，如果不是翻译题，那么只用英文回答；不要使用 Markdown 标记（如 ** 加粗），只输出纯文本）")
         lines.append("")
         return lines
 
@@ -5830,13 +6406,27 @@ class AnswerExecutor:
     RECORD_RETRY_PAD = 1.3
     RECORD_MIN_SCORE = 60
     RECORD_MAX_SECONDS = 105.0
+    # 平台的分数是异步渲染的：刚录完立刻读 DOM 常常读不到。等这么久再复查一次，
+    # 避免把「屏幕上已经有分」的行误判成没录，进而触发补录把成绩冲掉。
+    RECORD_SCORE_SETTLE = 2.0
+    # 平台在切到下一句/下一题时会重渲染整块列表：没真正存下的那一条，分数会当场消失。
+    # 出分后再守这么久，确认「分数还在」或「回放音频已变成服务器地址」才算落库。
+    RECORD_SAVE_CONFIRM = 8.0
     RECORD_AUDIO_CACHE: Dict[str, bytes] = {}
+    RECORD_AUDIO_FAILED: Dict[str, str] = {}
+    RECORD_AUDIO_OFFLINE = False
+    RECORD_AUDIO_FAIL_COUNT = 0
 
     def _answer_record(self, q: Question, answer: str = "") -> bool:
         items = list(q.record_items or [])
         if not items:
             print("\t没有找到录音条目")
             return False
+        # 本题已确认过的分数，按条目下标存。DOM 上的分数会随渲染抖动消失，
+        # 完成判定与重录保护都以这里为准。
+        self._record_score_seen = {}
+        # 每条录音前的 DOM 快照，用来判断这条到底有没有真正上传到平台。
+        self._record_row_baseline = {}
         if items[0].get('role_play'):
             return self._answer_role_play(q)
         if items[0].get('vocab'):
@@ -5859,6 +6449,24 @@ class AnswerExecutor:
                 print(f"\t第 {idx + 1} 条录音失败: {str(exc)[:80]}")
                 logger.error("录音题执行失败", exc_info=True)
 
+        # 分数是异步渲染的：等一小段再复查，别把刚出分的行判成 missing。
+        time.sleep(self.RECORD_SCORE_SETTLE)
+        # 分数「闪一下没了」的那些行：出过分，但页面上既没分数、也没上传回执。
+        # 只有重录一次才能真正存到平台，这里替用户把手动的「重复 1-3 次」做掉。
+        lost = [i for i in range(len(items))
+                if isinstance(self._latch_score(i), int) and not self._row_evidence(q, i)]
+        if lost:
+            # 再给平台一次回填机会，避免把正在重渲染的行误判成丢失。
+            time.sleep(1.2)
+            lost = [i for i in lost if not self._row_evidence(q, i)]
+        if lost:
+            print(f"\t有 {len(lost)} 条分数已消失且未上传，重录: {[i + 1 for i in lost]}")
+            for idx in lost:
+                try:
+                    self._record_one_item(q, idx, texts, force=True)
+                except Exception:
+                    logger.error("录音题重录失败", exc_info=True)
+            time.sleep(self.RECORD_SCORE_SETTLE)
         missing = [i for i in range(len(items)) if not self._row_done(q, i)]
         if missing:
             print(f"\t有 {len(missing)} 条没有录制结果，补录: {[i + 1 for i in missing]}")
@@ -5890,7 +6498,7 @@ class AnswerExecutor:
         if (state.get('score') or '').strip():
             print(f"\t朗读题已有得分 {state.get('score')}，跳过")
             return True
-        data = self._speech_audio(text, self.RECORD_MAX_SECONDS)
+        data = self._speech_audio(text, 0, self._record_cache_tag(q, 0))
         if not data:
             return False
         payload = base64.b64encode(data).decode('ascii')
@@ -6207,8 +6815,11 @@ class AnswerExecutor:
             except Exception:
                 return None
 
-    @staticmethod
-    def _row_recorded(state: dict, baseline: Optional[dict] = None) -> bool:
+    def _row_recorded(self, state: dict, baseline: Optional[dict] = None,
+                      idx: Optional[int] = None) -> bool:
+        # 读到过分就算完成：平台会把分数节点重新渲染掉，光看 DOM 会反复判成没录。
+        if idx is not None and self._latch_score(idx) is not None:
+            return True
         if not state:
             return False
         if state.get('score') is not None:
@@ -6221,7 +6832,67 @@ class AnswerExecutor:
         return False
 
     def _row_done(self, q: Question, idx: int) -> bool:
-        return self._row_recorded(self._row_state(q, idx) or {})
+        return self._row_recorded(self._row_state(q, idx) or {}, idx=idx)
+
+    def _row_evidence(self, q: Question, idx: int) -> bool:
+        """这一条在平台上留下的实锤：分数还在，或回放音频已从 blob 换成服务器地址。"""
+        state = self._row_state(q, idx) or {}
+        if state.get('score') is not None:
+            return True
+        baseline = (getattr(self, '_record_row_baseline', None) or {}).get(idx) or {}
+        return bool((state.get('uploaded') or 0) > (baseline.get('uploaded') or 0))
+
+    def _confirm_record_saved(self, q: Question, idx: int,
+                              baseline: Optional[dict] = None, score=None) -> bool:
+        """出分后等平台真正把这句存下，再安心去做下一句。
+
+        平台是异步保存的：刚出分就切下一句，列表重渲染时会用服务端答案回填，
+        没存下的那条分数当场消失——用户看到的就是「分数闪一下没了，要重录 1-3 次」。
+        这里等到两个信号之一就算落库：分数节点还在，或回放音频变成服务器地址。
+        """
+        deadline = time.time() + self.RECORD_SAVE_CONFIRM
+        warned = False
+        uploaded = False
+        while time.time() < deadline:
+            state = self._row_state(q, idx) or {}
+            if (state.get('uploaded') or 0) > ((baseline or {}).get('uploaded') or 0):
+                uploaded = True
+                break
+            if state.get('score') is None and not warned:
+                warned = True
+                print(f"\t第 {idx + 1} 条: 分数已从页面消失，等平台保存（得分 {score}）")
+            time.sleep(0.4)
+        if uploaded:
+            print(f"\t第 {idx + 1} 条: 已上传，分数 {score} 已落库")
+        else:
+            print(f"\t第 {idx + 1} 条: 未见上传回执，分数 {score} 以页面显示为准")
+        return uploaded
+
+    def _latch_score(self, idx: int) -> Optional[int]:
+        """读本题已经确认过的分数，没有就返回 None。"""
+        seen = getattr(self, '_record_score_seen', None)
+        if not seen:
+            return None
+        try:
+            value = seen.get(int(idx))
+        except (TypeError, ValueError):
+            return None
+        return None if value is None else int(value)
+
+    def _remember_score(self, idx: int, score) -> None:
+        """记下平台返回的分数（同一条取最高），供完成判定与重录保护使用。"""
+        if score is None:
+            return
+        try:
+            value = int(score)
+            key = int(idx)
+        except (TypeError, ValueError):
+            return
+        if not hasattr(self, '_record_score_seen'):
+            self._record_score_seen = {}
+        current = self._record_score_seen.get(key)
+        if current is None or value > current:
+            self._record_score_seen[key] = value
 
     def _record_reading_text(self, q: Question) -> str:
         parts = [(item.get('text') or '').strip() for item in (q.record_items or [])]
@@ -6260,43 +6931,89 @@ class AnswerExecutor:
             self.tts = TTSEngine()
         return self.tts
 
-    def _speech_audio(self, text: str, idx: int) -> Optional[bytes]:
+    def _record_cache_tag(self, q: Question, idx: int) -> str:
+        """题目标识：同题再跑时可复用上次存下的配音。优先用页面上的 question_id。"""
+        qid = (getattr(q, 'question_id', '') or '').strip()
+        if not qid:
+            basis = '|'.join([
+                str(getattr(q, 'number', '')),
+                str(len(getattr(q, 'record_items', []) or [])),
+                (getattr(q, 'text', '') or '')[:200],
+                (getattr(q, 'directions', '') or '')[:100],
+            ])
+            qid = 'h' + hashlib.md5(basis.encode('utf-8')).hexdigest()[:16]
+        return "%s#%d#%d" % (qid, idx, int(self.RECORD_MAX_SECONDS))
+
+    def _speech_audio(self, text: str, idx: int, cache_tag: str = "") -> Optional[bytes]:
         text = (text or '').strip()
         if not text:
             print(f"\t第 {idx + 1} 条: 没有可朗读的稿件")
             return None
         engine = self._tts()
-        fmt, data = engine.synthesize(text, self.RECORD_MAX_SECONDS)
+        fmt, data = engine.synthesize(text, self.RECORD_MAX_SECONDS, cache_tag)
         if not data:
             print(f"\t第 {idx + 1} 条: TTS 合成失败（{engine.last_error or '未知原因'}）")
             return None
         print(f"\t第 {idx + 1} 条: TTS 生成 {fmt} 音频 {len(data)} 字节")
         return data
 
-    def _record_one_item(self, q: Question, idx: int, texts: Optional[List[str]] = None) -> bool:
+    def _record_baselines(self) -> Dict[int, dict]:
+        """各条录音前的 DOM 快照（用于判断上传回执）。"""
+        baselines = getattr(self, '_record_row_baseline', None)
+        if not isinstance(baselines, dict):
+            baselines = {}
+            self._record_row_baseline = baselines
+        return baselines
+
+    def _record_one_item(self, q: Question, idx: int, texts: Optional[List[str]] = None,
+                         force: bool = False) -> bool:
         items = q.record_items or []
         if idx >= len(items):
             return False
+        tag = self._record_cache_tag(q, idx)
+        # 重录会清掉平台上的成绩，正是「分数闪一下没了」的来源：够分就别再录。
+        # 先看页面：之前跑过、平台已经把分数存下来的行，直接沿用，不去碰它。
+        if not force:
+            dom_state = self._row_state(q, idx) or {}
+            dom_score = dom_state.get('score')
+            if isinstance(dom_score, int) and dom_score >= self.RECORD_MIN_SCORE:
+                print(f"\t第 {idx + 1} 条: 页面已有得分 {dom_score}，跳过重录")
+                self._remember_score(idx, dom_score)
+                self._record_baselines()[idx] = dom_state
+                return True
+        latched = None if force else self._latch_score(idx)
+        if isinstance(latched, int) and latched >= self.RECORD_MIN_SCORE:
+            print(f"\t第 {idx + 1} 条: 已有得分 {latched}，跳过重录")
+            return True
         item = items[idx]
         url = (item.get('url') or '').strip()
         video_cue = item.get('video_cue')
         max_dur = 0.0
+        has_origin = bool(url)
         if url:
             data = self._download_record_audio(url)
             if not data:
-                print(f"\t第 {idx + 1} 条: 参考音频下载失败")
-                return False
+                text = texts[idx] if texts and idx < len(texts) else (item.get('text') or '')
+                if (text or '').strip():
+                    print(f"\t第 {idx + 1} 条: 参考音频不可用，改用 TTS 朗读原文")
+                    data = self._speech_audio(text, idx, tag)
+                    has_origin = False
+                if not data:
+                    print(f"\t第 {idx + 1} 条: 参考音频下载失败，且没有可朗读的稿件")
+                    return False
+                max_dur = self.RECORD_MAX_SECONDS
         else:
             text = texts[idx] if texts and idx < len(texts) else ''
-            data = self._speech_audio(text, idx)
+            data = self._speech_audio(text, idx, tag)
             if not data:
                 return False
             max_dur = self.RECORD_MAX_SECONDS
 
         payload = base64.b64encode(data).decode()
         baseline = self._row_state(q, idx) or {}
+        self._record_baselines()[idx] = baseline
         last_state = None
-        pads = (self.RECORD_LEAD_PAD, self.RECORD_RETRY_PAD) if url else (self.RECORD_LEAD_PAD,)
+        pads = (self.RECORD_LEAD_PAD, self.RECORD_RETRY_PAD) if has_origin else (self.RECORD_LEAD_PAD,)
         for pad in pads:
             args = (payload, pad, max_dur)
             if video_cue:
@@ -6317,7 +7034,7 @@ class AnswerExecutor:
             if not WebDriverHelper.safe_click(self.driver, button):
                 print(f"\t第 {idx + 1} 条: 点击录音失败")
                 return False
-            time.sleep(clip + 1.0)
+            time.sleep(min(clip, self.RECORD_MAX_SECONDS) + 1.0)
             stop_button = self._record_button(q, idx)
             if stop_button is None or not WebDriverHelper.safe_click(
                     self.driver, stop_button):
@@ -6327,18 +7044,25 @@ class AnswerExecutor:
             last_state = self._wait_record_finish(q, idx, timeout=timeout, baseline=baseline)
             score = (last_state or {}).get('score')
             if score is None:
+                known = None if force else self._latch_score(idx)
+                if known is not None:
+                    print(f"\t第 {idx + 1} 条: 已录制（{clip:.1f}s，沿用已有得分 {known}）")
+                    return True
                 if last_state and self._row_recorded(last_state, baseline):
                     print(f"\t第 {idx + 1} 条: 已录制（{clip:.1f}s，未返回分数）")
                     return True
                 print(f"\t第 {idx + 1} 条: 未拿到录制结果（可能录音未被识别）")
             else:
                 print(f"\t第 {idx + 1} 条: 得分 {score}")
+                self._remember_score(idx, score)
                 if int(score) >= self.RECORD_MIN_SCORE:
+                    self._confirm_record_saved(q, idx, baseline, score)
                     return True
             time.sleep(0.6)
             if last_state is None:
                 break
-        return bool(last_state) and self._row_recorded(last_state, baseline)
+        return (bool(last_state)
+                and self._row_recorded(last_state, baseline, idx=idx))
 
     def _wait_record_score(self, q: Question, idx: int, timeout: float = 20.0) -> Optional[int]:
         state = self._wait_record_finish(q, idx, timeout=timeout)
@@ -6348,11 +7072,24 @@ class AnswerExecutor:
                             baseline: Optional[dict] = None) -> Optional[dict]:
         deadline = time.time() + timeout
         extra_stops = 0
+        blob_seen_at = None
         while time.time() < deadline:
             state = self._row_state(q, idx)
+            if state and state.get('score') is not None:
+                self._remember_score(idx, state.get('score'))
+                return state
+            uploaded = state and (state.get('uploaded') or 0) > (
+                (baseline or {}).get('uploaded') or 0)
+            if uploaded:
+                return state
             if state and (state.get('score') is not None
                           or self._row_recorded(state, baseline)):
-                return state
+                # 本地回放（blob）先出现、平台还在后台上传：先宽限一会儿等它变服务器地址，
+                # 等不到再按「已录制」收工，不让下一句抢在前头把它冲掉。
+                if blob_seen_at is None:
+                    blob_seen_at = time.time()
+                elif time.time() - blob_seen_at >= max(2.0, self.RECORD_SAVE_CONFIRM / 2):
+                    return state
             if state and state.get('stop') and extra_stops < 2:
                 extra_stops += 1
                 try:
@@ -6466,28 +7203,94 @@ class AnswerExecutor:
             print(f'\t角色扮演处理失败: {str(exc)[:100]}')
             return False
 
+    @staticmethod
+    def _sample_audio_url(audio, node=None) -> str:
+        for getter in ('src', 'currentSrc', 'data-src'):
+            try:
+                value = (audio.get_attribute(getter) or '').strip()
+            except Exception:
+                value = ''
+            if value:
+                return value
+        try:
+            for source in node.find_elements(By.CSS_SELECTOR, 'source'):
+                value = (source.get_attribute('src') or '').strip()
+                if value:
+                    return value
+        except Exception:
+            pass
+        return ''
+
+    def _fetch_audio_in_page(self, url: str) -> Optional[bytes]:
+        try:
+            encoded = self.driver.execute_async_script("""
+                const url = arguments[0], done = arguments[arguments.length - 1];
+                (async () => {
+                  try {
+                    const resp = await fetch(url, {credentials: 'include'});
+                    const buf = await resp.arrayBuffer();
+                    if (!resp.ok || !buf.byteLength) { done(null); return; }
+                    const bytes = new Uint8Array(buf);
+                    let binary = '';
+                    const chunk = 0x8000;
+                    for (let i = 0; i < bytes.length; i += chunk) {
+                      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+                    }
+                    done(btoa(binary));
+                  } catch (e) { done(null); }
+                })();
+            """, url)
+            if encoded:
+                return base64.b64decode(encoded)
+        except Exception as exc:
+            print(f"\t页面内读取音频异常: {str(exc)[:60]}")
+        return None
+
     def _download_record_audio(self, url: str) -> Optional[bytes]:
         if not url:
             return None
         cached = self.RECORD_AUDIO_CACHE.get(url)
         if cached:
             return cached
-        try:
-            request = urllib.request.Request(url, headers={
-                'User-Agent': ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
-                               'AppleWebKit/537.36 (KHTML, like Gecko) '
-                               'Chrome/120.0 Safari/537.36'),
-                'Referer': 'https://ucontent.unipus.cn/',
-            })
-            with urllib.request.urlopen(request, timeout=20) as response:
-                data = response.read()
-            if data:
-                if len(self.RECORD_AUDIO_CACHE) >= 64:
-                    self.RECORD_AUDIO_CACHE.clear()
-                self.RECORD_AUDIO_CACHE[url] = data
-                return data
-        except Exception as exc:
-            print(f"\t参考音频下载失败: {str(exc)[:80]}")
+        if self.RECORD_AUDIO_FAILED.get(url):
+            return None
+        if self.RECORD_AUDIO_OFFLINE:
+            return None
+        reason = ''
+        data = None
+        logger.info('参考音频抓取开始: %s', url[:120])
+        if url.startswith('blob:') or url.startswith('data:'):
+            data = self._fetch_audio_in_page(url)
+            if not data:
+                reason = '页面内读取失败'
+        else:
+            data = self._fetch_audio_in_page(url)
+            if not data:
+                try:
+                    request = urllib.request.Request(url, headers={
+                        'User-Agent': ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+                                       'AppleWebKit/537.36 (KHTML, like Gecko) '
+                                       'Chrome/120.0 Safari/537.36'),
+                        'Referer': 'https://ucontent.unipus.cn/',
+                    })
+                    with urllib.request.urlopen(request, timeout=10) as response:
+                        data = response.read() or None
+                except Exception as exc:
+                    reason = str(exc)[:80]
+        if data:
+            if len(self.RECORD_AUDIO_CACHE) >= 64:
+                self.RECORD_AUDIO_CACHE.clear()
+            self.RECORD_AUDIO_CACHE[url] = data
+            self.RECORD_AUDIO_FAIL_COUNT = 0
+            logger.info('参考音频抓取成功: %s 字节', len(data))
+            return data
+        self.RECORD_AUDIO_FAILED[url] = reason or '空音频'
+        logger.warning('参考音频抓取失败: %s -> %s', url[:120], reason or '空音频')
+        self.RECORD_AUDIO_FAIL_COUNT = int(getattr(self, 'RECORD_AUDIO_FAIL_COUNT', 0)) + 1
+        if self.RECORD_AUDIO_FAIL_COUNT >= 2 and not self.RECORD_AUDIO_OFFLINE:
+            self.RECORD_AUDIO_OFFLINE = True
+            print('\t参考音频连续失败，后续录音题直接走 TTS，不再联网抓取')
+        print(f"\t参考音频下载失败（{reason or '空音频'}），同一地址本轮不再重试: {url[:80]}")
         return None
 
     def _dismiss_record_popup(self):
@@ -6521,6 +7324,8 @@ class AnswerExecutor:
             if not ans:
                 answers = self._parse_banked_answer(answer, expected_count)
                 ans = answers[0] if answers else ""
+            if ans and q.q_type in (QuestionType.TEXT, QuestionType.MY_VOICE_TEXT):
+                ans = self._strip_text_markdown(ans)
         else:
             answers = self._parse_banked_answer(answer, expected_count)
             success_count = 0
@@ -6529,6 +7334,8 @@ class AnswerExecutor:
                     print(f"\t题{idx}: (空)")
                     continue
 
+                if ans and q.q_type in (QuestionType.TEXT, QuestionType.MY_VOICE_TEXT):
+                    ans = self._strip_text_markdown(ans)
                 print(f"\t题{idx}: {ans[:60]}...")
                 self.driver.execute_script(
                     "arguments[0].scrollIntoView({block: 'center', inline: 'nearest', behavior: 'auto'});",
@@ -6782,6 +7589,20 @@ class AnswerExecutor:
         if current:
             lines.append(current)
         return lines
+
+    @staticmethod
+    def _strip_text_markdown(text: str) -> str:
+        """把 Markdown 强调标记还原为纯文本，避免 ** 等符号被原样写进纯文本输入框。"""
+        if not text:
+            return text
+        text = re.sub(r"\*\*(.+?)\*\*", r"\1", text)
+        text = re.sub(r"__(.+?)__", r"\1", text)
+        text = re.sub(r"(?<![\w*])\*([^*\n]+?)\*(?!\w)", r"\1", text)
+        text = re.sub(r"`([^`\n]+)`", r"\1", text)
+        text = re.sub(r"^\s{0,3}#{1,6}\s+", "", text, flags=re.MULTILINE)
+        text = re.sub(r"^\s{0,3}>\s?", "", text, flags=re.MULTILINE)
+        text = re.sub(r"^\s*```[^\n]*$", "", text, flags=re.MULTILINE)
+        return text.strip()
 
     @staticmethod
     def _clean_direct_text_answer(answer: str) -> str:
@@ -7166,7 +7987,8 @@ class AnswerExecutor:
         return result
 
     @staticmethod
-    def _resolve_dropdown_choice(ans: str, blank: Dict[str, Any]) -> Tuple[str, int]:
+    def _resolve_dropdown_choice(ans: str, blank: Dict[str, Any],
+                                 bank: Optional[List[str]] = None) -> Tuple[str, int]:
         """把字母型答案映射为下拉选项文本与序号；非字母答案原样返回。
 
         官方答案接口对下拉题返回的是选项字母（A/B/C），而下拉菜单里展示的是
@@ -7175,6 +7997,8 @@ class AnswerExecutor:
         text = (ans or '').strip()
         options = [str(opt).strip() for opt in (blank.get('options') or [])
                    if str(opt).strip()]
+        if not options and bank:
+            options = [str(opt).strip() for opt in bank if str(opt).strip()]
         for index, opt in enumerate(options):
             if opt == text:
                 return opt, index
@@ -7198,6 +8022,184 @@ class AnswerExecutor:
             return (body, index) if body else ('', index)
         return text, -1
 
+    DROPDOWN_MARK_OLD_JS = r"""
+    document.querySelectorAll('.ant-select-dropdown, .ant-dropdown, [class*="dropdown"], [class*="panel"], [role="listbox"]').forEach(function (p) { p.__dshOld = true; });
+    return true;
+    """
+
+    DROPDOWN_CLEAR_MARK_JS = r"""
+    document.querySelectorAll('.ant-select-dropdown, .ant-dropdown, [class*="dropdown"], [class*="panel"], [role="listbox"]').forEach(function (p) { try { delete p.__dshOld; } catch (e) {} });
+    return true;
+    """
+
+    DROPDOWN_OPTION_LABELS_JS = r"""
+    const trig = arguments[0], placeholder = arguments[1];
+    const vis = function (el) { try { const r = el.getBoundingClientRect(); return el.getClientRects().length > 0 && r.width > 0 && r.height > 0; } catch (e) { return false; } };
+    const norm = function (s) { return (s || '').trim().replace(/\s+/g, ' '); };
+    const tr = trig.getBoundingClientRect();
+    const OPT = '[role="option"], .ant-select-item-option, .ant-dropdown-menu-item, li[class*="option"], li[class*="item"]';
+    const panels = [];
+    document.querySelectorAll('.ant-select-dropdown, .ant-dropdown, [class*="dropdown"], [class*="panel"], [role="listbox"]').forEach(function (p) {
+        if (p.__dshOld || !vis(p)) return;
+        const r = p.getBoundingClientRect();
+        if (r.height < 10) return;
+        if (r.top < tr.top - 560 || r.top > tr.bottom + 560) return;
+        if (r.left > tr.right + 140 || r.right < tr.left - 140) return;
+        panels.push(p);
+    });
+    const labels = [];
+    const seen = new Set();
+    const collect = function (root) {
+        root.querySelectorAll(OPT).forEach(function (o) {
+            if (!vis(o) || seen.has(o)) return;
+            seen.add(o);
+            const t = norm(o.textContent);
+            if (!t || t === placeholder) return;
+            if (labels.indexOf(t) < 0) labels.push(t);
+        });
+    };
+    panels.forEach(collect);
+    if (!labels.length) {
+        document.querySelectorAll(OPT).forEach(function (o) {
+            if (!vis(o) || seen.has(o)) return;
+            const r = o.getBoundingClientRect();
+            if (r.top < tr.top - 560 || r.top > tr.bottom + 560) return;
+            seen.add(o);
+            const t = norm(o.textContent);
+            if (t && t !== placeholder && labels.indexOf(t) < 0) labels.push(t);
+        });
+    }
+    return labels;
+    """
+
+    DROPDOWN_SELECT_LABEL_JS = r"""
+    const trig = arguments[0], target = arguments[1], placeholder = arguments[2];
+    const vis = function (el) { try { const r = el.getBoundingClientRect(); return el.getClientRects().length > 0 && r.width > 0 && r.height > 0; } catch (e) { return false; } };
+    const norm = function (s) { return (s || '').trim().replace(/\s+/g, ' '); };
+    const tr = trig.getBoundingClientRect();
+    const OPT = '[role="option"], .ant-select-item-option, .ant-dropdown-menu-item, li[class*="option"], li[class*="item"]';
+    const panels = [];
+    document.querySelectorAll('.ant-select-dropdown, .ant-dropdown, [class*="dropdown"], [class*="panel"], [role="listbox"]').forEach(function (p) {
+        if (p.__dshOld || !vis(p)) return;
+        const r = p.getBoundingClientRect();
+        if (r.height < 10) return;
+        if (r.top < tr.top - 560 || r.top > tr.bottom + 560) return;
+        if (r.left > tr.right + 140 || r.right < tr.left - 140) return;
+        panels.push(p);
+    });
+    const items = [];
+    const seen = new Set();
+    const collect = function (root) {
+        root.querySelectorAll(OPT).forEach(function (o) {
+            if (!vis(o) || seen.has(o)) return;
+            seen.add(o);
+            const t = norm(o.textContent);
+            if (!t || t === placeholder) return;
+            items.push({ el: o, label: t });
+        });
+    };
+    panels.forEach(collect);
+    if (!items.length) {
+        document.querySelectorAll(OPT).forEach(function (o) {
+            if (!vis(o) || seen.has(o)) return;
+            const r = o.getBoundingClientRect();
+            if (r.top < tr.top - 560 || r.top > tr.bottom + 560) return;
+            seen.add(o);
+            const t = norm(o.textContent);
+            if (t && t !== placeholder) items.push({ el: o, label: t });
+        });
+    }
+    if (!items.length) return '';
+    const tl = norm(target).toLowerCase();
+    let pick = items.find(function (it) { return it.label.toLowerCase() === tl; });
+    if (!pick) pick = items.find(function (it) { return it.label.toLowerCase().indexOf(tl) >= 0; });
+    if (!pick) pick = items.find(function (it) { return tl.indexOf(it.label.toLowerCase()) >= 0 && it.label.length > 1; });
+    if (!pick) return '';
+    const o = pick.el;
+    try { o.scrollIntoView({ block: 'nearest' }); } catch (e) {}
+    ['mouseover', 'mousedown', 'mouseup', 'click'].forEach(function (ev) {
+        try { o.dispatchEvent(new MouseEvent(ev, { bubbles: true, cancelable: true, view: window })); } catch (e) {}
+    });
+    try { o.click(); } catch (e) {}
+    return pick.label;
+    """
+
+    DROPDOWN_DISPLAYED_JS = r"""
+    const wrapper = arguments[0], placeholder = arguments[1];
+    const out = [];
+    wrapper.querySelectorAll('.user-answer-text, .ant-select-selection-item, .ant-select-selection-selected-value, .ant-select-selection-placeholder').forEach(function (el) {
+        const t = (el.textContent || '').trim().replace(/\s+/g, ' ');
+        if (!t || t === placeholder) return;
+        if (out.indexOf(t) < 0) out.push(t);
+    });
+    return out.join(' | ');
+    """
+
+    DROPDOWN_NATIVE_SELECT_JS = r"""
+    const sel = arguments[0], idx = arguments[1], text = arguments[2];
+    if (!sel || sel.tagName !== 'SELECT') return '';
+    const opts = Array.prototype.slice.call(sel.options);
+    let target = opts.find(function (o) { return (o.text || '').trim().toLowerCase() === (text || '').trim().toLowerCase(); });
+    if (!target && idx >= 0 && idx < opts.length) target = opts[idx];
+    if (!target) return '';
+    sel.value = target.value;
+    sel.dispatchEvent(new Event('input', { bubbles: true }));
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    return (target.text || '').trim();
+    """
+
+    def _close_dropdowns(self):
+        try:
+            self.driver.execute_script("""
+            try { document.activeElement && document.activeElement.blur(); } catch (e) {}
+            try {
+                document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, view: window }));
+                document.body.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, view: window }));
+            } catch (e) {}
+            return true;
+            """)
+        except Exception:
+            pass
+
+    def _open_dropdown(self, trigger) -> None:
+        try:
+            ActionChains(self.driver).move_to_element(trigger).click().perform()
+            return
+        except Exception:
+            pass
+        try:
+            trigger.click()
+            return
+        except Exception:
+            pass
+        try:
+            self.driver.execute_script("arguments[0].click();", trigger)
+        except Exception:
+            pass
+
+    def _wait_dropdown_labels(self, trigger, timeout: float = 6.0) -> List[str]:
+        deadline = time.time() + timeout
+        labels: List[str] = []
+        while time.time() < deadline:
+            try:
+                labels = self.driver.execute_script(
+                    self.DROPDOWN_OPTION_LABELS_JS, trigger,
+                    CLOZE_DROPDOWN_PLACEHOLDER) or []
+            except Exception:
+                labels = []
+            if labels:
+                return labels
+            time.sleep(0.25)
+        return labels
+
+    def _dropdown_displayed(self, wrapper) -> str:
+        try:
+            return (self.driver.execute_script(
+                self.DROPDOWN_DISPLAYED_JS, wrapper,
+                CLOZE_DROPDOWN_PLACEHOLDER) or '').strip()
+        except Exception:
+            return ''
+
     def _fill_dropdown_select(self, q: Question, answer: str) -> bool:
         answers = self._parse_banked_answer(answer, len(q.banked_blanks))
         if (not q.banked_blanks or len(answers) != len(q.banked_blanks)
@@ -7206,180 +8208,169 @@ class AnswerExecutor:
         print(f"      解析答案: {answers}")
         print(f"      填空数量: {len(q.banked_blanks)}")
 
-        success_count = 0
+        bank = [str(opt).strip() for opt in (getattr(q, 'banked_options', None) or [])
+                if str(opt).strip()]
+        if bank:
+            print(f"      选项池({len(bank)}): {bank[:8]}{'...' if len(bank) > 8 else ''}")
 
-        for i, (blank, ans) in enumerate(zip(q.banked_blanks, answers)):
-            if not ans:
-                continue
-
-            try:
-                expected, option_index = self._resolve_dropdown_choice(ans, blank)
-                if expected and expected != ans:
-                    print(f"      空{i + 1}: '{ans}' -> 选项 '{expected}'")
-                else:
-                    print(f"      空{i + 1}: '{ans}'")
-                select_wrapper = blank['element']
-
-                self.driver.execute_script(
-                    "arguments[0].scrollIntoView({block: 'center', behavior: 'smooth'});",
-                    select_wrapper
-                )
-                time.sleep(0.5)
-
-                try:
-                    trigger = select_wrapper.find_element(
-                        By.CSS_SELECTOR,
-                        '.ant-dropdown-trigger, .ant-select-selector, [role="combobox"]')
-                except NoSuchElementException:
-                    trigger = select_wrapper
-
-                actions = ActionChains(self.driver)
-                actions.move_to_element(trigger).click().perform()
-                print(f"         点击触发器打开下拉")
-                time.sleep(0.8)
-
-                dropdown_menu = None
-                for attempt in range(5):
-                    try:
-                        dropdown_menu = WebDriverWait(self.driver, 2).until(
-                            EC.presence_of_element_located((
-                                By.CSS_SELECTOR,
-                                '.ant-dropdown:not(.ant-dropdown-hidden) .ant-dropdown-menu, '
-                                '.ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item, '
-                                '[role="listbox"], [class*="dropdown"] li'
-                            ))
-                        )
-                        if dropdown_menu.is_displayed():
-                            break
-                    except:
-                        pass
-                    time.sleep(0.3)
-
-                if not dropdown_menu:
-                    print(f"         下拉菜单未出现，尝试备选方案")
-                    display_value = expected or (ans if option_index < 0 else "")
-                    if display_value and self._force_select_by_js(select_wrapper, display_value):
-                        success_count += 1
+        filled = [False] * len(q.banked_blanks)
+        for pass_no in range(2):
+            pending = [i for i, done in enumerate(filled) if not done]
+            if not pending:
+                break
+            if pass_no:
+                print(f"      第二轮补填剩余 {len(pending)} 个空")
+            for i in pending:
+                ans = answers[i]
+                if not ans:
+                    filled[i] = True
                     continue
+                try:
+                    if self._fill_one_dropdown(i, q.banked_blanks[i], ans, bank):
+                        filled[i] = True
+                except Exception as e:
+                    print(f"        处理空{i + 1}失败: {str(e)[:50]}")
+                    logger.error(f"详细错误: {str(e)}", exc_info=True)
+            time.sleep(0.3)
 
-                target_text = expected or (ans if option_index < 0 else "")
-                clicked_label = ""
-                option_clicked = False
+        done = sum(1 for ok in filled if ok)
+        if done != len(filled):
+            print(f"      下拉填空完成 {done}/{len(filled)}")
+        return done == len(filled)
 
-                if target_text:
-                    # 统一使用静态 CSS 选择器获取候选项并在 Python 侧比对，避免引号/方括号破坏 XPath/CSS 选择器
-                    option_item_selectors = (
-                        '.ant-dropdown-menu-item',
-                        '.ant-select-item-option',
-                        '[role="option"], .ant-select-item-option, .ant-dropdown-menu-item, li[class*="option"]',
-                    )
+    def _fill_one_dropdown(self, i: int, blank: Dict[str, Any], ans: str,
+                           bank: List[str]) -> bool:
+        expected, option_index = self._resolve_dropdown_choice(ans, blank, bank)
+        if expected and expected != ans:
+            print(f"      空{i + 1}: '{ans}' -> 选项 '{expected}'")
+        else:
+            print(f"      空{i + 1}: '{ans}'")
 
-                    def _pick_matching_option(candidates):
-                        target_lower = target_text.lower()
-                        visible = [opt for opt in candidates if opt.is_displayed()]
-                        for exact in (True, False):
-                            for opt in visible:
-                                label = (opt.text or '').strip()
-                                title_attr = (opt.get_attribute('title') or '').strip()
-                                candidate_texts = [t for t in (label, title_attr) if t]
-                                if not candidate_texts:
-                                    continue
-                                for cand in candidate_texts:
-                                    cand_lower = cand.lower()
-                                    if (cand_lower == target_lower) if exact else (target_lower in cand_lower):
-                                        return opt, (label or title_attr)
-                        return None, ""
+        wrapper = blank['element']
+        self.driver.execute_script(
+            "arguments[0].scrollIntoView({block: 'center', behavior: 'instant'});", wrapper)
+        time.sleep(0.4)
 
-                    def _click_option_element(opt_el) -> bool:
-                        try:
-                            ActionChains(self.driver).move_to_element(opt_el).click().perform()
-                            return True
-                        except Exception:
-                            try:
-                                opt_el.click()
-                                return True
-                            except Exception:
-                                try:
-                                    self.driver.execute_script("arguments[0].click();", opt_el)
-                                    return True
-                                except Exception:
-                                    return False
-
-                    for selector in option_item_selectors:
-                        try:
-                            options = self.driver.find_elements(By.CSS_SELECTOR, selector)
-                            opt, label = _pick_matching_option(options)
-                            if opt is not None and _click_option_element(opt):
-                                print(f"         点击选项: {label[:20]}")
-                                clicked_label = label
-                                option_clicked = True
-                                break
-                        except Exception:
-                            continue
-
-                if not option_clicked and option_index >= 0:
-                    try:
-                        scope = None
-                        try:
-                            scope = dropdown_menu.find_element(
-                                By.XPATH,
-                                './self::*[not(self::li) and (contains(@class, "dropdown") or @role="listbox")]'
-                                ' | ./ancestor::*[contains(@class, "dropdown") or @role="listbox"][1]')
-                        except Exception:
-                            scope = None
-                        visible_options = []
-                        roots = [scope, self.driver] if scope is not None else [self.driver]
-                        for root in roots:
-                            for opt in root.find_elements(
-                                    By.CSS_SELECTOR,
-                                    '[role="option"], .ant-select-item-option, '
-                                    '.ant-dropdown-menu-item, li[class*="option"]'):
-                                if opt.is_displayed() and opt not in visible_options:
-                                    visible_options.append(opt)
-                            if visible_options:
-                                break
-                        if 0 <= option_index < len(visible_options):
-                            option = visible_options[option_index]
-                            ActionChains(self.driver).move_to_element(option).click().perform()
-                            clicked_label = (option.text or '').strip()
-                            print(f"         按序号点击选项: {clicked_label[:20]}")
-                            option_clicked = True
-                        else:
-                            print(f"         选项序号 {option_index + 1} 超出菜单范围")
-                    except Exception:
-                        pass
-
-                if option_clicked:
-                    time.sleep(0.5)
-
-                    try:
-                        answer_text_elem = select_wrapper.find_element(
-                            By.CSS_SELECTOR, '.user-answer-text, .ant-select-selection-item')
-                        displayed_text = answer_text_elem.text.strip()
-                        verify_text = expected or clicked_label or (ans if option_index < 0 else "")
-
-                        if verify_text and verify_text.lower() in displayed_text.lower():
-                            print(f"         验证成功，显示文本: {displayed_text[:20]}")
-                            success_count += 1
-                        else:
-                            print(f"         视觉反馈异常，文本: {displayed_text[:20]}")
-                            self._sync_react_state(select_wrapper, verify_text or ans)
-
-                    except Exception as e:
-                        print(f"         验证失败: {str(e)[:50]}")
-
-                else:
-                    print(f"         未找到选项 '{ans}'")
-                    display_value = expected or (ans if option_index < 0 else "")
-                    if display_value and self._force_select_by_js(select_wrapper, display_value):
-                        success_count += 1
-
-            except Exception as e:
-                print(f"        处理空{i + 1}失败: {str(e)[:50]}")
-                logger.error(f"详细错误: {str(e)}", exc_info=True)
+        trigger = None
+        for selector in ('.scoop-select-wrapper', '.ant-select-selector', '.ant-select',
+                         '.ant-dropdown-trigger', '[role="combobox"]', 'select'):
+            try:
+                candidate = wrapper.find_element(By.CSS_SELECTOR, selector)
+            except Exception:
                 continue
+            try:
+                if candidate.is_displayed():
+                    trigger = candidate
+                    break
+            except Exception:
+                pass
+        if trigger is None:
+            trigger = wrapper
 
-        return success_count == len(q.banked_blanks)
+        if (trigger.tag_name or '').lower() == 'select':
+            native_text = expected or ans
+            picked = self.driver.execute_script(
+                self.DROPDOWN_NATIVE_SELECT_JS, trigger, option_index, native_text) or ''
+            if picked:
+                print(f"         原生下拉选中: {picked}")
+                return True
+
+        self._close_dropdowns()
+        time.sleep(0.2)
+        try:
+            self.driver.execute_script(self.DROPDOWN_MARK_OLD_JS)
+        except Exception:
+            pass
+        self._open_dropdown(trigger)
+
+        labels = self._wait_dropdown_labels(trigger)
+        print(f"         下拉选项({len(labels)}): {labels[:10]}")
+
+        target = ''
+        if expected:
+            target = expected
+        elif re.fullmatch(r'[A-Za-z]', (ans or '').strip()) is False:
+            target = ans
+        if not target and labels:
+            letter = (ans or '').strip()
+            if re.fullmatch(r'[A-Za-z]', letter):
+                prefix = re.compile(r'^' + re.escape(letter) + r'\s*[.、:：)）]')
+                for label in labels:
+                    if prefix.match(label):
+                        target = label
+                        break
+        if not target and labels:
+            if 0 <= option_index < len(labels):
+                target = labels[option_index]
+            elif option_index < 0:
+                target = labels[0]
+        if not target:
+            lowered = (ans or '').strip().lower()
+            for label in labels:
+                if label.lower() == lowered or label.lower().startswith(lowered + '.'):
+                    target = label
+                    break
+        if not target:
+            for label in labels:
+                if lowered and label.lower().startswith(lowered[:1]):
+                    target = label
+                    break
+
+        clicked = ''
+        if target:
+            clicked = self.driver.execute_script(
+                self.DROPDOWN_SELECT_LABEL_JS, trigger, target,
+                CLOZE_DROPDOWN_PLACEHOLDER) or ''
+        if clicked:
+            print(f"         点击选项: {clicked[:30]}")
+        time.sleep(0.5)
+
+        displayed = self._dropdown_displayed(wrapper)
+        if displayed:
+            print(f"         当前显示: {displayed[:40]}")
+        verify_texts = [t for t in (clicked, expected, ans) if t]
+        if displayed and CLOZE_DROPDOWN_PLACEHOLDER not in displayed:
+            for text in verify_texts:
+                if text.lower()[:16] in displayed.lower():
+                    print(f"         验证成功，显示文本: {displayed[:30]}")
+                    self._safe_clear_marks()
+                    return True
+
+        for text in verify_texts:
+            if not text:
+                continue
+            if self._force_select_by_js(wrapper, text):
+                self._safe_clear_marks()
+                return True
+
+        try:
+            ActionChains(self.driver).move_to_element(trigger).click().perform()
+            time.sleep(0.6)
+            first = (expected or ans or '').strip()[:1]
+            if first:
+                ActionChains(self.driver).send_keys(first).perform()
+                time.sleep(0.6)
+                ActionChains(self.driver).send_keys(Keys.ENTER).perform()
+                time.sleep(0.6)
+            displayed = self._dropdown_displayed(wrapper)
+            if displayed and CLOZE_DROPDOWN_PLACEHOLDER not in displayed:
+                print(f"         键盘兜底成功: {displayed[:30]}")
+                self._safe_clear_marks()
+                return True
+        except Exception:
+            pass
+
+        print(f"         未找到选项 '{ans}'")
+        if labels:
+            print(f"         可用选项: {labels[:12]}")
+        self._safe_clear_marks()
+        return False
+
+    def _safe_clear_marks(self):
+        try:
+            self.driver.execute_script(self.DROPDOWN_CLEAR_MARK_JS)
+        except Exception:
+            pass
 
     def _fill_listening_fill_in(self, q: Question, answer: str) -> bool:
         answers = self._parse_banked_answer(answer, len(q.inputs))
@@ -8277,7 +9268,7 @@ class PublishQuestionParser:
             samples = node.find_elements(By.CSS_SELECTOR, '[class*="answer_sample-audio-wrapper"] audio')
             if group_type == 'vocabulary_group':
                 samples = node.find_elements(By.CSS_SELECTOR, '[class*="q-oral-vocabulary-content_media"] audio')
-            url = samples[0].get_attribute('src') if samples else ''
+            url = self._sample_audio_url(samples[0], node) if samples else ''
             try:
                 qid = (node.get_attribute('data-question-id') or '').strip()
             except Exception:
@@ -10930,6 +11921,12 @@ def _wait_for_unit_container(driver, course_home_url: str, stop_requested=None,
     raise TimeoutException(f"课程目录加载超时（已尝试 {max_attempts} 次，页面状态: {last_summary}）")
 
 
+# 纯展示/目标页（Learning objectives、Wrapping up 等）没有作答控件，平台按页面
+# 停留时长记学习进度：实测打开后约 40-50 秒，目录行才从“未开始”变“已完成”。
+# 早先只打开几秒就在本地判完成，平台没记账，于是任务从列表消失、重扫又出现。
+PRESENTATION_DWELL_SECONDS = 50.0
+
+
 def _dismiss_known_info_overlays(driver) -> bool:
     if driver is None:
         return False
@@ -11139,6 +12136,19 @@ class AISolver:
             getattr(config, 'tts_engine', 'auto') or 'auto',
             getattr(config, 'tts_voice', '') or '',
             getattr(config, 'tts_proxy', '') or '',
+            cosyvoice_url=getattr(config, 'cosyvoice_url', '') or '',
+            cosyvoice_python=getattr(config, 'cosyvoice_python', '') or '',
+            cosyvoice_server=getattr(config, 'cosyvoice_server', '') or '',
+            cosyvoice_prompt_wav=getattr(config, 'cosyvoice_prompt_wav', '') or '',
+            cosyvoice_male_wav=getattr(config, 'cosyvoice_male_wav', '') or '',
+            cosyvoice_default_voice=getattr(config, 'cosyvoice_default_voice', 'male') or 'male',
+            cosyvoice_custom_voice=getattr(config, 'cosyvoice_custom_voice', False),
+            cosyvoice_custom_wav=getattr(config, 'cosyvoice_custom_wav', '') or '',
+            cosyvoice_custom_txt=getattr(config, 'cosyvoice_custom_txt', '') or '',
+            cosyvoice_autostart=getattr(config, 'cosyvoice_autostart', True),
+            cosyvoice_cache_enabled=getattr(config, 'cosyvoice_cache_enabled', True),
+            cosyvoice_cache_dir=getattr(config, 'cosyvoice_cache_dir', '') or '',
+            cosyvoice_cache_max_mb=getattr(config, 'cosyvoice_cache_max_mb', 1024),
         )
         self.prompt_builder = PromptBuilder(self.ai_client, vocab_store=self.vocab_store)
         self.executor = AnswerExecutor(driver, tts=self.tts_engine,
@@ -11216,6 +12226,8 @@ class AISolver:
         outcome = getattr(self, '_last_tab_outcome', '')
         if outcome == 'needs_upload':
             return 'needs_upload'
+        if outcome == 'skipped_talk_with_ai':
+            return 'skipped_talk_with_ai'
         if outcome == 'skipped_record':
             return 'skipped_record'
         if outcome == 'skipped_no_ai':
@@ -11485,6 +12497,15 @@ class AISolver:
                         on_task_skipped(tab)
                     except Exception as exc:
                         print(f"  跳过回调异常: {str(exc)[:60]}")
+            elif status == 'skipped_talk_with_ai':
+                tab['skip_reason'] = 'talk_with_ai'
+                skipped_tasks.append(task_label)
+                print("  已跳过 Talk with AI 任务并取消本次勾选（保留未完成状态），继续处理剩余任务")
+                if on_task_skipped:
+                    try:
+                        on_task_skipped(tab)
+                    except Exception as exc:
+                        print(f"  跳过回调异常: {str(exc)[:60]}")
             elif status == 'skipped_no_ai':
                 tab['skip_reason'] = 'no_ai'
                 skipped_tasks.append(task_label)
@@ -11673,6 +12694,18 @@ class AISolver:
             key = task_key(tab.get('_unit_id'), tab.get('section'), tab.get('l1_title'))
             progress = fresh.get(key) if fresh is not None else None
             row_status = row_statuses.get(key) if row_statuses is not None else None
+            # 不计分（访问即完成）页：平台按停留时长记进度，目录行可能几十秒后才
+            # 从“未开始”变“已完成”。内层已停留等待（见 _dwell_presentation_page），
+            # 这里只认平台结果：明确 todo/doing 时不再本地判完成，否则任务会从列表
+            # 消失、重扫又出现。读不到平台状态（row_status=None）时仍沿用本地判定。
+            if tab.get('is_scored') is False and row_status not in ('doing', 'todo'):
+                print(f"  不计分页核对：{label}：不计分/访问即完成，沿用本地完成判定")
+                tab['_leaf_summary'] = self._leaf_summary_payload(
+                    leaf_detail_rows(leaves or [], progress),
+                    summarize_automatable_completion(leaves or [], progress)['excluded'],
+                    True, 'ungraded', '不计分页（访问即完成）')
+                verdicts.append({'tab': tab, 'confirmed': True})
+                continue
             if row_status in ('done', 'doing', 'todo'):
                 # 方案 A：平台行级状态优先，即使无叶子映射/叶子为空也以它为准。
                 confirmed = row_status == 'done'
@@ -12036,6 +13069,12 @@ class AISolver:
                               _retry: bool = True) -> str:
         tab_name = tab.get('l1_title', 'unknown')
         self._current_task_section = str(tab.get('section') or tab.get('l2_title') or '')
+
+        if is_talk_with_ai_task(tab):
+            print(f"  识别到 Talk with AI 任务，自动跳过（保留未完成）："
+                  f"{tab.get('display') or tab_name}")
+            logger.info("自动跳过 Talk with AI 任务: %s", tab.get('display') or tab_name)
+            return 'skipped_talk_with_ai'
 
         if self._should_stop():
             return 'stopped'
@@ -13366,6 +14405,12 @@ class AISolver:
                                      api_prepared: bool = False) -> bool:
         self._last_tab_outcome = ''
         self._last_tab_upload_notes = []
+        # Talk with AI（AI 对话口语）需要跟 AI 实时对答，脚本做不了：识别到就整页跳过。
+        if is_talk_with_ai_title(tab_name) or page_looks_like_talk_with_ai(self.driver):
+            print("    识别到 Talk with AI（AI 对话口语）题目，自动跳过（保留未完成）")
+            logger.info("自动跳过 Talk with AI 页面: %s", tab_name)
+            self._last_tab_outcome = 'skipped_talk_with_ai'
+            return False
         if self._should_stop():
             return False
         direction_part = self._generate_content_hash_from_direction()
@@ -13425,6 +14470,11 @@ class AISolver:
             questions, directions = self.parser.parse_all()
             if self.parser.incomplete:
                 print("    本页有交互题未能解析，停止当前任务")
+                return False
+            skipped_ai_pages = getattr(self.parser, 'talk_with_ai_skipped', 0)
+            if not questions and isinstance(skipped_ai_pages, int) and skipped_ai_pages > 0:
+                print("    本页全是 Talk with AI 题目，自动跳过（保留未完成）")
+                self._last_tab_outcome = 'skipped_talk_with_ai'
                 return False
             if (page_num == 1 and not questions and ready_retries < 12
                     and self.parser.non_answer_containers == 0
@@ -13764,10 +14814,19 @@ class AISolver:
             if self._should_stop():
                 return False
             if self_check_handled and not normal_questions:
+                # Self-check / Got-it 清单的勾选是平台即时保存的，没有独立的提交确认可等。
+                # 死等 _wait_for_submit_complete 会把已完成的任务误判为「未确认」，
+                # 重跑时图标已勾选又识别不到清单容器。这里点到提交、等一下确认即可，
+                # 不再因超时判失败，让流程自然走到末尾按 done 处理。
                 _dismiss_known_info_overlays(self.driver)
                 _install_submit_network_hook(self.driver)
-                if not self.executor.submit() or not self._wait_for_submit_complete():
-                    return False
+                try:
+                    if not self.executor.submit():
+                        print("    自评页无独立提交按钮，勾选已由平台即时保存")
+                    else:
+                        self._wait_for_submit_complete()
+                except Exception as exc:
+                    print(f"    自评页提交异常（忽略，勾选仍有效）: {str(exc)[:60]}")
                 if self._should_stop():
                     return False
             next_btn = self._find_next_question_button()
@@ -13823,9 +14882,15 @@ class AISolver:
                 non_answer = getattr(self.parser, 'non_answer_containers', 0)
                 if (isinstance(non_answer, int) and non_answer > 0
                         and not self.parser.incomplete and not self._page_needs_answer()):
-                    print("    该页无需作答（未检测到作答控件），跳过并继续")
-                    self._last_tab_outcome = 'skipped'
-                    return False
+                    # Learning objectives / Wrapping up 这类纯展示页没有作答控件，
+                    # 平台按「停留时长」记学习进度：实测停留约 40-50 秒后目录行才会
+                    # 从「未开始」变「已完成」。早先只打开几秒就按完成处理，平台没
+                    # 记账，任务会从列表消失、重扫又出现。这里先停留，再交给核对层
+                    # 用平台行状态收尾（平台仍为未开始就记待确认，不再假完成）。
+                    print("    该页为纯展示/目标页（无作答控件），停留等待平台记录进度…")
+                    self._dwell_presentation_page()
+                    print("    停留结束，交回平台状态核对")
+                    break
                 print("    未确认有可处理内容，保留任务为未完成")
                 self._last_tab_outcome = 'error'
                 return False
@@ -13836,6 +14901,44 @@ class AISolver:
         self.processed_hashes.add(content_hash)
         self._last_tab_outcome = 'done'
         return True
+
+    def _presentation_dwell_seconds(self) -> float:
+        """纯展示页需要停留的秒数；测试/调试可改实例属性覆盖。"""
+        value = getattr(self, 'presentation_dwell_seconds', None)
+        if not isinstance(value, (int, float)):
+            return PRESENTATION_DWELL_SECONDS
+        return max(0.0, float(value))
+
+    def _dwell_presentation_page(self, seconds: Optional[float] = None) -> None:
+        """在纯展示页停留，让平台按停留时长把这一行记成“已完成”。
+
+        平台侧是“学习时长”口径，只打开几秒不会记账。停留期间顺手关掉
+        “我知道了”弹窗并做轻微滚动，可随时被停止按钮打断。
+        """
+        total = self._presentation_dwell_seconds() if seconds is None else max(0.0, float(seconds))
+        if total <= 0:
+            return
+        deadline = time.monotonic() + total
+        waiter = getattr(self, 'stop_requested', None)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or self._should_stop():
+                return
+            try:
+                _dismiss_known_info_overlays(self.driver)
+            except Exception:
+                pass
+            try:
+                self.driver.execute_script(
+                    "window.scrollBy(0, Math.max(240, (window.innerHeight || 600) * 0.8));")
+            except Exception:
+                pass
+            pause = min(2.5, remaining)
+            if waiter is not None and hasattr(waiter, 'wait'):
+                if waiter.wait(pause):
+                    return
+            else:
+                time.sleep(pause)
 
     def _is_publish_page(self) -> bool:
         driver = getattr(self, 'driver', None)
@@ -17408,6 +18511,56 @@ class AISolver:
         return False
 
 
+def _win_process_table():
+    """Windows 进程快照 {pid: (父pid, 进程名)}，失败返回空表。"""
+    try:
+        import ctypes
+        from ctypes import wintypes
+    except Exception:
+        return {}
+
+    class PE32(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+            ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long), ("dwFlags", wintypes.DWORD),
+            ("szExeFile", ctypes.c_char * 260),
+        ]
+    try:
+        k32 = ctypes.windll.kernel32
+        snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
+        if snap == -1:
+            return {}
+        out, entry = {}, PE32()
+        entry.dwSize = ctypes.sizeof(PE32)
+        ok = k32.Process32First(snap, ctypes.byref(entry))
+        while ok:
+            out[int(entry.th32ProcessID)] = (
+                int(entry.th32ParentProcessID),
+                entry.szExeFile.decode("utf-8", "ignore"))
+            ok = k32.Process32Next(snap, ctypes.byref(entry))
+        k32.CloseHandle(snap)
+        return out
+    except Exception:
+        return {}
+
+
+def _win_descendants(procs, root_pid):
+    """返回 root_pid 的全部后代 PID（不含自身）。"""
+    kids = {}
+    for pid, (ppid, _name) in procs.items():
+        kids.setdefault(ppid, []).append(pid)
+    out, stack = [], list(kids.get(root_pid, []))
+    while stack:
+        cur = stack.pop()
+        out.append(cur)
+        stack.extend(kids.get(cur, []))
+    return out
+
+
 class UCampusBot:
 
     def __init__(self, config_path: str = 'config.json', skip_check: bool = False):
@@ -17514,8 +18667,53 @@ class UCampusBot:
         '--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling,msSleepingTabs',
     )
 
-    def _start_browser(self, temp_dir: str, extra_args=()):
-        options_cls, webdriver_cls, service_cls = driver_api(self.browser)
+    @staticmethod
+    def _persistent_profile_root() -> str:
+        """固定浏览器配置目录：优先放 %LOCALAPPDATA%（纯英文路径，最稳），否则退回程序目录。"""
+        local = os.environ.get('LOCALAPPDATA')
+        if local:
+            return os.path.join(local, 'UnipusAI-Helper', 'browser_profile')
+        return os.path.join(BASE_DIR, '.browser_profile')
+
+    def _persistent_profile_dir(self) -> str:
+        """准备好固定配置目录并验证可写；不可用返回空串，由调用方回退临时目录。"""
+        path = self._persistent_profile_root()
+        try:
+            os.makedirs(path, exist_ok=True)
+            probe = os.path.join(path, f'.ucampus_write_probe_{os.getpid()}')
+            with open(probe, 'w', encoding='utf-8') as handle:
+                handle.write('ok')
+            os.remove(probe)
+            return path
+        except Exception as exc:
+            logger.warning(f"固定配置目录不可用，本次回退临时目录: {str(exc)[:100]}")
+            return ''
+
+    @staticmethod
+    def _cleanup_stale_temp_profiles(max_age_hours: float = 24.0) -> int:
+        """清掉旧版本留在 %TEMP%\\ucampus_* 的临时配置目录（当前正在用的不会碰）。"""
+        removed = 0
+        try:
+            import glob
+            for path in glob.glob(os.path.join(tempfile.gettempdir(), 'ucampus_*')):
+                try:
+                    if not os.path.isdir(path):
+                        continue
+                    if time.time() - os.path.getmtime(path) < max_age_hours * 3600:
+                        continue
+                    shutil.rmtree(path, ignore_errors=True)
+                    if not os.path.exists(path):
+                        removed += 1
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        if removed:
+            print(f" 已清理 {removed} 个旧临时浏览器配置目录")
+        return removed
+
+    def _build_browser_options(self, user_data_dir: str, temp_dir: str, extra_args=()):
+        options_cls, _webdriver_cls, _service_cls = driver_api(self.browser)
         options = options_cls()
 
         install_path = self.browser.detect_install_path()
@@ -17534,18 +18732,21 @@ class UCampusBot:
             options.add_argument(argument)
         for argument in self.KEEPALIVE_BROWSER_ARGS:
             options.add_argument(argument)
+        if getattr(self.config, "mute_web", True):
+            options.add_argument("--mute-audio")
         for argument in extra_args:
             options.add_argument(argument)
 
-        try:
-            user_data_dir = tempfile.mkdtemp(prefix='ucampus_', dir=temp_dir or None)
-        except Exception:
-            user_data_dir = tempfile.mkdtemp(prefix='ucampus_')
         options.add_argument(f'--user-data-dir={user_data_dir}')
         if temp_dir:
             cache_dir = os.path.join(temp_dir, self.browser.profile_dir_name)
             options.add_argument(f'--disk-cache-dir={cache_dir}')
             options.add_argument(f'--crash-dumps-dir={temp_dir}')
+        return options, install_path
+
+    def _launch_browser(self, user_data_dir: str, temp_dir: str, extra_args=(), persistent=False):
+        options, install_path = self._build_browser_options(user_data_dir, temp_dir, extra_args)
+        _options_cls, webdriver_cls, service_cls = driver_api(self.browser)
 
         service_options = {}
         if sys.platform == 'win32':
@@ -17560,9 +18761,12 @@ class UCampusBot:
                 options.binary_location = ""
                 driver = webdriver_cls(options=options, service=service_cls(**service_options))
         except BaseException:
-            shutil.rmtree(user_data_dir, ignore_errors=True)
+            # 固定配置目录是「资产」，启动失败也不能删；临时目录才需要清掉
+            if not persistent:
+                shutil.rmtree(user_data_dir, ignore_errors=True)
             raise
         driver._unipus_profile_dir = user_data_dir
+        driver._unipus_profile_keep = bool(persistent)
         try:
             driver.set_page_load_timeout(45)
             driver.set_script_timeout(60)
@@ -17586,6 +18790,22 @@ class UCampusBot:
             logger.warning(f"录音注入脚本安装失败: {str(exc)[:100]}")
         self._apply_background_keepalive(driver)
         return driver
+
+    def _start_browser(self, temp_dir: str, extra_args=()):
+        self._cleanup_stale_temp_profiles()
+        persistent = self._persistent_profile_dir()
+        if persistent:
+            try:
+                return self._launch_browser(persistent, temp_dir, extra_args, persistent=True)
+            except Exception as exc:
+                # 常见原因：上一次浏览器还没退干净，profile 被占；退回临时目录保证能启动
+                print(" 固定配置目录启动失败，本次改用临时目录（下次启动仍会优先用固定目录）...")
+                logger.warning(f"固定配置目录启动失败: {str(exc)[:160]}")
+        try:
+            user_data_dir = tempfile.mkdtemp(prefix='ucampus_', dir=temp_dir or None)
+        except Exception:
+            user_data_dir = tempfile.mkdtemp(prefix='ucampus_')
+        return self._launch_browser(user_data_dir, temp_dir, extra_args, persistent=False)
 
     @staticmethod
     def _apply_background_keepalive(driver) -> None:
@@ -17630,6 +18850,18 @@ class UCampusBot:
         from unipus_helper.native_ui import NativeModernGUI
         self.gui = NativeModernGUI(self.driver, solver, self, globals())
 
+        # 自动刷时长：命令行 --auto-study 显式开启，或配了 cycle_minutes > 0（默认 0 = 关闭）
+        cycle_minutes = float(getattr(self.config, "study_time_cycle_minutes", 0) or 0)
+        auto_study = ("--auto-study" in sys.argv) or cycle_minutes > 0
+        self.gui._auto_study = auto_study
+        self.gui._auto_study_started = False
+        if auto_study:
+            print(" 自动循环模式：登录完成后将自动开始刷学习时长")
+        if cycle_minutes > 0:
+            threading.Thread(target=self._cycle_respawn, daemon=True,
+                             name="cycle-respawn").start()
+            print(f" 定时刷新已开启：每 {cycle_minutes:g} 分钟重开窗口并续刷")
+
         self._background_threads = [
             threading.Thread(target=self.popup_watcher.run, daemon=True, name="popup-watcher"),
             threading.Thread(target=self._background_login_flow, daemon=True, name="ucampus-login"),
@@ -17647,6 +18879,71 @@ class UCampusBot:
     def request_shutdown(self):
         self._shutdown_event.set()
         self.popup_watcher.stop()
+
+    def _cycle_respawn(self):
+        """定时刷新：到点先按 PID 精确清掉旧进程树，确认干净后再起新窗口。
+
+        顺序很关键：同一个 user-data-dir 同时开两个浏览器会抢 profile 锁，
+        新窗口可能直接起不来。所以先清旧、核对残留，再启新进程。
+        此时新进程还没创建，用 /T 连带子进程清理是安全的，不会误伤「刚起的新进程」；
+        「黑窗口」只清这一次，也不会出现旧窗口残留导致双开。
+        """
+        minutes = float(getattr(self.config, "study_time_cycle_minutes", 0) or 0)
+        if minutes <= 0:
+            return
+        deadline = time.monotonic() + minutes * 60.0
+        while True:
+            if self._shutdown_event.wait(min(30.0, max(0.0, deadline - time.monotonic()))):
+                return  # 正常关闭，不续刷
+            if time.monotonic() >= deadline:
+                break
+
+        def log(message, level="info"):
+            try:
+                self.gui._add_log(message, level)
+            except Exception:
+                pass
+
+        def kill(pid, tree=False):
+            args = ["taskkill", "/PID", str(pid), "/F"]
+            if tree:
+                args.insert(3, "/T")
+            try:
+                subprocess.run(args, capture_output=True, timeout=5,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            except Exception:
+                pass
+
+        log(f"定时刷新：已运行 {minutes:g} 分钟，先清理旧进程树再续刷…")
+        procs = _win_process_table()
+        me = os.getpid()
+        ppid, _self_name = procs.get(me, (0, ""))
+        if ppid and procs.get(ppid, (0, ""))[1].lower() == "cmd.exe":
+            to_kill = set(_win_descendants(procs, me)) | {ppid}  # 顺带关掉旧黑窗口
+        else:
+            to_kill = set(_win_descendants(procs, me))
+        to_kill.discard(me)
+        for pid in to_kill:
+            kill(pid, tree=True)
+        time.sleep(1.0)
+        leftover = _win_process_table()
+        remain = [pid for pid in to_kill if pid in leftover]
+        for pid in remain:
+            kill(pid, tree=True)
+        if remain:
+            log(f"定时刷新：补清理残留进程 {len(remain)} 个")
+
+        script = os.path.join(BASE_DIR, "UnipusAI_Helper.py")
+        try:
+            new_proc = subprocess.Popen(
+                [sys.executable, script, "--skip-check"],
+                cwd=BASE_DIR, creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+        except Exception as exc:
+            log(f"定时刷新：旧进程已清理，但重启主程序失败：{exc}", "error")
+            return
+        log(f"定时刷新：旧进程树已清理（{len(to_kill) + len(remain)} 个），"
+            f"新一轮已启动（PID {new_proc.pid}）")
+        os._exit(0)
 
     def restart_browser(self):
         old, self.driver = self.driver, None
@@ -17689,69 +18986,103 @@ class UCampusBot:
         if success and not self._shutdown_event.is_set():
             self.gui.after(0, self.gui.enable_scan_button)
 
+    def _open_login_form(self) -> bool:
+        """打开 SSO 登录页并等账号输入框可用；已有登录会话时返回 False。"""
+        urls = list(dict.fromkeys(
+            [self.config.url or DEFAULT_LOGIN_URL, DEFAULT_LOGIN_URL]))
+        for url in urls:
+            try:
+                self.driver.get(url)
+            except WebDriverException as exc:
+                print(f" 打开登录页失败: {type(exc).__name__}")
+                continue
+            try:
+                WebDriverWait(self.driver, 25).until(
+                    EC.element_to_be_clickable((By.ID, 'username')))
+                return True
+            except TimeoutException:
+                if self._has_live_auth(self.driver):
+                    gui_log_queue.put(" 检测到已有 U校园 登录会话，继续使用当前会话。")
+                    return False
+        raise RuntimeError("登录页没有出现账号输入框（平台页面结构可能已更新）")
+
+    def _submit_login_form(self) -> None:
+        """填账号密码、勾协议、点「登 录」并等待跳转。"""
+        username = self.driver.find_element(By.ID, 'username')
+        password = WebDriverWait(self.driver, 20).until(
+            EC.element_to_be_clickable((By.ID, 'password')))
+        self._fill_login_input(username, self.config.username, '账号')
+        self._fill_login_input(password, self.config.password, '密码')
+
+        try:
+            agreement = self.driver.find_element(By.ID, 'agreement')
+            if not agreement.is_selected():
+                # 实测：React 受控复选框只有 JS click 原生事件能真正勾上
+                self.driver.execute_script("arguments[0].click()", agreement)
+            if not agreement.is_selected():
+                for selector in ('label.usso-agreements-checkbox .usso-checkbox',
+                                 'label.usso-agreements-checkbox'):
+                    for label in self.driver.find_elements(By.CSS_SELECTOR, selector):
+                        if label.is_displayed():
+                            self.driver.execute_script("arguments[0].click()", label)
+                            break
+                    if agreement.is_selected():
+                        break
+            if not agreement.is_selected():
+                raise RuntimeError("未能勾选「我已阅读并同意」服务协议，自动登录已停止")
+            for agree_button in self.driver.find_elements(
+                    By.CSS_SELECTOR, '.usso-modal-agreement .usso-btn-primary'):
+                if agree_button.is_displayed():
+                    agree_button.click()
+                    gui_log_queue.put(" 已确认服务协议与隐私政策")
+                    break
+        except WebDriverException as exc:
+            print(f" 勾选协议失败: {type(exc).__name__}")
+
+        login_btn = None
+        for selector in ('button.usso-btn-primary', 'button.usso-btn-color-primary',
+                         '[id^="rc-tabs-"][id$="-panel-1"] form button'):
+            for button in self.driver.find_elements(By.CSS_SELECTOR, selector):
+                if button.is_displayed() and button.is_enabled():
+                    login_btn = button
+                    break
+            if login_btn is not None:
+                break
+        if login_btn is None:
+            raise RuntimeError("登录页没找到「登录」按钮（平台页面结构可能已更新）")
+        login_btn.click()
+
+        gui_log_queue.put(" 如果遇到验证码，请在弹出的浏览器中手动进行人机验证。")
+        gui_log_queue.put("【等待】正在智能轮询登录状态...")
+        WebDriverWait(self.driver, 120).until(
+            lambda driver: driver.current_url.startswith("https://ucloud.unipus.cn/"))
+
     def _login(self) -> bool:
         try:
-            login_url = self.config.url or DEFAULT_LOGIN_URL
-            self.driver.get(login_url)
-            try:
-                username = WebDriverWait(self.driver, 8).until(
-                    EC.element_to_be_clickable((By.ID, 'username')))
-            except TimeoutException:
-                authenticated = False
-                if self.driver.current_url.startswith("https://ucloud.unipus.cn/"):
-                    try:
-                        WebDriverWait(self.driver, 45).until(self._has_live_auth)
-                        authenticated = True
-                    except TimeoutException:
-                        pass
+            username_cfg = str(self.config.username or '').strip()
+            password_cfg = str(self.config.password or '').strip()
+            legacy_token, configured_jwt = _parse_auth_token(self.config.token_full)
+            if self.config.token_full and not configured_jwt:
+                gui_log_queue.put(" 配置的 Token 格式无效，将忽略并按账号密码登录")
 
-                if authenticated:
-                    username = None
-                    gui_log_queue.put(" 检测到已有 U校园 登录会话，继续使用当前会话。")
-                elif login_url != DEFAULT_LOGIN_URL:
-                    gui_log_queue.put(" 登录地址未显示账号表单，正在使用兼容登录入口...")
-                    self.driver.get(DEFAULT_LOGIN_URL)
-                    username = WebDriverWait(self.driver, 120).until(
-                        EC.element_to_be_clickable((By.ID, 'username')))
-                else:
-                    raise
+            # Token 优先：配了 Token 就先拿它建会话，失败再回落到网页登录
+            token_ready = False
+            if configured_jwt:
+                gui_log_queue.put(" 优先使用配置的 Token 登录...")
+                token_ready = self._token_login(legacy_token, configured_jwt)
+                if not token_ready:
+                    gui_log_queue.put(" Token 未能建立会话，回落到账号密码网页登录...")
 
-            if username is not None:
-                password = WebDriverWait(self.driver, 20).until(
-                    EC.element_to_be_clickable((By.ID, 'password')))
-                agreement_check = self.driver.find_element(By.ID, 'agreement')
-                self._fill_login_input(username, self.config.username, '账号')
-                self._fill_login_input(password, self.config.password, '密码')
-                if not agreement_check.is_selected():
-                    agreement_control = WebDriverWait(self.driver, 20).until(
-                        EC.element_to_be_clickable((
-                            By.CSS_SELECTOR,
-                            'label.usso-agreements-checkbox .usso-checkbox'
-                        )))
-                    agreement_control.click()
-                    try:
-                        for agree_button in self.driver.find_elements(
-                                By.CSS_SELECTOR, '.usso-modal-agreement .usso-btn-primary'):
-                            if agree_button.is_displayed():
-                                agree_button.click()
-                                gui_log_queue.put(" 已确认服务协议与隐私政策")
-                                break
-                    except Exception:
-                        pass
+            if not token_ready:
+                if username_cfg and password_cfg:
+                    gui_log_queue.put(" 正在使用账号密码登录...")
+                    if self._open_login_form():
+                        self._submit_login_form()
+                elif not self._manual_login_fallback("未配置可用的 Token，也没有账号密码"):
+                    raise RuntimeError("未检测到登录。请在浏览器里登录 U校园 后重启程序，"
+                                       "或到「配置」里填写账号密码 / Token。")
 
-                login_btn = WebDriverWait(self.driver, 20).until(
-                    EC.element_to_be_clickable((
-                        By.CSS_SELECTOR,
-                        '[id^="rc-tabs-"][id$="-panel-1"] form button'
-                    )))
-                login_btn.click()
-
-                gui_log_queue.put(" 如果遇到验证码，请在弹出的浏览器中手动进行人机验证。")
-                gui_log_queue.put("【等待】正在智能轮询登录状态...")
-                WebDriverWait(self.driver, 120).until(
-                    lambda driver: driver.current_url.startswith("https://ucloud.unipus.cn/"))
-
-            self.anti_anti_cheat()
+            self.anti_anti_cheat(token_ready)
 
             try:
                 zhidaole_button = WebDriverWait(self.driver, 5).until(EC.presence_of_element_located((By.XPATH,
@@ -17800,25 +19131,31 @@ class UCampusBot:
             const liveJwt = legacy && legacy.jwt;
             const portalJwt = portal.Authorization || (portal.tokenInfo && portal.tokenInfo.jwt);
             const existingJwt = liveJwt || portalJwt || cookieJwt || '';
-            let jwt = existingJwt || configuredJwt || '';
-            let source = liveJwt ? 'legacy' : portalJwt ? 'portal' : cookieJwt ? 'cookie' : configuredJwt ? 'configured' : 'none';
+            // 配置的 Token 是显式指定的默认凭据，必须覆盖浏览器残留的旧会话。
+            let jwt = configuredJwt || existingJwt;
+            let source = configuredJwt ? 'configured' :
+                liveJwt ? 'legacy' : portalJwt ? 'portal' : cookieJwt ? 'cookie' : 'none';
 
-            if (!existingJwt && configuredLegacy) {
+            if (configuredJwt && configuredLegacy) {
                 try {
                     legacy = JSON.parse(configuredLegacy);
                     jwt = legacy.jwt || jwt;
                     source = 'configured-legacy';
                     localStorage.setItem('__token', JSON.stringify(legacy));
                 } catch (_) {}
+            } else if (configuredJwt) {
+                // 只有裸 JWT 时清掉旧 __token，防止后续接口优先读取旧账号凭据。
+                legacy = null;
+                localStorage.removeItem('__token');
             }
 
             if (jwt) {
-                if (!portalJwt) {
+                if (configuredJwt || !portalJwt) {
                     portal.Authorization = jwt;
                     portal.tokenInfo = Object.assign({}, portal.tokenInfo || {}, {jwt});
                     localStorage.setItem('PORTAL_STATE_PERSISTENT', JSON.stringify(portal));
                 }
-                if (!cookieJwt) {
+                if (configuredJwt || !cookieJwt) {
                     document.cookie = 'jwt=' + jwt + '; domain=.unipus.cn; path=/; Secure; SameSite=None';
                 }
             }
@@ -17902,24 +19239,116 @@ class UCampusBot:
         except Exception:
             return False
 
-    def anti_anti_cheat(self):
-        legacy_token, configured_jwt = _parse_auth_token(self.config.token_full)
-        if self.config.token_full and not configured_jwt:
-            print(" 配置的 token_full 格式无效，改用本次登录会话")
+    def _install_token_auth(self, jwt: str) -> None:
+        """用配置 Token 建立会话：先落 Cookie，再回 ucloud 域写 localStorage。
 
+        Cookie 能写到整个 .unipus.cn 域，localStorage 却是按源隔离的：
+        在 SSO 页注入的 localStorage 一跳回 ucloud 就没了，所以必须分两步。
+        """
         try:
-            WebDriverWait(self.driver, 45).until(self._has_live_auth)
-        except TimeoutException:
-            if not configured_jwt:
-                raise
-            print(" 未检测到实时登录凭据，使用配置中的 token")
+            self.driver.get(UCLOUD_HOME_URL)  # 可能被重定向到 SSO，落到 .unipus.cn 域即可
+        except WebDriverException as exc:
+            print(f" 打开首页失败: {type(exc).__name__}")
+        try:
+            self.driver.add_cookie({"name": "jwt", "value": jwt,
+                                    "domain": ".unipus.cn", "path": "/"})
+        except WebDriverException as exc:
+            print(f" 写入登录 Cookie 失败: {type(exc).__name__}")
 
+    def _snapshot_auth_state(self) -> Dict[str, Any]:
+        """记下当前登录态；Token 登录失败时原样还原，避免污染浏览器里本可用的会话。"""
+        snapshot: Dict[str, Any] = {"legacy": None, "portal": None, "cookie": "",
+                                    "storage_ok": False, "cookie_ok": False}
+        try:
+            stored = self.driver.execute_script(
+                "return {legacy: localStorage.getItem('__token'),"
+                " portal: localStorage.getItem('PORTAL_STATE_PERSISTENT')};") or {}
+            snapshot["legacy"] = stored.get("legacy")
+            snapshot["portal"] = stored.get("portal")
+            snapshot["storage_ok"] = True
+        except Exception as exc:
+            print(f" 读取登录态快照失败: {type(exc).__name__}")
+        try:
+            snapshot["cookie"] = (self.driver.get_cookie("jwt") or {}).get("value") or ""
+            snapshot["cookie_ok"] = True
+        except Exception as exc:
+            print(f" 读取登录 Cookie 失败: {type(exc).__name__}")
+        return snapshot
+
+    def _restore_auth_state(self, snapshot: Dict[str, Any]) -> None:
+        if not snapshot:
+            return
+        # 没读到的东西不要动，宁可留着现状也不要误删用户的登录态
+        if snapshot.get("storage_ok"):
+            try:
+                self.driver.execute_script("""
+                    const legacy = arguments[0], portal = arguments[1];
+                    if (legacy === null || legacy === undefined) localStorage.removeItem('__token');
+                    else localStorage.setItem('__token', legacy);
+                    if (portal === null || portal === undefined) localStorage.removeItem('PORTAL_STATE_PERSISTENT');
+                    else localStorage.setItem('PORTAL_STATE_PERSISTENT', portal);
+                """, snapshot.get("legacy"), snapshot.get("portal"))
+            except Exception as exc:
+                print(f" 还原登录态失败: {type(exc).__name__}")
+        if not snapshot.get("cookie_ok"):
+            return
+        cookie_value = str(snapshot.get("cookie") or "")
+        try:
+            if cookie_value:
+                self.driver.add_cookie({"name": "jwt", "value": cookie_value,
+                                        "domain": ".unipus.cn", "path": "/"})
+            else:
+                self.driver.delete_cookie("jwt")
+        except Exception as exc:
+            print(f" 还原登录 Cookie 失败: {type(exc).__name__}")
+
+    def _token_login(self, legacy_token: Optional[str], configured_jwt: str) -> bool:
+        snapshot = self._snapshot_auth_state()
+        self._install_token_auth(configured_jwt)
+        # 带着 Cookie 回到 ucloud，再把 Token 写进这个源的 localStorage
+        self.driver.get(UCLOUD_HOME_URL)
         state = self._sync_auth_state(legacy_token, configured_jwt)
         print(f" 登录认证来源: {state.get('source', 'unknown')}")
+        try:
+            WebDriverWait(self.driver, 30).until(self._home_ready)
+            print(" 使用配置 Token 建立登录会话")
+            return True
+        except TimeoutException:
+            # localStorage 写入后要重载一次才生效
+            self.driver.get(UCLOUD_HOME_URL)
+            self._sync_auth_state(legacy_token, configured_jwt)
+            try:
+                WebDriverWait(self.driver, 30).until(self._home_ready)
+                print(" 使用配置 Token 重新载入会话")
+                return True
+            except TimeoutException:
+                self._restore_auth_state(snapshot)
+                return False
 
+    def _manual_login_fallback(self, reason: str) -> bool:
+        """自动登录失败时把页面停到 SSO 登录页，等人手动登录一次。"""
+        gui_log_queue.put(f" 自动登录未完成：{reason}")
+        gui_log_queue.put("【等待】请在打开的浏览器窗口里手动登录 U校园（勾选协议后点「登录」，有验证码就地完成）…")
+        self.driver.get(DEFAULT_LOGIN_URL)
+        try:
+            WebDriverWait(self.driver, 300).until(
+                lambda driver: driver.current_url.startswith("https://ucloud.unipus.cn/"))
+            gui_log_queue.put(" 已检测到手动登录成功。")
+            return True
+        except TimeoutException:
+            gui_log_queue.put(" 手动登录等待超时，请重新启动程序或在浏览器里登录后重试。")
+            return False
+
+    def anti_anti_cheat(self, session_ready: bool = False):
+        """登录后的会话确认：Token 已经建好会话就直接过，否则等网页登录生效。"""
+        if session_ready:
+            return
+
+        WebDriverWait(self.driver, 45).until(self._has_live_auth)
+        state = self._sync_auth_state(None, None)
+        print(f" 登录认证来源: {state.get('source', 'unknown')}")
         self.driver.get(UCLOUD_HOME_URL)
         WebDriverWait(self.driver, 45).until(self._home_ready)
-        self._sync_auth_state(legacy_token, configured_jwt)
 
 
 
@@ -17980,8 +19409,9 @@ class PopupWatcher:
                 continue
             self._stop_event.wait(1.5)
 
-    def _click_known_buttons(self):
-        js = """
+    # 「很久没点击，点击以继续」这类反挂机弹窗的通用识别脚本：
+    # 只在课件页执行，命中关键词后点真实控件（含 iframe），主站一律不碰。
+    IDLE_SCAN_JS = """
         function findBtn(w) {
             const selectors = [
                 '.know-box .iKnow',
@@ -18010,11 +19440,66 @@ class PopupWatcher:
         }
         return false;
         """
-        self.driver.execute_script(js)
+
+    @staticmethod
+    def _is_media_url(url) -> bool:
+        """只在课件页（ucontent 域）点弹窗：主站是用户自己在操作，绝不能被误点。"""
+        return 'ucontent.unipus.cn' in str(url or '')
+
+    def _click_known_buttons(self):
+        try:
+            route = self.driver.current_url or ''
+        except Exception:
+            route = ''
+        if not self._is_media_url(route):
+            return
+        self.driver.execute_script(self.IDLE_SCAN_JS)
+
+def _install_crash_diagnostics():
+    """崩溃/异常退出留证据：原生崩溃写 faulthandler，未捕获异常写 traceback。
+
+    Qt 原生崩溃（0xc0000409 之类）时 Python 层完全来不及记录，只有 faulthandler
+    能把它落成文本，所以这里必须在任何 Qt 对象创建之前装好。
+    """
+    import faulthandler
+    log_dir = os.path.join(BASE_DIR, 'logs')
+    try:
+        os.makedirs(log_dir, exist_ok=True)
+        crash_path = os.path.join(log_dir, 'crash.log')
+        handle = open(crash_path, 'a', encoding='utf-8', errors='replace')
+        handle.write('\n===== %s 启动 PID %d =====\n'
+                     % (datetime.now().strftime('%Y-%m-%d %H:%M:%S'), os.getpid()))
+        handle.flush()
+        faulthandler.enable(file=handle, all_threads=True)
+        globals()['_CRASH_LOG_HANDLE'] = handle
+    except Exception:
+        pass
+
+    def _hook(exc_type, exc, tb):
+        import traceback
+        text = ''.join(traceback.format_exception(exc_type, exc, tb))
+        try:
+            handle = globals().get('_CRASH_LOG_HANDLE')
+            if handle:
+                handle.write('\n----- 未捕获异常 %s -----\n%s'
+                             % (datetime.now().strftime('%H:%M:%S'), text))
+                handle.flush()
+        except Exception:
+            pass
+        sys.__excepthook__(exc_type, exc, tb)
+
+    sys.excepthook = _hook
+    try:
+        import threading
+        threading.excepthook = lambda a: _hook(a.exc_type, a.exc_value, a.exc_traceback)
+    except Exception:
+        pass
+
 
 if __name__ == '__main__':
     print('*' * 25 + "Unipus-Helper" + '*' * 25)
 
+    _install_crash_diagnostics()
     ensure_writable_temp_dir()
 
     skip_check = '--skip-check' in sys.argv
@@ -18056,8 +19541,3 @@ if __name__ == '__main__':
                 except Exception:
                     pass
     sys.exit(exit_code)
-
-
-
-
-

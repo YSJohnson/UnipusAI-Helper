@@ -11,6 +11,9 @@ ApplicationWindow {
     height: Math.max(minimumHeight, Math.min(840, Screen.desktopAvailableHeight - 64))
     visible: true
     title: "UnipusAI-Helper"
+    // Python 侧关掉了 quitOnLastWindowClosed（避免窗口隐藏瞬间被误判退出），
+    // 所以真正的退出必须在这里显式交给 Qt。
+    onClosing: Qt.quit()
     color: Theme.canvas
     palette.window: Theme.surface
     palette.windowText: Theme.ink
@@ -48,7 +51,16 @@ ApplicationWindow {
     }
 
     function resetTaskPosition() { if (taskList) { taskList.currentIndex = -1; taskList.positionViewAtBeginning() } }
-    function focusFirstTask() {
+    // 已刷时长：秒 → H:MM:SS，避免界面上出现 12345 这种难读的数字
+    function formatElapsed(seconds) {
+        let total = Math.max(0, Math.floor(Number(seconds) || 0))
+        let h = Math.floor(total / 3600)
+        let m = Math.floor((total % 3600) / 60)
+        let s = total % 60
+        let mm = (m < 10 ? "0" : "") + m
+        let ss = (s < 10 ? "0" : "") + s
+        return h > 0 ? h + ":" + mm + ":" + ss : mm + ":" + ss
+    }    function focusFirstTask() {
         if (taskList.count === 0) return
         taskList.currentIndex = 0
         taskList.positionViewAtBeginning()
@@ -260,6 +272,17 @@ ApplicationWindow {
                     objectName: "processPage"; visible: window.currentPage === 0; text: "处理当前页"; iconName: "page"; implicitHeight: window.compactHeight ? 36 : 40
                     hint: "直接处理课程浏览器中已打开的题目"; enabled: window.appState.ready && !window.busy; onClicked: quickDialog.open()
                 }
+                ActionButton {
+                    objectName: "startStudyTime"; visible: window.currentPage === 0; text: "刷学习时长"; iconName: "clock"; implicitHeight: window.compactHeight ? 36 : 40
+                    hint: "让课件音视频真实播放，把「必修学习时长」刷到配置的目标分（与答题互不影响）"
+                    enabled: window.appState.ready && !window.busy; onClicked: workbench.start("study_time")
+                }
+                UiText {
+                    objectName: "studyElapsed"
+                    visible: window.currentPage === 0 && window.appState.operation === "study_time"
+                    text: "已刷 " + window.formatElapsed(window.appState.elapsedSeconds || 0)
+                    color: Theme.accent; font.pixelSize: 13
+                }
                 UiText { visible: window.currentPage === 1; text: (window.appState.logs || []).length + " 条日志"; font.pixelSize: 13; color: Theme.muted }
                 Item { Layout.fillWidth: true }
                 ActionButton {
@@ -440,7 +463,9 @@ ApplicationWindow {
                     Rectangle { visible: window.currentPage === 0; width: 1; height: 24; color: Theme.line }
                     ActionButton {
                         objectName: "startTasks"; Layout.preferredWidth: window.width < 1100 ? 136 : 164; implicitHeight: window.compactHeight ? 40 : 44
-                        text: window.appState.status === "正在停止" ? "正在停止…" : window.busy ? "停止处理" : "开始处理"
+                        text: window.appState.status === "正在停止" ? "正在停止…"
+                              : window.busy ? (window.appState.operation === "study_time" ? "停止刷时长" : "停止处理")
+                              : "开始处理"
                         iconName: window.busy ? "stop" : "play"; primary: !window.busy; destructive: window.busy
                         enabled: window.appState.status !== "正在停止" && (window.busy || (window.appState.ready && summary.selected > 0))
                         onClicked: window.busy ? workbench.stop() : window.startProcessing("run")

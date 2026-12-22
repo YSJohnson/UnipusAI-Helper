@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import json
 import queue
+import random
 import re
 import subprocess
 import sys
@@ -15,6 +16,7 @@ from types import SimpleNamespace
 
 from .browser import quit_driver as close_browser_driver
 from .course_catalog import CourseCatalogMixin
+from .skip_rules import is_talk_with_ai_title
 from .task_grading import selectable_task
 from .update_check import start_update_check
 
@@ -122,6 +124,9 @@ class WorkbenchController(CourseCatalogMixin):
         self._selected = set()
         self._logs = []
         self._log_id = 0
+        # 已刷时长计时：study_time 开始时起表，结束时定格；snapshot 按 3 秒粒度输出
+        self._elapsed_start = None
+        self._elapsed_seconds = 0
         self._ready = False
         self._operation = None
         self._worker = None
@@ -246,7 +251,20 @@ class WorkbenchController(CourseCatalogMixin):
                 return
             self._ready = True
             self._status = "就绪"
-        self._add_log("账号登录成功，等待扫描课程。", "success")
+        self._add_log("登录成功，等待扫描课程。", "success")
+        if getattr(self, "_auto_study", False) and not getattr(self, "_auto_study_started", False):
+            self._auto_study_started = True
+            self._add_log("自动循环模式：登录完成后自动开始刷学习时长")
+            self.after(1200, self._auto_start_study)
+
+    def _auto_start_study(self):
+        """自动循环模式（--auto-study 或 cycle_minutes > 0）：登录后自动拉起刷时长。"""
+        if self._closed.is_set():
+            return
+        result = self.start_action("study_time")
+        if not result.get("ok"):
+            self._add_log(f"自动刷时长启动失败：{result.get('error')}", "warning")
+            self._auto_study_started = False
 
     def _redact(self, message):
         config = getattr(self.bot, "config", None)
@@ -284,13 +302,20 @@ class WorkbenchController(CourseCatalogMixin):
                       "score_abnormal": bool(t.get("score_abnormal")),
                       "progress": t.get("progress"), "status": t.get("status", "unknown"),
                       "uploadNotes": list(t.get("upload_notes") or []),
+                      "skipReason": t.get("skip_reason") or "",
                       "leaves": (t.get("_leaf_summary") or {}).get("leaves") or [],
                       "leafSummary": {k: v for k, v in (t.get("_leaf_summary") or {}).items()
                                       if k != "leaves"},
                       "selected": t["id"] in self._selected} for t in self._tasks]
             config = getattr(self.bot, "config", SimpleNamespace(username="", model=""))
             username = str(getattr(config, "username", ""))
-            account = f"{username[:3]}••••{username[-4:]}" if len(username) > 7 else "已连接账号" if username else "未连接账号"
+            has_token = bool(str(getattr(config, "token_full", "") or "").strip())
+            account = (f"{username[:3]}••••{username[-4:]}" if len(username) > 7
+                       else "已连接账号" if username else "Token 登录" if has_token else "未连接账号")
+            if self._elapsed_start is not None:
+                elapsed = int(time.time() - self._elapsed_start)
+            else:
+                elapsed = self._elapsed_seconds
             return copy.deepcopy({
                 "version": str(self._globals.get("APP_VERSION", "") or ""),
                 "updateAvailable": bool(self._update.get("available")),
@@ -305,6 +330,8 @@ class WorkbenchController(CourseCatalogMixin):
                 "apiTesting": self._api_testing,
                 "apiStatus": self._api_status, "apiOk": self._api_ok, "apiFail": self._api_fail,
                 "progress": {"completed": self._completed, "total": self._total},
+                # 已刷时长按 3 秒粒度输出，避免 250ms 轮询把整棵状态树打爆
+                "elapsedSeconds": elapsed // 3 * 3,
             })
 
     def set_selection(self, ids, selected):
@@ -344,7 +371,7 @@ class WorkbenchController(CourseCatalogMixin):
         return {"ok": True}
 
     def start_action(self, action):
-        if action not in ("scan", "scan_unit", "run", "quick"):
+        if action not in ("scan", "scan_unit", "run", "quick", "study_time"):
             return {"ok": False, "error": "无法识别此操作。"}
         with self._lock:
             if self._closed.is_set() or not self._ready or self._operation:
@@ -352,13 +379,17 @@ class WorkbenchController(CourseCatalogMixin):
             if action == "run" and not self._selected:
                 return {"ok": False, "error": "请先选择至少一项任务。"}
             self._operation = action
+            if action == "study_time":
+                self._elapsed_start = time.time()
+                self._elapsed_seconds = 0
             self._error = ""
             self._completed = 0
             self._total = len(self._selected) if action == "run" else 0
             self._stop_requested.clear()
             if self.solver:
                 self.solver.clear_stop()
-            self._status = "正在扫描" if action.startswith("scan") else "正在处理"
+            self._status = ("正在扫描" if action.startswith("scan")
+                            else "正在刷学习时长" if action == "study_time" else "正在处理")
             self._worker = threading.Thread(target=self._run_operation, args=(action,),
                                             daemon=True, name="course-operation")
             self._worker.start()
@@ -366,7 +397,9 @@ class WorkbenchController(CourseCatalogMixin):
 
     def _run_operation(self, action):
         try:
-            if action.startswith("scan"):
+            if action == "study_time":
+                self._run_study_time()
+            elif action.startswith("scan"):
                 tasks = self.scan_tasks(current_unit_only=action == "scan_unit")
                 stopped = self._stop_requested.is_set() or (self.solver is not None and self.solver._should_stop())
                 if not tasks and not stopped:
@@ -375,10 +408,22 @@ class WorkbenchController(CourseCatalogMixin):
                     with self._lock:
                         for index, task in enumerate(tasks):
                             task["id"] = f"task-{index}"
+                            if (is_talk_with_ai_title(task.get("l1_title"))
+                                    or is_talk_with_ai_title(task.get("display"))):
+                                task["skip_reason"] = "talk_with_ai"
                         self._tasks = tasks
                         self._selected = {t["id"] for t in tasks if t.get("is_compulsory")
                                           and t.get("status") != "done" and selectable_task(t, self._exclude_ungraded)}
                     self._add_log(f"扫描完成，共发现 {len(tasks)} 项任务。", "success")
+                    skipped_ai = [t for t in tasks
+                                  if is_talk_with_ai_title(t.get("l1_title"))
+                                  or is_talk_with_ai_title(t.get("display"))]
+                    if skipped_ai:
+                        names = "\u3001".join(
+                            str(t.get("l1_title") or t.get("display") or "")[:40] for t in skipped_ai[:5])
+                        self._add_log(
+                            f"已识别 {len(skipped_ai)} 个 Talk with AI 任务，自动跳过（保留未完成）：{names}",
+                            "warning")
                 else:
                     self._add_log("扫描已停止。", "warning")
             else:
@@ -390,7 +435,10 @@ class WorkbenchController(CourseCatalogMixin):
                         on_task_unconfirmed=self._task_unconfirmed)
                 else:
                     self.solver.processed_hashes.clear()
-                    if not self.solver.solve_current_page() and not self.solver._should_stop():
+                    ok = self.solver.solve_current_page()
+                    if not ok and getattr(self.solver, '_last_tab_outcome', '') == 'skipped_talk_with_ai':
+                        self._add_log("当前页面是 Talk with AI 题目，已自动跳过（保留未完成）。", "warning")
+                    elif not ok and not self.solver._should_stop():
                         raise RuntimeError("当前页面未处理完成，请查看运行日志。")
             with self._lock:
                 stopped = self._stop_requested.is_set() or (self.solver is not None and self.solver._should_stop())
@@ -406,7 +454,302 @@ class WorkbenchController(CourseCatalogMixin):
                 self.logger.error("Workbench operation failed", exc_info=True)
         finally:
             with self._lock:
+                if self._elapsed_start is not None:
+                    self._elapsed_seconds = int(time.time() - self._elapsed_start)
+                    self._elapsed_start = None
                 self._operation = None
+
+    def _run_study_time(self):
+        """刷必修学习时长：一次发现全课程媒体任务，按单元轮换前台播放。
+
+        与答题完全独立：不读题目、不提交答案，只驱动课件媒体的真实播放，
+        靠平台自己的播放计时累计「必修学习时长」。
+        """
+        from . import study_time as study
+
+        config = getattr(self.bot, "config", None)
+        target = float(getattr(config, "study_time_target", 100.0) or 100.0)
+        rate = float(getattr(config, "study_time_rate", 1.0) or 1.0)
+        poll = float(getattr(config, "study_time_poll", 120.0) or 120.0)
+        max_hours = float(getattr(config, "study_time_max_hours", 0.0) or 0.0)
+        rotate_minutes = float(getattr(config, "study_time_rotate_minutes", 20.0) or 20.0)
+
+        driver = self.driver
+        if driver is None:
+            raise RuntimeError("浏览器未就绪，请先点击「重启浏览器」并完成登录。")
+
+        # 1) 找一个 ucloud 标签作读分页，顺带取资源 ID
+        read_handle = ""
+        resource_id = None
+        try:
+            handles = list(driver.window_handles or [])
+        except Exception:
+            handles = []
+        for handle in handles:
+            try:
+                driver.switch_to.window(handle)
+                route = driver.current_url or ""
+            except Exception:
+                continue
+            if not route.startswith("https://ucloud.unipus.cn/"):
+                continue
+            if not read_handle:
+                read_handle = handle
+            candidate = study.parse_resource_id(route)
+            if candidate and not resource_id:
+                resource_id = candidate
+        if not read_handle:
+            # 重启浏览器后可能只停在课件页（ucontent），一个 ucloud 标签都没有；
+            # 这里自愈：拿一个可用标签导航到 ucloud 首页当读分页，没有就新开一个。
+            try:
+                handles = list(driver.window_handles or [])
+            except Exception:
+                handles = []
+            if handles:
+                read_handle = handles[0]
+                driver.switch_to.window(read_handle)
+            else:
+                driver.execute_script("window.open('https://ucloud.unipus.cn/home', '_blank');")
+                handles = list(driver.window_handles or [])
+                read_handle = handles[-1] if handles else ""
+                if read_handle:
+                    driver.switch_to.window(read_handle)
+            if read_handle:
+                driver.get("https://ucloud.unipus.cn/home")
+                time.sleep(3.0)
+                self._add_log("没有找到 ucloud 标签，已自动打开课程首页作为读分页")
+        if not read_handle:
+            raise RuntimeError("请先启动浏览器并完成登录。")
+
+        # 没停在教材目录页也能拿 resourceId：登录后的课程列表接口自带这个 ID，
+        # 取第一门（当前只学一门）后自己导航到目录页，省掉手动开网页这一步。
+        if not resource_id:
+            driver.switch_to.window(read_handle)
+            auto_info = study.discover_course(driver, None)
+            if auto_info.get("error") or not auto_info.get("courseResourceId"):
+                raise RuntimeError("读不到课程信息，请确认已登录且账号下有课程。")
+            resource_id = auto_info["courseResourceId"]
+            driver.get(f"https://ucloud.unipus.cn/app/cmgt/resource-detail/{resource_id}")
+            time.sleep(3.0)
+            self._add_log(f"自动打开教材目录页（资源 {resource_id}）")
+
+        # 2) 读教材实例 / 班级 / 账户标识（不同账户、不同课程分开索引）
+        driver.switch_to.window(read_handle)
+        info = study.discover_course(driver, resource_id)
+        if info.get("error"):
+            raise RuntimeError(f"读取教材信息失败：{info['error']}")
+        instance_id, class_id = study.normalize_ids(
+            info.get("courseInstanceId"), info.get("classId"))
+        if not instance_id or not class_id:
+            raise RuntimeError("没读到教材实例/班级信息，请刷新课程目录页后重试。")
+        self._add_log(f"教材：{info.get('courseName') or '未知'}")
+        resource_instance = str(info.get('resourceInstanceId') or '').strip()
+        if not resource_instance:
+            raise RuntimeError("课程没有资源实例 ID，请刷新课程目录页后重试。")
+
+        # 3) 一次发现全课程媒体任务（本地索引超龄会自动刷新，课程改动不用手删缓存）
+        driver.switch_to.window(read_handle)
+        self._add_log("发现全课程带音视频的任务（优先读本地索引）...")
+        discovered = study.discover_media_tasks(driver, resource_instance, resource_id)
+        if discovered.get("error"):
+            raise RuntimeError(f"发现媒体任务失败：{discovered['error']}")
+        by_unit = discovered.get("by_unit") or {}
+        units = [u for u, ts in by_unit.items() if ts and u != 'Course preview']
+        if not units:
+            raise RuntimeError("这门课没有找到带音视频的任务。")
+        if discovered.get("from_cache"):
+            age = discovered.get("age_hours")
+            cache_note = "（本地索引" + (f"，{age:.1f} 小时前更新" if age is not None else "") + "）"
+        else:
+            reason = discovered.get("refresh_reason") or ""
+            cache_note = f"（已联网更新并缓存{'：' + reason if reason else ''}）"
+        self._add_log(f"共 {len(units)} 个单元、{discovered.get('media_total', 0)} 个带媒体任务{cache_note}")
+        dropped = discovered.get('dropped_elective') or 0
+        if dropped:
+            self._add_log(f"已剔除 {dropped} 个口语练习/非必修媒体（课件页无播放器，刷了不计必修时长）")
+        for u in units:
+            ts = by_unit[u]
+            self._add_log(f"  {u} → {ts[0]['name']}（{len(ts)} 个可选）")
+
+        # 4) 读分页另开一个标签；当前标签专门放课件
+        # 注意 discovery 为了让同源读 body 会把当前标签导航到接口地址，
+        # 所以这里不能拿 current_url 当读分页，直接开 ucloud 首页（同源、可跑 fetch）。
+        media_handle = read_handle
+        before_handles = list(driver.window_handles or [])
+        driver.execute_script("window.open('https://ucloud.unipus.cn/home', '_blank');")
+        after_handles = list(driver.window_handles or [])
+        fresh = [h for h in after_handles if h not in before_handles]
+        if not fresh:
+            raise RuntimeError("开不出读分标签页，请重试。")
+        read_handle = fresh[-1]
+        driver.switch_to.window(read_handle)
+        time.sleep(3.0)
+
+        # 5) 带媒体任务拼成随机播放池：每次启动顺序都不同，不会永远从 Unit 1 重头刷
+        course = study.course_key(resource_id, instance_id)
+        skip_paths = study.load_no_media(course)
+        rotation = study.build_rotation(by_unit, units, exclude=skip_paths)
+        if not rotation:
+            # 黑名单（或课程结构变化）把候选全滤掉了：忽略黑名单重建，别给空池
+            rotation = study.build_rotation(by_unit, units)
+            if rotation:
+                self._add_log("无媒体黑名单把候选全滤掉了，已忽略黑名单重建轮换池", "warning")
+        if skip_paths:
+            self._add_log(f"历史无媒体任务 {len(skip_paths)} 个，本次直接跳过")
+        if not rotation:
+            raise RuntimeError("没找到可播放的媒体任务（可能全被标记为无媒体），请稍后重试。")
+        self._add_log(f"轮换池：{len(rotation)} 个带媒体任务，顺序随机，播完即切下一个")
+
+        play_queue = []  # 本轮还没播过的候选；一整轮播完自动重新洗牌
+
+        def draw_item():
+            if not play_queue:
+                play_queue.extend(rotation)
+                random.shuffle(play_queue)
+            return play_queue.pop(0)
+
+        # 6) 满分秒数动态读：优先 user-score 里的 maxValue，其次 plan/item-detail
+        full = study.resolve_full_seconds(driver, instance_id, class_id)
+        full_seconds = int(full.get('seconds') or study.DEFAULT_FULL_SECONDS)
+        source = {'user-score': '读分响应', 'item-detail': 'item-detail 接口'}.get(
+            full.get('source'), '默认 20 小时兜底')
+
+        def relogin():
+            """读分页掉登录后的自愈：用配置里的账号密码重新登录一次。"""
+            if not self.bot or not hasattr(self.bot, "_login"):
+                return False
+            try:
+                driver.switch_to.window(read_handle)
+            except Exception:
+                pass
+            if not bool(self.bot._login()):
+                return False
+            try:
+                driver.get("https://ucloud.unipus.cn/home")
+                time.sleep(4.0)
+            except Exception:
+                pass
+            return True
+
+        runner = study.StudyTimeRunner(
+            driver, log=self._add_log, stop_requested=self._stop_requested,
+            full_seconds=full_seconds, on_session_lost=relogin)
+        runner.full_seconds_source = full.get('source') or 'default'
+
+        _first_open = [True]
+        _reload_seq = [0]
+
+        def open_rotation(item):
+            _reload_seq[0] += 1
+            url = study.courseware_url(resource_instance, resource_id, item['task'], cid=class_id,
+                                       aitutorial_id=info.get('aitutorialId'),
+                                       cloud_curricula_id=info.get('cloudCurriculaId'),
+                                       rv=_reload_seq[0])
+            if not url:
+                self._add_log(f"  {item['unit']} 的课件地址生成失败，跳过", "warning")
+                return "nourl"
+            if _first_open[0]:
+                # 启动首次：把媒体标签激活为浏览器内活动标签（视频在活动标签才累计时长）。
+                # 这一步会 raise 一次窗口，仅发生在开始时，后续轮换不再抢焦点。
+                try:
+                    if driver.current_window_handle != media_handle:
+                        driver.switch_to.window(media_handle)
+                except Exception:
+                    pass
+                driver.get(url)
+                _first_open[0] = False
+            else:
+                # 后续轮换：用 CDP 在后台标签加载带 _rv 的新 URL。
+                # 课件 SPA 只响应整页导航、不响应外部改 hash——只有 hash 变化时
+                # Page.navigate 不重载，视频会一直循环第一个（实测 unit1 被刷 14 小时）。
+                if not runner.cdp_navigate(media_handle, url):
+                    # CDP 不可用才回退到 driver.get（会短暂抢焦点）
+                    try:
+                        if driver.current_window_handle != media_handle:
+                            driver.switch_to.window(media_handle)
+                    except Exception:
+                        pass
+                    driver.get(url)
+            count = runner.wait_media(30.0, media_handle)
+            if not count:
+                return "nomedia"
+            runner.ensure_playing(rate=rate, loop=False, target_id=media_handle)
+            return "ok"
+
+        first = None
+        for _ in range(len(rotation)):
+            item = draw_item()
+            outcome = open_rotation(item)
+            if outcome == "ok":
+                first = item
+                study.clear_no_media(course, item['task'])
+                break
+            if outcome == "nomedia":
+                study.mark_no_media(course, item['task'])
+                self._add_log(f"  {item['unit']} / {item['task'].get('name')} 没渲染出音视频，"
+                              "记为无媒体并换下一个", "warning")
+        if first is None:
+            raise RuntimeError("所有带媒体任务都没渲染出音视频，请确认登录状态后重试。")
+        self._add_log(f"当前播放：{first['unit']} / {first['task']['name']}")
+
+        def rotate(_minutes):
+            """随机换一个带媒体的课件；打开后没媒体就记黑名单再换下一个。"""
+            if len(rotation) < 2:
+                return ""
+            for _ in range(len(rotation)):
+                item = draw_item()
+                outcome = open_rotation(item)
+                if outcome == "ok":
+                    study.clear_no_media(course, item['task'])
+                    return f"{item['unit']} / {item['task']['name']}"
+                if outcome == "nomedia":
+                    study.mark_no_media(course, item['task'])
+                    self._add_log(f"  {item['unit']} / {item['task'].get('name')} 没渲染出音视频，"
+                                  "记为无媒体并换下一个", "warning")
+            return ""
+
+        self._add_log(f"目标：必修学习时长刷到 {target:g} 分"
+                      f"（满分 {full_seconds / 3600:g} 小时，来自{source}；倍率 {rate:g}）")
+
+        def report(item):
+            with self._lock:
+                self._total = 1
+                done = float(item.get("percent") or 0) >= target
+                self._completed = 1 if done else 0
+
+        # 读分预检 + 自愈：user-score 只在 ucloud 域可用，长时间等待/会话抖动后
+        # 读分页可能掉登录或跑偏，接口会返回 HTML 登录页。起播前先读一次，
+        # 读不到就把读分页重新导回 ucloud 域重试，避免直接崩。
+        for _attempt in range(3):
+            pre = runner.sample(instance_id, class_id, media_handle, read_handle)
+            if pre.get('seconds') is not None:
+                self._add_log(f"读分就绪：{pre.get('text') or pre.get('seconds')}")
+                break
+            self._add_log(f"读分预检失败（第 {_attempt + 1}/3 次）："
+                          f"{pre.get('error') or '无秒数'}，重置读分页重试", "warning")
+            try:
+                if driver.current_window_handle != read_handle:
+                    driver.switch_to.window(read_handle)
+                driver.get("https://ucloud.unipus.cn/home")
+                time.sleep(4.0)
+            except Exception as exc:
+                self._add_log(f"重置读分页异常：{str(exc)[:80]}", "warning")
+        else:
+            raise RuntimeError("读不到必修学习时长（读分页可能掉登录，请在浏览器重新登录后重试）")
+
+        result = runner.run(instance_id, class_id, target_percent=target, rate=rate,
+                            poll_seconds=poll, max_hours=max_hours,
+                            media_handle=media_handle, read_handle=read_handle,
+                            on_progress=report, rotate=rotate,
+                            rotate_minutes=rotate_minutes)
+        if result.get("stopped"):
+            self._add_log("刷学习时长已停止", "warning")
+        elif result.get("ok"):
+            end = (result.get("end") or {}).get("seconds")
+            self._add_log(f"刷学习时长结束，当前 {study.format_hms(end)}"
+                          f"（折算 {study.progress_percent(end, full_seconds)}）", "success")
+        else:
+            raise RuntimeError(result.get("error") or "刷学习时长失败，请查看运行日志。")
 
     def _task_done(self, task):
         with self._lock:
@@ -423,6 +766,8 @@ class WorkbenchController(CourseCatalogMixin):
             self._completed += 1
         if task.get("skip_reason") == "record":
             self._add_log(f"已跳过（跟读/录音任务，保留未完成）：{task.get('l1_title', '')}", "warning")
+        elif task.get("skip_reason") == "talk_with_ai":
+            self._add_log(f"已跳过（Talk with AI 任务，保留未完成）：{task.get('l1_title', '')}", "warning")
         elif task.get("skip_reason") == "upload":
             self._add_log(f"待你手动上传（助手无法完成，已取消勾选）：{task.get('l1_title', '')}", "warning")
         elif task.get("skip_reason") == "no_ai":

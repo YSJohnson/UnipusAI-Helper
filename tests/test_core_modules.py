@@ -477,9 +477,23 @@ class BrowserAndControllerTests(unittest.TestCase):
             (profile / "marker.txt").write_text("ok", encoding="utf-8")
             driver = MagicMock()
             driver._unipus_profile_dir = str(profile)
+            driver._unipus_profile_keep = False
             b.quit_driver(driver)
             driver.quit.assert_called_once()
             self.assertFalse(profile.exists())
+
+    def test_quit_driver_keeps_persistent_profile(self):
+        """固定配置目录（保留登录态）退出时不能被删掉。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp) / "browser_profile"
+            profile.mkdir()
+            (profile / "Cookies").write_text("ok", encoding="utf-8")
+            driver = MagicMock()
+            driver._unipus_profile_dir = str(profile)
+            driver._unipus_profile_keep = True
+            b.quit_driver(driver)
+            driver.quit.assert_called_once()
+            self.assertTrue((profile / "Cookies").exists())
 
     def test_log_level_classification(self):
         self.assertEqual(log_level("任务执行失败：超时"), "error")

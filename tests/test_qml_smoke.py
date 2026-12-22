@@ -48,6 +48,14 @@ class SyntaxAndQmlSmokeTests(unittest.TestCase):
                 self.assertEqual(errors, [], f"{qml_file.name} 编译报错: {errors}")
                 self.assertEqual(component.status(), QQmlComponent.Status.Ready)
 
+    def test_voice_reference_fields_open_file_dialogs(self):
+        content = (Path(QML_DIR) / "ConfigEditor.qml").read_text(encoding="utf-8")
+        self.assertEqual(content.count("readOnly: true"), 2)
+        self.assertIn("TapHandler { onTapped: wavDialog.open() }", content)
+        self.assertIn("TapHandler { onTapped: txtDialog.open() }", content)
+        self.assertIn('nameFilters: ["WAV 音频 (*.wav)"]', content)
+        self.assertIn('nameFilters: ["文本文件 (*.txt)"]', content)
+
     def test_ui_reloader_blocks_reload_while_config_open_or_task_running(self):
         QQuickStyle.setStyle("Basic")
         _app = QGuiApplication.instance() or QGuiApplication(sys.argv[:1])

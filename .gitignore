@@ -23,6 +23,8 @@ tests/test_answer_api.py
 output/
 # 主程序在系统临时目录不可写时使用的备用目录
 /.tmp/
+# 固定浏览器配置目录（保留登录态，仅本机使用）
+/.browser_profile/
 pip-*/
 unipus-workbench-*/
 # 官方答案接口的本地答案缓存（按天失效）

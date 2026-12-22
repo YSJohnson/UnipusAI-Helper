@@ -13,7 +13,8 @@ DEFAULT_BROWSER = "edge"
 def quit_driver(driver):
     driver.quit()
     profile = getattr(driver, "_unipus_profile_dir", None)
-    if profile:
+    # 固定配置目录是长期资产（保留登录态、避免每次重下组件），退出时不能删
+    if profile and not getattr(driver, "_unipus_profile_keep", False):
         shutil.rmtree(profile, ignore_errors=True)
 
 
