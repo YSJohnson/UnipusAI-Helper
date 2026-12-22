@@ -564,6 +564,9 @@ class WorkbenchController(CourseCatalogMixin):
             reason = discovered.get("refresh_reason") or ""
             cache_note = f"（已联网更新并缓存{'：' + reason if reason else ''}）"
         self._add_log(f"共 {len(units)} 个单元、{discovered.get('media_total', 0)} 个带媒体任务{cache_note}")
+        dropped = discovered.get('dropped_elective') or 0
+        if dropped:
+            self._add_log(f"已剔除 {dropped} 个口语练习/非必修媒体（课件页无播放器，刷了不计必修时长）")
         for u in units:
             ts = by_unit[u]
             self._add_log(f"  {u} → {ts[0]['name']}（{len(ts)} 个可选）")

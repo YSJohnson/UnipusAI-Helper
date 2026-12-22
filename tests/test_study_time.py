@@ -17,6 +17,96 @@ def score_payload(text, origin=38.5, weighted=9.6, percent=25.0):
     ]}}
 
 
+class RequiredMediaTests(unittest.TestCase):
+    """只刷必修媒体：scoop 口语练习不进池，字段缺失时回退真音视频。"""
+
+    @staticmethod
+    def make_tree(groups):
+        return {"body": json.dumps({"course": json.dumps({"units": [{
+            "id": "u1", "role": "unit", "caption": "Unit 1", "url": "u1",
+            "children": [{"id": "sec", "role": "section", "name": "Taking in", "url": "sec",
+                          "children": [{"id": "n", "role": "node", "name": "Listening", "url": "n",
+                                        "children": groups}]}]}]})})}
+
+    @staticmethod
+    def group(gid, name, base, tab_type="task", **flags):
+        node = {"id": gid, "role": "group", "name": name,
+                "tab_type": tab_type, "base": base, "url": gid}
+        node.update(flags)
+        return node
+
+    def test_scoop_is_not_media(self):
+        tasks = st.parse_course_tree(self.make_tree([
+            self.group("s1", "口语练习", "basic-scoop-content"),
+            self.group("s2", "句子练习", "oral-sentence"),
+            self.group("v1", "听力视频", "video-point-read", tab_type="video"),
+            self.group("v2", "配音", "video-dub"),
+        ]))
+        self.assertFalse(tasks[0]["media"])
+        self.assertFalse(tasks[1]["media"])
+        self.assertTrue(tasks[2]["media"])
+        self.assertTrue(tasks[3]["media"])
+
+    def test_compulsory_flag_parsed_from_any_known_key(self):
+        tasks = st.parse_course_tree(self.make_tree([
+            self.group("a", "必修A", "video-point-read", tab_type="video", required=True),
+            self.group("b", "必修B", "video-point-read", tab_type="video", isRequired=True),
+            self.group("c", "计分C", "video-point-read", tab_type="video", scoreTaskFlag=True),
+            self.group("d", "选修D", "video-point-read", tab_type="video", required=False),
+            self.group("e", "未知E", "video-point-read", tab_type="video"),
+        ]))
+        self.assertIs(tasks[0]["compulsory"], True)
+        self.assertIs(tasks[1]["compulsory"], True)
+        self.assertIs(tasks[2]["compulsory"], True)
+        self.assertIs(tasks[3]["compulsory"], False)
+        self.assertIsNone(tasks[4]["compulsory"])
+
+    def test_required_only_filters_elective_even_when_scoped(self):
+        tasks = st.parse_course_tree(self.make_tree([
+            self.group("a", "必修视频", "video-point-read", tab_type="video", required=True),
+            self.group("b", "选修视频", "video-point-read", tab_type="video", required=False),
+            self.group("s", "必修口语", "basic-scoop-content", required=True),
+        ]))
+        by = st.media_tasks_by_unit(tasks, required_only=True)
+        self.assertEqual([t["name"] for t in by["Unit 1"]], ["必修视频"])
+
+    def test_required_only_without_flags_falls_back_to_real_av(self):
+        tasks = st.parse_course_tree(self.make_tree([
+            self.group("v", "真视频", "video-point-read", tab_type="video"),
+            self.group("d", "配音", "video-dub"),
+            self.group("s", "口语", "basic-scoop-content"),
+        ]))
+        by = st.media_tasks_by_unit(tasks, required_only=True)
+        self.assertEqual([t["name"] for t in by["Unit 1"]], ["真视频", "配音"])
+
+    def test_required_only_ignores_stale_media_flag_in_cache(self):
+        # 旧缓存里 scoop 任务 media=True，重新判定后必须被排除
+        tasks = [
+            {"unit": "Unit 1", "name": "旧口语", "tab_type": "task",
+             "base": "basic-scoop-content", "path": "s1", "url": "s1", "media": True},
+            {"unit": "Unit 1", "name": "真视频", "tab_type": "video",
+             "base": "video-point-read", "path": "v1", "url": "v1", "media": True},
+        ]
+        by = st.media_tasks_by_unit(tasks, required_only=True)
+        self.assertEqual([t["name"] for t in by["Unit 1"]], ["真视频"])
+
+    def test_index_schema_invalidates_old_cache(self):
+        import tempfile
+        from pathlib import Path
+        original = st.MEDIA_INDEX_PATH
+        with tempfile.TemporaryDirectory() as td:
+            st.MEDIA_INDEX_PATH = Path(td) / "index.json"
+            try:
+                scope = st._index_scope("course_old")
+                st.MEDIA_INDEX_PATH.write_text(json.dumps({
+                    scope: {"course": "course_old",
+                            "tasks": [{"unit": "U", "name": "旧任务", "media": True}],
+                            "updated_at": "2026-01-01 00:00:00"}}), encoding="utf-8")
+                self.assertEqual(st.load_media_index("course_old")["tasks"], [])
+            finally:
+                st.MEDIA_INDEX_PATH = original
+
+
 class ParseHmsTests(unittest.TestCase):
     def test_parses_full_and_short_forms(self):
         self.assertEqual(st.parse_hms("07:42:17"), 7 * 3600 + 42 * 60 + 17)

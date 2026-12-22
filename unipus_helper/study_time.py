@@ -615,6 +615,8 @@ def find_media_per_unit(driver, directory_url: str, on_found=None,
 MEDIA_INDEX_PATH = PROJECT_ROOT / ".cache" / "study_media_index.json"
 # 索引多少小时后自动重新拉一次课程结构：课程加课/换课时不用手删 json
 MEDIA_INDEX_MAX_AGE_HOURS = 72.0
+# 索引结构版本：改了任务字段/媒体判定后必须让旧缓存失效重建
+MEDIA_INDEX_SCHEMA = 2
 
 
 def course_key(resource_id: Any, instance_id: Any = '') -> str:
@@ -636,6 +638,9 @@ def load_media_index(course: str) -> Dict[str, Any]:
         return {}
     scope = _index_scope(course)
     entry = data.get(scope) or {}
+    # 旧版索引没有 schema 字段，视为失效，等同无缓存（仍返回统一结构）
+    if entry and entry.get('schema') != MEDIA_INDEX_SCHEMA:
+        entry = {}
     tasks = entry.get('tasks') or []
     return {'tasks': tasks, 'by_unit': media_tasks_by_unit(tasks),
             'updated_at': entry.get('updated_at'), 'scope': scope}
@@ -653,6 +658,7 @@ def save_media_index(course: str, tasks: List[Dict[str, Any]]) -> bool:
         scope = _index_scope(course)
         data[scope] = {
             'course': str(course or ''),
+            'schema': MEDIA_INDEX_SCHEMA,
             'tasks': tasks,
             'updated_at': time.strftime('%Y-%m-%d %H:%M:%S'),
         }
@@ -689,16 +695,48 @@ fetch('https://ucontent.unipus.cn/course/api/course/' + encodeURIComponent(insta
   .catch(function (e) { done({error: String(e)}); });
 """
 
-# base 类型里带音视频的（实测 tab_type=video 的 base 都是 video-point-read）
-MEDIA_BASE_TOKENS = ('video', 'audio', 'scoop')
+# base 类型里真正带音视频的。注意 scoop（basic-scoop-content / oral-sentence）
+# 是口语练习任务，课件页不渲染音视频播放器，打开只会白等一轮，不计必修时长。
+MEDIA_BASE_TOKENS = ('video', 'audio')
 VIDEO_TAB_TYPES = ('video',)
+# 课程树节点上标记必修/计分的字段（平台不同版本字段名不一，按优先级取第一个）
+COMPULSORY_KEYS = ('required', 'isRequired', 'scoreTaskFlag', 'compulsory')
+
+
+def _parse_compulsory(node: Dict[str, Any]) -> Optional[bool]:
+    """从课程树节点读必修标记：True/False/None（None=字段缺失）。"""
+    for key in COMPULSORY_KEYS:
+        if key not in node:
+            continue
+        value = node.get(key)
+        if value is None:
+            continue
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return bool(value)
+        text = str(value).strip().lower()
+        if text in ('true', '1', 'yes', 'y'):
+            return True
+        if text in ('false', '0', 'no', 'n'):
+            return False
+    return None
+
+
+def _is_true_media(task: Dict[str, Any]) -> bool:
+    """只认真正会渲染播放器的音视频任务（不信任缓存里可能过期的 media 字段）。"""
+    tab_type = str(task.get('tab_type') or '').strip().lower()
+    base = str(task.get('base') or '').strip().lower()
+    return (tab_type in VIDEO_TAB_TYPES
+            or any(tok in base for tok in MEDIA_BASE_TOKENS))
 
 
 def parse_course_tree(payload: Any) -> List[Dict[str, Any]]:
-    """解析 course tree，返回每个任务 {unit, name, tab_type, base, path, media}。
+    """解析 course tree，返回每个任务 {unit, name, tab_type, base, path, media, compulsory}。
 
     path 是课件页 hash 路由要用的 unit/node/group 完整路径。
     media=True 表示该任务带音视频（tab_type=video 或 base 含媒体 token）。
+    compulsory=True/False 来自节点必修标记，None 表示课程树没给该字段。
     """
     out: List[Dict[str, Any]] = []
     try:
@@ -724,12 +762,12 @@ def parse_course_tree(payload: Any) -> List[Dict[str, Any]]:
         tab_type = str(node.get('tab_type') or '').strip()
         base = str(node.get('base') or '').strip()
         if role == 'group':
-            media = (tab_type in VIDEO_TAB_TYPES
-                     or any(tok in base.lower() for tok in MEDIA_BASE_TOKENS))
+            media = _is_true_media(node)
             out.append({'unit': cur_unit or '未分组', 'name': name,
                         'tab_type': tab_type, 'base': base,
                         'path': '/'.join(path + [url]) if url else '/'.join(path),
-                        'url': url, 'media': bool(media)})
+                        'url': url, 'media': bool(media),
+                        'compulsory': _parse_compulsory(node)})
             return
         next_path = path if role == 'unit' else (path + [url] if url else path)
         for child in node.get('children') or []:
@@ -740,11 +778,18 @@ def parse_course_tree(payload: Any) -> List[Dict[str, Any]]:
     return out
 
 
-def media_tasks_by_unit(tasks: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
-    """按 unit 分组，只保留带媒体的任务。"""
+def media_tasks_by_unit(tasks: List[Dict[str, Any]],
+                        required_only: bool = False) -> Dict[str, List[Dict[str, Any]]]:
+    """按 unit 分组，只保留真正带音视频的任务。
+
+    required_only=True 时再排除明确标为选修的任务；必修标记缺失的任务
+    仍保留（课程树不一定给该字段，缺失就回退到「真音视频」判定）。
+    """
     grouped: Dict[str, List[Dict[str, Any]]] = {}
     for task in tasks:
-        if not task.get('media'):
+        if not _is_true_media(task):
+            continue
+        if required_only and task.get('compulsory') is False:
             continue
         unit = task.get('unit') or '未分组'
         grouped.setdefault(unit, []).append(task)
@@ -945,9 +990,14 @@ def discover_media_tasks(driver, instance_id: Any, resource_id: Any,
             stale = (max_age_hours is not None and max_age_hours > 0
                      and age is not None and age > max_age_hours)
             if not stale:
-                return {'tasks': cached['tasks'], 'by_unit': cached['by_unit'],
+                # 必修过滤不依赖缓存里可能过期的 by_unit，按当前判定重算
+                all_media = media_tasks_by_unit(cached['tasks'])
+                by_unit = media_tasks_by_unit(cached['tasks'], required_only=True)
+                return {'tasks': cached['tasks'], 'by_unit': by_unit,
                         'total': len(cached['tasks']),
-                        'media_total': sum(len(v) for v in cached['by_unit'].values()),
+                        'media_total': sum(len(v) for v in by_unit.values()),
+                        'dropped_elective': (sum(len(v) for v in all_media.values())
+                                             - sum(len(v) for v in by_unit.values())),
                         'from_cache': True, 'updated_at': cached.get('updated_at'),
                         'age_hours': age}
             refresh_reason = f'索引已 {age:.1f} 小时未更新，自动刷新'
@@ -975,10 +1025,13 @@ def discover_media_tasks(driver, instance_id: Any, resource_id: Any,
     tasks = parse_course_tree(payload)
     if not tasks:
         return {'error': '课程结构为空，可能未登录或实例 ID 不对'}
-    grouped = media_tasks_by_unit(tasks)
+    all_media = media_tasks_by_unit(tasks)
+    grouped = media_tasks_by_unit(tasks, required_only=True)
     save_media_index(course, tasks)
     return {'tasks': tasks, 'by_unit': grouped, 'total': len(tasks),
             'media_total': sum(len(v) for v in grouped.values()),
+            'dropped_elective': (sum(len(v) for v in all_media.values())
+                                 - sum(len(v) for v in grouped.values())),
             'from_cache': False, 'refresh_reason': refresh_reason}
 
 class StudyTimeRunner:
