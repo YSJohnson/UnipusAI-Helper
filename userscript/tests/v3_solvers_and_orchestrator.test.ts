@@ -460,6 +460,32 @@ describe('PublishAnswerExecutor', () => {
     expect((doc.querySelector('#answer-text') as HTMLTextAreaElement).value).toBe('译文内容');
   });
 
+  it('truncates a text answer to the platform counter limit before writing', async () => {
+    // 复现：平台给的 data-count 上限小于 AI 答案长度时，原样写入会被受控组件截回，
+    // 校验失败后任务判为未完成并无限重试。
+    const { win, doc } = createWindow(`
+      <div data-ipublish-question-group-type="short_answer_group" id="g-text-limit">
+        <div data-question-id="tl" data-ipublish-question-type="short_answer">
+          <div class="editor-content">Write a paragraph.</div>
+          <div data-count="0/500" class="question-inputbox-input-container">
+            <textarea id="limited"></textarea>
+          </div>
+        </div>
+      </div>
+    `);
+    const long = `${'word '.repeat(300)}Done.`;
+    expect(long.length).toBeGreaterThan(500);
+    const logs: string[] = [];
+    const exec = new PublishAnswerExecutor({ win, log: (message) => logs.push(message) });
+    const question = parser(win).parseGroup(groupOf(doc, 'g-text-limit'))[0];
+    expect(await exec.executeGroup(groupOf(doc, 'g-text-limit'), [question], [long])).toBe(true);
+    const written = (doc.querySelector('#limited') as HTMLTextAreaElement).value;
+    expect(written.length).toBeGreaterThan(0);
+    expect(written.length).toBeLessThanOrEqual(500);
+    expect(long.startsWith(written)).toBe(true);
+    expect(logs.join('\n')).toContain('超过平台上限 500');
+  });
+
   it('peeks dropdown candidates and selects via real option clicks', async () => {
     const { win, doc } = createWindow(`
       <div data-ipublish-question-group-type="fill_blanks_dropdown_group" id="g-dropdown">

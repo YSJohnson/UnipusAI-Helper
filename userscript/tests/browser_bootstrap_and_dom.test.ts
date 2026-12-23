@@ -29,6 +29,7 @@ import {
   readPublishGroupsAnalysis,
   readPublishGroupsScore,
   setReactInputValue,
+  textAnswerMaxLength,
   waitForCondition,
 } from '../src/browser/domUtils';
 import {
@@ -856,6 +857,22 @@ describe('dom utilities', () => {
     expect(events[0].data).toBe('hello world');
     expect(fillTextInputVerified(input, '  verified  ', win)).toBe(true);
     expect(input.value).toBe('  verified  ');
+  });
+
+  it('textAnswerMaxLength reads maxlength and the nearby data-count counter', () => {
+    const { doc } = createWindow(`
+      <textarea id="declared" maxlength="300"></textarea>
+      <div class="question-inputbox"><div class="question-inputbox-body">
+        <div data-count="0/1000" class="question-inputbox-input-container">
+          <textarea id="counted"></textarea>
+        </div>
+      </div></div>
+      <textarea id="plain"></textarea>
+    `);
+    expect(textAnswerMaxLength(doc.getElementById('declared') as HTMLTextAreaElement)).toBe(300);
+    expect(textAnswerMaxLength(doc.getElementById('counted') as HTMLTextAreaElement)).toBe(1000);
+    expect(textAnswerMaxLength(doc.getElementById('plain') as HTMLTextAreaElement)).toBe(0);
+    expect(textAnswerMaxLength(null)).toBe(0);
   });
 
   it('setReactInputValue uses the element realm prototype setter', () => {
