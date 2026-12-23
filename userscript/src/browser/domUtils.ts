@@ -375,6 +375,31 @@ export function setReactInputValue(
   return el.value;
 }
 
+/**
+ * 读出文本框的字数上限，读不到返回 0。
+ *
+ * 取舍：先看 `maxlength`；平台还有 `data-count="0/1000"` 这类字数统计节点，
+ * 它和输入框在同一 `question-inputbox` 里，所以向上找三层容器。
+ * 超过上限时平台会把受控组件的 state 截回去，导致写入校验永远失败并卡住重试。
+ */
+export function textAnswerMaxLength(
+  el: HTMLInputElement | HTMLTextAreaElement | null | undefined,
+): number {
+  if (!el) return 0;
+  const declared = Number(el.maxLength);
+  if (Number.isFinite(declared) && declared > 0) return declared;
+  let node: Element | null = el.parentElement;
+  for (let depth = 0; node && depth < 3; depth += 1) {
+    for (const counter of node.querySelectorAll('[data-count]')) {
+      if (!counter.contains(el)) continue;
+      const match = /(\d+)\s*\/\s*(\d+)/.exec(counter.getAttribute('data-count') ?? '');
+      if (match) return Number(match[2]);
+    }
+    node = node.parentElement;
+  }
+  return 0;
+}
+
 /** 多次尝试写入并校验 `value.trim() === expected.trim()`。 */
 export function fillTextInputVerified(
   el: HTMLInputElement | HTMLTextAreaElement | null | undefined,

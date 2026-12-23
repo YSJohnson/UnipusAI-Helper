@@ -27,7 +27,7 @@ import {
   limitTextAnswer,
   stripGivenPrefix,
 } from '../core/answerParser';
-import { cleanText, elementText, fillTextInputVerified, isReallyVisible, resolveDocument, safeClick, simulateDrag, attachPdfToFileInput, jsMouseClick, setReactInputValue } from '../browser/domUtils';
+import { cleanText, elementText, fillTextInputVerified, isReallyVisible, resolveDocument, safeClick, simulateDrag, attachPdfToFileInput, jsMouseClick, setReactInputValue, textAnswerMaxLength } from '../browser/domUtils';
 import { normalizeTrueFalse } from '../core/accuracyControl';
 import { clamp, sleep } from '../core/py';
 import { isPhraseMode } from '../types/models';
@@ -1648,7 +1648,17 @@ export class V2AnswerExecutor {
       }
     }
     if (values.length !== inputs.length || values.some((value) => !value.trim())) return false;
+    values = values.map((value, index) => this._fitTextLimit(inputs[index], value));
     return this._fillInputs(inputs, values, signal);
+  }
+
+  /** 平台有字数上限时先截断，否则受控组件会截回原值、写入校验永远失败。 */
+  private _fitTextLimit(input: AnyInput, value: string): string {
+    const max = textAnswerMaxLength(input);
+    if (!max || value.length <= max) return value;
+    const fitted = limitTextAnswer(value, max);
+    this.log(`  答案 ${value.length} 字超过平台上限 ${max}，已截断为 ${fitted.length} 字`);
+    return fitted;
   }
 
   async _fillMyVoiceText(question: Question, answer: string, signal?: AbortSignal): Promise<boolean> {
