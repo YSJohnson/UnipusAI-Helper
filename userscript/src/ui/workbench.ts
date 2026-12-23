@@ -316,6 +316,13 @@ function validateFormConfig(config: UserConfig): string {
   ) {
     return '视频倍速必须在 0.25–4 之间';
   }
+  if (
+    !Number.isFinite(config.rate_limit_wait_minutes) ||
+    config.rate_limit_wait_minutes < 1 ||
+    config.rate_limit_wait_minutes > 60
+  ) {
+    return '限流冷却时间必须在 1–60 分钟之间';
+  }
   const host = String(config.answer_api_host ?? '').trim();
   if (host) {
     try {
@@ -1285,7 +1292,10 @@ export class WorkbenchUI {
   private _renderActivity(snapshot: AppSnapshot): void {
     const plan = snapshot.study ?? null;
     const studyRunning = Boolean(snapshot.studyRunning && plan);
-    const active = studyRunning || Boolean(snapshot.activeTaskTitle) || snapshot.busy;
+    const rateLimitRemaining = Math.max(0, Number(snapshot.rateLimitRemainingMs) || 0);
+    const rateLimitTotal = Math.max(1, Number(snapshot.rateLimitTotalMs) || 1);
+    const rateLimiting = rateLimitRemaining > 0 && !studyRunning && !snapshot.busy;
+    const active = studyRunning || rateLimiting || Boolean(snapshot.activeTaskTitle) || snapshot.busy;
     let text = snapshot.activeTaskTitle
       ? `正在处理：${snapshot.activeTaskTitle}`
       : `${snapshot.status}…`;
@@ -1293,7 +1303,12 @@ export class WorkbenchUI {
     let indeterminate = total <= 0 && snapshot.busy;
     let percent = total > 0 ? Math.min(100, (completed / total) * 100) : 0;
     let countText = total > 0 ? `${completed}/${total}` : '';
-    if (studyRunning && plan) {
+    if (rateLimiting) {
+      text = '平台限流冷却中，即将自动继续';
+      countText = `剩 ${formatStudyClock(rateLimitRemaining)}`;
+      indeterminate = false;
+      percent = Math.min(100, ((rateLimitTotal - rateLimitRemaining) / rateLimitTotal) * 100);
+    } else if (studyRunning && plan) {
       const segment = plan.segments[plan.currentIndex] ?? null;
       const segmentRemaining = segment
         ? Math.max(0, segment.targetMs - segment.elapsedMs)
@@ -1322,7 +1337,7 @@ export class WorkbenchUI {
       indeterminate = false;
       percent = Math.min(100, (plan.elapsedMs / Math.max(1, plan.totalMs)) * 100);
     }
-    const paused = Boolean(studyRunning && plan?.paused);
+    const paused = Boolean((studyRunning && plan?.paused) || rateLimiting);
     for (const banner of [this._activity, this._logActivity]) {
       if (!banner) continue;
       banner.root.hidden = !active;
@@ -1725,6 +1740,27 @@ export class WorkbenchUI {
       '逐词跟读录音',
       '开启时逐词跟读录音；关闭时直接翻到最后一词（不录音）',
     );
+    this._switchRow(
+      group,
+      '重做已提交题',
+      'force_redo_submitted',
+      '自动点击重新作答',
+      '已提交但因学习时长不足未计分时，自动点「重新作答」重新交卷',
+    );
+    this._switchRow(
+      group,
+      '限流自动续跑',
+      'rate_limit_auto_resume',
+      '限流冷却后自动继续',
+      '触发 600001 / 600002 提交频率限制时，等待冷却结束自动继续',
+    );
+    this._field(
+      group,
+      '限流冷却 (分钟)',
+      'rate_limit_wait_minutes',
+      this._textInput('rate_limit_wait_minutes', 'number'),
+      { hint: '触发限流后自动等待的分钟数（1–60，默认 3）' },
+    );
     this._field(
       group,
       '跳过录音模式',
@@ -1844,6 +1880,7 @@ export class WorkbenchUI {
     ttsPreset.dataset.role = 'tts-preset';
     for (const [value, label] of [
       ['', '选择 TTS 方案...'],
+      ['local_free', '本地免费 TTS（Edge / Windows SAPI5，免 Key）'],
       ['cloud_siliconflow', '硅基流动 SiliconFlow'],
       ['cloud_openai', 'OpenAI'],
       ['cloud_custom', '自定义 HTTP 网关'],
@@ -2218,7 +2255,8 @@ export class WorkbenchUI {
   private _renderActions(snapshot: AppSnapshot): void {
     const panel = this._panel;
     if (!panel || !this._actions) return;
-    const state = `${snapshot.busy}:${snapshot.studyRunning}:${snapshot.pageKind}:${snapshot.tasks.length > 0}`;
+    const rateLimiting = Boolean(snapshot.rateLimitRemainingMs && snapshot.rateLimitRemainingMs > 0);
+    const state = `${snapshot.busy}:${snapshot.studyRunning}:${rateLimiting}:${snapshot.pageKind}:${snapshot.tasks.length > 0}`;
     if (this._actionState === state) return;
     this._actionState = state;
     const onPlayer = PLAYER_PAGE_KINDS.has(String(snapshot.pageKind ?? ''));
@@ -2239,7 +2277,7 @@ export class WorkbenchUI {
 
     // 日志页工具栏与学习时长运行控制行的「停止处理」都随忙碌态 / 学习时长显隐
     // （学习时长（含暂停）运行中必须始终能一键停下，即使 `busy` 已回落）。
-    const stopVisible = Boolean(snapshot.busy || snapshot.studyRunning);
+    const stopVisible = Boolean(snapshot.busy || snapshot.studyRunning || rateLimiting);
     for (const button of panel.querySelectorAll<HTMLButtonElement>(
       '[data-action="stop-running"]',
     )) {
@@ -2700,11 +2738,14 @@ export class WorkbenchUI {
     const ttsSelect = root.querySelector<HTMLSelectElement>('[data-role="tts-preset"]');
     if (ttsSelect) {
       const ttsUrl = String(config.tts_base_url ?? '').toLowerCase();
+      const customUrl = String(config.tts_custom_url ?? '').toLowerCase();
       ttsSelect.value =
         config.tts_engine === 'off'
           ? 'off'
           : config.tts_engine === 'custom'
-            ? 'cloud_custom'
+            ? customUrl.includes('127.0.0.1:18765') || customUrl.includes('localhost:18765')
+              ? 'local_free'
+              : 'cloud_custom'
             : ttsUrl.includes('api.openai.com')
               ? 'cloud_openai'
               : ttsUrl.includes('api.siliconflow.cn')
@@ -2931,6 +2972,14 @@ export class WorkbenchUI {
 
   private _applyTtsPreset(preset: string): void {
     const map: Record<string, { patch: Partial<UserConfig>; note: string }> = {
+      local_free: {
+        patch: {
+          tts_engine: 'custom',
+          tts_custom_url: 'http://127.0.0.1:18765/tts',
+          tts_voice: 'en-US-AriaNeural',
+        },
+        note: '已应用本地免费 TTS（请先双击运行「启动本地TTS服务.bat」并点击保存配置）',
+      },
       cloud_openai: {
         patch: { tts_engine: 'openai', tts_base_url: 'https://api.openai.com/v1', tts_model: 'gpt-4o-mini-tts', tts_voice: 'coral' },
         note: '已应用 OpenAI TTS (gpt-4o-mini-tts，请填写 TTS Key)',

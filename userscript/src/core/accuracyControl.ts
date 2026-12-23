@@ -420,6 +420,9 @@ export class AccuracyController {
       if (this.low >= 60) {
         const maxWrong = Math.floor((total * 2) / 5);
         wrong = clamp(desired, 0, maxWrong);
+      } else if (this.low >= 50) {
+        const maxWrong = Math.floor(total / 2);
+        wrong = clamp(desired, 0, maxWrong);
       } else {
         wrong = clamp(desired, 0, total);
       }

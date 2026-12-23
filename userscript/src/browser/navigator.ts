@@ -1008,6 +1008,9 @@ export async function waitForSubmitComplete(
       break;
     }
 
+    const hasStudyTimeNotice = () =>
+      /本单元学习时间/.test(String(doc.body?.textContent ?? ''));
+    const hadStudyNotice = hasStudyTimeNotice();
     const kind = handleConfirmDialog(doc);
     if (kind === 'validation_error') {
       emitCatalogLog(
@@ -1018,6 +1021,13 @@ export async function waitForSubmitComplete(
       return false;
     }
     if (kind === 'info_overlay') {
+      if (hadStudyNotice) {
+        emitCatalogLog(
+          logger,
+          '提示：平台弹出「本单元学习时间」提示，如课程要求学习时长达标后提交才计分，请先用学习时长模式挂满再重交',
+          'warning',
+        );
+      }
       await maybeResubmitOverlay(elapsed);
       if (!(await doSleep(pollMs))) return false;
       continue;

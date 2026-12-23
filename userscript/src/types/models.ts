@@ -275,6 +275,12 @@ export interface UserConfig {
   exclude_ungraded: boolean;
   /** 词汇跟读题是否逐词录音；关闭时直接翻到最后一词（不录音）。 */
   vocab_record_enabled: boolean;
+  /** 已提交/解析视图题目是否自动点击「重新作答」重交（默认关闭）。 */
+  force_redo_submitted: boolean;
+  /** 触发平台限流（600001 / 600002）后，等待冷却结束是否自动继续（默认关闭）。 */
+  rate_limit_auto_resume: boolean;
+  /** 限流后自动继续的冷却等待分钟数（1–60，默认 3）。 */
+  rate_limit_wait_minutes: number;
 }
 
 export type LogLevel = 'debug' | 'info' | 'success' | 'warning' | 'error';

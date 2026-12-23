@@ -91,7 +91,7 @@ export interface ExecuteGroupOptions {
 
 export type SubmitStatus = 'graded' | 'rejected' | 'failed';
 
-const REJECTION_PATTERN = /正确率未达到|正确率不足|正确率未达|未达到\s*60\s*%|未达到60%/;
+const REJECTION_PATTERN = /正确率未达到|正确率不足|正确率未达|未达到\s*\d+\s*%/;
 /** 60% 拒绝提示的常见容器（先查候选集合，再回退轻量全扫）。 */
 const REJECTION_CANDIDATE_SELECTOR =
   '.ant-message-notice-content, .ant-message-notice, .ant-modal-confirm, [class*="toast"], [role="alert"]';

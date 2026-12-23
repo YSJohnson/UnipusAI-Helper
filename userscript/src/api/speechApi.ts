@@ -673,7 +673,9 @@ export class SpeechSynthesizer {
     if (!value) return null;
     const engine = String(this._config.tts_engine ?? 'off');
     if (engine === 'off') {
-      this._log('       TTS 已关闭，跳过合成');
+      this._log(
+        '       TTS 已关闭，跳过合成（请在设置 → 语音识别与合成中开启 TTS 或选「本地免费 TTS」）',
+      );
       return null;
     }
 
