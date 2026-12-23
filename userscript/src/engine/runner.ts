@@ -108,6 +108,10 @@ export interface AppSnapshot {
   studySubmitting?: boolean;
   /** 是否有可以继续的未完成学习时长进度。 */
   studyCanResume?: boolean;
+  /** 限流冷却自动续跑的剩余毫秒（未处于倒计时时为 0）。 */
+  rateLimitRemainingMs?: number;
+  /** 限流冷却总毫秒数（用于进度条展示）。 */
+  rateLimitTotalMs?: number;
   version: string;
   pageKind: PageKind;
   status: RunnerStatus;
@@ -798,6 +802,11 @@ export class AppRunner {
   private _relayTimer: ReturnType<typeof setInterval> | null = null;
   private _relayBusy = false;
   private _retryNavigationPending = false;
+  private _rateLimitResumeTimer: ReturnType<typeof setTimeout> | null = null;
+  private _rateLimitTickTimer: ReturnType<typeof setInterval> | null = null;
+  private _rateLimitResumeAt = 0;
+  private _rateLimitTotalMs = 0;
+  private _rateLimitResumeMode: 'batch' | 'study' | null = null;
 
   /** 尚未落盘的学习时长（按 tick 在内存累加，避免每 tick 写 GM 存储）。 */
   private _pendingStudyTaskId = '';
@@ -1134,6 +1143,10 @@ export class AppRunner {
     );
     const study = this._studySnapshotPlan(state.study);
     const studyRunning = Boolean(state.running && state.study);
+    const rateLimitRemainingMs =
+      this._rateLimitResumeTimer && this._rateLimitResumeAt > 0
+        ? Math.max(0, this._rateLimitResumeAt - this._nowFn())
+        : 0;
     return {
       version: this.version,
       study,
@@ -1147,6 +1160,8 @@ export class AppRunner {
               study.elapsedMs < study.totalMs &&
               study.currentIndex < study.segments.length)),
       ),
+      rateLimitRemainingMs,
+      rateLimitTotalMs: rateLimitRemainingMs > 0 ? this._rateLimitTotalMs : 0,
       pageKind: this._pageKind,
       status: this._status,
       busy: this._operation !== null,
@@ -1525,6 +1540,7 @@ export class AppRunner {
     if (!this._begin('quick')) {
       return { ok: false, error: '当前操作进行中' };
     }
+    this._clearRateLimitAutoResume(false);
     const signal = this._abort?.signal;
     this._session.startQuick();
     // P1-3：单页作答期间屏蔽后台可见性事件，结束时恢复。
@@ -1622,12 +1638,13 @@ export class AppRunner {
         uncompletedIds.push(String(id));
       }
     }
-    if (doneIds.length > 0 && uncompletedIds.length > 0) {
+    if (doneIds.length > 0 && uncompletedIds.length > 0 && !this._config.force_redo_submitted) {
       this._session.setSelection(doneIds, false);
       this._logger.info(`已自动跳过 ${doneIds.length} 项已完成任务，从第 1 项未完成任务开始`);
     }
 
     this._session.startBatch(directoryUrl);
+    this._clearRateLimitAutoResume(false);
     this._ensureRunOperation();
     this._status = '正在处理';
     this._error = '';
@@ -1645,6 +1662,7 @@ export class AppRunner {
 
   stop(): RunnerActionResult {
     if (this._disposed) return { ok: true };
+    const hadRateLimitTimer = this._clearRateLimitAutoResume(true);
     this._stopRequested = true;
     if (this._operation) {
       this._status = '正在停止';
@@ -1671,7 +1689,7 @@ export class AppRunner {
     this._operation = null;
     this._abort = null;
     this._status = '已停止';
-    this._logger.warn('已请求停止当前操作');
+    if (!hadRateLimitTimer) this._logger.warn('已请求停止当前操作');
     this.notify();
     return { ok: true };
   }
@@ -1710,6 +1728,7 @@ export class AppRunner {
     }
     this._error = '';
     this._stopRequested = false;
+    this._clearRateLimitAutoResume(false);
     this._studySkipRequested = false;
     this._pendingStudyMs = 0;
     this._pendingStudyTaskId = '';
@@ -1832,6 +1851,7 @@ export class AppRunner {
     }
     this._error = '';
     this._stopRequested = false;
+    this._clearRateLimitAutoResume(false);
     this._studySkipRequested = false;
     this._pendingStudyMs = 0;
     this._pendingStudyTaskId = '';
@@ -2326,13 +2346,9 @@ export class AppRunner {
       if (signal?.aborted || this._stopRequested) return;
 
       if (result.outcome === 'rate_limited') {
-        this._error = result.reason || '平台限制提交频率';
-        this._stopRequested = true;
-        this._finishBatch(
-          studySubmit
-            ? `${this._error}。学习时长已停止，稍后可点击「继续上次」恢复`
-            : `${this._error}。批量任务已停止，已保留勾选，稍后点击「开始处理」继续`,
-          'warning',
+        this._handleRateLimit(
+          result.reason || '平台限制提交频率',
+          studySubmit ? 'study' : 'batch',
         );
         return;
       }
@@ -2378,8 +2394,11 @@ export class AppRunner {
             types.every((type) => nonGradedTypes.has(type)));
         const abnormal = skipScoreCheck ? false : this._isScoreAbnormal(score, types);
         const retries = this._session.state.activeTaskRetries;
-        // 「学习时长 + 提交」不做低分重做：提交阶段结束即推进到下一段，异常只标红
-        if (abnormal && retries < 3 && !studySubmit) {
+        const canRetryStudySubmit =
+          studySubmit &&
+          this._session.state.study?.kind === 'batch' &&
+          Boolean(this._session.state.directoryUrl || this._directoryUrl());
+        if (abnormal && retries < 3 && (!studySubmit || canRetryStudySubmit)) {
           const hint =
             result.analysis || readAnswerAnalysis(this._analysisDoc());
           // P0-7：写回重做次数 + 平台答案解析，并返回课程目录重新点击任务，
@@ -2392,7 +2411,11 @@ export class AppRunner {
           const directoryUrl = this._session.state.directoryUrl || this._directoryUrl();
           if (!directoryUrl) {
             this._logger.warn('无法定位课程目录，无法返回重做；按当前成绩记录异常');
-            this._session.markTaskDone(taskId, score, abnormal);
+            if (studySubmit) {
+              this._session.completeStudySubmit(taskId, 'done', score, abnormal);
+            } else {
+              this._session.markTaskDone(taskId, score, abnormal);
+            }
             this._logger.log(
               `已完成：${task.l1_title || task.display}，得分 ${score}（红标：得分异常）`,
               'warning',
@@ -2607,7 +2630,7 @@ export class AppRunner {
           ) {
             const flushed = this._flushPendingStudyTime();
             if (flushed.segmentDone) {
-              if (this._session.state.study?.submitAfterSegment) {
+              if (this._pendingStudySubmit(this._session.state.study, id)) {
                 // 「学习时长 + 提交」：挂满后留在当前页作答并提交，提交完再推进
                 this._logger.success(`本题停留完成，开始作答并提交：${this._taskTitle(id)}`);
                 await this._submitAndAdvance(id);
@@ -2659,6 +2682,10 @@ export class AppRunner {
   private async _submitAndAdvance(id: string): Promise<void> {
     await this._submitStudyTask(id);
     if (this._disposed) return;
+    if (this._retryNavigationPending) {
+      this._retryNavigationPending = false;
+      return;
+    }
     if (!this._session.running || this._stopRequested || this._abort?.signal.aborted) return;
     this._advanceStudyPlan();
   }
@@ -2686,12 +2713,7 @@ export class AppRunner {
         const result = await this._solveCurrentPage(signal, { forceAutoSubmit: true });
         if (signal?.aborted || this._disposed) return;
         if (result.outcome === 'rate_limited') {
-          this._error = result.reason || '平台限制提交频率';
-          this._stopRequested = true;
-          this._finishBatch(
-            `${this._error}。学习时长已停止，稍后可点击「继续上次」恢复`,
-            'warning',
-          );
+          this._handleRateLimit(result.reason || '平台限制提交频率', 'study');
           return;
         }
         if (result.outcome === 'done') {
@@ -2769,6 +2791,86 @@ export class AppRunner {
     setBackgroundGuardEventAllowance(this._win, true);
     this.notify();
     this._navigate(directoryUrl);
+  }
+
+  private _handleRateLimit(reason: string, mode: 'batch' | 'study'): void {
+    this._error = reason || '平台限制提交频率';
+    this._stopRequested = true;
+    const autoResume = this._config.rate_limit_auto_resume === true;
+    const waitMinutes = Math.min(
+      60,
+      Math.max(1, Number(this._config.rate_limit_wait_minutes) || 3),
+    );
+    const tail = autoResume
+      ? `已开启限流自动续跑，将在 ${waitMinutes} 分钟后自动继续${
+          mode === 'study' ? '学习时长计划' : '批量任务'
+        }（可点击「停止处理」取消）`
+      : mode === 'study'
+        ? '学习时长已停止，稍后可点击「继续上次」恢复（可在设置中开启「限流自动续跑」）'
+        : '批量任务已停止，已保留勾选，稍后点击「开始处理」继续（可在设置中开启「限流自动续跑」）';
+    this._finishBatch(`${this._error}。${tail}`, 'warning');
+    if (autoResume) {
+      this._scheduleRateLimitAutoResume(mode);
+    }
+  }
+
+  private _scheduleRateLimitAutoResume(mode: 'batch' | 'study'): void {
+    this._clearRateLimitAutoResume(false);
+    const waitMinutes = Math.min(
+      60,
+      Math.max(1, Number(this._config.rate_limit_wait_minutes) || 3),
+    );
+    const totalMs = Math.round(waitMinutes * 60_000);
+    this._rateLimitTotalMs = totalMs;
+    this._rateLimitResumeAt = this._nowFn() + totalMs;
+    this._rateLimitResumeMode = mode;
+    this._rateLimitTickTimer = setInterval(() => {
+      if (this._disposed || !this._rateLimitResumeTimer) {
+        this._clearRateLimitAutoResume(false);
+        return;
+      }
+      this.notify();
+    }, 1000);
+    this._rateLimitResumeTimer = setTimeout(() => {
+      const resumeMode = this._rateLimitResumeMode;
+      this._clearRateLimitAutoResume(false);
+      if (this._disposed || this._operation || this._session.running) return;
+      if (this._config.rate_limit_auto_resume !== true) {
+        this._logger.info('限流自动续跑已关闭，取消自动继续');
+        this.notify();
+        return;
+      }
+      this._logger.info(
+        `限流冷却结束（已等待 ${waitMinutes} 分钟），正在自动继续${
+          resumeMode === 'study' ? '学习时长计划' : '批量处理'
+        }…`,
+      );
+      if (resumeMode === 'study') {
+        void this.resumeStudy();
+      } else {
+        void this.startBatch();
+      }
+    }, totalMs);
+    this.notify();
+  }
+
+  private _clearRateLimitAutoResume(logCancel: boolean): boolean {
+    const active = this._rateLimitResumeTimer !== null || this._rateLimitTickTimer !== null;
+    if (this._rateLimitResumeTimer !== null) {
+      clearTimeout(this._rateLimitResumeTimer);
+      this._rateLimitResumeTimer = null;
+    }
+    if (this._rateLimitTickTimer !== null) {
+      clearInterval(this._rateLimitTickTimer);
+      this._rateLimitTickTimer = null;
+    }
+    this._rateLimitResumeAt = 0;
+    this._rateLimitTotalMs = 0;
+    this._rateLimitResumeMode = null;
+    if (logCancel && active) {
+      this._logger.warn('已取消限流自动续跑倒计时');
+    }
+    return active;
   }
 
   private _finishBatch(
@@ -2875,6 +2977,9 @@ export class AppRunner {
     this._accuracy = AccuracyController.fromConfigValue(next.target_accuracy);
     if (this._session.state.excludeUngraded !== next.exclude_ungraded) {
       this._session.setExcludeUngraded(next.exclude_ungraded);
+    }
+    if (!next.rate_limit_auto_resume && this._rateLimitResumeTimer) {
+      this._clearRateLimitAutoResume(true);
     }
     this._notifyIframeConfig(next);
     if (!isAiConfigured(next)) {
@@ -3003,6 +3108,7 @@ export class AppRunner {
     }
     // 页面卸载 / 跳转前先把内存里的学习时长落盘
     this._flushPendingStudyTime();
+    this._clearRateLimitAutoResume(false);
     this._stopHeartbeat();
     this._stopRelay();
     // P1-3：页面卸载/跳转前恢复原始事件监听（小程序/表单校验需要 blur）。

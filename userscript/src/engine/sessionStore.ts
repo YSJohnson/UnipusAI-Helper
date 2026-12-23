@@ -66,6 +66,8 @@ export interface StudySegment {
   elapsedMs: number;
   /** 用户手动跳过 / 打开失败跳过（保留审计用）。 */
   skipped?: boolean;
+  /** 多轮轮播的「学习时长 + 提交」计划中，非末轮分段只挂时长不提前提交。 */
+  skipSubmit?: boolean;
   /**
    * 「学习时长 + 提交」：本段挂满后的提交阶段状态。
    * - `pending`：停留时长已挂满，正在（或等待）作答提交；
@@ -221,6 +223,13 @@ export function buildStudyPlan(options: BuildStudyPlanOptions): StudyPlan {
   const drift = totalMs - targets.reduce((sum, value) => sum + value, 0);
   if (drift !== 0 && targets.length > 1) targets[0] = Math.max(1, targets[0] + drift);
 
+  const lastOccurrence = new Map<string, number>();
+  if (submitAfterSegment && order.length > chosen.length) {
+    order.forEach((taskId, index) => {
+      lastOccurrence.set(taskId, index);
+    });
+  }
+
   return {
     kind: 'batch',
     ids: [...chosen],
@@ -228,6 +237,11 @@ export function buildStudyPlan(options: BuildStudyPlanOptions): StudyPlan {
       taskId,
       targetMs: targets[index],
       elapsedMs: 0,
+      ...(submitAfterSegment &&
+      order.length > chosen.length &&
+      lastOccurrence.get(taskId) !== index
+        ? { skipSubmit: true }
+        : {}),
     })),
     currentIndex: 0,
     totalMs,
@@ -367,6 +381,7 @@ function normalizeStudyPlan(raw: unknown): StudyPlan | null {
         elapsedMs: Math.min(targetMs, Math.max(0, Math.round(asNumber(segment.elapsedMs)))),
       };
       if (segment.skipped === true) normalized.skipped = true;
+      if (segment.skipSubmit === true) normalized.skipSubmit = true;
       const submitState = segment.submitState;
       if (
         submitState === 'pending' ||
@@ -752,7 +767,7 @@ export class SessionStore {
       segment.elapsedMs += credited;
       plan.elapsedMs = Math.min(plan.totalMs, plan.elapsedMs + credited);
       if (segment.elapsedMs >= segment.targetMs) {
-        if (plan.submitAfterSegment) {
+        if (plan.submitAfterSegment && !segment.skipSubmit) {
           // 「学习时长 + 提交」：停留挂满后先不推进分段，标记待提交并由提交
           // 阶段收尾（`completeStudySubmit`）；期间刷新 / 断点续挂都能原地续提交。
           segment.submitState = 'pending';

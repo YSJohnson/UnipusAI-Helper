@@ -50,6 +50,9 @@ export const DEFAULT_CONFIG: UserConfig = {
   video_playback_rate: 2,
   exclude_ungraded: false,
   vocab_record_enabled: true,
+  force_redo_submitted: false,
+  rate_limit_auto_resume: false,
+  rate_limit_wait_minutes: 3,
 };
 
 const STT_ENGINES: readonly SttEngine[] = ['openai', 'tencent'];
@@ -110,6 +113,20 @@ export function validateConfig(raw: unknown): UserConfig {
   const playbackRaw = asNumber(data.video_playback_rate, DEFAULT_CONFIG.video_playback_rate);
   const playbackRate = Math.min(4, Math.max(0.25, playbackRaw > 0 ? playbackRaw : DEFAULT_CONFIG.video_playback_rate));
 
+  const rateLimitWaitRaw = asNumber(
+    data.rate_limit_wait_minutes,
+    DEFAULT_CONFIG.rate_limit_wait_minutes,
+  );
+  const rateLimitWaitMinutes = Math.min(
+    60,
+    Math.max(
+      1,
+      rateLimitWaitRaw > 0
+        ? Math.round(rateLimitWaitRaw * 10) / 10
+        : DEFAULT_CONFIG.rate_limit_wait_minutes,
+    ),
+  );
+
   return {
     api_key: asString(data.api_key, DEFAULT_CONFIG.api_key),
     base_url: asString(data.base_url, DEFAULT_CONFIG.base_url),
@@ -167,6 +184,15 @@ export function validateConfig(raw: unknown): UserConfig {
       data.vocab_record_enabled ?? DEFAULT_CONFIG.vocab_record_enabled,
       DEFAULT_CONFIG.vocab_record_enabled,
     ),
+    force_redo_submitted: truthy(
+      data.force_redo_submitted ?? DEFAULT_CONFIG.force_redo_submitted,
+      DEFAULT_CONFIG.force_redo_submitted,
+    ),
+    rate_limit_auto_resume: truthy(
+      data.rate_limit_auto_resume ?? DEFAULT_CONFIG.rate_limit_auto_resume,
+      DEFAULT_CONFIG.rate_limit_auto_resume,
+    ),
+    rate_limit_wait_minutes: rateLimitWaitMinutes,
   };
 }
 

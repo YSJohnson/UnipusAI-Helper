@@ -41,6 +41,7 @@ import {
   findNextPageButton,
   findVisibleSubmitButton,
   generateQuestionsSignature,
+  handleConfirmDialog,
   PublishTaskScope,
   resetSubmitMonitor,
   readMonitor,
@@ -847,6 +848,7 @@ export class TaskOrchestrator {
       this._aiContextKey = contextKey;
       this.aiClient?.forceReset?.(contextKey);
     }
+    const redoneSubpages = new Set<number>();
 
     for (let page = 0; page < maxPages; page += 1) {
       if (this._stop(signal)) return { outcome: 'error', reason: '已停止' };
@@ -918,9 +920,29 @@ export class TaskOrchestrator {
       };
 
       if (isCurrentSubpageDone()) {
-        const skipped = await skipDoneSubpage();
-        if (skipped === 'continued') continue;
-        return skipped;
+        if (this.config.force_redo_submitted === true && !redoneSubpages.has(page)) {
+          redoneSubpages.add(page);
+          const redoBtn = this._findVisibleRedoButton(doc, win);
+          if (redoBtn) {
+            this._log('检测到已提交视图，已开启「重做已提交题」，正在点击「重新作答」…');
+            safeClick(redoBtn, win);
+            const redoStart = this.now();
+            while (this.now() - redoStart < 4000 && !this._stop(signal)) {
+              handleConfirmDialog(doc);
+              if (!isCurrentSubpageDone()) break;
+              await this.sleepFn(200);
+            }
+            if (!isCurrentSubpageDone()) {
+              questions = this.v2Parser.parseAll(doc);
+              this._log('已进入重新作答状态，开始重新作答并提交');
+            }
+          }
+        }
+        if (isCurrentSubpageDone()) {
+          const skipped = await skipDoneSubpage();
+          if (skipped === 'continued') continue;
+          return skipped;
+        }
       }
 
       // #7：附件上传题明确不在适配范围内：不调 AI、不填文本、不点提交。
@@ -3027,6 +3049,7 @@ export class TaskOrchestrator {
     let unparsedGroups = 0;
     let idleReveals = 0;
     const submittedKeys = new Set<string>();
+    const redoneGroupKeys = new Set<string>();
     const maxGroups = Math.max(1, Math.min(80, options.maxGroups ?? 80));
 
     while (groupsProcessed < maxGroups && idleReveals < 25) {
@@ -3045,6 +3068,34 @@ export class TaskOrchestrator {
         if (declaredKind && ANSWER_API_ITEM_KINDS.has(declaredKind)) answerIndex += 1;
         if (group.kind === 'skip') continue;
         let key = this.v3Parser.groupKey(group.element, group.type);
+        if (
+          this.config.force_redo_submitted === true &&
+          !redoneGroupKeys.has(key) &&
+          this.v3Parser.groupSubmitted(group.element)
+        ) {
+          redoneGroupKeys.add(key);
+          const redoBtn = this._findVisibleRedoButton(group.element, doc.defaultView);
+          if (redoBtn) {
+            this._log('检测到已提交题组，已开启「重做已提交题」，正在点击「重新作答」…');
+            safeClick(redoBtn, doc.defaultView);
+            const redoStart = this.now();
+            while (this.now() - redoStart < 4000 && !this._stop(signal)) {
+              handleConfirmDialog(doc);
+              const relocated = this.v3Parser
+                .collectGroups(doc)
+                .find(
+                  (candidate) =>
+                    this.v3Parser.groupKey(candidate.element, candidate.type) === key,
+                );
+              if (relocated) group.element = relocated.element;
+              if (!this.v3Parser.groupSubmitted(group.element)) break;
+              await this.sleepFn(200);
+            }
+            if (!this.v3Parser.groupSubmitted(group.element)) {
+              this._log('题组已进入重新作答状态，开始重新作答并提交');
+            }
+          }
+        }
         if (this.v3Parser.groupSubmitted(group.element)) submittedKeys.add(key);
         if (this._processedGroups.has(key) || this.v3Parser.groupSubmitted(group.element)) {
           this._processedGroups.add(key);
@@ -3523,6 +3574,26 @@ export class TaskOrchestrator {
       };
     }
     return { outcome: 'done', groups: groupsProcessed, ...scopedOutcome() };
+  }
+
+  /** 查找可见的「重新作答 / 重做」按钮（仅在开启 `force_redo_submitted` 时调用）。 */
+  private _findVisibleRedoButton(
+    root: ParentNode,
+    win: Window | null,
+  ): HTMLElement | null {
+    const REDO_TEXT_RE = /^(?:重新作答|重新答题|重做|再做一次|redo|retry)$/i;
+    const candidates = [
+      ...root.querySelectorAll(
+        '[data-ipublish-event-type="question-submit"], button, [role="button"], a.btn, .btn, [class*="redo"], [class*="retry"], [class*="submit"]',
+      ),
+    ];
+    for (const element of candidates) {
+      if (!isReallyVisible(element, win)) continue;
+      if ((element as HTMLButtonElement).disabled) continue;
+      const compact = String(element.textContent ?? '').replace(/\s+/g, '');
+      if (compact && REDO_TEXT_RE.test(compact)) return element as HTMLElement;
+    }
+    return null;
   }
 
   // ----------------------------------------------------------------------- //

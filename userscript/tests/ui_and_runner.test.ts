@@ -5865,6 +5865,7 @@ describe('AppRunner · v3 content iframe readiness', () => {
     const ttsPreset = shadow.querySelector<HTMLSelectElement>('[data-role="tts-preset"]')!;
     expect([...ttsPreset.options].map((option) => option.value)).toEqual([
       '',
+      'local_free',
       'cloud_siliconflow',
       'cloud_openai',
       'cloud_custom',
