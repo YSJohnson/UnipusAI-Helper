@@ -15,6 +15,7 @@ import { DEFAULT_CONFIG, validateConfig } from '../core/config';
 import { gmGetValue, gmRegisterMenuCommand, gmSetValue } from '../core/gm';
 import { parseTargetAccuracy } from '../core/accuracyControl';
 import { validateAnswerApiHost } from '../api/answerApi';
+import { isLocalSpeechUrl } from '../api/speechApi';
 import type { ApiTestResult, FetchModelsResult } from '../api/aiClient';
 import type {
   AppSnapshot,
@@ -1823,6 +1824,8 @@ export class WorkbenchUI {
     sttPreset.dataset.role = 'stt-preset';
     for (const [value, label] of [
       ['', '选择 STT 方案...'],
+      ['local_whisper', '本地 Whisper / Speaches（OpenAI 兼容，免 Key）'],
+      ['local_whisper_cpp', '本地 whisper.cpp（/inference，免 Key）'],
       ['cloud_tencent', '腾讯云 ASR（推荐，支持防盗链音频）'],
       ['cloud_siliconflow', '硅基流动 SiliconFlow'],
       ['cloud_openai', 'OpenAI'],
@@ -1844,6 +1847,9 @@ export class WorkbenchUI {
     ttsPreset.dataset.role = 'tts-preset';
     for (const [value, label] of [
       ['', '选择 TTS 方案...'],
+      ['local_kokoro', '本地 Kokoro-FastAPI（免 Key）'],
+      ['local_openai', '本地 OpenAI 兼容 TTS（Piper / Speaches / Edge-TTS，免 Key）'],
+      ['local_custom', '本地自定义 HTTP TTS（免 Key）'],
       ['cloud_siliconflow', '硅基流动 SiliconFlow'],
       ['cloud_openai', 'OpenAI'],
       ['cloud_custom', '自定义 HTTP 网关'],
@@ -1867,6 +1873,7 @@ export class WorkbenchUI {
       'stt_engine',
       this._selectInput('stt_engine', [
         ['openai', 'OpenAI 兼容 (Whisper)'],
+        ['local', '本地模型服务 (免 Key)'],
         ['tencent', '腾讯云语音识别 (ASR)'],
       ]),
     );
@@ -1874,14 +1881,15 @@ export class WorkbenchUI {
       body,
       'STT 地址',
       'stt_base_url',
-      this._textWithPlaceholder('stt_base_url', 'https://api.example.com/v1'),
+      this._textWithPlaceholder('stt_base_url', 'http://127.0.0.1:8000/v1 或 https://api.example.com/v1'),
+      { hint: '支持 /v1（自动拼 /audio/transcriptions）或直填 /inference、/asr 等完整地址' },
     );
-    this._secretRow(body, 'STT Key', 'stt_api_key');
+    this._secretRow(body, 'STT Key', 'stt_api_key', '本地模型服务可留空');
     this._field(
       body,
       'STT 模型',
       'stt_model',
-      this._textWithPlaceholder('stt_model', 'whisper-1'),
+      this._textWithPlaceholder('stt_model', 'whisper-1（单模型本地服务可留空）'),
     );
     this._field(
       body,
@@ -1908,6 +1916,7 @@ export class WorkbenchUI {
       'tts_engine',
       this._selectInput('tts_engine', [
         ['off', '关闭'],
+        ['local', '本地模型服务 (免 Key)'],
         ['openai', 'OpenAI 兼容'],
         ['custom', '自定义 HTTP'],
       ]),
@@ -1916,26 +1925,27 @@ export class WorkbenchUI {
       body,
       'TTS 地址',
       'tts_base_url',
-      this._textWithPlaceholder('tts_base_url', 'https://api.example.com/v1'),
+      this._textWithPlaceholder('tts_base_url', 'http://127.0.0.1:8880/v1 或 https://api.example.com/v1'),
+      { hint: '自动拼接 /audio/speech（若地址已包含则直接使用）' },
     );
-    this._secretRow(body, 'TTS Key', 'tts_api_key');
+    this._secretRow(body, 'TTS Key', 'tts_api_key', '本地模型服务可留空');
     this._field(
       body,
       'TTS 模型',
       'tts_model',
-      this._textWithPlaceholder('tts_model', 'tts-1'),
+      this._textWithPlaceholder('tts_model', 'tts-1 / kokoro'),
     );
     this._field(
       body,
       'TTS 音色',
       'tts_voice',
-      this._textWithPlaceholder('tts_voice', 'alloy'),
+      this._textWithPlaceholder('tts_voice', 'alloy / af_heart'),
     );
     this._field(
       body,
       '自定义 TTS 地址',
       'tts_custom_url',
-      this._textWithPlaceholder('tts_custom_url', 'https://api.example.com/tts'),
+      this._textWithPlaceholder('tts_custom_url', 'http://127.0.0.1:9880/tts'),
     );
     return folded.details;
   }
@@ -2689,27 +2699,39 @@ export class WorkbenchUI {
         ? 'off'
         : config.stt_engine === 'tencent'
           ? 'cloud_tencent'
-          : sttUrl.includes('api.openai.com')
-            ? 'cloud_openai'
-            : sttUrl.includes('api.siliconflow.cn')
-              ? 'cloud_siliconflow'
-              : sttUrl.includes('api.groq.com')
-                ? 'cloud_groq'
-                : '';
+          : config.stt_engine === 'local' || isLocalSpeechUrl(sttUrl)
+            ? sttUrl.includes('/inference')
+              ? 'local_whisper_cpp'
+              : 'local_whisper'
+            : sttUrl.includes('api.openai.com')
+              ? 'cloud_openai'
+              : sttUrl.includes('api.siliconflow.cn')
+                ? 'cloud_siliconflow'
+                : sttUrl.includes('api.groq.com')
+                  ? 'cloud_groq'
+                  : '';
     }
     const ttsSelect = root.querySelector<HTMLSelectElement>('[data-role="tts-preset"]');
     if (ttsSelect) {
       const ttsUrl = String(config.tts_base_url ?? '').toLowerCase();
+      const ttsCustomUrl = String(config.tts_custom_url ?? '').toLowerCase();
+      const ttsModel = String(config.tts_model ?? '').toLowerCase();
       ttsSelect.value =
         config.tts_engine === 'off'
           ? 'off'
           : config.tts_engine === 'custom'
-            ? 'cloud_custom'
-            : ttsUrl.includes('api.openai.com')
-              ? 'cloud_openai'
-              : ttsUrl.includes('api.siliconflow.cn')
-                ? 'cloud_siliconflow'
-                : '';
+            ? isLocalSpeechUrl(ttsCustomUrl)
+              ? 'local_custom'
+              : 'cloud_custom'
+            : config.tts_engine === 'local' || isLocalSpeechUrl(ttsUrl)
+              ? ttsModel.includes('kokoro')
+                ? 'local_kokoro'
+                : 'local_openai'
+              : ttsUrl.includes('api.openai.com')
+                ? 'cloud_openai'
+                : ttsUrl.includes('api.siliconflow.cn')
+                  ? 'cloud_siliconflow'
+                  : '';
     }
   }
 
@@ -2733,12 +2755,14 @@ export class WorkbenchUI {
     ]) {
       this._setFieldRowVisible(f, isTencent);
     }
-    const isTtsOpenai = ttsEngine === 'openai';
+    const isTtsBase = ttsEngine === 'openai' || ttsEngine === 'local';
     const isTtsCustom = ttsEngine === 'custom';
-    for (const f of ['tts_base_url', 'tts_api_key', 'tts_model', 'tts_voice']) {
-      this._setFieldRowVisible(f, isTtsOpenai);
-    }
+    const hasTts = isTtsBase || isTtsCustom;
+    this._setFieldRowVisible('tts_base_url', isTtsBase);
     this._setFieldRowVisible('tts_custom_url', isTtsCustom);
+    for (const f of ['tts_api_key', 'tts_model', 'tts_voice']) {
+      this._setFieldRowVisible(f, hasTts);
+    }
   }
 
   /** 披露行右侧的实时摘要文案（闭合状态也能一眼看出当前配置）。 */
@@ -2893,6 +2917,26 @@ export class WorkbenchUI {
 
   private _applySttPreset(preset: string): void {
     const map: Record<string, { patch: Partial<UserConfig>; note: string }> = {
+      local_whisper: {
+        patch: {
+          stt_enabled: true,
+          stt_engine: 'local',
+          stt_base_url: 'http://127.0.0.1:8000/v1',
+          stt_api_key: '',
+          stt_model: 'whisper-1',
+        },
+        note: '已应用本地 STT（OpenAI 兼容，如 faster-whisper-server / Speaches / LocalAI），免 API Key，按需修改地址与模型',
+      },
+      local_whisper_cpp: {
+        patch: {
+          stt_enabled: true,
+          stt_engine: 'local',
+          stt_base_url: 'http://127.0.0.1:8080/inference',
+          stt_api_key: '',
+          stt_model: '',
+        },
+        note: '已应用本地 whisper.cpp 服务（/inference），免 API Key 与模型名，按需修改端口或地址',
+      },
       cloud_tencent: {
         patch: { stt_enabled: true, stt_engine: 'tencent', stt_tencent_engine_type: '16k_en' },
         note: '已切换腾讯云 ASR（请填写 AppID / SecretId / SecretKey）',
@@ -2931,6 +2975,34 @@ export class WorkbenchUI {
 
   private _applyTtsPreset(preset: string): void {
     const map: Record<string, { patch: Partial<UserConfig>; note: string }> = {
+      local_kokoro: {
+        patch: {
+          tts_engine: 'local',
+          tts_base_url: 'http://127.0.0.1:8880/v1',
+          tts_api_key: '',
+          tts_model: 'kokoro',
+          tts_voice: 'af_heart',
+        },
+        note: '已应用本地 Kokoro-FastAPI TTS（免 API Key），按需修改地址与音色',
+      },
+      local_openai: {
+        patch: {
+          tts_engine: 'local',
+          tts_base_url: 'http://127.0.0.1:8000/v1',
+          tts_api_key: '',
+          tts_model: 'tts-1',
+          tts_voice: 'alloy',
+        },
+        note: '已应用本地 OpenAI 兼容 TTS（如 OpenedAI-Speech / Speaches / OpenAI-Edge-TTS），免 API Key，按需修改地址、模型与音色',
+      },
+      local_custom: {
+        patch: {
+          tts_engine: 'custom',
+          tts_custom_url: 'http://127.0.0.1:9880/tts',
+          tts_api_key: '',
+        },
+        note: '已应用本地自定义 HTTP TTS（POST JSON {text, voice, model}），免 API Key，请按本地服务修改地址',
+      },
       cloud_openai: {
         patch: { tts_engine: 'openai', tts_base_url: 'https://api.openai.com/v1', tts_model: 'gpt-4o-mini-tts', tts_voice: 'coral' },
         note: '已应用 OpenAI TTS (gpt-4o-mini-tts，请填写 TTS Key)',

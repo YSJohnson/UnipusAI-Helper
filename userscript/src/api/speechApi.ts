@@ -24,6 +24,7 @@ export interface SpeechTransportResponse {
   text: string;
   response?: unknown;
   finalUrl?: string;
+  headers?: string | Record<string, string>;
 }
 
 export type SpeechTransport = (
@@ -63,6 +64,7 @@ function defaultSpeechTransport(): SpeechTransport {
       text: response.text,
       response: response.response,
       finalUrl: response.finalUrl,
+      headers: response.headers,
     };
   };
 }
@@ -79,6 +81,120 @@ function toArrayBuffer(value: unknown): ArrayBuffer | null {
 
 function baseUrlOf(value: unknown): string {
   return String(value ?? '').replace(/\/+$/, '');
+}
+
+/** 判断 URL 主机名是否指向本机回环或局域网地址（供免 API Key 与错误引导判定）。 */
+export function isLocalSpeechUrl(value: unknown): boolean {
+  const raw = String(value ?? '').trim();
+  if (!raw) return false;
+  try {
+    const host = new URL(raw).hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    return (
+      host === 'localhost' ||
+      host === '::1' ||
+      host === '0.0.0.0' ||
+      host.endsWith('.local') ||
+      /^127(?:\.\d{1,3}){3}$/.test(host) ||
+      /^10(?:\.\d{1,3}){3}$/.test(host) ||
+      /^192\.168(?:\.\d{1,3}){2}$/.test(host) ||
+      /^172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}$/.test(host)
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 解析 STT 请求地址：基于 `URL.pathname` 判断是否已包含转写端点，
+ * 避免对带 `?` 查询参数的本地地址误拼路径。
+ */
+export function resolveSttEndpoint(rawBaseUrl: unknown): string {
+  const trimmed = String(rawBaseUrl ?? '').trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    if (/\/(?:audio\/transcriptions|inference|transcribe|asr)$/i.test(cleanPath)) {
+      parsed.pathname = cleanPath || '/';
+      return parsed.toString();
+    }
+    parsed.pathname = `${cleanPath}/audio/transcriptions`;
+    return parsed.toString();
+  } catch {
+    const base = baseUrlOf(trimmed);
+    return /\/(?:audio\/transcriptions|inference|transcribe|asr)$/i.test(base)
+      ? base
+      : `${base}/audio/transcriptions`;
+  }
+}
+
+/**
+ * 解析 TTS 请求地址：基于 `URL.pathname` 判断是否已包含 `/audio/speech`，
+ * 兼容带 `?` 查询参数的本地地址。
+ */
+export function resolveTtsEndpoint(rawBaseUrl: unknown): string {
+  const trimmed = String(rawBaseUrl ?? '').trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    if (/\/audio\/speech$/i.test(cleanPath)) {
+      parsed.pathname = cleanPath || '/';
+      return parsed.toString();
+    }
+    parsed.pathname = `${cleanPath}/audio/speech`;
+    return parsed.toString();
+  } catch {
+    const base = baseUrlOf(trimmed);
+    return /\/audio\/speech$/i.test(base) ? base : `${base}/audio/speech`;
+  }
+}
+
+const OPENAI_AUDIO_FORMATS: Record<string, { filename: string; mime: string }> = {
+  wav: { filename: 'audio.wav', mime: 'audio/wav' },
+  mp3: { filename: 'audio.mp3', mime: 'audio/mpeg' },
+  m4a: { filename: 'audio.m4a', mime: 'audio/mp4' },
+  ogg: { filename: 'audio.ogg', mime: 'audio/ogg' },
+  opus: { filename: 'audio.ogg', mime: 'audio/ogg' },
+  aac: { filename: 'audio.aac', mime: 'audio/aac' },
+  flac: { filename: 'audio.flac', mime: 'audio/flac' },
+  webm: { filename: 'audio.webm', mime: 'audio/webm' },
+};
+
+/** 按音频 URL 后缀推断 OpenAI / 本地 STT 上传文件名与 MIME（独立于腾讯云格式白名单）。 */
+export function inferAudioUploadMeta(url: string): { filename: string; mime: string } {
+  let pathPart = String(url ?? '');
+  try {
+    pathPart = new URL(pathPart).pathname;
+  } catch {
+    pathPart = pathPart.split(/[?#]/)[0];
+  }
+  const match = pathPart.match(/\.([a-z0-9]+)$/i);
+  const ext = match ? match[1].toLowerCase() : '';
+  return OPENAI_AUDIO_FORMATS[ext] ?? { filename: 'audio.mp3', mime: 'audio/mpeg' };
+}
+
+/** 从响应头字符串或键值对象中提取小写的 `Content-Type` 媒体类型。 */
+export function extractContentType(headers: SpeechTransportResponse['headers']): string {
+  if (!headers) return '';
+  if (typeof headers === 'string') {
+    const match = headers.match(/^content-type\s*:\s*([^\r\n;]+)/im);
+    return match ? match[1].trim().toLowerCase() : '';
+  }
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === 'content-type' && typeof value === 'string') {
+      return value.split(';')[0].trim().toLowerCase();
+    }
+  }
+  return '';
+}
+
+function isNonAudioContentType(contentType: string): boolean {
+  return (
+    contentType === 'application/json' ||
+    contentType.endsWith('+json') ||
+    contentType.startsWith('text/')
+  );
 }
 
 function authHeaders(apiKey: unknown): Record<string, string> {
@@ -323,16 +439,19 @@ export class AudioTranscriber {
     this._decodeMp4ToWav = deps.decodeMp4ToWav ?? mp4BufferToWav16k;
 
     const engine = config.stt_engine ?? 'openai';
+    const base = baseUrlOf(config.stt_base_url);
     if (engine === 'tencent') {
       this.enabled = Boolean(
         config.stt_enabled &&
           String(config.stt_tencent_secret_id ?? '').trim() &&
           String(config.stt_tencent_secret_key ?? '').trim(),
       );
+    } else if (engine === 'local' || isLocalSpeechUrl(base)) {
+      this.enabled = Boolean(config.stt_enabled && base);
     } else {
       this.enabled = Boolean(
         config.stt_enabled &&
-          baseUrlOf(config.stt_base_url) &&
+          base &&
           String(config.stt_api_key ?? '').trim() &&
           String(config.stt_model ?? '').trim(),
       );
@@ -359,18 +478,27 @@ export class AudioTranscriber {
     return toArrayBuffer(response.response);
   }
 
-  private _buildFormData(bytes: ArrayBuffer, language: string): FormData {
+  private _buildFormData(
+    bytes: ArrayBuffer,
+    language: string,
+    filename = 'audio.mp3',
+    mime = 'audio/mpeg',
+  ): FormData {
     if (typeof FormData === 'undefined') {
       throw new Error('当前环境不支持 multipart/form-data');
     }
     const form = new FormData();
-    form.append('model', String(this._config.stt_model ?? 'whisper-1'));
+    const model = String(this._config.stt_model ?? '').trim();
+    if (model) form.append('model', model);
     form.append('language', language || 'en');
+    if ((this._config.stt_engine ?? 'openai') === 'local') {
+      form.append('response_format', 'json');
+    }
     const blob =
       typeof Blob !== 'undefined'
-        ? new Blob([bytes], { type: 'audio/mpeg' })
+        ? new Blob([bytes], { type: mime })
         : (bytes as unknown as Blob);
-    form.append('file', blob, 'audio.mp3');
+    form.append('file', blob, filename);
     return form;
   }
 
@@ -382,7 +510,7 @@ export class AudioTranscriber {
       return this.transcriptCache.get(key) ?? '';
     }
     if (!this.enabled) {
-      this._log('       未启用在线音频转写（请检查 STT 配置）');
+      this._log('       未启用音频转写（请检查 STT 配置）');
       return '';
     }
 
@@ -407,28 +535,66 @@ export class AudioTranscriber {
   }
 
   private async _transcribeOpenAI(key: string, language: string): Promise<string> {
-    const bytes = await this._download(key);
+    let bytes = await this._download(key);
     if (!bytes) {
       this._log('       下载音频失败');
       return '';
     }
-    const form = this._buildFormData(bytes, language);
-    const response = await this._transport({
-      url: `${baseUrlOf(this._config.stt_base_url)}/audio/transcriptions`,
-      method: 'POST',
-      headers: authHeaders(this._config.stt_api_key),
-      data: form,
-      timeout: 120,
-    });
-    if (response.status < 200 || response.status >= 300) {
-      this._log(`       识别失败（HTTP ${response.status}）`);
+    let filename = 'audio.mp3';
+    let mime = 'audio/mpeg';
+    if (isMp4Url(key)) {
+      try {
+        bytes = await this._decodeMp4ToWav(bytes);
+        filename = 'audio.wav';
+        mime = 'audio/wav';
+      } catch {
+        filename = 'audio.mp4';
+        mime = 'video/mp4';
+      }
+    } else {
+      ({ filename, mime } = inferAudioUploadMeta(key));
+    }
+
+    const endpoint = resolveSttEndpoint(this._config.stt_base_url);
+    const form = this._buildFormData(bytes, language, filename, mime);
+    let response: SpeechTransportResponse;
+    try {
+      response = await this._transport({
+        url: endpoint,
+        method: 'POST',
+        headers: authHeaders(this._config.stt_api_key),
+        data: form,
+        timeout: 120,
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      const localHint = isLocalSpeechUrl(endpoint)
+        ? '（请检查本地 STT 服务是否已启动且端口可访问）'
+        : '';
+      this._log(`       识别失败：${msg}${localHint}`);
       return '';
     }
+    if (response.status < 200 || response.status >= 300) {
+      const summary = errorSummaryFromText(decodeErrorText(response));
+      this._log(`       识别失败（HTTP ${response.status}${summary ? `：${summary}` : ''}）`);
+      return '';
+    }
+    const rawText = String(response.text ?? '').trim();
+    if (!rawText) return '';
     try {
-      const payload = JSON.parse(response.text) as { text?: unknown; transcription?: unknown };
-      const raw = payload.text ?? payload.transcription;
+      const payload = JSON.parse(rawText) as {
+        text?: unknown;
+        transcription?: unknown;
+        result?: unknown;
+        data?: { text?: unknown };
+      };
+      const raw =
+        typeof payload === 'string'
+          ? payload
+          : payload?.text ?? payload?.transcription ?? payload?.result ?? payload?.data?.text;
       return typeof raw === 'string' ? raw.trim() : '';
     } catch {
+      if (!/^[<{[]/.test(rawText)) return rawText;
       this._log('       识别失败（响应不是 JSON）');
       return '';
     }
@@ -677,8 +843,8 @@ export class SpeechSynthesizer {
       return null;
     }
 
-    const model = String(options.model ?? this._config.tts_model ?? 'tts-1');
-    const voice = String(options.voice ?? this._config.tts_voice ?? 'alloy');
+    const model = String(options.model ?? this._config.tts_model ?? '').trim() || 'tts-1';
+    const voice = String(options.voice ?? this._config.tts_voice ?? '').trim() || 'alloy';
     const key = this._cacheKey(value, voice, model);
     const cached = this.cache.get(key);
     if (cached) return cached;
@@ -692,13 +858,17 @@ export class SpeechSynthesizer {
         return null;
       }
       body = { text: value, voice, model };
-    } else if (engine === 'openai') {
+    } else if (engine === 'openai' || engine === 'local') {
       const base = baseUrlOf(this._config.tts_base_url);
-      if (!base || !String(this._config.tts_api_key ?? '').trim()) {
+      if (!base) {
+        this._log(`       ${engine === 'local' ? '本地' : 'OpenAI'} TTS 未配置地址，跳过合成`);
+        return null;
+      }
+      if (engine === 'openai' && !isLocalSpeechUrl(base) && !String(this._config.tts_api_key ?? '').trim()) {
         this._log('       OpenAI TTS 未配置 base_url / api_key，跳过合成');
         return null;
       }
-      url = `${base}/audio/speech`;
+      url = resolveTtsEndpoint(this._config.tts_base_url);
       body = { model, input: value, voice, response_format: 'mp3' };
     } else {
       this._log(`       未知 TTS 引擎：${engine}`);
@@ -740,6 +910,21 @@ export class SpeechSynthesizer {
         }
         return null;
       }
+      const contentType = extractContentType(response.headers);
+      if (isNonAudioContentType(contentType)) {
+        const rawError = decodeErrorText(response);
+        const summary = errorSummaryFromText(rawError);
+        this._log(
+          `       TTS 返回非音频内容（${contentType}${summary ? `：${summary}` : ''}）`,
+        );
+        if (debugMode) {
+          const detail = (rawError || '(无响应体)').replace(/\s+/g, ' ').slice(0, 300);
+          this._log(
+            `       [DEBUG] TTS 失败详情：url=${url}，Content-Type=${contentType}，响应=${detail}`,
+          );
+        }
+        return null;
+      }
       const buffer = toArrayBuffer(response.response);
       if (!buffer || buffer.byteLength === 0) {
         this._log('       TTS 返回空音频');
@@ -749,7 +934,10 @@ export class SpeechSynthesizer {
       return buffer;
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
-      this._log(`       TTS 合成失败：${msg}`);
+      const localHint = isLocalSpeechUrl(url)
+        ? '（请检查本地 TTS 服务是否已启动且端口可访问）'
+        : '';
+      this._log(`       TTS 合成失败：${msg}${localHint}`);
       if (debugMode) {
         this._log(`       [DEBUG] TTS 失败详情：url=${url}，异常=${msg.slice(0, 200)}`);
       }

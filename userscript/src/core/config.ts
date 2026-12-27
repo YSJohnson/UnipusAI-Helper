@@ -52,8 +52,8 @@ export const DEFAULT_CONFIG: UserConfig = {
   vocab_record_enabled: true,
 };
 
-const STT_ENGINES: readonly SttEngine[] = ['openai', 'tencent'];
-const TTS_ENGINES: readonly TtsEngine[] = ['openai', 'custom', 'off'];
+const STT_ENGINES: readonly SttEngine[] = ['openai', 'local', 'tencent'];
+const TTS_ENGINES: readonly TtsEngine[] = ['openai', 'local', 'custom', 'off'];
 
 function asRecord(raw: unknown): Record<string, unknown> {
   return raw && typeof raw === 'object' && !Array.isArray(raw)

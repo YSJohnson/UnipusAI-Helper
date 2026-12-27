@@ -26,7 +26,16 @@ import {
   stripGivenPrefix,
 } from '../src/core/answerParser';
 import { VocabularyStore, PromptBuilder, OpenAICompatibleClient, type AiTransport } from '../src/api/aiClient';
-import { AudioTranscriber, SpeechSynthesizer, type SpeechTransport } from '../src/api/speechApi';
+import {
+  AudioTranscriber,
+  SpeechSynthesizer,
+  extractContentType,
+  inferAudioUploadMeta,
+  isLocalSpeechUrl,
+  resolveSttEndpoint,
+  resolveTtsEndpoint,
+  type SpeechTransport,
+} from '../src/api/speechApi';
 import { QuestionType, type Question } from '../src/types/models';
 
 // --------------------------------------------------------------------------- //
@@ -1190,6 +1199,251 @@ describe('AudioTranscriber', () => {
     expect(calls[1].url).toContain('https://asr.cloud.tencent.com/asr/flash/v1/1250001?');
     expect(calls[1].url).toContain('voice_format=mp3');
   });
+
+  it('supports local STT without API key/model, appends response_format only for local, and keeps cloud openai unchanged', async () => {
+    const calls: Array<Parameters<SpeechTransport>[0]> = [];
+    const transport: SpeechTransport = async (request) => {
+      calls.push(request);
+      if (request.method === 'GET') {
+        return { status: 200, text: '', response: new Uint8Array([1, 2, 3]).buffer };
+      }
+      return { status: 200, text: 'plain local text' };
+    };
+
+    // 云端 openai 缺少 key 或 model 时保持未启用
+    expect(
+      new AudioTranscriber(
+        { stt_enabled: true, stt_engine: 'openai', stt_base_url: 'https://api.openai.com/v1', stt_api_key: '', stt_model: 'whisper-1' },
+        { transport },
+      ).enabled,
+    ).toBe(false);
+
+    // 本地引擎免 Key / 免模型，且保留 query 参数并追加 response_format=json
+    const local = new AudioTranscriber(
+      {
+        stt_enabled: true,
+        stt_engine: 'local',
+        stt_base_url: 'http://127.0.0.1:8080/inference?lang=en',
+        stt_api_key: '',
+        stt_model: '',
+      },
+      { transport },
+    );
+    expect(local.enabled).toBe(true);
+    await expect(local.transcribe('https://cdn.test/sample.flac?sig=1')).resolves.toBe('plain local text');
+    expect(calls[1].url).toBe('http://127.0.0.1:8080/inference?lang=en');
+    expect(calls[1].headers.Authorization).toBeUndefined();
+    const localForm = calls[1].data as FormData;
+    expect(localForm.get('model')).toBeNull();
+    expect(localForm.get('response_format')).toBe('json');
+    const localFile = localForm.get('file') as File;
+    expect(localFile.name).toBe('audio.flac');
+    expect(localFile.type).toBe('audio/flac');
+
+    // 云端 openai 请求不额外追加 response_format
+    const cloudCalls: Array<Parameters<SpeechTransport>[0]> = [];
+    const cloud = new AudioTranscriber(
+      {
+        stt_enabled: true,
+        stt_engine: 'openai',
+        stt_base_url: 'https://api.openai.com/v1',
+        stt_api_key: 'sk-cloud',
+        stt_model: 'whisper-1',
+      },
+      {
+        transport: async (request) => {
+          cloudCalls.push(request);
+          if (request.method === 'GET') {
+            return { status: 200, text: '', response: new Uint8Array([4, 5]).buffer };
+          }
+          return { status: 200, text: JSON.stringify({ text: 'cloud ok' }) };
+        },
+      },
+    );
+    await expect(cloud.transcribe('https://cdn.test/clip.ogg')).resolves.toBe('cloud ok');
+    const cloudForm = cloudCalls[1].data as FormData;
+    expect(cloudForm.get('model')).toBe('whisper-1');
+    expect(cloudForm.get('response_format')).toBeNull();
+    const cloudFile = cloudForm.get('file') as File;
+    expect(cloudFile.name).toBe('audio.ogg');
+    expect(cloudFile.type).toBe('audio/ogg');
+  });
+
+  it('extracts WAV for mp4 uploads and falls back to mp4 on decode failure, plus logs local service hint on network error', async () => {
+    const uploadedNames: string[] = [];
+    const okTranscriber = new AudioTranscriber(
+      {
+        stt_enabled: true,
+        stt_engine: 'openai',
+        stt_base_url: 'http://localhost:8000/v1',
+        stt_api_key: '',
+        stt_model: '',
+      },
+      {
+        decodeMp4ToWav: async () => new Uint8Array([1, 2, 3, 4]).buffer,
+        transport: async (request) => {
+          if (request.method === 'GET') {
+            return { status: 200, text: '', response: new Uint8Array([9, 9]).buffer };
+          }
+          const form = request.data as FormData;
+          uploadedNames.push((form.get('file') as File).name);
+          return { status: 200, text: JSON.stringify({ data: { text: 'from mp4' } }) };
+        },
+      },
+    );
+    expect(okTranscriber.enabled).toBe(true);
+    await expect(okTranscriber.transcribe('https://cdn.test/video.mp4')).resolves.toBe('from mp4');
+    expect(uploadedNames).toEqual(['audio.wav']);
+
+    const fallbackNames: string[] = [];
+    const fallbackTranscriber = new AudioTranscriber(
+      {
+        stt_enabled: true,
+        stt_engine: 'local',
+        stt_base_url: 'http://127.0.0.1:8000/v1',
+      },
+      {
+        decodeMp4ToWav: async () => {
+          throw new Error('decode failed');
+        },
+        transport: async (request) => {
+          if (request.method === 'GET') {
+            return { status: 200, text: '', response: new Uint8Array([9, 9]).buffer };
+          }
+          const form = request.data as FormData;
+          fallbackNames.push((form.get('file') as File).name);
+          return { status: 200, text: JSON.stringify({ transcription: 'fallback mp4' }) };
+        },
+      },
+    );
+    await expect(fallbackTranscriber.transcribe('https://cdn.test/video2.mp4')).resolves.toBe(
+      'fallback mp4',
+    );
+    expect(fallbackNames).toEqual(['audio.mp4']);
+
+    const localLogs: string[] = [];
+    const localOffline = new AudioTranscriber(
+      { stt_enabled: true, stt_engine: 'local', stt_base_url: 'http://127.0.0.1:8000/v1' },
+      {
+        log: (m) => localLogs.push(m),
+        transport: async (request) => {
+          if (request.method === 'GET') {
+            return { status: 200, text: '', response: new Uint8Array([1]).buffer };
+          }
+          throw new Error('connection refused');
+        },
+      },
+    );
+    await expect(localOffline.transcribe('https://cdn.test/a.mp3')).resolves.toBe('');
+    expect(localLogs.join('\n')).toContain('请检查本地 STT 服务是否已启动且端口可访问');
+
+    const cloudLogs: string[] = [];
+    const cloudOffline = new AudioTranscriber(
+      {
+        stt_enabled: true,
+        stt_engine: 'openai',
+        stt_base_url: 'https://api.openai.com/v1',
+        stt_api_key: 'sk-x',
+        stt_model: 'whisper-1',
+      },
+      {
+        log: (m) => cloudLogs.push(m),
+        transport: async (request) => {
+          if (request.method === 'GET') {
+            return { status: 200, text: '', response: new Uint8Array([1]).buffer };
+          }
+          throw new Error('network error');
+        },
+      },
+    );
+    await expect(cloudOffline.transcribe('https://cdn.test/b.mp3')).resolves.toBe('');
+    expect(cloudLogs.join('\n')).not.toContain('请检查本地 STT 服务');
+  });
+});
+
+describe('speechApi local helpers', () => {
+  it('classifies loopback and LAN addresses accurately via isLocalSpeechUrl', () => {
+    for (const localUrl of [
+      'http://127.0.0.1:8000/v1',
+      'http://127.0.1.1:8080/inference',
+      'http://localhost:8880/v1',
+      'http://[::1]:8000/v1',
+      'http://0.0.0.0:9880/tts',
+      'http://whisper.local/v1',
+      'http://10.0.0.8:8000/v1',
+      'http://192.168.1.50:8880/v1',
+      'http://172.16.0.2:8000/v1',
+      'http://172.31.255.1:8000/v1',
+    ]) {
+      expect(isLocalSpeechUrl(localUrl)).toBe(true);
+    }
+    for (const remoteUrl of [
+      '',
+      'not-a-url',
+      'https://api.openai.com/v1',
+      'https://api.siliconflow.cn/v1',
+      'http://172.15.0.1:8000/v1',
+      'http://172.32.0.1:8000/v1',
+      'https://10.example.com/v1',
+      'https://192.168.example.com/v1',
+    ]) {
+      expect(isLocalSpeechUrl(remoteUrl)).toBe(false);
+    }
+  });
+
+  it('resolves STT and TTS endpoints using URL pathname while preserving query strings', () => {
+    expect(resolveSttEndpoint('http://127.0.0.1:8000')).toBe(
+      'http://127.0.0.1:8000/audio/transcriptions',
+    );
+    expect(resolveSttEndpoint('http://127.0.0.1:8000/v1/')).toBe(
+      'http://127.0.0.1:8000/v1/audio/transcriptions',
+    );
+    expect(resolveSttEndpoint('http://127.0.0.1:8000/v1/?api-version=1')).toBe(
+      'http://127.0.0.1:8000/v1/audio/transcriptions?api-version=1',
+    );
+    expect(resolveSttEndpoint('http://127.0.0.1:8080/inference?response_format=json')).toBe(
+      'http://127.0.0.1:8080/inference?response_format=json',
+    );
+    expect(resolveSttEndpoint('http://127.0.0.1:9000/asr/?output=json')).toBe(
+      'http://127.0.0.1:9000/asr?output=json',
+    );
+    expect(resolveSttEndpoint('http://127.0.0.1:8000/v1/audio/transcriptions?foo=1')).toBe(
+      'http://127.0.0.1:8000/v1/audio/transcriptions?foo=1',
+    );
+
+    expect(resolveTtsEndpoint('http://127.0.0.1:8880/v1/')).toBe(
+      'http://127.0.0.1:8880/v1/audio/speech',
+    );
+    expect(resolveTtsEndpoint('http://127.0.0.1:8880/v1/?token=abc')).toBe(
+      'http://127.0.0.1:8880/v1/audio/speech?token=abc',
+    );
+    expect(resolveTtsEndpoint('http://127.0.0.1:8880/v1/audio/speech/?speed=1.2')).toBe(
+      'http://127.0.0.1:8880/v1/audio/speech?speed=1.2',
+    );
+  });
+
+  it('infers audio upload metadata for all supported extensions and extracts Content-Type headers', () => {
+    const cases: Array<[string, string, string]> = [
+      ['https://cdn.test/a.wav?sig=1', 'audio.wav', 'audio/wav'],
+      ['https://cdn.test/a.mp3#t=3', 'audio.mp3', 'audio/mpeg'],
+      ['https://cdn.test/a.m4a', 'audio.m4a', 'audio/mp4'],
+      ['https://cdn.test/a.ogg?x=1', 'audio.ogg', 'audio/ogg'],
+      ['https://cdn.test/a.opus', 'audio.ogg', 'audio/ogg'],
+      ['https://cdn.test/a.aac', 'audio.aac', 'audio/aac'],
+      ['https://cdn.test/a.flac?dl=1', 'audio.flac', 'audio/flac'],
+      ['https://cdn.test/a.webm', 'audio.webm', 'audio/webm'],
+      ['https://cdn.test/a.unknown', 'audio.mp3', 'audio/mpeg'],
+    ];
+    for (const [url, filename, mime] of cases) {
+      expect(inferAudioUploadMeta(url)).toEqual({ filename, mime });
+    }
+
+    expect(extractContentType('Server: nginx\r\nContent-Type: application/json; charset=utf-8\r\n')).toBe(
+      'application/json',
+    );
+    expect(extractContentType({ 'Content-Type': 'Text/HTML; charset=utf-8' })).toBe('text/html');
+    expect(extractContentType(undefined)).toBe('');
+  });
 });
 
 describe('SpeechSynthesizer', () => {
@@ -1198,6 +1452,7 @@ describe('SpeechSynthesizer', () => {
       status: number;
       text: string;
       response?: unknown;
+      headers?: string | Record<string, string>;
     },
   ) {
     const calls: Array<Parameters<SpeechTransport>[0]> = [];
@@ -1311,6 +1566,103 @@ describe('SpeechSynthesizer', () => {
     expect(joined).toContain('TTS 合成失败（HTTP 400：model qwen-tts is unavailable）');
     expect(joined).toContain('HTTP 400');
     expect(joined).not.toContain('sk-super-secret-tts');
+  });
+
+  it('supports local TTS without API key, rejects JSON/text HTTP 200 bodies without caching, and hints on local network failure', async () => {
+    const { transport, calls } = makeTts(() => ({
+      status: 200,
+      text: '',
+      headers: 'Content-Type: audio/mpeg\r\n',
+      response: new Uint8Array([10, 20, 30]).buffer,
+    }));
+
+    // 云端 openai 缺少 api_key 时拒绝请求
+    await expect(
+      new SpeechSynthesizer(
+        { tts_engine: 'openai', tts_base_url: 'https://api.openai.com/v1', tts_api_key: '' },
+        { transport },
+      ).synthesize('hi'),
+    ).resolves.toBeNull();
+    expect(calls).toHaveLength(0);
+
+    // 本地引擎免 Key，保留 query 参数
+    const localSynth = new SpeechSynthesizer(
+      {
+        tts_engine: 'local',
+        tts_base_url: 'http://127.0.0.1:8880/v1/?speed=1.0',
+        tts_api_key: '',
+        tts_model: 'kokoro',
+        tts_voice: 'af_heart',
+      },
+      { transport },
+    );
+    const audio = await localSynth.synthesize('hello local');
+    expect(new Uint8Array(audio as ArrayBuffer)).toEqual(new Uint8Array([10, 20, 30]));
+    expect(calls[0].url).toBe('http://127.0.0.1:8880/v1/audio/speech?speed=1.0');
+    expect(calls[0].headers.Authorization).toBeUndefined();
+
+    // openai 引擎指向本机地址同样免 Key
+    const localOpenaiSynth = new SpeechSynthesizer(
+      {
+        tts_engine: 'openai',
+        tts_base_url: 'http://localhost:8000/v1',
+        tts_api_key: '',
+      },
+      { transport },
+    );
+    await expect(localOpenaiSynth.synthesize('hello localhost')).resolves.not.toBeNull();
+
+    // HTTP 200 但返回 JSON / text 错误页时，绝不缓存音频并输出错误日志
+    for (const [contentType, payloadText] of [
+      ['application/json; charset=utf-8', JSON.stringify({ error: { message: 'voice not found' } })],
+      ['text/html; charset=utf-8', '<html>502 Bad Gateway</html>'],
+    ] as const) {
+      const logs: string[] = [];
+      const badSynth = new SpeechSynthesizer(
+        { tts_engine: 'local', tts_base_url: 'http://127.0.0.1:8880/v1' },
+        {
+          log: (m) => logs.push(m),
+          transport: async () => ({
+            status: 200,
+            text: '',
+            headers: `Content-Type: ${contentType}\r\n`,
+            response: new TextEncoder().encode(payloadText).buffer,
+          }),
+        },
+      );
+      await expect(badSynth.synthesize('bad body')).resolves.toBeNull();
+      expect(badSynth.size).toBe(0);
+      expect(logs.join('\n')).toContain('TTS 返回非音频内容');
+    }
+
+    // 本地服务网络失败给出明确排查提示，云端失败不附加本地提示
+    const localErrLogs: string[] = [];
+    await expect(
+      new SpeechSynthesizer(
+        { tts_engine: 'local', tts_base_url: 'http://127.0.0.1:8880/v1' },
+        {
+          log: (m) => localErrLogs.push(m),
+          transport: async () => {
+            throw new Error('ECONNREFUSED');
+          },
+        },
+      ).synthesize('hi'),
+    ).resolves.toBeNull();
+    expect(localErrLogs.join('\n')).toContain('请检查本地 TTS 服务是否已启动且端口可访问');
+
+    const cloudErrLogs: string[] = [];
+    await expect(
+      new SpeechSynthesizer(
+        { tts_engine: 'openai', tts_base_url: 'https://api.openai.com/v1', tts_api_key: 'sk-x' },
+        {
+          log: (m) => cloudErrLogs.push(m),
+          transport: async () => {
+            throw new Error('timeout');
+          },
+        },
+      ).synthesize('hi'),
+    ).resolves.toBeNull();
+    expect(cloudErrLogs.join('\n')).not.toContain('请检查本地 TTS 服务');
   });
 });
 
