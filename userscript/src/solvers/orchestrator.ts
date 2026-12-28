@@ -49,7 +49,6 @@ import {
 import {
   isReallyVisible,
   isLayoutAvailable,
-  jsMouseClick,
   readPageScore,
   readPublishGroupScore,
   readPublishGroupsAnalysis,
@@ -59,6 +58,34 @@ import {
   safeClick,
 } from '../browser/domUtils';
 import { dismissKnownPopups, withOpenCapture } from '../browser/bootstrap';
+import {
+  activateViewportVideoComponent,
+  attrOf,
+  ensureMediaElement,
+  groupMediaWrappers,
+  mediaSrcOf,
+  playGroupMaterial,
+  playMediaElement,
+  playTaskMedia,
+  type LazyVideoActivationResult,
+  type MediaActivationContext,
+  type MediaPlaybackOptions,
+} from './mediaActivation';
+import {
+  bandContentBlocks,
+  bandElementsInScope,
+  completeSectionProgressPass,
+  findScopeAnchor,
+  layoutNearEndReached,
+  scopeEndElement,
+  sleepInterruptibly,
+  stepScrollScopeForLazy,
+  type ReadingProgressContext,
+  type SectionProgressOptions,
+  type SectionProgressResult,
+} from './readingProgress';
+
+export { activateViewportVideoComponent, type LazyVideoActivationResult };
 import { findPublishIframe, findUnitTestIframe } from '../browser/playerDetect';
 import { isValidOpenId, openIdFromToken, readLiveToken } from '../api/token';
 import { questionAnswerCount, questionTypeName } from '../types/models';
@@ -78,6 +105,7 @@ import {
   type PublishQuestion,
 } from './v3Parser';
 import { preparePublishAnswers, PublishAnswerExecutor, type SubmitStatus } from './v3Executor';
+import * as slicedEditorContentModule from './slicedEditorContent';
 import {
   preprocessAudioTranscriptIfNeeded as defaultPreprocessAudio,
   solveAudioQuestion as defaultSolveAudio,
@@ -241,6 +269,12 @@ export interface SolveV3Options {
   mediaPollMs?: number;
   /** 空题组懒渲染等待上限（真实浏览器默认 3000ms，JSDOM 默认 0）。 */
   groupRenderTimeoutMs?: number;
+  /** 阅读正文每批连续可见驻留目标时长（默认 62000ms，平台结算阈值约 60000ms；仅作用域有正文时生效）。 */
+  readingDwellMs?: number;
+  /** 阅读驻留轮询间隔（默认 1000ms，同时决定取消检查粒度上限）。 */
+  readingPollMs?: number;
+  /** 阅读结算后 finishNode / 平台上报确认窗口上限（默认 8000ms，观察到请求完成并静默可提前退出）。 */
+  readingConfirmTimeoutMs?: number;
   /** 跨域单元测试 iframe 桥接 / 父文档确认按钮点击。 */
   onCrossOriginQuizFrame?: (frameWin: Window) => Promise<boolean>;
   confirmInParent?: () => Promise<boolean>;
@@ -257,6 +291,8 @@ export interface SolveV3Result {
   score?: number | null;
   /** 作用域内题组的答案解析。 */
   analysis?: string;
+  /** 本地已执行进度动作但需由平台学习记录确认后才能标记任务完成。 */
+  platformUnconfirmed?: boolean;
 }
 
 export interface SolveQuizOptions {
@@ -305,21 +341,6 @@ const SKIP_ANSWER_API_TYPES: ReadonlySet<string> = new Set([
 ]);
 
 const RECORD_TYPES: ReadonlySet<string> = new Set(['RECORD', 'ORAL_ALOUD']);
-
-const MEDIA_WRAPPER_SELECTOR =
-  '[data-lexical-node-type="insert-video"], [data-lexical-node-type="insert-audio"]';
-
-function attrOf(element: Element | null | undefined, name: string): string {
-  return String(element?.getAttribute(name) ?? '').trim();
-}
-
-/** 词典 / Word bank 行内生词朗读音频（`data-media-inline="true"`）不是任务或题组听力材料。 */
-function isInlineWordAudio(element: Element | null | undefined): boolean {
-  if (!element) return false;
-  const wrapper =
-    element.closest('[data-lexical-node-type="insert-audio"]') ?? element;
-  return attrOf(wrapper, 'data-media-inline').toLowerCase() === 'true';
-}
 
 /** 从 `data-subtitle-array` 中提取官方字幕地址（仅接受明确的 WebVTT / SRT 项，不回退普通附件）。 */
 function extractSubtitleUrl(wrapper: Element): string {
@@ -420,12 +441,6 @@ export function parseSubtitleText(raw: string): string {
 
 function normalizeConfig(config: Partial<UserConfig> | UserConfig | undefined): UserConfig {
   return { ...DEFAULT_CONFIG, ...(config ?? {}) } as UserConfig;
-}
-
-function asElement(value: unknown): Element | null {
-  return value && typeof value === 'object' && (value as Node).nodeType === 1
-    ? (value as Element)
-    : null;
 }
 
 /** 日志用：去掉 query（可能含 token），保留 origin/path 与截断后的 hash。 */
@@ -618,6 +633,9 @@ export class TaskOrchestrator {
   private _processedGroups = new Set<string>();
   private _processedVideos = new Set<string>();
   private _playedMediaElements = new Set<Element>();
+  private _taskMediaUnplayed = 0;
+  private _taskMediaAttempts = new Map<Element, number>();
+  private _lastLazyActivationDiag = '';
   private _transcribedMediaUrls = new Set<string>();
   private _quizFrameHandled = false;
   private _activeQuizIframe: HTMLIFrameElement | null = null;
@@ -668,7 +686,8 @@ export class TaskOrchestrator {
     this.sleepFn = options.sleepFn ?? ((ms: number) => (ms > 0 ? sleep(ms, options.signal) : Promise.resolve()));
     this.now = options.now ?? (() => Date.now());
     this.promptBuilder = options.promptBuilder ?? new PromptBuilder(this.vocabStore);
-    this.v2Parser = options.v2Parser ?? new V2QuestionParser({ win: this._win, log: this._log });    this.v2Executor =
+    this.v2Parser = options.v2Parser ?? new V2QuestionParser({ win: this._win, log: this._log });
+    this.v2Executor =
       options.v2Executor ??
       new V2AnswerExecutor({
         win: this._win,
@@ -2441,21 +2460,23 @@ export class TaskOrchestrator {
 
   /** 按锚点字符串定位任务起始节点（id / `data-marker-id` / `data-lexical-node-anchor`）。 */
   private _findScopeAnchor(doc: Document, anchor: string): Element | null {
-    const target = String(anchor ?? '').trim();
-    if (!target) return null;
-    try {
-      const byId = doc.getElementById(target);
-      if (byId) return byId;
-      for (const element of doc.querySelectorAll('[data-marker-id]')) {
-        if ((element.getAttribute('data-marker-id') ?? '') === target) return element;
-      }
-      for (const element of doc.querySelectorAll('[data-lexical-node-anchor]')) {
-        if ((element.getAttribute('data-lexical-node-anchor') ?? '') === target) return element;
-      }
-    } catch {
-      return null;
-    }
-    return null;
+    return findScopeAnchor(doc, anchor);
+  }
+
+  private _scopeEndElement(doc: Document, scope: PublishTaskScope): Element | null {
+    return scopeEndElement(doc, scope);
+  }
+
+  private _stepScrollScopeForLazy(doc: Document, scope: PublishTaskScope, step: number): boolean {
+    return stepScrollScopeForLazy(doc, scope, step, this._win);
+  }
+
+  private _bandElementsInScope(doc: Document, scope: PublishTaskScope, selector: string): Element[] {
+    return bandElementsInScope(doc, scope, selector);
+  }
+
+  private _bandContentBlocks(doc: Document, scope: PublishTaskScope): Element[] {
+    return bandContentBlocks(doc, scope);
   }
 
   private async _revealGroup(
@@ -2506,385 +2527,101 @@ export class TaskOrchestrator {
     return '';
   }
 
+  private _mediaCtx(): MediaActivationContext {
+    const self = this;
+    return {
+      get win() { return self._win; },
+      playedMediaElements: self._playedMediaElements,
+      taskMediaAttempts: self._taskMediaAttempts,
+      get lastLazyActivationDiag() { return self._lastLazyActivationDiag; },
+      set lastLazyActivationDiag(value: string) { self._lastLazyActivationDiag = value; },
+      get taskMediaUnplayed() { return self._taskMediaUnplayed; },
+      set taskMediaUnplayed(value: number) { self._taskMediaUnplayed = value; },
+      log: (message, level) => self._log(message, level),
+      stop: (signal) => self._stop(signal),
+      sleepInterruptibly: (ms, signal) => self._sleepInterruptibly(ms, signal),
+      now: () => self.now(),
+      get playbackRate() { return Number(self.config.video_playback_rate) || 2; },
+    };
+  }
+
+  private _readingCtx(): ReadingProgressContext {
+    return {
+      win: this._win,
+      signal: this._signal,
+      sleepFn: (ms) => this.sleepFn(ms),
+      now: () => this.now(),
+      stop: (signal) => this._stop(signal),
+      log: (message, level) => this._log(message, level),
+      playedMediaElementsSize: () => this._playedMediaElements.size,
+      taskMediaUnplayed: () => this._taskMediaUnplayed,
+      playTaskMedia: (doc, scope, signal, options) => this._playTaskMedia(doc, scope, signal, options),
+    };
+  }
+
   /** 若视频容器尚未挂载 `<video>`（如懒加载封面），按内层播放按钮优先级点击唤醒并跟踪替换后的容器。 */
-  private async _ensureMediaElement(
+  private _ensureMediaElement(
     wrapper: Element,
     isVideo: boolean,
     signal?: AbortSignal,
     timeoutMs = 8000,
   ): Promise<HTMLMediaElement | null> {
-    const tag = isVideo ? 'video' : 'audio';
-    const doc = wrapper.ownerDocument;
-    const videoUrl = isVideo ? attrOf(wrapper, 'data-video-url') : '';
-    const resolveLiveWrapper = (): Element => {
-      if (wrapper.isConnected) return wrapper;
-      if (videoUrl) {
-        const matched = [...doc.querySelectorAll('[data-lexical-node-type="insert-video"]')].find(
-          (candidate) => attrOf(candidate, 'data-video-url') === videoUrl,
-        );
-        if (matched) return matched;
-      }
-      return wrapper;
-    };
-    const findMounted = (): HTMLMediaElement | null =>
-      resolveLiveWrapper().querySelector(tag) as HTMLMediaElement | null;
-    const existing = findMounted();
-    if (existing) return existing;
-    if (!isVideo) return null;
-
-    const triggerSelectors = [
-      '.vjs-big-play-button',
-      '[class*="playBtn"]',
-      '[class*="play-btn"]',
-      '[class*="playIcon"]',
-      '[class*="poster"]',
-      'img',
-      'button',
-      '[class*="i-adaptive-video_container"]',
-      '[class*="videoNodeView"]',
-    ];
-    const collectTriggers = (): Element[] => {
-      const live = resolveLiveWrapper();
-      const list: Element[] = [];
-      const seen = new Set<Element>();
-      for (const selector of triggerSelectors) {
-        for (const candidate of live.querySelectorAll(selector)) {
-          if (seen.has(candidate)) continue;
-          seen.add(candidate);
-          list.push(candidate);
-        }
-      }
-      if (!seen.has(live)) list.push(live);
-      return list;
-    };
-    const initialTriggers = collectTriggers();
-    if (!initialTriggers.length) return null;
-    const win = doc.defaultView ?? this._win;
-    try {
-      wrapper.scrollIntoView?.({ block: 'center' });
-    } catch {
-      // ignore
-    }
-    safeClick(initialTriggers[0], win);
-    const start = this.now();
-    const pollMs = 200;
-    const maxAttempts = Math.max(1, Math.ceil(timeoutMs / pollMs) + 1);
-    let retryIndex = 0;
-    let lastRetryAt = start;
-    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-      if (this._stop(signal)) return null;
-      const mounted = findMounted();
-      if (mounted) return mounted;
-      const now = this.now();
-      if (now - lastRetryAt >= 2000 && retryIndex < 2) {
-        lastRetryAt = now;
-        retryIndex += 1;
-        const triggers = collectTriggers();
-        const nextTrigger = triggers[Math.min(retryIndex, triggers.length - 1)];
-        if (nextTrigger) {
-          if (retryIndex === 1) safeClick(nextTrigger, win);
-          else jsMouseClick(nextTrigger, win);
-        }
-      }
-      if (now - start >= timeoutMs) break;
-      try {
-        await this.sleepFn(pollMs);
-      } catch {
-        return null;
-      }
-    }
-    return findMounted();
+    return ensureMediaElement(this._mediaCtx(), wrapper, isVideo, signal, timeoutMs);
   }
 
-  /**
-   * `_publish_play_task_media`：播放当前任务范围内的 `insert-video` / `insert-audio` 媒体，
-   * 跳过已提交题组、跨小节媒体与行内生词发音，唤醒懒加载封面并等到自然 `ended === true`；
-   * 任一媒体播放失败返回 `null`。
-   */
-  private async _playTaskMedia(
+  private _playTaskMedia(
     doc: Document,
     scope?: PublishTaskScope | null,
     signal?: AbortSignal,
-    options: { mediaTimeoutMs?: number; mediaPollMs?: number } = {},
+    options: MediaPlaybackOptions = {},
   ): Promise<number | null> {
-    const wrappers = [...doc.querySelectorAll(MEDIA_WRAPPER_SELECTOR)];
-    let played = 0;
-    for (const wrapper of wrappers) {
-      if (this._stop(signal)) return null;
-      if (isInlineWordAudio(wrapper)) continue;
-      const isVideo = attrOf(wrapper, 'data-lexical-node-type') === 'insert-video';
-      const group = wrapper.closest('[data-ipublish-question-group-type]');
-      const groupType = attrOf(group, 'data-ipublish-question-group-type');
-      if (group && groupType !== 'rich_text_read_group' && groupType !== 'discussion_group') {
-        // 可作答题组内的媒体由 `_prepareGroupMedia` 在查答案后按短预播（3 秒）处理，
-        // 避免长音视频阻塞官方答案命中；但纯阅读/讨论题组内的媒体仍需由任务级预播完成。
-        continue;
-      }
-      if (scope && (scope.select(doc, [wrapper]) ?? []).length === 0) {
-        continue;
-      }
-      const element = await this._ensureMediaElement(wrapper, isVideo, signal);
-      if (!element) continue;
-      if (this._playedMediaElements.has(element)) continue;
-      if (!(await this._playMediaElement(element, signal, options, wrapper))) return null;
-      this._playedMediaElements.add(element);
-      played += 1;
-    }
-    return played;
+    return playTaskMedia(this._mediaCtx(), doc, scope, signal, options, {
+      ensureElement: (wrapper, isVideo, sig, timeoutMs) => this._ensureMediaElement(wrapper, isVideo, sig, timeoutMs),
+      playElement: (element, sig, opts, wrapper) => this._playMediaElement(element, sig, opts, wrapper),
+    });
   }
 
-  /** 单个任务媒体元素：play → 轮询自然 ended → pause（支持停滞重试与动态 duration 超时）。 */
-  private async _playMediaElement(
+  private _sleepInterruptibly(ms: number, signal?: AbortSignal): Promise<void> {
+    return sleepInterruptibly(ms, (dur) => this.sleepFn(dur), signal, this._signal);
+  }
+
+  private _completeSectionProgressPass(
+    doc: Document,
+    scope: PublishTaskScope,
+    signal?: AbortSignal,
+    options: SectionProgressOptions = {},
+  ): Promise<SectionProgressResult> {
+    return completeSectionProgressPass(this._readingCtx(), doc, scope, signal, options);
+  }
+
+  private _playMediaElement(
     element: HTMLMediaElement,
     signal?: AbortSignal,
-    options: { mediaTimeoutMs?: number; mediaPollMs?: number } = {},
+    options: MediaPlaybackOptions = {},
     wrapper?: Element | null,
   ): Promise<boolean> {
-    const pollMs = Math.max(20, Math.trunc(options.mediaPollMs ?? 500));
-    const rate = Math.max(0.5, Number(this.config.video_playback_rate) || 2);
-    const win = (wrapper ?? element).ownerDocument?.defaultView ?? this._win;
-    try {
-      element.scrollIntoView?.({ block: 'center' });
-    } catch {
-      // ignore
-    }
-    const kickPlay = (clickTrigger = false): void => {
-      if (clickTrigger && wrapper) {
-        const trigger =
-          wrapper.querySelector(
-            '.vjs-big-play-button, [class*="playBtn"], [class*="play-btn"], ' +
-              '[class*="i-adaptive-video_container"], [class*="play"], button',
-          ) ?? element;
-        safeClick(trigger, win);
-      }
-      try {
-        element.muted = true;
-        element.playbackRate = rate;
-        // P2-4：首次 `play()` 被拒（自动播放策略 / `AbortError`）不上抛，
-        // 降级为 warning 后进入下方停滞重试循环（靠 `ended` / timeout 收口）。
-        const playing = element.play();
-        if (playing && typeof (playing as Promise<void>).then === 'function') {
-          (playing as Promise<void>).catch(() => {
-            if (!clickTrigger) {
-              this._log('   任务媒体播放启动被拒，进入停滞重试', 'warning');
-            }
-          });
-        }
-      } catch {
-        if (!clickTrigger) {
-          this._log('   任务媒体播放启动被拒，进入停滞重试', 'warning');
-        }
-      }
-    };
-    const durRaw = Number((element as unknown as { duration?: unknown }).duration);
-    const durText = Number.isFinite(durRaw) && durRaw > 0 ? `，时长 ${Math.round(durRaw)} 秒` : '';
-    const mediaLabel = element.tagName === 'AUDIO' ? '音频' : '视频';
-    this._log(`   正在播放任务${mediaLabel}（${rate}x 倍速${durText}）...`);
-    kickPlay(false);
-
-    const hasExplicitTimeout = typeof options.mediaTimeoutMs === 'number';
-    const computeTimeout = (): number => {
-      if (hasExplicitTimeout) return Math.max(1000, options.mediaTimeoutMs!);
-      const dur = Number((element as unknown as { duration?: unknown }).duration);
-      if (Number.isFinite(dur) && dur > 0) {
-        return Math.max(60000, Math.ceil((dur / rate) * 1000) + 90000);
-      }
-      return 120000;
-    };
-    const start = this.now();
-    let lastCurrent = Number((element as unknown as { currentTime?: unknown }).currentTime) || 0;
-    let lastProgressAt = start;
-    let lastKickAt = start;
-    let attempts = 0;
-    let finished = false;
-    for (;;) {
-      attempts += 1;
-      if (this._stop(signal)) return false;
-      if ((element as unknown as { error?: unknown }).error) {
-        this._log('   任务媒体播放出错，停止当前任务', 'error');
-        return false;
-      }
-      if ((element as unknown as { ended?: unknown }).ended === true) {
-        finished = true;
-        break;
-      }
-      const curTime = Number((element as unknown as { currentTime?: unknown }).currentTime) || 0;
-      const now = this.now();
-      if (curTime > lastCurrent + 0.05) {
-        lastCurrent = curTime;
-        lastProgressAt = now;
-      } else if (now - lastProgressAt >= 2500 && now - lastKickAt >= 3000) {
-        lastKickAt = now;
-        kickPlay(true);
-      }
-      const timeout = computeTimeout();
-      const stalledTooLong =
-        !hasExplicitTimeout &&
-        isLayoutAvailable(win) &&
-        now - lastProgressAt >= 30000 &&
-        curTime <= 0.1;
-      if (
-        attempts > 100000 ||
-        now - start >= timeout ||
-        attempts * pollMs > timeout + pollMs ||
-        stalledTooLong
-      ) {
-        break;
-      }
-      try {
-        await this.sleepFn(pollMs);
-      } catch {
-        return false;
-      }
-    }
-    try {
-      element.pause();
-    } catch {
-      // ignore
-    }
-    if (!finished) {
-      this._log('   任务音视频未播完，停止当前任务', 'error');
-      return false;
-    }
-    this._log(`   任务${mediaLabel}播放完成`);
-    return true;
+    return playMediaElement(this._mediaCtx(), element, signal, options, wrapper);
   }
 
-  /**
-   * 题组内材料媒体短预播（对齐 Python `PublishAnswerExecutor.play_material`）：
-   * 静音起播并推进至少 3 秒（或播到自然结束）即暂停，不等待整段长音频播完。
-   */
-  private async _playGroupMaterial(
+  private _playGroupMaterial(
     element: HTMLMediaElement,
     signal?: AbortSignal,
-    options: { mediaTimeoutMs?: number; mediaPollMs?: number } = {},
+    options: MediaPlaybackOptions = {},
     wrapper?: Element | null,
   ): Promise<boolean> {
-    const pollMs = Math.max(20, Math.trunc(options.mediaPollMs ?? 250));
-    const timeout =
-      typeof options.mediaTimeoutMs === 'number'
-        ? Math.max(1000, options.mediaTimeoutMs)
-        : 20000;
-    const win = (wrapper ?? element).ownerDocument?.defaultView ?? this._win;
-    const mediaLabel = element.tagName === 'AUDIO' ? '音频' : '视频';
-    this._log(`   正在预播题组${mediaLabel}（约 3 秒）...`);
-    try {
-      element.scrollIntoView?.({ block: 'center' });
-    } catch {
-      // ignore
-    }
-    try {
-      element.currentTime = 0;
-    } catch {
-      // ignore
-    }
-    const startTime = Number((element as unknown as { currentTime?: unknown }).currentTime) || 0;
-    const kickPlay = (clickTrigger = false): void => {
-      if (clickTrigger && wrapper) {
-        const trigger =
-          wrapper.querySelector(
-            '.vjs-big-play-button, [class*="playBtn"], [class*="play-btn"], ' +
-              '[class*="i-adaptive-video_container"], [class*="play"], button',
-          ) ?? element;
-        safeClick(trigger, win);
-      }
-      try {
-        element.muted = true;
-        const playing = element.play();
-        if (playing && typeof (playing as Promise<void>).then === 'function') {
-          (playing as Promise<void>).catch(() => undefined);
-        }
-      } catch {
-        // ignore
-      }
-    };
-    kickPlay(false);
-
-    const start = this.now();
-    let lastCurrent = startTime;
-    let lastProgressAt = start;
-    let lastKickAt = start;
-    let attempts = 0;
-    let finished = false;
-    try {
-      for (;;) {
-        attempts += 1;
-        if (this._stop(signal)) return false;
-        if ((element as unknown as { error?: unknown }).error) {
-          this._log('   题组媒体播放出错，停止当前任务', 'error');
-          return false;
-        }
-        const curTime =
-          Number((element as unknown as { currentTime?: unknown }).currentTime) || 0;
-        const elapsed = curTime - startTime;
-        const ended = (element as unknown as { ended?: unknown }).ended === true;
-        if (elapsed >= 3 || (ended && elapsed >= 0)) {
-          finished = true;
-          break;
-        }
-        const now = this.now();
-        if (curTime > lastCurrent + 0.05) {
-          lastCurrent = curTime;
-          lastProgressAt = now;
-        } else if (now - lastProgressAt >= 2000 && now - lastKickAt >= 2500) {
-          lastKickAt = now;
-          kickPlay(true);
-        }
-        if (attempts > 1000 || now - start >= timeout || attempts * pollMs > timeout + pollMs) {
-          break;
-        }
-        try {
-          await this.sleepFn(pollMs);
-        } catch {
-          return false;
-        }
-      }
-    } finally {
-      try {
-        element.pause();
-      } catch {
-        // ignore
-      }
-    }
-    if (!finished) {
-      this._log('   题组媒体未能确认播放，不提交', 'error');
-      return false;
-    }
-    return true;
+    return playGroupMaterial(this._mediaCtx(), element, signal, options, wrapper);
   }
 
-  /** 题组内（含当前任务范围内）的 `insert-audio` / `insert-video` 包装元素（排除行内生词发音）。 */
-  private _groupMediaWrappers(groupEl: Element, scope?: PublishTaskScope | null): Element[] {
-    const wrappers = [
-      ...groupEl.querySelectorAll(MEDIA_WRAPPER_SELECTOR),
-    ].filter((wrapper) => !isInlineWordAudio(wrapper));
-    const seen = new Set(wrappers);
-    const externalCandidates: Element[] = [];
-    for (const wrapper of groupEl.ownerDocument.querySelectorAll(MEDIA_WRAPPER_SELECTOR)) {
-      if (seen.has(wrapper)) continue;
-      if (isInlineWordAudio(wrapper)) continue;
-      if (wrapper.closest('[data-ipublish-question-group-type]')) continue;
-      externalCandidates.push(wrapper);
-    }
-    const scopedExternal = scope
-      ? scope.select(groupEl.ownerDocument, externalCandidates) ?? []
-      : externalCandidates;
-    wrappers.push(...scopedExternal);
-    return wrappers;
+  private _groupMediaWrappers(
+    groupEl: Element,
+    scope?: PublishTaskScope | null,
+    options: { includeBareAudio?: boolean } = {},
+  ): Element[] {
+    return groupMediaWrappers(groupEl, scope, options);
   }
 
-  /** 媒体地址（视频优先 `[data-video-url]`，音频优先 `audio[src]`）。 */
   private _mediaSrc(wrapper: Element, isVideo: boolean): string {
-    const explicitAttr = isVideo ? 'data-video-url' : 'data-audio-url';
-    const explicit = attrOf(wrapper, explicitAttr) ||
-      attrOf(wrapper.querySelector(`[${explicitAttr}]`), explicitAttr);
-    const media = wrapper.querySelector(isVideo ? 'video' : 'audio');
-    const direct = attrOf(media, 'src');
-    const source = attrOf(media?.querySelector('source'), 'src');
-    const candidates = isVideo
-      ? [explicit, direct, source]
-      : [direct, source, explicit];
-    return candidates.find((value) => Boolean(value)) ?? '';
+    return mediaSrcOf(wrapper, isVideo);
   }
 
   /**
@@ -2896,21 +2633,35 @@ export class TaskOrchestrator {
     options: {
       scope?: PublishTaskScope | null;
       skipTranscription?: boolean;
+      optionalMedia?: boolean;
+      includeBareAudio?: boolean;
       signal?: AbortSignal;
       mediaTimeoutMs?: number;
       mediaPollMs?: number;
     } = {},
   ): Promise<string | null> {
     const signal = options.signal;
-    for (const wrapper of this._groupMediaWrappers(groupEl, options.scope)) {
+    const nonBlocking = Boolean(options.skipTranscription || options.optionalMedia);
+    for (const wrapper of this._groupMediaWrappers(groupEl, options.scope, { includeBareAudio: options.includeBareAudio })) {
       if (this._stop(signal)) return '已停止';
       const isVideo = attrOf(wrapper, 'data-lexical-node-type') === 'insert-video';
+      // 试卷裸音频（includeBareAudio）预播被浏览器自动播放策略拦截时，直接转写音频 URL，不阻断整组听力。
+      const allowTranscribeOnly = Boolean(options.includeBareAudio) && !isVideo;
       const media = await this._ensureMediaElement(wrapper, isVideo, signal);
       if (!media) {
-        this._log('   音视频播放器未加载，不提交', 'error');
-        return '音视频播放器未加载';
-      }
-      if (!this._playedMediaElements.has(media)) {
+        if (allowTranscribeOnly) {
+          if (this._stop(signal)) return '已停止';
+          this._log('   试卷音频未挂载播放器，直接尝试地址转写', 'warning');
+        } else {
+          if (nonBlocking) {
+            if (this._stop(signal)) return '已停止';
+            this._log('   预播音视频未加载，跳过预播继续作答', 'warning');
+            continue;
+          }
+          this._log('   音视频播放器未加载，不提交', 'error');
+          return '音视频播放器未加载';
+        }
+      } else if (!this._playedMediaElements.has(media)) {
         const inGroup = Boolean(wrapper.closest('[data-ipublish-question-group-type]'));
         const mediaOpts = {
           mediaTimeoutMs: options.mediaTimeoutMs,
@@ -2919,10 +2670,22 @@ export class TaskOrchestrator {
         const played = inGroup
           ? await this._playGroupMaterial(media, signal, mediaOpts, wrapper)
           : await this._playMediaElement(media, signal, mediaOpts, wrapper);
-        if (!played) return '音视频播放失败';
-        this._playedMediaElements.add(media);
+        if (!played) {
+          if (this._stop(signal)) return '已停止';
+          if (allowTranscribeOnly) {
+            this._log('   试卷音频预播受限，直接转写音频地址继续作答', 'warning');
+          } else if (nonBlocking) {
+            this._log('   预播音视频未完成，跳过预播继续作答', 'warning');
+            continue;
+          } else {
+            return '音视频播放失败';
+          }
+        } else {
+          this._playedMediaElements.add(media);
+        }
       }
       if (options.skipTranscription) continue;
+      if (options.optionalMedia && (!media || !this._playedMediaElements.has(media))) continue;
       const url = this._mediaSrc(wrapper, isVideo);
       const cleanUrl = url.split('#')[0];
       // 优先读取视频节点内置官方字幕（data-subtitle-array 的 .vtt/.srt），免在线转写
@@ -3016,6 +2779,18 @@ export class TaskOrchestrator {
     if (!doc) return { outcome: 'error', reason: '无法定位当前文档' };
     const signal = options.signal ?? this._signal;
     const retryHint = this._retryHintFor(options);
+    // 平台切片编辑器懒挂载补齐：必须在 scope capture / collectGroups 之前完成并等待 Lexical 提交
+    if (this._stop(signal)) return { outcome: 'error', reason: '已停止' };
+    const content = await slicedEditorContentModule.ensureFullSlicedEditorContent(doc, {
+      signal,
+      sleepFn: this.sleepFn,
+      now: this.now,
+      log: this._log,
+    });
+    if (this._stop(signal)) return { outcome: 'error', reason: '已停止' };
+    if (!content.ok) {
+      return { outcome: 'error', reason: `页面切片未补齐（${content.finalLoaded}/${content.totalNodes}）：${content.reason || '内容不完整'}` };
+    }
     this._populateVocabulary(doc);
 
     const quizLinks = [
@@ -3047,6 +2822,8 @@ export class TaskOrchestrator {
     if (!scope) return { outcome: 'error', reason: '缺少任务范围' };
     this._processedGroups.clear();
     this._playedMediaElements.clear();
+    this._taskMediaUnplayed = 0;
+    this._taskMediaAttempts.clear();
     this._transcribedMediaUrls.clear();
     const groupRenderTimeoutMs = Math.max(
       0,
@@ -3061,6 +2838,7 @@ export class TaskOrchestrator {
         mediaTimeoutMs: options.mediaTimeoutMs,
         mediaPollMs: options.mediaPollMs,
       });
+      if (this._stop(signal)) return { outcome: 'error', reason: '已停止' };
       if (played === null) return { outcome: 'error', reason: '任务音视频未播完' };
       // 纯媒体任务：播放完（即使没有任何题组）也算完成
       mediaCompleted = played > 0;
@@ -3077,9 +2855,50 @@ export class TaskOrchestrator {
     let scopedGroupElements = groups
       .filter((group) => group.kind !== 'skip')
       .map((group) => group.element);
+    let headingFallbackUsed = false;
+    const selectInScope = (d: Document, items: PublishGroupRef[]): PublishGroupRef[] | null => {
+      const primary = scope.select<PublishGroupRef>(d, items);
+      if (!primary || primary.length > 0 || !scope.startAnchor) return primary;
+      const startEl = this._findScopeAnchor(d, scope.startAnchor);
+      if (!startEl) return primary;
+      const headingOf = (node: Element): Element | null => {
+        if (node.matches && node.matches('h1, h2, h3, h4, h5, h6')) return node;
+        return node.querySelector('h1, h2, h3, h4, h5, h6') || node.closest('h1, h2, h3, h4, h5, h6') || null;
+      };
+      const startHeading = headingOf(startEl);
+      const rank = startHeading ? Number(startHeading.tagName[1]) : 4;
+      const headings = Array.from(d.querySelectorAll('h1, h2, h3, h4, h5, h6')).filter(h =>
+        !h.closest('[data-ipublish-question-group-type]') &&
+        (startEl.compareDocumentPosition(h) & Node.DOCUMENT_POSITION_FOLLOWING) &&
+        !startEl.contains(h),
+      );
+      let realEnd: Element | null = null;
+      for (const h of headings) {
+        if (Number(h.tagName[1]) <= rank) { realEnd = h; break; }
+      }
+      const fallback = items.filter(g => {
+        const el = g.element;
+        if (!el) return false;
+        if (!(startEl.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)) return false;
+        if (realEnd) {
+          if (realEnd === el || realEnd.contains(el)) return false;
+          if (!(el.compareDocumentPosition(realEnd) & Node.DOCUMENT_POSITION_FOLLOWING)) return false;
+        }
+        return true;
+      });
+      if (fallback.length) {
+        if (!headingFallbackUsed) {
+          headingFallbackUsed = true;
+          this._log(`  任务锚点区间与原结束锚点不一致，按真实标题边界匹配到 ${fallback.length} 个题组`);
+        }
+        return fallback;
+      }
+      return primary;
+    };
+
     const scopedOutcome = (): { score: number | null; analysis: string } => {
       const current = this.v3Parser.collectGroups(doc);
-      const inScope = scope.select<PublishGroupRef>(doc, current) ?? [];
+      const inScope = selectInScope(doc, current) ?? [];
       const elements = inScope
         .filter((group) => group.kind !== 'skip')
         .map((group) => group.element);
@@ -3096,13 +2915,14 @@ export class TaskOrchestrator {
     let recordSkippedGroups = 0;
     let unparsedGroups = 0;
     let idleReveals = 0;
+    let lazyScrollSteps = 0;
     const submittedKeys = new Set<string>();
     const maxGroups = Math.max(1, Math.min(80, options.maxGroups ?? 80));
 
     while (groupsProcessed < maxGroups && idleReveals < 25) {
       if (this._stop(signal)) return { outcome: 'error', reason: '已停止' };
       const currentGroups = this.v3Parser.collectGroups(doc);
-      const selected = scope.select<PublishGroupRef>(doc, currentGroups);
+      const selected = selectInScope(doc, currentGroups);
       if (selected === null) return { outcome: 'error', reason: '任务范围越界' };
       let answerIndex = -1;
       let pending = 0;
@@ -3635,6 +3455,7 @@ export class TaskOrchestrator {
       }
 
       if (pending === 0) {
+        if (scope.blockOnly) break;
         // 作用域内题组可能位于长说明文本下方且被虚拟化懒加载：先滚向未水合的 question-block，否则从起始锚点向下步进滚动
         if (selected.length === 0 && idleReveals < 3 && scope.startAnchor) {
           const lazyBlocks = (() => {
@@ -3692,14 +3513,66 @@ export class TaskOrchestrator {
             }
           }
         }
-        const last = [...selected].at(-1);
-        try {
-          last?.element.scrollIntoView({ block: 'end' });
-        } catch {
-          // ignore
+        const layout = isLayoutAvailable(doc.defaultView ?? this._win);
+        if (!layout) {
+          try { [...selected].at(-1)?.element.scrollIntoView({ block: 'end' }); } catch { /* ignore */ }
+          const hasVisiblePendingJsdom = selected.some(
+            (g) => g.kind !== 'skip' && !this._processedGroups.has(this.v3Parser.groupKey(g.element, g.type)) && !this.v3Parser.groupSubmitted(g.element),
+          );
+          if (!hasVisiblePendingJsdom && lazyScrollSteps < 6) {
+            lazyScrollSteps += 1;
+            for (let s = 0; s < 10; s += 1) {
+              if (this._stop(signal)) break;
+              const more = this._stepScrollScopeForLazy(doc, scope, s);
+              await this.sleepFn(0);
+              const mid = scope.select<PublishGroupRef>(doc, this.v3Parser.collectGroups(doc));
+              if ((mid ?? []).some((g) => g.kind !== 'skip' && !this._processedGroups.has(this.v3Parser.groupKey(g.element, g.type))) || !more) break;
+            }
+          }
+          await this.sleepFn(1200);
+          const afterGroupsJsdom = selectInScope(doc, this.v3Parser.collectGroups(doc));
+          if (afterGroupsJsdom === null) return { outcome: 'error', reason: '任务范围越界' };
+          if (!afterGroupsJsdom.some((g) => g.kind !== 'skip' && !this._processedGroups.has(this.v3Parser.groupKey(g.element, g.type)))) break;
+          idleReveals = madeProgress ? 0 : idleReveals + 1;
+          continue;
         }
-        await this.sleepFn(1200);
-        const afterGroups = scope.select(doc, this.v3Parser.collectGroups(doc));
+        const anchorElement = scope.startAnchor ? this._findScopeAnchor(doc, scope.startAnchor) : null;
+        const hasVisiblePending = selected.some(
+          (g) => g.kind !== 'skip' && !this._processedGroups.has(this.v3Parser.groupKey(g.element, g.type)) && !this.v3Parser.groupSubmitted(g.element),
+        );
+        if (!hasVisiblePending) {
+          let foundFresh = false;
+          try {
+            for (let step = 0; step < 20; step++) {
+              if (this._stop(signal)) break;
+              const more = this._stepScrollScopeForLazy(doc, scope, step);
+              await this.sleepFn(260);
+              const mid = selectInScope(doc, this.v3Parser.collectGroups(doc)) ?? [];
+              const fresh = mid.find(
+                (g) =>
+                  g.kind !== 'skip' &&
+                  !this._processedGroups.has(this.v3Parser.groupKey(g.element, g.type)) &&
+                  !this.v3Parser.groupSubmitted(g.element),
+              );
+              if (fresh) {
+                this._log(`  区间内滚动触发懒加载，找到新题组（类型 ${fresh.type}）`, 'info');
+                foundFresh = true;
+                break;
+              }
+              const endEl = this._scopeEndElement(doc, scope);
+              if (layout && endEl && layoutNearEndReached(endEl, doc.defaultView?.innerHeight || 800, step)) break;
+              if (layout && !more && step >= 6) break;
+            }
+          } finally {
+            // 不向文档插入外部哨兵节点，无需清理 DOM
+          }
+          if (foundFresh) continue;
+        }
+        if (anchorElement && layout) {
+          try { anchorElement.scrollIntoView({ block: 'start' }); } catch { /* ignore */ }
+        }
+        await this.sleepFn(layout ? 300 : 0);
+        const afterGroups = selectInScope(doc, this.v3Parser.collectGroups(doc));
         if (afterGroups === null) return { outcome: 'error', reason: '任务范围越界' };
         let hasUnprocessed = false;
         for (const group of afterGroups) {
@@ -3753,14 +3626,184 @@ export class TaskOrchestrator {
       };
     }
     if (groupsProcessed === 0) {
-      // 纯媒体任务（视频/音频播放完毕）算完成；否则绝不返回 done
-      if (mediaCompleted && uncompleted === 0) {
-        return { outcome: 'done', groups: 0, ...scopedOutcome() };
+      const layoutZero = isLayoutAvailable(doc.defaultView ?? this._win);
+      const progressNeeded =
+        uncompleted === 0 && recordSkippedGroups === 0;
+      const progressPass = progressNeeded && scope.startAnchor
+        ? await this._completeSectionProgressPass(doc, scope, signal, options)
+        : { playedMedia: 0, mediaFailed: false, textBlocks: 0, readingBlocks: 0, readingFailed: false, finishNodeObserved: false };
+
+      if (progressPass.readingFailed) {
+        return {
+          outcome: 'error',
+          groups: 0,
+          reason: this._stop(signal)
+            ? '已停止'
+            : '正文连续可见时间未达到设定的阅读时长，保留未完成',
+          ...scopedOutcome(),
+        };
       }
-      // 作用域内题组均已有提交回执（重新作答/已提交）：不能误报「未找到题目组」
-      if (submittedKeys.size > 0 && uncompleted === 0 && recordSkippedGroups === 0) {
-        this._log('当前任务题组均已提交，跳过重复作答', 'info');
-        return { outcome: 'already_done', groups: 0, ...scopedOutcome() };
+
+      if (progressNeeded && submittedKeys.size > 0 && recordSkippedGroups === 0) {
+        this._log('当前任务题组均已提交，已补充执行区间阅读/媒体进度动作');
+        if (progressPass.mediaFailed) {
+          return {
+            outcome: 'error',
+            groups: 0,
+            reason: '题组已提交，但区间内媒体未能完成播放，小节整体进度未确认',
+            ...scopedOutcome(),
+          };
+        }
+        return {
+          outcome: 'already_done',
+          groups: 0,
+          platformUnconfirmed: true,
+          reason: '题组均已提交，待平台学习记录确认小节整体进度',
+          ...scopedOutcome(),
+        };
+      }
+      if (progressNeeded && (mediaCompleted || progressPass.playedMedia > 0) && !progressPass.mediaFailed) {
+        this._log('任务媒体已播放完成，返回平台学习记录确认整体进度');
+        return {
+          outcome: 'done',
+          groups: 0,
+          platformUnconfirmed: true,
+          reason: '媒体已播放，待平台学习记录确认完成度',
+          ...scopedOutcome(),
+        };
+      }
+      if (progressNeeded && progressPass.mediaFailed) {
+        return {
+          outcome: 'error',
+          groups: 0,
+          reason: `区间内任务媒体（音视频）未能完成播放（未播放包装器 ${this._taskMediaUnplayed} 个），保留未完成`,
+        };
+      }
+      if (uncompleted === 0 && recordSkippedGroups === 0) {
+        const finalSelected = selectInScope(doc, this.v3Parser.collectGroups(doc)) ?? [];
+        const types = [...new Set(finalSelected.map((g) => g.type))];
+        if (finalSelected.length > 0 && finalSelected.every((g) => g.kind === 'skip')) {
+          this._log(`本任务范围内仅含阅读/讨论等说明内容块（${types.join('、')}），已执行阅读进度动作，待平台确认`);
+          return {
+            outcome: 'done',
+            groups: 0,
+            platformUnconfirmed: true,
+            reason: '阅读内容已执行进度动作，待平台学习记录确认完成度',
+            ...scopedOutcome(),
+          };
+        }
+
+        // Try same-origin child iframes when the scope is empty or has no processable groups
+        if (layoutZero && scope.startAnchor && finalSelected.length === 0) {
+          const startAnchorEl = this._findScopeAnchor(doc, scope.startAnchor);
+          const bandEndEl = scope.endAnchor ? this._findScopeAnchor(doc, scope.endAnchor) : null;
+          const stTop = startAnchorEl?.getBoundingClientRect?.().top ?? 0;
+          const enTop = bandEndEl?.getBoundingClientRect?.().top;
+          const inBand = (el: Element): boolean => {
+            const r = el.getBoundingClientRect?.();
+            if (!r) return false;
+            if (r.top < stTop - 80) return false;
+            if (enTop !== undefined && enTop !== null && enTop > stTop + 60 && r.top >= enTop - 20) return false;
+            return true;
+          };
+          const bandFrames = Array.from(doc.querySelectorAll('iframe')).filter(inBand);
+          const bandVideos = Array.from(doc.querySelectorAll('video')).filter(inBand);
+          this._log(`  区间内视觉范围扫描：iframe ${bandFrames.length} 个，video ${bandVideos.length} 个`);
+          const frames = bandFrames.slice(0, 4);
+          let crossOriginCount = 0;
+          let childFound = false;
+          for (const frame of frames) {
+            let childDoc: Document | null = null;
+            try { childDoc = frame.contentDocument; } catch { childDoc = null; }
+            if (!childDoc) { crossOriginCount++; continue; }
+            try {
+              const childGroups = this.v3Parser.collectGroups(childDoc).filter(g => g.kind !== 'skip');
+              if (!childGroups.length) continue;
+              childFound = true;
+              this._log(`  任务内容位于内嵌 iframe（非 skip 题组 ${childGroups.length} 个），进入 iframe 作答`);
+              const sub = await this.solveV3InDocument({
+                ...options,
+                doc: childDoc,
+                win: childDoc.defaultView ?? undefined,
+                scope: new PublishTaskScope({}),
+                publishQuiz: false,
+              });
+              this._log(`  内嵌 iframe 作答结束：${sub.outcome}${sub.reason ? '（' + sub.reason + '）' : ''}`);
+              if (sub.outcome === 'done' || sub.outcome === 'already_done') {
+                return {
+                  outcome: sub.outcome,
+                  groups: sub.groups,
+                  platformUnconfirmed: true,
+                  reason: sub.reason,
+                  ...scopedOutcome(),
+                };
+              }
+            } catch (err) {
+              this._log(`  内嵌 iframe 作答异常：${err instanceof Error ? err.message : String(err)}`, 'warning');
+            }
+          }
+
+          if (!childFound) {
+            const allGroups = this.v3Parser.collectGroups(doc);
+            const afterStart = startAnchorEl
+              ? allGroups.filter(g => g.element && !startAnchorEl.contains(g.element) && Boolean(startAnchorEl.compareDocumentPosition(g.element) & Node.DOCUMENT_POSITION_FOLLOWING))
+              : allGroups;
+            const afterNonSkip = afterStart.filter(g => g.kind !== 'skip');
+            const counts: Record<string, number> = {};
+            for (const g of allGroups) { const t = g.type || 'unknown'; counts[t] = (counts[t] || 0) + 1; }
+            this._log(`  区间无题组诊断：页内全部题组 ${allGroups.length} 个 ${JSON.stringify(counts)}，start 之后题组 ${afterStart.length} 个（非 skip ${afterNonSkip.length} 个），不可读 iframe ${crossOriginCount} 个`);
+          }
+        }
+
+        // 纯文本/技能说明节（不依赖 layoutZero）：区间内确有正文/媒体内容才进入平台进度确认路径
+        if (scope.startAnchor && finalSelected.length === 0) {
+          const bandTextBlocks = this._bandContentBlocks(doc, scope);
+          const bandNonGroupMedia = this._bandElementsInScope(
+            doc,
+            scope,
+            'video, audio, [data-lexical-node-type="insert-video"], [data-lexical-node-type="insert-audio"]',
+          ).filter((el) => !el.closest('[data-ipublish-question-group-type]'));
+          const nonGroupIframes = this._bandElementsInScope(doc, scope, 'iframe')
+            .filter((f) => !f.closest('[data-ipublish-question-group-type]'));
+          if (bandTextBlocks.length > 0 || bandNonGroupMedia.length > 0 || progressPass.playedMedia > 0) {
+            if (nonGroupIframes.length > 0 && bandTextBlocks.length === 0 && progressPass.playedMedia === 0) {
+              return {
+                outcome: 'error',
+                groups: 0,
+                reason: `本节含 ${nonGroupIframes.length} 个内嵌活动/iframe 组件，未能在平台内确认完成`,
+              };
+            }
+            this._log('区间内无未作答题组，已执行媒体播放/折叠展开/滚动阅读动作，交由平台学习记录确认完成度');
+            return {
+              outcome: 'done',
+              groups: 0,
+              platformUnconfirmed: true,
+              reason: bandTextBlocks.length > 0
+                ? '纯文本/说明区间已执行阅读进度动作，待平台学习记录确认'
+                : '已执行区间阅读/媒体进度动作，待平台学习记录确认完成度',
+              ...scopedOutcome(),
+            };
+          }
+          if (layoutZero) {
+            return {
+              outcome: 'error',
+              groups: 0,
+              reason: '区间内仅定位到标题或未加载出可确认进度的正文/媒体/题组，保留未完成',
+            };
+          }
+        } else if (layoutZero && scope.startAnchor && uncompleted === 0) {
+          const bandTextBlocks = this._bandContentBlocks(doc, scope);
+          if (bandTextBlocks.length > 0) {
+            this._log('区间内无标准题组，已执行正文曝光与阅读进度动作，待平台学习记录确认');
+            return {
+              outcome: 'done',
+              groups: 0,
+              platformUnconfirmed: true,
+              reason: '纯文本/说明区间已执行阅读进度动作，待平台学习记录确认',
+              ...scopedOutcome(),
+            };
+          }
+        }
       }
       return {
         outcome: 'error',
@@ -3778,7 +3821,27 @@ export class TaskOrchestrator {
         reason: `另有 ${uncompleted} 个题目组未自动完成，保留未完成`,
       };
     }
-    return { outcome: 'done', groups: groupsProcessed, ...scopedOutcome() };
+    // 题组完成后再补一次区间媒体/阅读进度动作，避免小节因题组外组件未达 100% 而卡在 50%
+    const tailProgress = scope.startAnchor
+      ? await this._completeSectionProgressPass(doc, scope, signal, options)
+      : { playedMedia: 0, mediaFailed: false, textBlocks: 0, readingBlocks: 0, readingFailed: false, finishNodeObserved: false };
+    if (tailProgress.readingFailed) {
+      return {
+        outcome: 'error',
+        groups: groupsProcessed,
+        reason: this._stop(signal)
+          ? '已停止'
+          : '题组外正文连续可见时间未达到设定的阅读时长，保留未完成',
+        ...scopedOutcome(),
+      };
+    }
+    return {
+      outcome: 'done',
+      groups: groupsProcessed,
+      platformUnconfirmed: mediaCompleted || tailProgress.playedMedia > 0 || tailProgress.mediaFailed || tailProgress.textBlocks > 0 ? true : undefined,
+      reason: tailProgress.mediaFailed ? '部分题组外媒体未能确认播放，待平台进度核验' : undefined,
+      ...scopedOutcome(),
+    };
   }
 
   // ----------------------------------------------------------------------- //

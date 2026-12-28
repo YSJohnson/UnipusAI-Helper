@@ -34,6 +34,17 @@ export interface SubmitMonitor {
   reset(): void;
 }
 
+/** 页面自身阅读结算请求（finishNode）被动观察器：只计数，不伪造也不改写请求。 */
+export interface ReaderNodeMonitor {
+  /** 已发起的 finishNode 请求数 */
+  count: number;
+  /** 已成功完成的 finishNode 请求数（HTTP < 400） */
+  completed: number;
+  failed: number;
+  inFlight: number;
+  reset(): void;
+}
+
 export interface VirtualMicState {
   armed: boolean;
   hasBuffer: boolean;
@@ -100,6 +111,8 @@ interface PageWindowExtensions {
   __unipusBgGuardInstalled?: boolean;
   __unipusSubmitMonitor?: SubmitMonitor;
   __unipusSubmitHookInstalled?: boolean;
+  __unipusReaderNodeMonitor?: ReaderNodeMonitor;
+  __unipusReaderNodeHookInstalled?: boolean;
   __unipusOpenCapture?: OpenCaptureState;
   __unipusOpenCaptureInstalled?: boolean;
   __unipusPopupWatcherStop?: (() => void) | null;
@@ -119,6 +132,7 @@ const BG_GUARD_EVENT_TYPES = new Set(['visibilitychange', 'webkitvisibilitychang
  */
 const BG_GUARD_GATED_EVENT_TYPES = new Set(['blur']);
 const SUBMIT_URL_RE = /(?:submit|grade\/content)(?:[/?#]|$)/i;
+const READER_FINISH_NODE_URL_RE = /\/reader\/action\/finishNode(?:[/?#]|$)/i;
 
 /**
  * P0-1：`@grant` 非空时脚本运行在 TM/ScriptCat 沙箱里，`window` 是沙箱代理对象，
@@ -1304,6 +1318,148 @@ export function installSubmitNetworkHook(win?: Window | null): SubmitMonitor | n
   return state;
 }
 
+/**
+ * 幂等安装页面自身 `finishNode` 被动监控（不触发、不拦截、不伪造任何请求）。
+ * 同时挂钩页面 `fetch` 与 `XMLHttpRequest`，与 `installSubmitNetworkHook` 计数完全隔离。
+ */
+export function installReaderNodeMonitor(win?: Window | null): ReaderNodeMonitor | null {
+  const page = pageWindow(win) as (ExtendedWindow & Record<string, unknown>) | null;
+  if (!page) return null;
+  if (page.__unipusReaderNodeMonitor && page.__unipusReaderNodeHookInstalled) {
+    return page.__unipusReaderNodeMonitor;
+  }
+
+  let generation = 0;
+  const state: ReaderNodeMonitor = {
+    count: 0,
+    completed: 0,
+    failed: 0,
+    inFlight: 0,
+    reset(): void {
+      generation += 1;
+      state.count = 0;
+      state.completed = 0;
+      state.failed = 0;
+      state.inFlight = 0;
+    },
+  };
+
+  const urlOf = (raw: unknown): string =>
+    String(
+      raw && typeof raw === 'object' && 'url' in raw
+        ? (raw as Request).url
+        : raw ?? '',
+    );
+
+  const existingFetch = page.fetch as (typeof fetch & { __unipusReaderNodeHooked?: boolean }) | undefined;
+  if (typeof existingFetch === 'function' && !existingFetch.__unipusReaderNodeHooked) {
+    const originalFetch = existingFetch;
+    const wrappedFetch = function readerNodeFetchHook(
+      this: unknown,
+      ...args: Parameters<typeof fetch>
+    ): ReturnType<typeof fetch> {
+      const url = urlOf(args[0]);
+      if (!READER_FINISH_NODE_URL_RE.test(url)) {
+        return originalFetch.apply(this, args) as ReturnType<typeof fetch>;
+      }
+      const reqGen = generation;
+      state.count += 1;
+      state.inFlight += 1;
+      let settled = false;
+      const settle = (ok: boolean): void => {
+        if (settled) return;
+        settled = true;
+        if (reqGen !== generation) return;
+        state.inFlight = Math.max(0, state.inFlight - 1);
+        if (ok) state.completed += 1;
+        else state.failed += 1;
+      };
+      let pending: ReturnType<typeof fetch>;
+      try {
+        pending = originalFetch.apply(this, args) as ReturnType<typeof fetch>;
+      } catch (error) {
+        settle(false);
+        throw error;
+      }
+      return (pending as Promise<Response>).then(
+        (response) => {
+          const status = typeof response?.status === 'number' ? response.status : 200;
+          settle(response?.ok !== false && status < 400);
+          return response;
+        },
+        (error: unknown) => {
+          settle(false);
+          throw error;
+        },
+      ) as ReturnType<typeof fetch>;
+    } as typeof fetch & { __unipusReaderNodeHooked?: boolean };
+    wrappedFetch.__unipusReaderNodeHooked = true;
+    try {
+      page.fetch = wrappedFetch;
+    } catch {
+      // ignore
+    }
+  }
+
+  const XhrCtor = page.XMLHttpRequest as typeof XMLHttpRequest | undefined;
+  const xhrProto = XhrCtor?.prototype as
+    | (InspectableXhr & { __unipusReaderNodeUrl?: string; __unipusReaderNodeHooked?: boolean })
+    | undefined;
+  if (xhrProto && !xhrProto.__unipusReaderNodeHooked) {
+    const proto = xhrProto;
+    const originalOpen = proto.open;
+    const originalSend = proto.send;
+    proto.open = function readerNodeOpenHook(
+      this: InspectableXhr & { __unipusReaderNodeUrl?: string },
+      method: string,
+      url: string | URL,
+      async?: boolean,
+      username?: string | null,
+      password?: string | null,
+    ): void {
+      this.__unipusReaderNodeUrl = String(url ?? '');
+      return originalOpen.call(this, method, url, async ?? true, username, password);
+    } as typeof proto.open;
+    proto.send = function readerNodeSendHook(
+      this: InspectableXhr & { __unipusReaderNodeUrl?: string },
+      body?: Document | XMLHttpRequestBodyInit | null,
+    ): void {
+      const url = this.__unipusReaderNodeUrl ?? '';
+      if (READER_FINISH_NODE_URL_RE.test(url)) {
+        const reqGen = generation;
+        state.count += 1;
+        state.inFlight += 1;
+        let settled = false;
+        const settle = (ok: boolean): void => {
+          if (settled) return;
+          settled = true;
+          if (reqGen !== generation) return;
+          state.inFlight = Math.max(0, state.inFlight - 1);
+          if (ok) state.completed += 1;
+          else state.failed += 1;
+        };
+        const onLoadEnd = (): void => {
+          settle(this.status >= 200 && this.status < 400);
+        };
+        this.addEventListener('loadend', onLoadEnd, { once: true });
+        try {
+          return originalSend.call(this, body ?? null);
+        } catch (error) {
+          this.removeEventListener('loadend', onLoadEnd);
+          settle(false);
+          throw error;
+        }
+      }
+      return originalSend.call(this, body ?? null);
+    } as typeof proto.send;
+    proto.__unipusReaderNodeHooked = true;
+  }
+
+  page.__unipusReaderNodeMonitor = state;
+  page.__unipusReaderNodeHookInstalled = true;
+  return state;
+}
+
 // --------------------------------------------------------------------------- //
 // 弹窗清理
 // --------------------------------------------------------------------------- //
@@ -1692,6 +1848,7 @@ export function bootstrapDocumentStart(win?: Window | null): BootstrapHandle {
   installVirtualMicHook(page);
   installOpenCapture(page);
   installSubmitNetworkHook(page);
+  installReaderNodeMonitor(page);
   const stopWatcher = startPopupWatcher(page);
   const stop = (): void => {
     stopWatcher();

@@ -72,6 +72,7 @@ import {
   type SolveV3Result,
 } from '../solvers/orchestrator';
 import { PublishQuestionParser } from '../solvers/v3Parser';
+import { ensureFullSlicedEditorContent } from '../solvers/slicedEditorContent';
 import type {
   CatalogTask,
   LogEntry,
@@ -660,8 +661,18 @@ async function resolveTaskScope(
   doc: Document,
   win: Window | null,
   plan: ScopePlan,
-  options: { sleepFn: (ms: number) => Promise<void>; timeoutMs?: number; now?: () => number },
+  options: {
+    sleepFn: (ms: number) => Promise<void>;
+    timeoutMs?: number;
+    now?: () => number;
+    signal?: AbortSignal;
+    log?: (message: string, level?: 'info' | 'warning' | 'error' | 'success' | 'debug') => void;
+  },
 ): Promise<PublishTaskScope> {
+  const throwIfStopped = (): void => {
+    if (options.signal?.aborted) throw new Error('已停止');
+  };
+  throwIfStopped();
   let lastError: unknown = null;
   try {
     return buildTaskScope(doc, win, plan);
@@ -669,11 +680,35 @@ async function resolveTaskScope(
     lastError = error;
     if (!isRetryableScopeError(error)) throw error;
   }
+  // 锚点尚未出现在 DOM：先补齐平台切片编辑器缺失切片，避免后片锚点永远定位不到。
+  // 非切片页 ensureFullSlicedEditorContent 同步返回 no-op，不新增 sleep。
+  if (plan.mode === 'anchor') {
+    const ensured = await ensureFullSlicedEditorContent(doc, {
+      signal: options.signal,
+      sleepFn: options.sleepFn,
+      now: options.now,
+      log: options.log,
+    });
+    throwIfStopped();
+    if (!ensured.ok) {
+      throw new Error(ensured.reason || '页面编辑器切片内容未能补齐');
+    }
+    if (ensured.needed) {
+      try {
+        return buildTaskScope(doc, win, plan);
+      } catch (error) {
+        lastError = error;
+        if (!isRetryableScopeError(error)) throw error;
+      }
+    }
+  }
   const now = options.now ?? Date.now;
   const timeoutMs = Math.max(0, options.timeoutMs ?? SCOPE_READY_TIMEOUT_MS);
   const start = now();
   while (now() - start < timeoutMs) {
+    throwIfStopped();
     await options.sleepFn(SCOPE_READY_POLL_MS);
+    throwIfStopped();
     try {
       return buildTaskScope(doc, win, plan);
     } catch (error) {
@@ -3643,7 +3678,11 @@ export class AppRunner {
     }
     let scope: PublishTaskScope;
     try {
-      scope = await resolveTaskScope(doc, win, plan, { sleepFn: this._sleepFn });
+      scope = await resolveTaskScope(doc, win, plan, {
+        sleepFn: this._sleepFn,
+        signal,
+        log: (message, level) => this._logger.log(message, level),
+      });
     } catch (error) {
       const message = errorMessage(error);
       this._logger.error(`无法确认当前任务范围：${message}`);
@@ -3954,7 +3993,7 @@ export function attachIframeWorker(
     return workerConfig;
   };
 
-  const resolveScope = async (payload: unknown): Promise<PublishTaskScope | null> => {
+  const resolveScope = async (payload: unknown, signal?: AbortSignal): Promise<PublishTaskScope | null> => {
     if (!pageDoc) return null;
     const record = asRecord(payload);
     const provided = scopeFromPayload(record?.scope, pageDoc, pageWin);
@@ -3962,12 +4001,18 @@ export function attachIframeWorker(
     const mode = String(record?.scopeMode ?? '').trim();
     const anchor = String(record?.scopeAnchor ?? '').trim();
     const taskName = String(record?.taskName ?? '').trim();
+    const scopeOptions = {
+      sleepFn: workerSleep,
+      signal,
+      log: (message: string, level?: 'info' | 'warning' | 'error' | 'success' | 'debug') =>
+        logger.log(message, level),
+    };
     if (mode === 'visible') {
       return resolveTaskScope(
         pageDoc,
         pageWin,
         { mode: 'visible', anchor: '', taskName },
-        { sleepFn: workerSleep },
+        scopeOptions,
       );
     }
     if (anchor) {
@@ -3975,7 +4020,7 @@ export function attachIframeWorker(
         pageDoc,
         pageWin,
         { mode: 'anchor', anchor, taskName },
-        { sleepFn: workerSleep },
+        scopeOptions,
       );
     }
     if (mode === 'anchor' && /\/course-v3:/.test(currentHref(pageWin))) {
@@ -3992,7 +4037,11 @@ export function attachIframeWorker(
     if (!pageDoc) throw new Error('子页面无法定位当前文档');
     const useConfig = buildConfig(payload);
     const record = asRecord(payload);
-    const scope = quiz ? null : await resolveScope(payload);
+    controller.abort();
+    controller = new AbortController();
+    const signal = controller.signal;
+    const scope = quiz ? null : await resolveScope(payload, signal);
+    if (signal.aborted) throw new Error('已停止');
     if (!quiz && !scope) throw new Error('无法捕获当前任务范围');
     const urlCandidates = (() => {
       const raw = record?.urlCandidates;
@@ -4000,9 +4049,6 @@ export function attachIframeWorker(
       return uniqueUrls(raw.map((value) => (typeof value === 'string' ? value : '')));
     })();
     const openId = typeof record?.openId === 'string' ? record.openId.trim() : '';
-    controller.abort();
-    controller = new AbortController();
-    const signal = controller.signal;
     const confirmInParent = async (): Promise<boolean> => {
       const docs: Document[] = [];
       if (pageDoc) docs.push(pageDoc);
