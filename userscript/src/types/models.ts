@@ -232,8 +232,8 @@ export interface GradingRecord {
 }
 
 export type SkipRecordMode = 'off' | 'follow_aloud' | 'all';
-export type SttEngine = 'openai' | 'local' | 'tencent';
-export type TtsEngine = 'openai' | 'local' | 'custom' | 'off';
+export type SttEngine = 'openai' | 'local' | 'tencent' | 'aliyun';
+export type TtsEngine = 'openai' | 'local' | 'custom' | 'off' | 'aliyun';
 
 export interface UserConfig {
   api_key: string;

@@ -78,6 +78,7 @@ import {
   type PublishQuestion,
 } from './v3Parser';
 import { preparePublishAnswers, PublishAnswerExecutor, type SubmitStatus } from './v3Executor';
+import { transcribeQuizGroupAudio } from './quizAudio';
 import {
   preprocessAudioTranscriptIfNeeded as defaultPreprocessAudio,
   solveAudioQuestion as defaultSolveAudio,
@@ -4938,6 +4939,25 @@ export class TaskOrchestrator {
           signal,
         );
         if (!ready) this._log('连线题节点文本未在超时内全部渲染，保留空节点占位继续', 'warning');
+      }
+      // 试卷听力题干口播于音频且 <audio> 常晚于选项挂载：先从 DOM 或 React material 取直链转写注入上下文，再解析题干。
+      if (
+        !(await transcribeQuizGroupAudio(
+          group.element,
+          {
+            transcriber: this.transcriber,
+            aiClient: this.aiClient,
+            transcribedMediaUrls: this._transcribedMediaUrls,
+            log: (message, level) => this._log(message, level),
+            sleepFn: (ms) => this.sleepFn(ms),
+            shouldStop: (sig) => this._stop(sig),
+            isInlineWordAudio,
+            attrOf,
+          },
+          signal,
+        ))
+      ) {
+        return false;
       }
       const questions = quizParser.parseGroup(group);
       if (!questions.length) continue;

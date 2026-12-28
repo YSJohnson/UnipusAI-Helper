@@ -2864,7 +2864,7 @@ export class AppRunner {
       return { ok: false, error: message };
     }
     try {
-      saveConfig(next);
+      next = saveConfig(next, this._config);
     } catch (error) {
       const message = errorMessage(error);
       this._logger.error('配置保存失败', error);

@@ -8,6 +8,12 @@ import { parseTargetAccuracy } from './accuracyControl';
 import { gmGetValue, gmSetValue } from './gm';
 import { truthy } from './py';
 import { normalizeSkipRecordMode } from './recordSkip';
+import {
+  isCrossOriginMainKeyCopy,
+  keyAfterBaseUrlChange,
+  ALIYUN_DASHSCOPE_API_BASE,
+  speechKeyTargetUrl,
+} from './speechOrigin';
 
 export const CONFIG_STORAGE_KEY = 'unipus.config.v1';
 
@@ -52,8 +58,10 @@ export const DEFAULT_CONFIG: UserConfig = {
   vocab_record_enabled: true,
 };
 
-const STT_ENGINES: readonly SttEngine[] = ['openai', 'local', 'tencent'];
-const TTS_ENGINES: readonly TtsEngine[] = ['openai', 'local', 'custom', 'off'];
+export { ALIYUN_DASHSCOPE_API_BASE };
+
+const STT_ENGINES: readonly SttEngine[] = ['openai', 'local', 'tencent', 'aliyun'];
+const TTS_ENGINES: readonly TtsEngine[] = ['openai', 'local', 'custom', 'off', 'aliyun'];
 
 function asRecord(raw: unknown): Record<string, unknown> {
   return raw && typeof raw === 'object' && !Array.isArray(raw)
@@ -174,26 +182,96 @@ export function cloneConfig(config: UserConfig = DEFAULT_CONFIG): UserConfig {
   return { ...config };
 }
 
+/**
+ * 清理旧迁移已写入存储的跨源主 Key 副本：语音 Key 与主 Key 完全相同，
+ * 但主接口 origin 与语音请求目标 origin 不一致。显式独立 Key（与主 Key 不同）不受影响。
+ */
+function clearCrossOriginCopiedSpeechKeys(
+  config: UserConfig,
+  mainBaseUrlOverride?: unknown,
+): { next: UserConfig; changed: boolean } {
+  const next = { ...config };
+  const mainBaseUrl = mainBaseUrlOverride !== undefined ? mainBaseUrlOverride : next.base_url;
+  let changed = false;
+  if (
+    next.stt_engine !== 'tencent' &&
+    isCrossOriginMainKeyCopy(next.stt_api_key, next.api_key, speechKeyTargetUrl(next, 'stt'), mainBaseUrl)
+  ) {
+    next.stt_api_key = '';
+    changed = true;
+  }
+  const ttsOffCustomUrl = next.tts_engine === 'off' ? String(next.tts_custom_url ?? '').trim() : '';
+  const ttsTarget = ttsOffCustomUrl || speechKeyTargetUrl(next, 'tts');
+  if (
+    (next.tts_engine !== 'off' || Boolean(ttsOffCustomUrl)) &&
+    isCrossOriginMainKeyCopy(next.tts_api_key, next.api_key, ttsTarget, mainBaseUrl)
+  ) {
+    next.tts_api_key = '';
+    changed = true;
+  }
+  return { next, changed };
+}
+
+function readStoredRawConfig(): Record<string, unknown> {
+  try {
+    const raw = gmGetValue<unknown>(CONFIG_STORAGE_KEY, null);
+    if (raw === null || raw === undefined) return {};
+    const parsed: unknown = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    return asRecord(parsed);
+  } catch {
+    return {};
+  }
+}
+
 /** 读取配置；存储内容损坏/非法时静默回落到默认值（不阻断启动）。 */
 export function loadConfig(): UserConfig {
   const raw = gmGetValue<unknown>(CONFIG_STORAGE_KEY, null);
   if (raw === null || raw === undefined) return cloneConfig();
-  if (typeof raw === 'string') {
-    try {
-      return validateConfig(JSON.parse(raw));
-    } catch {
-      return cloneConfig();
-    }
-  }
   try {
-    return validateConfig(raw);
+    const parsed: unknown = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    const validated = validateConfig(asRecord(parsed));
+    const cleaned = clearCrossOriginCopiedSpeechKeys(validated);
+    if (cleaned.changed) {
+      try {
+        gmSetValue(CONFIG_STORAGE_KEY, cleaned.next);
+      } catch {
+        // 持久化失败时仍在本次会话返回已清理配置
+      }
+    }
+    return cleaned.next;
   } catch {
     return cloneConfig();
   }
 }
 
-export function saveConfig(config: UserConfig): UserConfig {
-  const normalized = validateConfig(config);
+export function saveConfig(config: UserConfig, previous?: UserConfig): UserConfig {
+  let normalized = validateConfig(config);
+  const prev = previous ? asRecord(previous) : readStoredRawConfig();
+  if (Object.keys(prev).length > 0) {
+    normalized = {
+      ...normalized,
+      stt_api_key: keyAfterBaseUrlChange(
+        speechKeyTargetUrl(prev, 'stt'),
+        speechKeyTargetUrl(normalized, 'stt'),
+        prev.stt_api_key,
+        normalized.stt_api_key,
+      ),
+      tts_api_key: keyAfterBaseUrlChange(
+        speechKeyTargetUrl(prev, 'tts'),
+        speechKeyTargetUrl(normalized, 'tts'),
+        prev.tts_api_key,
+        normalized.tts_api_key,
+      ),
+    };
+    // 主接口换源也必须在保存前移除沿用的旧密钥，防止刷新后按新地址误判为同源；
+    // 语音 Key 是否清理交由 clearCrossOriginCopiedSpeechKeys 按语音自身真实目标与旧主接口来源判定。
+    const mainKey = normalized.api_key;
+    if (mainKey && !keyAfterBaseUrlChange(prev.base_url, normalized.base_url, prev.api_key, mainKey)) {
+      normalized = clearCrossOriginCopiedSpeechKeys(normalized, prev.base_url).next;
+      normalized.api_key = '';
+    }
+  }
+  normalized = clearCrossOriginCopiedSpeechKeys(normalized).next;
   gmSetValue(CONFIG_STORAGE_KEY, normalized);
   return normalized;
 }

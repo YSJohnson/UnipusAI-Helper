@@ -5854,6 +5854,7 @@ describe('AppRunner · v3 content iframe readiness', () => {
       'cloud_openai',
       'cloud_groq',
       'cloud_custom',
+      'cloud_aliyun',
       'local_whisper',
       'local_whisper_cpp',
     ]);
@@ -5890,9 +5891,25 @@ describe('AppRunner · v3 content iframe readiness', () => {
       'cloud_openai',
       'cloud_openai_custom',
       'cloud_custom',
+      'cloud_aliyun',
       'local_openai',
       'local_kokoro',
     ]);
+    sttPreset.value = 'cloud_aliyun';
+    sttPreset.dispatchEvent(new win.Event('change', { bubbles: true }));
+    expect(field('stt_model').value).toBe('qwen-audio-3.0-asr-flash');
+    expect(sttPreset.value).toBe('cloud_aliyun');
+    expect(field('stt_base_url').closest<HTMLElement>('.uph-field')!.hidden).toBe(false);
+
+    ttsPreset.value = 'cloud_aliyun';
+    ttsPreset.dispatchEvent(new win.Event('change', { bubbles: true }));
+    expect(field('tts_model').value).toBe('qwen3-tts-flash');
+    expect(field('tts_voice').value).toBe('Cherry');
+    expect(ttsPreset.value).toBe('cloud_aliyun');
+    expect(field('tts_voice').closest<HTMLElement>('.uph-field')!.hidden).toBe(false);
+
+    sttPreset.value = 'off';
+    sttPreset.dispatchEvent(new win.Event('change', { bubbles: true }));
     ttsPreset.value = 'cloud_openai';
     ttsPreset.dispatchEvent(new win.Event('change', { bubbles: true }));
     expect(runner.calls.updateConfig).toHaveLength(0);
@@ -6239,6 +6256,7 @@ describe('AppRunner · v3 content iframe readiness', () => {
     expect(rowHidden('tts_api_key')).toBe(false);
     expect(rowHidden('tts_model')).toBe(false);
     expect(rowHidden('tts_voice')).toBe(false);
+    field('tts_custom_url').value = 'http://127.0.0.1:9880/tts';
     shadow.querySelector<HTMLButtonElement>('[data-action="save-config"]')!.click();
     expect(runner.snapshot().config.tts_engine).toBe('custom');
     ui.destroy();

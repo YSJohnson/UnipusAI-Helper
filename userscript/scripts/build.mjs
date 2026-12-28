@@ -59,6 +59,7 @@ function buildBanner({ includeExternalUpdateUrls }) {
       '// @connect      openrouter.ai',
       '// @connect      generativelanguage.googleapis.com',
       '// @connect      dashscope.aliyuncs.com',
+      '// @connect      aliyuncs.com',
       '// @connect      ark.cn-beijing.volces.com',
       '// @connect      api.siliconflow.cn',
       '// @connect      api.groq.com',
