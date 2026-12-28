@@ -3,11 +3,13 @@
  * 之间的双向 postMessage RPC 桥。
  *
  * 协议：
- * - `kind: 'request'`  host → child，带 `requestId`
- * - `kind: 'response'` child → host，回传 `ok/result/error`
- * - `kind: 'notification'` child → host，实时日志/进度
+ * - `kind: 'request'`        host → child，带 `requestId`
+ * - `kind: 'response'`       child → host，回传 `ok/result/error`
+ * - `kind: 'notification'`   child → host，实时日志/进度
+ * - `kind: 'child_request'`  child → host，带 `requestId`
+ * - `kind: 'child_response'` host → child，回传 `ok/result/error`
  *
- * 所有消息都带 `channel`，并严格校验 `event.origin` 必须属于 `https://*.unipus.cn`。
+ * 请求、响应和日志均绑定到具体窗口及已知的 HTTPS 播放器来源。
  */
 
 export const BRIDGE_CHANNEL = 'UNIPUS_AI_HELPER_BRIDGE_V1';
@@ -28,7 +30,7 @@ export interface BridgeMessage {
 export interface FrameBridgeHostOptions {
   win?: Window | null;
   allowOrigin?: OriginMatcher;
-  /** postMessage 的 targetOrigin，默认 `*`（来源由接收端校验）。 */
+  /** 可选固定来源。默认从对应 iframe 的 src 解析。 */
   targetOrigin?: string;
   defaultTimeoutMs?: number;
 }
@@ -38,6 +40,7 @@ export interface FrameBridgeChildOptions {
   parent?: Window | null;
   allowOrigin?: OriginMatcher;
   targetOrigin?: string;
+  redactError?: (message: string) => string;
 }
 
 export type BridgeHandler = (payload: unknown) => unknown | Promise<unknown>;
@@ -48,8 +51,13 @@ export function isUnipusOrigin(origin: string): boolean {
   return /^https:\/\/(?:[a-z0-9-]+\.)*unipus\.cn$/i.test(String(origin ?? ''));
 }
 
+const PLAYER_ORIGINS = new Set([
+  'https://ucontent.unipus.cn', 'https://ipublish.unipus.cn', 'https://ipub.unipus.cn',
+  'https://uexercise.unipus.cn', 'https://uai.unipus.cn', 'https://ucloud.unipus.cn',
+]);
+
 export function createOriginMatcher(matcher?: OriginMatcher): (origin: string) => boolean {
-  if (matcher === undefined) return isUnipusOrigin;
+  if (matcher === undefined) return (origin) => PLAYER_ORIGINS.has(origin);
   if (typeof matcher === 'string') {
     return (origin: string) => origin === matcher;
   }
@@ -100,7 +108,72 @@ function isBridgeMessage(data: unknown): data is BridgeMessage {
   );
 }
 
+function isAllowedOrigin(matcher: (origin: string) => boolean, origin: string): boolean {
+  return Boolean(origin && origin !== 'null' && matcher(origin));
+}
+
+const REDACT_RESULT_FIELDS = ['reason', 'message', 'error'] as const;
+
+function sanitizeBridgeResult(
+  result: unknown,
+  redact: (message: string) => string,
+): unknown {
+  if (!result || typeof result !== 'object' || Array.isArray(result)) return result;
+  const record = result as Record<string, unknown>;
+  let copy: Record<string, unknown> | null = null;
+  for (const field of REDACT_RESULT_FIELDS) {
+    const value = record[field];
+    if (typeof value !== 'string' || !value) continue;
+    const redacted = redact(value);
+    if (redacted !== value) {
+      if (!copy) copy = { ...record };
+      copy[field] = redacted;
+    }
+  }
+  return copy ?? result;
+}
+
+function frameOrigin(
+  win: Window | null,
+  target: Window,
+  peers?: WeakMap<Window, string>,
+  allowOrigin?: (origin: string) => boolean,
+): string {
+  try {
+    for (const frame of win?.document.querySelectorAll('iframe') ?? []) {
+      if (frame.contentWindow !== target) continue;
+      if (frame.hasAttribute('srcdoc')) return '';
+      const src = frame.getAttribute('src')?.trim();
+      if (src) {
+        try {
+          const parsedOrigin = new URL(src, frame.baseURI).origin;
+          if (!allowOrigin || isAllowedOrigin(allowOrigin, parsedOrigin)) {
+            return parsedOrigin;
+          }
+        } catch {
+          // src 不可解析，回退到已验证的 peers 缓存
+        }
+      }
+      return peers?.get(target) ?? '';
+    }
+    // 非 iframe 列表中的窗口：同源直连可读 location，否则回退已验证的 peers 缓存。
+    try {
+      const locOrigin = target.location.origin;
+      if (locOrigin && (!allowOrigin || isAllowedOrigin(allowOrigin, locOrigin))) {
+        return locOrigin;
+      }
+    } catch {
+      // 跨域窗口不可读 location
+    }
+    return peers?.get(target) ?? '';
+  } catch {
+    return peers?.get(target) ?? '';
+  }
+}
+
 interface PendingCall {
+  target: Window;
+  origin: string;
   action: string;
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
@@ -112,12 +185,13 @@ interface PendingCall {
 export class FrameBridgeHost {
   private readonly win: Window | null;
   private readonly allowOrigin: (origin: string) => boolean;
-  private readonly targetOrigin: string;
+  private readonly targetOrigin?: string;
+  private readonly peers = new WeakMap<Window, string>();
   private readonly defaultTimeoutMs: number;
   private readonly pending = new Map<string, PendingCall>();
   private readonly notifications = new Map<string, Set<NotificationHandler>>();
   private readonly handlers = new Map<string, BridgeHandler>();
-  private readonly knownChildren = new WeakSet<Window>();
+  private readonly knownChildren = new WeakMap<Window, string>();
   private hasKnownChildren = false;
   private disposed = false;
   private readonly listener: (event: MessageEvent) => void;
@@ -125,7 +199,7 @@ export class FrameBridgeHost {
   constructor(options: FrameBridgeHostOptions = {}) {
     this.win = resolveWindow(options.win);
     this.allowOrigin = createOriginMatcher(options.allowOrigin);
-    this.targetOrigin = options.targetOrigin ?? '*';
+    this.targetOrigin = options.targetOrigin;
     this.defaultTimeoutMs = Math.max(1, options.defaultTimeoutMs ?? 15000);
     this.listener = (event: MessageEvent) => this.handleMessage(event);
     this.win?.addEventListener('message', this.listener as EventListener);
@@ -133,15 +207,16 @@ export class FrameBridgeHost {
 
   private handleMessage(event: MessageEvent): void {
     if (this.disposed) return;
-    if (!this.allowOrigin(String(event.origin ?? ''))) return;
+    if (!isAllowedOrigin(this.allowOrigin, String(event.origin ?? ''))) return;
     const data = event.data;
     if (!isBridgeMessage(data)) return;
 
     if (data.kind === 'response' && data.requestId) {
       const pending = this.pending.get(data.requestId);
-      if (!pending) return;
+      if (!pending || event.source !== pending.target || event.origin !== pending.origin || data.action !== pending.action) return;
       this.pending.delete(data.requestId);
       this.cleanup(pending);
+      this.peers.set(pending.target, pending.origin);
       if (data.ok) {
         pending.resolve(data.result);
       } else {
@@ -151,6 +226,7 @@ export class FrameBridgeHost {
     }
 
     if (data.kind === 'notification') {
+      if (!event.source || this.peers.get(event.source as Window) !== event.origin) return;
       const handlers = this.notifications.get(String(data.action ?? ''));
       if (!handlers) return;
       for (const handler of [...handlers]) {
@@ -171,15 +247,24 @@ export class FrameBridgeHost {
   private async handleChildRequest(event: MessageEvent, data: BridgeMessage): Promise<void> {
     const source = (event.source ?? null) as Window | null;
     if (!source) return;
-    if (this.hasKnownChildren && !this.knownChildren.has(source)) return;
+    const origin = String(event.origin ?? '');
+    if (!isAllowedOrigin(this.allowOrigin, origin)) return;
+    const knownOrigin = this.knownChildren.get(source);
+    if (this.hasKnownChildren && knownOrigin !== origin) return;
+    const peerOrigin = this.peers.get(source);
+    if (peerOrigin && peerOrigin !== origin) return;
+    if (this.targetOrigin && this.targetOrigin !== origin) return;
+    if (!this.hasKnownChildren) {
+      const resolved = frameOrigin(this.win, source, this.peers, this.allowOrigin);
+      if (!resolved || resolved !== origin) return;
+    }
     const action = String(data.action ?? '');
     const handler = this.handlers.get(action);
     if (!handler) return;
-    const replyOrigin =
-      event.origin && event.origin !== 'null' ? event.origin : this.targetOrigin;
     const reply = (message: BridgeMessage): void => {
+      if (this.disposed) return;
       try {
-        source.postMessage(message, replyOrigin);
+        source.postMessage(message, origin);
       } catch {
         // ignore
       }
@@ -255,8 +340,15 @@ export class FrameBridgeHost {
         reject(new Error(`Bridge call aborted: ${action}`));
         return;
       }
+      const origin = this.targetOrigin ?? frameOrigin(this.win, targetWindow, this.peers, this.allowOrigin);
+      if (!isAllowedOrigin(this.allowOrigin, origin)) {
+        reject(new Error('Bridge target origin rejected'));
+        return;
+      }
       const requestId = nextRequestId();
       const pending: PendingCall = {
+        target: targetWindow,
+        origin,
         action,
         resolve: resolve as (value: unknown) => void,
         reject,
@@ -287,11 +379,19 @@ export class FrameBridgeHost {
         action,
         payload,
       };
+      const prevKnownOrigin = this.knownChildren.get(targetWindow);
+      const hadKnownChildren = this.hasKnownChildren;
       try {
-        this.knownChildren.add(targetWindow);
+        this.knownChildren.set(targetWindow, origin);
         this.hasKnownChildren = true;
-        targetWindow.postMessage(message, this.targetOrigin);
+        targetWindow.postMessage(message, origin);
       } catch (error) {
+        if (prevKnownOrigin !== undefined) {
+          this.knownChildren.set(targetWindow, prevKnownOrigin);
+        } else {
+          this.knownChildren.delete(targetWindow);
+        }
+        this.hasKnownChildren = hadKnownChildren;
         this.pending.delete(requestId);
         this.cleanup(pending);
         reject(error instanceof Error ? error : new Error(String(error)));
@@ -338,21 +438,23 @@ export class FrameBridgeHost {
 }
 
 export class FrameBridgeChild {
+  private readonly redactError: (message: string) => string;
   private readonly win: Window | null;
   private readonly parent: Window | null;
   private readonly allowOrigin: (origin: string) => boolean;
-  private readonly targetOrigin: string;
+  private targetOrigin?: string;
   private readonly handlers = new Map<string, BridgeHandler>();
   private readonly pendingParent = new Map<string, PendingCall>();
   private disposed = false;
   private readonly listener: (event: MessageEvent) => void;
 
   constructor(options: FrameBridgeChildOptions = {}) {
+    this.redactError = options.redactError ?? ((message) => message);
     this.win = resolveWindow(options.win);
     const parent = options.parent ?? this.win?.parent ?? null;
     this.parent = parent && parent !== this.win ? parent : options.parent ?? null;
     this.allowOrigin = createOriginMatcher(options.allowOrigin);
-    this.targetOrigin = options.targetOrigin ?? '*';
+    this.targetOrigin = options.targetOrigin;
     this.listener = (event: MessageEvent) => {
       void this.handleMessage(event);
     };
@@ -361,16 +463,24 @@ export class FrameBridgeChild {
 
   private async handleMessage(event: MessageEvent): Promise<void> {
     if (this.disposed) return;
-    if (!this.allowOrigin(String(event.origin ?? ''))) return;
+    if (!isAllowedOrigin(this.allowOrigin, String(event.origin ?? ''))) return;
     const data = event.data;
     if (!isBridgeMessage(data)) return;
 
     const source = (event.source ?? null) as Window | null;
-    if (source && this.parent && source !== this.parent) return;
+    if (!source || source !== this.parent) return;
+    if (this.targetOrigin && this.targetOrigin !== event.origin) return;
 
     if (data.kind === 'child_response' && data.requestId) {
       const pending = this.pendingParent.get(data.requestId);
-      if (!pending || (data.action && data.action !== pending.action)) return;
+      if (
+        !pending ||
+        source !== pending.target ||
+        event.origin !== pending.origin ||
+        data.action !== pending.action
+      ) {
+        return;
+      }
       this.pendingParent.delete(data.requestId);
       this.cleanupPending(pending);
       if (data.ok) pending.resolve(data.result);
@@ -383,11 +493,11 @@ export class FrameBridgeChild {
     const action = String(data.action ?? '');
     const handler = this.handlers.get(action);
     if (!handler) return;
+    this.targetOrigin = event.origin;
     const reply = (message: BridgeMessage): void => {
-      const target = source ?? this.parent;
-      if (!target) return;
+      if (this.disposed) return;
       try {
-        target.postMessage(message, this.targetOrigin);
+        source.postMessage(message, event.origin);
       } catch {
         // ignore
       }
@@ -401,7 +511,7 @@ export class FrameBridgeChild {
         requestId: data.requestId,
         action,
         ok: true,
-        result,
+        result: sanitizeBridgeResult(result, this.redactError),
       });
     } catch (error) {
       reply({
@@ -410,7 +520,7 @@ export class FrameBridgeChild {
         requestId: data.requestId,
         action,
         ok: false,
-        error: errorMessage(error),
+        error: this.redactError(errorMessage(error)),
       });
     }
   }
@@ -428,7 +538,7 @@ export class FrameBridgeChild {
   notifyParent(action: string, payload?: unknown): void {
     if (this.disposed) return;
     const target = this.parent;
-    if (!target) return;
+    if (!target || !this.targetOrigin || !isAllowedOrigin(this.allowOrigin, this.targetOrigin)) return;
     const message: BridgeMessage = {
       channel: BRIDGE_CHANNEL,
       kind: 'notification',
@@ -461,6 +571,10 @@ export class FrameBridgeChild {
     if (this.disposed) return Promise.reject(new Error('Bridge disposed'));
     const target = this.parent;
     if (!target) return Promise.reject(new Error('No parent window'));
+    const origin = this.targetOrigin ?? '';
+    if (!isAllowedOrigin(this.allowOrigin, origin)) {
+      return Promise.reject(new Error('Bridge target origin rejected'));
+    }
     const timeoutMs = Math.max(1, options?.timeoutMs ?? 5000);
     const abortSignal = options?.signal;
     return new Promise<T>((resolve, reject) => {
@@ -470,6 +584,8 @@ export class FrameBridgeChild {
       }
       const requestId = nextRequestId();
       const pending: PendingCall = {
+        target,
+        origin,
         action,
         resolve: resolve as (value: unknown) => void,
         reject,
@@ -501,7 +617,7 @@ export class FrameBridgeChild {
             action: String(action ?? ''),
             payload,
           } satisfies BridgeMessage,
-          this.targetOrigin,
+          origin,
         );
       } catch (error) {
         this.pendingParent.delete(requestId);

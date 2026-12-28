@@ -14,6 +14,7 @@
 import { AccuracyController, effectiveScoreThreshold } from '../core/accuracyControl';
 import {
   AnswerCache,
+  INSTANCE_PATTERN,
   OfficialAnswerProvider,
   validateAnswerApiHost,
 } from '../api/answerApi';
@@ -24,11 +25,11 @@ import {
   type FetchModelsResult,
 } from '../api/aiClient';
 import { isAiConfigured, loadConfig, saveConfig, validateConfig } from '../core/config';
-import { gmRequestArrayBuffer } from '../core/gm';
 import { openIdFromToken, readLiveToken } from '../api/token';
 import { extractConfigSecrets, Logger } from '../core/logger';
+import { createWorkerConfigSync } from './workerConfigSync';
 import { sleep } from '../core/py';
-import { installVirtualMicHook, setBackgroundGuardEventAllowance, studyPageStatus } from '../browser/bootstrap';
+import { setBackgroundGuardEventAllowance, studyPageStatus } from '../browser/bootstrap';
 import type { StudyPageStatus, StudyPageStatusOptions } from '../browser/bootstrap';
 import {
   scanTasks,
@@ -436,8 +437,9 @@ function isLogEntry(value: unknown): value is LogEntry {
   const record = asRecord(value);
   return Boolean(
     record &&
-      typeof record.message === 'string' &&
-      typeof record.level === 'string' &&
+    typeof record.message === 'string' &&
+    typeof record.level === 'string' &&
+    ['debug', 'info', 'success', 'warning', 'error'].includes(record.level) &&
       typeof record.time === 'string',
   );
 }
@@ -512,7 +514,7 @@ function instanceTabId(win: Window | null): string {
 
 function scopePayload(scope: PublishTaskScope): Record<string, unknown> {
   return {
-    documentUrl: scope.documentUrl,
+    documentUrl: bridgeRoute(scope.documentUrl),
     startAnchor: scope.startAnchor,
     endAnchor: scope.endAnchor,
     title: scope.title,
@@ -520,11 +522,7 @@ function scopePayload(scope: PublishTaskScope): Record<string, unknown> {
   };
 }
 
-function scopeFromPayload(
-  payload: unknown,
-  doc: Document,
-  win: Window | null,
-): PublishTaskScope | null {
+function scopeFromPayload(payload: unknown): PublishTaskScope | null {
   const record = asRecord(payload);
   if (!record) return null;
   const hasAnchor =
@@ -702,6 +700,24 @@ function uniqueUrls(values: readonly (string | null | undefined)[]): string[] {
     if (text && !out.includes(text)) out.push(text);
   }
   return out;
+}
+
+/** 跨窗口仅保留播放器定位所需的课程参数和路由，排除认证参数、回跳链接。 */
+function bridgeRoute(value: string): string {
+  if (!value) return '';
+  try {
+    const url = new URL(value, 'https://ucontent.unipus.cn');
+    if (url.protocol !== 'https:' || !url.hostname.endsWith('.unipus.cn')) return '';
+    const course = new URLSearchParams();
+    for (const name of ['courseInstanceId', 'course_instance_id', 'courseId']) {
+      const id = url.searchParams.get(name);
+      if (id && INSTANCE_PATTERN.test(id)) course.set(name, id);
+    }
+    const hash = url.hash.split(/[?&=]|%3[fFdD]|%26/)[0];
+    return `${url.origin}${url.pathname}${course.size ? `?${course}` : ''}${hash}`;
+  } catch {
+    return '';
+  }
 }
 
 function safeFrameHref(win: Window | null): string {
@@ -1155,7 +1171,7 @@ export class AppRunner {
       status: this._status,
       busy: this._operation !== null,
       operation: this._operation,
-      error: this._error,
+      error: this._logger.redact(this._error),
       tasks: state.tasks.map((task) => ({ ...task, _element: null })),
       selectedIds: [...state.selectedIds],
       excludeUngraded: state.excludeUngraded,
@@ -2404,7 +2420,7 @@ export class AppRunner {
           this._logger.warn(
             `得分 ${score ?? '未知'} 低于目标，读取答案解析后重做（第 ${retries + 1}/3 次）`,
           );
-          if (hint) this._logger.info(`重做参考：${hint.slice(0, 160)}`);
+          if (hint) this._logger.info(`已读取重做参考（${hint.length} 字符）`);
           const directoryUrl = this._session.state.directoryUrl || this._directoryUrl();
           if (!directoryUrl) {
             this._logger.warn('无法定位课程目录，无法返回重做；按当前成绩记录异常');
@@ -2893,7 +2909,7 @@ export class AppRunner {
     if (this._session.state.excludeUngraded !== next.exclude_ungraded) {
       this._session.setExcludeUngraded(next.exclude_ungraded);
     }
-    this._notifyIframeConfig(next);
+    this._notifyIframeConfig();
     if (!isAiConfigured(next)) {
       this._apiStatus = '未配置 API';
       this._apiOk = false;
@@ -3172,9 +3188,6 @@ export class AppRunner {
     if (!doc) return { outcome: 'error', reason: '无法定位当前文档' };
     const forceAutoSubmit = options?.forceAutoSubmit === true;
     const autoSubmit = forceAutoSubmit ? true : this._config.auto_submit;
-    const effectiveConfig = forceAutoSubmit
-      ? { ...this._config, auto_submit: true }
-      : { ...this._config };
     const orchestrator = this._createOrchestrator(doc, this._win, signal, forceAutoSubmit);
     const url = currentHref(this._win);
     const result = await orchestrator.solveV2Task({
@@ -3205,8 +3218,7 @@ export class AppRunner {
           frameWin,
           'solveUnitTest',
           {
-            config: effectiveConfig,
-            urlCandidates: uniqueUrls([url, frame.getAttribute('src') ?? '']),
+            urlCandidates: uniqueUrls([url, frame.getAttribute('src') ?? ''].map(bridgeRoute)),
             openId: liveOpenId(this._win),
             autoSubmit,
             retryHint: this._session.state.activeTaskRetryHint,
@@ -3521,9 +3533,6 @@ export class AppRunner {
       extra.urlCandidates ?? this._v3UrlCandidates(null, frameWin);
     const forceAutoSubmit = extra.forceAutoSubmit === true;
     const autoSubmit = forceAutoSubmit ? true : this._config.auto_submit;
-    const effectiveConfig = forceAutoSubmit
-      ? { ...this._config, auto_submit: true }
-      : { ...this._config };
     this._activeFrameWindow = frameWin;
     try {
       // P0-3：先握手。子 iframe 的 FrameBridgeChild 在 DOMContentLoaded 才注册，
@@ -3539,13 +3548,12 @@ export class AppRunner {
         frameWin,
         'solvePublishTask',
         {
-          config: effectiveConfig,
           autoSubmit,
           publishQuiz: false,
           scopeMode: plan.mode,
           scopeAnchor: plan.anchor,
           taskName: plan.taskName,
-          urlCandidates,
+          urlCandidates: uniqueUrls(urlCandidates.map(bridgeRoute)),
           openId: extra.openId ?? liveOpenId(this._win),
           retryHint: this._session.state.activeTaskRetryHint,
         },
@@ -3572,19 +3580,16 @@ export class AppRunner {
     const host = this._ensureBridgeHost();
     if (!host) return false;
     const plan = this._scopePlanFor(findPublishIframe(this._doc));
-    const effectiveConfig = forceAutoSubmit
-      ? { ...this._config, auto_submit: true }
-      : { ...this._config };
     try {
       const result = await host.call<BridgeSolveResult>(
         frameWin,
         'solvePublishQuiz',
         {
-          config: effectiveConfig,
           scopeMode: plan.mode,
           scopeAnchor: plan.anchor,
           taskName: plan.taskName,
-          urlCandidates: this._v3UrlCandidates(null, frameWin),
+          autoSubmit: forceAutoSubmit,
+          urlCandidates: uniqueUrls(this._v3UrlCandidates(null, frameWin).map(bridgeRoute)),
           openId: liveOpenId(this._win),
           retryHint: this._session.state.activeTaskRetryHint,
         },
@@ -3821,8 +3826,8 @@ export class AppRunner {
     return this._doc;
   }
 
-  /** P2-8：配置变更后尝试推送给当前活跃 iframe（否则推给内容 iframe）。 */
-  private _notifyIframeConfig(next: UserConfig): void {
+  /** 只通知子页面重新读取同一用户脚本的 GM 存储。 */
+  private _notifyIframeConfig(): void {
     let host = this._bridgeHost;
     if (!host && this._pageKind === 'player_v3_shell') host = this._ensureBridgeHost();
     if (!host) return;
@@ -3836,7 +3841,7 @@ export class AppRunner {
     }
     if (!target) return;
     void host
-      .call(target, 'configChanged', { config: { ...next } }, 1500)
+      .call(target, 'configChanged', null, 1500)
       .catch(() => undefined);
   }
 
@@ -3868,7 +3873,7 @@ export class AppRunner {
 
 const workerHandles = new WeakMap<Window, IframeWorkerHandle>();
 
-/** 子 iframe 的 RPC 动作（`solvePublishTask` / `stop` / `loadMicAudio` …）。 */
+/** 子 iframe 的 RPC 动作（`solvePublishTask` / `solvePublishQuiz` / `stop` …）。 */
 export function attachIframeWorker(
   win?: Window | null,
   doc?: Document | null,
@@ -3886,7 +3891,6 @@ export function attachIframeWorker(
   }
 
   const config = validateConfig(options.config ?? loadConfig());
-  let workerConfig = config;
   const logger =
     options.logger ??
     new Logger({
@@ -3898,6 +3902,7 @@ export function attachIframeWorker(
   const bridge = new FrameBridgeChild({
     win: pageWin,
     parent: options.parent ?? pageWin?.parent ?? null,
+    redactError: (message) => logger.redact(message),
   });
   const orchestratorFactory = options.orchestratorFactory ?? defaultOrchestrator;
   const workerVocabStore = new VocabularyStore();
@@ -3918,7 +3923,7 @@ export function attachIframeWorker(
     updateConfig(nextConfig: UserConfig): void {
       try {
         const incoming = validateConfig(nextConfig);
-        workerConfig = incoming;
+        configSync.setLocal(incoming);
         logger.setConfig(incoming);
         handle.pageKind = classifyPage(currentHref(pageWin), pageDoc);
       } catch (error) {
@@ -3939,25 +3944,24 @@ export function attachIframeWorker(
     },
   };
 
-  const buildConfig = (payload: unknown): UserConfig => {
-    const record = asRecord(payload);
-    if (record && record.config !== undefined) {
-      try {
-        const incoming = validateConfig(record.config);
-        workerConfig = incoming;
-        logger.setConfig(incoming);
-        return incoming;
-      } catch (error) {
-        throw new Error(`子页面收到的配置不合法：${errorMessage(error)}`);
-      }
-    }
-    return workerConfig;
-  };
+  const configSync = createWorkerConfigSync(config, {
+    onApplyConfig: (latest) => {
+      logger.setConfig(latest);
+      handle.pageKind = classifyPage(currentHref(pageWin), pageDoc);
+    },
+    onSetLoggerConfig: (next) => {
+      logger.setConfig(next);
+    },
+    onError: (error) => {
+      logger.warn(`子页面读取本地配置失败：${errorMessage(error)}`);
+    },
+  });
+  const buildConfig = (): UserConfig => configSync.buildConfig();
 
   const resolveScope = async (payload: unknown): Promise<PublishTaskScope | null> => {
     if (!pageDoc) return null;
     const record = asRecord(payload);
-    const provided = scopeFromPayload(record?.scope, pageDoc, pageWin);
+    const provided = scopeFromPayload(record?.scope);
     if (provided) return provided;
     const mode = String(record?.scopeMode ?? '').trim();
     const anchor = String(record?.scopeAnchor ?? '').trim();
@@ -3990,7 +3994,7 @@ export function attachIframeWorker(
     quiz: boolean,
   ): Promise<BridgeSolveResult> => {
     if (!pageDoc) throw new Error('子页面无法定位当前文档');
-    const useConfig = buildConfig(payload);
+    const useConfig = buildConfig();
     const record = asRecord(payload);
     const scope = quiz ? null : await resolveScope(payload);
     if (!quiz && !scope) throw new Error('无法捕获当前任务范围');
@@ -4039,6 +4043,8 @@ export function attachIframeWorker(
       nestedHost.registerHandler('confirmQuizInShell', () => confirmInParent());
       return nestedHost;
     };
+    const forwardedAutoSubmit =
+      typeof record?.autoSubmit === 'boolean' ? record.autoSubmit : undefined;
     const onCrossOriginQuizFrame = async (frameWin: Window): Promise<boolean> => {
       const host = ensureNestedHost();
       if (!host) return false;
@@ -4047,11 +4053,11 @@ export function attachIframeWorker(
           frameWin,
           'solvePublishQuiz',
           {
-            config: { ...useConfig },
             scopeMode: 'visible',
             scopeAnchor: '',
             taskName: '',
-            urlCandidates,
+            ...(forwardedAutoSubmit !== undefined ? { autoSubmit: forwardedAutoSubmit } : {}),
+            urlCandidates: uniqueUrls(urlCandidates.map(bridgeRoute)),
             openId,
             retryHint:
               typeof record?.retryHint === 'string' ? record.retryHint : '',
@@ -4065,8 +4071,12 @@ export function attachIframeWorker(
       }
     };
     try {
+      const orchestratorConfig =
+        quiz && record?.autoSubmit === true
+          ? { ...useConfig, auto_submit: true }
+          : useConfig;
       const orchestrator = orchestratorFactory({
-        config: useConfig,
+        config: orchestratorConfig,
         logger,
         doc: pageDoc,
         win: pageWin,
@@ -4118,7 +4128,7 @@ export function attachIframeWorker(
       const hasAnalysis = 'analysis' in result && result.analysis !== undefined;
       return {
         outcome: result.outcome,
-        reason: result.reason,
+        reason: result.reason && logger.redact(result.reason),
         score: hasScore
           ? result.score
           : result.outcome === 'done'
@@ -4140,7 +4150,7 @@ export function attachIframeWorker(
     handle.pageKind = classifyPage(currentHref(pageWin), pageDoc);
     return {
       pong: true,
-      url: currentHref(pageWin),
+      url: bridgeRoute(currentHref(pageWin)),
       pageKind: handle.pageKind,
       ready: true,
     };
@@ -4166,15 +4176,12 @@ export function attachIframeWorker(
       win: pageWin,
       pageKind: classifyPage(currentHref(pageWin), pageDoc),
       logs: logger.snapshot(),
-      secrets: extractConfigSecrets(workerConfig),
+      secrets: extractConfigSecrets(configSync.getCurrent()),
     }),
   );
 
-  bridge.registerHandler('configChanged', (payload) => {
-    const record = asRecord(payload);
-    if (record?.config !== undefined) {
-      handle.updateConfig(record.config as UserConfig);
-    }
+  bridge.registerHandler('configChanged', () => {
+    configSync.syncFromGm();
     return { ok: true };
   });
 
@@ -4182,7 +4189,7 @@ export function attachIframeWorker(
   bridge.registerHandler('solvePublishQuiz', (payload) => runSolve(payload, true));
   bridge.registerHandler('solveUnitTest', async (payload) => {
     if (!pageDoc) throw new Error('子页面无法定位当前文档');
-    const useConfig = buildConfig(payload);
+    const useConfig = buildConfig();
     const record = asRecord(payload);
     const urlCandidates = (() => {
       const raw = record?.urlCandidates;
@@ -4218,7 +4225,7 @@ export function attachIframeWorker(
       ok: result.outcome === 'done',
       outcome: result.outcome,
       score: result.score ?? null,
-      reason: result.reason,
+      reason: result.reason && logger.redact(result.reason),
       question_types: result.question_types ?? [],
     };
   });
@@ -4232,20 +4239,6 @@ export function attachIframeWorker(
     controller = new AbortController();
     logger.warn('收到顶层停止指令');
     return { ok: true };
-  });
-
-  bridge.registerHandler('loadMicAudio', async (payload) => {
-    const record = asRecord(payload);
-    const url = typeof record?.url === 'string' ? record.url.trim() : '';
-    if (!url) throw new Error('loadMicAudio 缺少音频地址');
-    const controllerHook = installVirtualMicHook(pageWin);
-    if (!controllerHook) throw new Error('当前页面不支持虚拟麦克风');
-    const data = await gmRequestArrayBuffer(url, {
-      timeout: typeof record?.timeout === 'number' ? record.timeout : undefined,
-    });
-    const pad = typeof record?.pad === 'number' ? record.pad : undefined;
-    const maxDur = typeof record?.maxDur === 'number' ? record.maxDur : undefined;
-    return controllerHook.loadAudioBytes(data, pad, maxDur);
   });
 
   if (pageWin) workerHandles.set(pageWin, handle);

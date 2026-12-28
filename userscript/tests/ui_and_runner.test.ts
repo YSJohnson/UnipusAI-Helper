@@ -4122,6 +4122,7 @@ describe('AppRunner', () => {
     });
 
     const runner = new AppRunner({
+      bridgeHost: hostBridge,
       win: host.win,
       doc: host.doc,
       config: makeConfig(),
@@ -4327,8 +4328,9 @@ describe('AppRunner', () => {
     expect(session.state.activeTaskRetryHint).toContain('正确答案 A');
     expect(visited).toEqual(['https://ucloud.unipus.cn/app/cmgt/resource-detail/1']);
     expect(
-      first.snapshot().logs.some((entry) => entry.message.includes('重做参考：正确答案 A')),
+      first.snapshot().logs.some((entry) => entry.message.includes('已读取重做参考')),
     ).toBe(true);
+    expect(first.snapshot().logs.some((entry) => entry.message.includes('正确答案 A'))).toBe(false);
     first.dispose();
 
     // 模拟目录页重新点击任务后的新播放器页面：新 orchestration 必须收到 retryHint。

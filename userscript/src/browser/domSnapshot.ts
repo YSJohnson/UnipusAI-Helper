@@ -14,10 +14,11 @@
  * - `sanitizedHtml` 硬上限 160KB，避免导出文件过大。
  */
 
-import { cleanText, elementText, isReallyVisible } from './domUtils';
+import { cleanText, elementText } from './domUtils';
 import { findNextPageButton, findVisibleSubmitButton } from './navigator';
 import { classifyPage, findPublishIframe } from './playerDetect';
-import { redactErrorText } from '../core/py';
+import { isSensitiveLogKey, redactLogText } from '../core/logger';
+import { MIN_SECRET_REDACTION_LENGTH } from '../core/redaction';
 import { PublishQuestionParser, topLevelQuestionNodes } from '../solvers/v3Parser';
 import { extractDirectionsFromPage, V2QuestionParser } from '../solvers/v2Parser';
 import type { Question } from '../types/models';
@@ -40,10 +41,80 @@ const CORE_SELECTOR = [
   '[data-ipublish-question-group-type]',
 ].join(', ');
 
-const DROP_SELECTOR = '#unipus-ai-helper-host, script, style, noscript';
+const DROP_SELECTOR = '#unipus-ai-helper-host, [data-unipus-helper-ui], script, style, noscript';
 
 const DATA_URI_RE = /data:[^\s"'<>()]+/gi;
 const HAS_DATA_URI_RE = /data:/i;
+const SENSITIVE_FIELD_TEXT_RE =
+  /(?:password|passwd|passcode|secret|token|api[\s_-]?key|auth[\s_-]?key|private[\s_-]?key|access[\s_-]?key|cookie|credential|open[\s_-]?id|sso[\s_-]?id|app[\s_-]?user[\s_-]?id|one-time-code|密钥|密码|口令|令牌)/i;
+const SENSITIVE_AUTOCOMPLETE_RE =
+  /(?:password|one-time-code|cc-number|cc-csc|cc-exp|secret|token)/i;
+const SENSITIVE_HIDDEN_VALUE_RE =
+  /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b|\bsk-[A-Za-z0-9_-]{12,}\b|^(?:bearer|basic|token)\s+\S{8,}$/i;
+
+function hasSensitiveFieldMetadata(element: Element): boolean {
+  const nameAttr = element.getAttribute('name') ?? '';
+  const idAttr = element.getAttribute('id') ?? '';
+  if (isSensitiveLogKey(nameAttr) || isSensitiveLogKey(idAttr)) return true;
+  const autocomplete = (element.getAttribute('autocomplete') ?? '').toLowerCase();
+  if (autocomplete && SENSITIVE_AUTOCOMPLETE_RE.test(autocomplete)) return true;
+  const placeholder = element.getAttribute('placeholder') ?? '';
+  const ariaLabel = element.getAttribute('aria-label') ?? '';
+  return (
+    SENSITIVE_FIELD_TEXT_RE.test(nameAttr) ||
+    SENSITIVE_FIELD_TEXT_RE.test(idAttr) ||
+    SENSITIVE_FIELD_TEXT_RE.test(placeholder) ||
+    SENSITIVE_FIELD_TEXT_RE.test(ariaLabel)
+  );
+}
+
+function looksLikeSecretValue(value: string): boolean {
+  if (!value) return false;
+  if (SENSITIVE_HIDDEN_VALUE_RE.test(value)) return true;
+  if (redactLogText(value) !== value) return true;
+  if (value.length >= 24 && !/\s/.test(value)) {
+    const classes =
+      (/[a-z]/.test(value) ? 1 : 0) +
+      (/[A-Z]/.test(value) ? 1 : 0) +
+      (/\d/.test(value) ? 1 : 0);
+    if (classes >= 3 || (value.length >= 32 && classes >= 2)) return true;
+  }
+  return false;
+}
+
+function isSensitiveFormField(element: Element): boolean {
+  const tag = element.tagName;
+  if (tag !== 'INPUT' && tag !== 'TEXTAREA') return false;
+  if (tag === 'INPUT') {
+    const inputType = (element.getAttribute('type') ?? '').toLowerCase();
+    if (inputType === 'password' || inputType === 'hidden') return true;
+  }
+  return hasSensitiveFieldMetadata(element);
+}
+
+/** 收集敏感表单字段中的明文值，避免解析器提取文本时泄漏进 textSnippet / directions。 */
+function collectSensitiveFieldValues(doc: Document | null): string[] {
+  if (!doc) return [];
+  const out: string[] = [];
+  for (const element of queryAll(doc, 'input, textarea')) {
+    if (!isSensitiveFormField(element)) continue;
+    const raw =
+      element.tagName === 'TEXTAREA'
+        ? String((element as HTMLTextAreaElement).value || element.textContent || '')
+        : String((element as HTMLInputElement).value || element.getAttribute('value') || '');
+    const trimmed = raw.trim();
+    const isHidden =
+      element.tagName === 'INPUT' &&
+      (element.getAttribute('type') ?? '').toLowerCase() === 'hidden';
+    if (isHidden && !hasSensitiveFieldMetadata(element) && !looksLikeSecretValue(trimmed)) {
+      continue;
+    }
+    if (trimmed.length >= MIN_SECRET_REDACTION_LENGTH) out.push(trimmed);
+    const cleaned = cleanText(trimmed);
+    if (cleaned.length >= MIN_SECRET_REDACTION_LENGTH && cleaned !== trimmed) out.push(cleaned);
+  }
+  return out;
+}
 
 export interface SnapshotV2Question {
   number: number;
@@ -153,7 +224,7 @@ function questionSummary(question: Question, secrets: string[]): SnapshotV2Quest
   return {
     number: Number(question.number) || 0,
     q_type: String(question.q_type ?? ''),
-    textSnippet: redactErrorText(cleanText(question.text ?? ''), secrets).slice(0, 160),
+    textSnippet: redactLogText(cleanText(question.text ?? ''), secrets).slice(0, 160),
     optionCount: (question.options ?? []).length,
     inputCount: Array.isArray(question.inputs) ? question.inputs.length : 0,
     blankCount: Number(question.blank_count) || blanks.length || 0,
@@ -187,14 +258,14 @@ function captureV2(doc: Document, win: Window | null, secrets: string[]): Snapsh
     containerCount,
     incomplete: Boolean(parser.incomplete),
     pageNeedsAnswer: needsAnswer,
-    directions: redactErrorText(extractDirectionsFromPage(doc), secrets).slice(0, 400),
+    directions: redactLogText(extractDirectionsFromPage(doc), secrets).slice(0, 400),
     submitButton: {
       found: Boolean(submit),
-      text: redactErrorText(textOf(submit), secrets).slice(0, 60),
+      text: redactLogText(textOf(submit), secrets).slice(0, 60),
     },
     nextPageButton: {
       found: Boolean(next),
-      text: redactErrorText(textOf(next), secrets).slice(0, 60),
+      text: redactLogText(textOf(next), secrets).slice(0, 60),
     },
     questions: questions.map((question) => questionSummary(question, secrets)),
   };
@@ -209,7 +280,7 @@ function captureV3(doc: Document, win: Window | null, secrets: readonly string[]
       kind: String(group.kind ?? ''),
       submitted: parser.groupSubmitted(group.element),
       questionCount: topLevelQuestionNodes(group.element).length,
-      key: redactErrorText(parser.groupKey(group.element, group.type), [...secrets]),
+      key: redactLogText(parser.groupKey(group.element, group.type), [...secrets]),
     }));
   } catch {
     groups = [];
@@ -217,7 +288,7 @@ function captureV3(doc: Document, win: Window | null, secrets: readonly string[]
   let iframeSrc = '';
   try {
     const frame = findPublishIframe(doc);
-    iframeSrc = redactErrorText(frame?.getAttribute('src') ?? '', [...secrets]);
+    iframeSrc = redactLogText(frame?.getAttribute('src') ?? '', [...secrets]);
   } catch {
     iframeSrc = '';
   }
@@ -269,36 +340,49 @@ function sanitizeClone(root: Element, secrets: readonly string[] = []): void {
   }
   const walkerWin = root.ownerDocument?.defaultView ?? null;
   const SHOW_TEXT = walkerWin?.NodeFilter?.SHOW_TEXT ?? 4;
+  const SHOW_COMMENT = walkerWin?.NodeFilter?.SHOW_COMMENT ?? 128;
   // 属性里的 base64 / 事件处理器
   for (const element of [root, ...queryAll(root, '*')]) {
+    const maskInputValue = isSensitiveFormField(element);
     for (const attribute of [...element.attributes]) {
       const name = attribute.name.toLowerCase();
       if (name.startsWith('on')) {
         element.removeAttribute(attribute.name);
         continue;
       }
+      if (name === 'srcdoc') {
+        element.removeAttribute(attribute.name);
+        continue;
+      }
+      if (isSensitiveLogKey(attribute.name) || (name === 'value' && maskInputValue)) {
+        element.setAttribute(attribute.name, '<redacted>');
+        continue;
+      }
       let value = attribute.value;
       if (HAS_DATA_URI_RE.test(value)) {
         value = value.replace(DATA_URI_RE, '<data-uri>');
       }
-      value = redactErrorText(value, secretList);
+      value = redactLogText(value, secretList);
       if (value !== attribute.value) {
         element.setAttribute(attribute.name, value);
       }
     }
+    if (element.tagName === 'TEXTAREA' && maskInputValue) {
+      element.textContent = '<redacted>';
+    }
   }
-  // 文本节点：截断超长内容 + 脱敏 data URI
+  // 文本与注释节点：截断超长内容 + 脱敏 data URI
   const doc = root.ownerDocument;
   if (doc && typeof doc.createTreeWalker === 'function') {
     try {
-      const walker = doc.createTreeWalker(root, SHOW_TEXT);
+      const walker = doc.createTreeWalker(root, SHOW_TEXT | SHOW_COMMENT);
       let node: Node | null = walker.nextNode();
       while (node) {
         let value = node.nodeValue ?? '';
         if (HAS_DATA_URI_RE.test(value)) {
           value = value.replace(DATA_URI_RE, '<data-uri>');
         }
-        value = redactErrorText(value, secretList);
+        value = redactLogText(value, secretList);
         if (value.length > TEXT_NODE_LIMIT) {
           value = `${value.slice(0, TEXT_NODE_LIMIT)}…[truncated ${value.length - TEXT_NODE_LIMIT}]`;
         }
@@ -351,25 +435,41 @@ function recentLogs(logs: readonly LogEntry[] | undefined, secrets: string[]): L
   if (!logs || !logs.length) return [];
   return logs.slice(-SNAPSHOT_RECENT_LOG_LIMIT).map((entry) => ({
     ...entry,
-    message: redactErrorText(entry.message, secrets),
+    message: redactLogText(entry.message, secrets),
   }));
 }
 
-function sanitizeSnapshotValue(value: unknown, secrets: string[], key = ''): unknown {
-  if (/^(?:k|.*(?:secret|token|password|authorization|cookie).*)$/i.test(key)) {
+function sanitizeSnapshotValue(
+  value: unknown,
+  secrets: string[],
+  key = '',
+  seen: WeakSet<object> = new WeakSet(),
+): unknown {
+  if (/^(?:k|.*(?:secret|token|password|authorization|cookie).*)$/i.test(key) || isSensitiveLogKey(key)) {
     return '<redacted>';
   }
-  if (typeof value === 'string') return redactErrorText(value, secrets);
-  if (Array.isArray(value)) return value.map((item) => sanitizeSnapshotValue(item, secrets));
-  if (value && typeof value === 'object') {
+  if (typeof value === 'string') {
+    const stripped = HAS_DATA_URI_RE.test(value)
+      ? value.replace(DATA_URI_RE, '<data-uri>')
+      : value;
+    return redactLogText(stripped, secrets);
+  }
+  if (!value || typeof value !== 'object') return value;
+  if (seen.has(value)) return '[Circular]';
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => sanitizeSnapshotValue(item, secrets, '', seen));
+    }
     return Object.fromEntries(
       Object.entries(value).map(([childKey, childValue]) => [
         childKey,
-        sanitizeSnapshotValue(childValue, secrets, childKey),
+        sanitizeSnapshotValue(childValue, secrets, childKey, seen),
       ]),
     );
+  } finally {
+    seen.delete(value);
   }
-  return value;
 }
 
 /** 生成结构化脱敏诊断对象。 */
@@ -378,9 +478,11 @@ export function capturePageStructureSnapshot(
 ): PageStructureSnapshot {
   const doc = safeDocument(options.doc);
   const win = options.win ?? windowOf(doc);
-  const secrets = (options.secrets ?? []).map((secret) => String(secret ?? '')).filter(Boolean);
-  const url = redactErrorText(currentHref(win), secrets);
-  const pageKind = options.pageKind ?? (doc ? classifyPage(url, doc) : 'other');
+  const baseSecrets = (options.secrets ?? []).map((secret) => String(secret ?? '')).filter(Boolean);
+  const secrets = [...new Set([...baseSecrets, ...collectSensitiveFieldValues(doc)])];
+  const rawUrl = currentHref(win);
+  const url = redactLogText(rawUrl, secrets);
+  const pageKind = options.pageKind ?? (doc ? classifyPage(rawUrl, doc) : 'other');
   const capturedAt = (options.now?.() ?? new Date()).toISOString();
   let viewport = { width: 0, height: 0 };
   try {
@@ -397,7 +499,7 @@ export function capturePageStructureSnapshot(
     capturedAt,
     url,
     pageKind: String(pageKind),
-    title: redactErrorText(cleanText(doc?.title ?? ''), secrets).slice(0, 200),
+    title: redactLogText(cleanText(doc?.title ?? ''), secrets).slice(0, 200),
     viewport,
     v2: doc && !isV3Kind(String(pageKind)) ? captureV2(doc, win, secrets) : null,
     v3: doc && isV3Kind(String(pageKind)) ? captureV3(doc, win, secrets) : null,

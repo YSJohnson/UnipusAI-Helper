@@ -164,40 +164,17 @@ export function collapseSpaces(text: unknown): string {
     .trim();
 }
 
-const URL_IN_TEXT_RE = /[a-z][a-z0-9+.-]*:\/\/[^\s'"<>()]+/gi;
-const JWT_IN_TEXT_RE = /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g;
+import { redactErrorText as sharedRedactErrorText } from './redaction';
 
 export interface RedactOptions {
   secrets?: Array<string | null | undefined>;
 }
 
 /**
- * 精确按 `spec_modules.md` §1.12 的 `_redact_error_text`：
- * 先替换密钥，再屏蔽 URL 的 query/长路径，最后屏蔽 JWT。
+ * 错误文本脱敏入口：委托复用 `core/redaction.ts` 统一脱敏引擎。
  */
 export function redactErrorText(text: unknown, secrets: string[] = []): string {
-  let raw = String(text ?? '');
-  for (const secret of secrets) {
-    const value = String(secret ?? '');
-    if (value.length >= 6) {
-      raw = raw.split(value).join('<redacted>');
-    }
-  }
-  raw = raw.replace(URL_IN_TEXT_RE, (match) => {
-    try {
-      const parsed = new URL(match);
-      const scheme = parsed.protocol.replace(/:$/, '') || 'https';
-      const host = parsed.hostname || '<host>';
-      let path = parsed.pathname || '';
-      if (path.length > 64) path = `${path.slice(0, 61)}...`;
-      const query = parsed.search ? '?<redacted>' : '';
-      return `${scheme}://${host}${path}${query}`;
-    } catch {
-      return '<redacted-url>';
-    }
-  });
-  raw = raw.replace(JWT_IN_TEXT_RE, '<redacted-jwt>');
-  return raw;
+  return sharedRedactErrorText(text, secrets);
 }
 
 function abortReason(signal: AbortSignal): unknown {

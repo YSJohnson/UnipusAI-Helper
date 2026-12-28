@@ -9,7 +9,10 @@
  */
 
 import { gmDeleteValue, gmGetValue, gmSetValue } from './gm';
+import { isSensitiveLogKey, redactLogText } from './redaction';
 import type { LogEntry, LogLevel, UserConfig } from '../types/models';
+
+export { isSensitiveLogKey, redactLogText };
 
 export function logLevel(message: string): LogLevel {
   const text = String(message ?? '').toLowerCase();
@@ -163,7 +166,7 @@ export class Logger {
   }
 
   get entries(): readonly LogEntry[] {
-    return this._entries;
+    return this._entries.map((entry) => ({ ...entry }));
   }
 
   get size(): number {
@@ -274,7 +277,15 @@ export class Logger {
   /** 从 GM 存储恢复当前作用域的历史日志（同标签页跨页跳转保留，关闭重开不再串用）。 */
   private _loadPersisted(): void {
     const { store, dirty } = this._readPersistedStore();
-    if (dirty) this._writePersistedStore(store);
+    let sanitizedChanged = false;
+    for (const bucket of Object.values(store.scopes)) {
+      bucket.entries = bucket.entries.map((entry) => {
+        const message = this.redact(entry.message);
+        if (message !== entry.message) sanitizedChanged = true;
+        return { ...entry, message };
+      });
+    }
+    if (dirty || sanitizedChanged) this._writePersistedStore(store);
     const bucket = store.scopes[this.persistScope];
     if (!bucket || !bucket.entries.length) return;
     this._entries = bucket.entries.slice(-this.maxEntries);
@@ -285,7 +296,8 @@ export class Logger {
   private _persistEntries(): void {
     if (!this.persist) return;
     const { store } = this._readPersistedStore();
-    const entries = this._entries.slice(-this.persistLimit);
+    // 条目在入队、加载历史与密钥更新时已完成脱敏，避免每次 log() 对 300 条历史全量重跑正则。
+    const entries = this._entries.slice(-this.persistLimit).map((entry) => ({ ...entry }));
     if (entries.length) {
       store.scopes[this.persistScope] = { updatedAt: this._now(), entries };
     } else {
@@ -305,9 +317,19 @@ export class Logger {
   }
 
   private _rebuildSecrets(): void {
-    this._secrets = [...new Set([...this._configSecrets, ...this._extraSecrets])].sort(
+    const next = [...new Set([...this._configSecrets, ...this._extraSecrets])].sort(
       (a, b) => b.length - a.length,
     );
+    const changed =
+      next.length !== this._secrets.length ||
+      next.some((value, index) => value !== this._secrets[index]);
+    this._secrets = next;
+    if (changed && this._entries.length) {
+      this._entries = this._entries.map((entry) => ({
+        ...entry,
+        message: this.redact(entry.message),
+      }));
+    }
   }
 
   /** 用配置刷新脱敏 secrets 与 debug 开关，同时保留外部注入的额外密钥。 */
@@ -326,11 +348,7 @@ export class Logger {
   }
 
   redact(message: string): string {
-    let text = String(message ?? '');
-    for (const secret of this._secrets) {
-      text = text.split(secret).join('••••');
-    }
-    return text;
+    return redactLogText(message, this._secrets);
   }
 
   log(message: string, level?: LogLevel): LogEntry | null {

@@ -422,12 +422,6 @@ function normalizeConfig(config: Partial<UserConfig> | UserConfig | undefined): 
   return { ...DEFAULT_CONFIG, ...(config ?? {}) } as UserConfig;
 }
 
-function asElement(value: unknown): Element | null {
-  return value && typeof value === 'object' && (value as Node).nodeType === 1
-    ? (value as Element)
-    : null;
-}
-
 /** 日志用：去掉 query（可能含 token），保留 origin/path 与截断后的 hash。 */
 function maskUrlForLog(url: string): string {
   const text = String(url ?? '').trim();
@@ -1938,7 +1932,7 @@ export class TaskOrchestrator {
         }
       }
     } catch (error) {
-      this._log(`官方答案接口异常：${error instanceof Error ? error.message : String(error)}`, 'warning');
+      this._log(`官方答案接口异常（类型=${error instanceof Error ? error.name : typeof error}）`, 'warning');
       return null;
     }
     return provider.active ? provider : null;
@@ -2129,7 +2123,7 @@ export class TaskOrchestrator {
         if (text) this.aiClient?.addAudioTranscriptIfNew?.(text);
         return text;
       } catch (error) {
-        this._log(`单元测试听力转写失败：${String(error)}`, 'warning');
+        this._log(`单元测试听力转写失败（类型=${error instanceof Error ? error.name : typeof error}）`, 'warning');
         cache.set(url, '');
         return '';
       }

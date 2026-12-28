@@ -12,6 +12,11 @@
  */
 
 import { DEFAULT_CONFIG, validateConfig } from '../core/config';
+import {
+  configExportOmissionSummary,
+  exportConfigJson as exportSafeConfigJson,
+  parseImportConfigPatch,
+} from '../core/configTransfer';
 import { gmGetValue, gmRegisterMenuCommand, gmSetValue } from '../core/gm';
 import { parseTargetAccuracy } from '../core/accuracyControl';
 import { validateAnswerApiHost } from '../api/answerApi';
@@ -573,8 +578,7 @@ export class WorkbenchUI {
       this._toastMessage(error, 'error');
       return '';
     }
-    const normalized = validateConfig(config);
-    const json = JSON.stringify(normalized, null, 2);
+    const json = exportSafeConfigJson(config);
     if (this._importBox && this._importArea) {
       this._openAdvancedGroup();
       this._importBox.hidden = false;
@@ -587,29 +591,31 @@ export class WorkbenchUI {
       }
     }
     this._downloadJson(json);
-    this._toastMessage('已生成配置 JSON', 'success');
+    const omissionNote = configExportOmissionSummary(config);
+    this._showFormNote(omissionNote);
+    this._toastMessage('已导出安全配置 JSON（已省略密钥与 URL 敏感参数）', 'success');
     return json;
   }
 
   importConfigFromJson(json: string): boolean {
     if (!this._mounted) return false;
-    let imported: UserConfig;
+    const current = this._runner.snapshot().config;
+    let patch: Partial<UserConfig>;
     try {
-      const parsed: unknown = JSON.parse(String(json ?? ''));
-      imported = validateConfig(parsed);
+      patch = parseImportConfigPatch(json, current);
     } catch (error) {
       const message = `配置 JSON 无效：${errorText(error)}`;
       this._showFormError(message);
       this._toastMessage(message, 'error');
       return false;
     }
-    const message = validateFormConfig(imported);
+    const message = validateFormConfig(validateConfig({ ...current, ...patch }));
     if (message) {
       this._showFormError(message);
       this._toastMessage(message, 'error');
       return false;
     }
-    const result = this._runner.updateConfig(imported);
+    const result = this._runner.updateConfig(patch);
     if (!result.ok) {
       const error = result.error ?? '导入配置失败';
       this._showFormError(error);

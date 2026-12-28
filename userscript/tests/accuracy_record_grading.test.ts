@@ -987,7 +987,8 @@ describe('config', () => {
     expect(loadConfig()).toEqual(config);
 
     const json = exportConfigJson(config);
-    expect(importConfigJson(json)).toEqual(config);
+    expect(JSON.parse(json).api_key).toBeUndefined(); // 默认安全导出省略密钥
+    expect(importConfigJson(json)).toEqual({ ...config, api_key: '' });
     expect(() => importConfigJson('{bad')).toThrow('配置 JSON 解析失败');
     expect(loadConfig().max_tokens).toBe(32768);
   });

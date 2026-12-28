@@ -1272,7 +1272,7 @@ describe('FrameBridge', () => {
     );
   });
 
-  it('rejects wrong origins and times out', async () => {
+  it('rejects wrong origins before sending and times out on missing handlers', async () => {
     const host = createWindow(undefined, 'https://ucontent.unipus.cn/pc.html');
     const child = createWindow(undefined, 'https://ipub.unipus.cn/learner/index.html');
     linkWindows(host, child);
@@ -1284,7 +1284,7 @@ describe('FrameBridge', () => {
     const bridgeChild = new FrameBridgeChild({ win: child.win, parent: host.win });
     bridgeChild.registerHandler('ping', () => 'pong');
     await expect(hostileHost.call(child.win, 'ping', null, 30)).rejects.toThrow(
-      /timeout/,
+      /origin rejected/,
     );
     hostileHost.dispose();
     bridgeChild.dispose();
@@ -1320,7 +1320,7 @@ describe('FrameBridge', () => {
     const bridgeHost = new FrameBridgeHost({ win: host.win, allowOrigin: 'https://ipub.unipus.cn' });
     const bridgeChild = new FrameBridgeChild({ win: child.win, parent: host.win });
     bridgeChild.registerHandler('ping', () => 'pong');
-    await expect(bridgeHost.call(child.win, 'ping', null, 30)).rejects.toThrow(/timeout/);
+    await expect(bridgeHost.call(child.win, 'ping', null, 30)).rejects.toThrow(/origin rejected/);
     bridgeHost.dispose();
     bridgeChild.dispose();
     expect(BRIDGE_CHANNEL).toBe('UNIPUS_AI_HELPER_BRIDGE_V1');

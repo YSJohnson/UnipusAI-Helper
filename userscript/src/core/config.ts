@@ -208,17 +208,9 @@ export function isAiConfigured(config: Partial<UserConfig> | null | undefined): 
   );
 }
 
-export function exportConfigJson(config: UserConfig): string {
-  return JSON.stringify(validateConfig(config), null, 2);
-}
-
-export function importConfigJson(json: string): UserConfig {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(String(json ?? ''));
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    throw new Error(`配置 JSON 解析失败：${message}`);
-  }
-  return validateConfig(parsed);
-}
+export {
+  configExportOmissionSummary,
+  exportConfigJson,
+  importConfigJson,
+  parseImportConfigPatch,
+} from './configTransfer';
