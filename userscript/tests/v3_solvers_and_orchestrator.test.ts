@@ -4490,3 +4490,78 @@ describe('Issue #175 · v3 作用域得分与已提交题组', () => {
     expect(logs.join('\n')).toContain('当前任务题组均已提交');
   });
 });
+
+describe('v3 Vocabulary text panels', () => {
+  function fixture() {
+    const panel = (id: string, hidden = true) => `
+      <section data-lexical-node-type="collapsible-block">
+        <button id="${id}" data-lexical-node-type="collapsible-head">${id}</button>
+        <div data-lexical-node-type="collapsible-content" ${hidden ? 'hidden' : ''}>
+          <p data-lexical-node-type="base-paragraph">${id} text</p>
+        </div>
+      </section>`;
+    const { win, doc } = createWindow(`
+      <div class="editor-content">
+        ${panel('prior')}
+        <h2 id="words">Vocabulary</h2>
+        ${panel('viewing')}${panel('reading1', false)}${panel('reading2')}
+        <h2 id="test">Unit test</h2>
+        <div data-lexical-node-type="quiz-paper-link"></div>
+        ${panel('next')}
+      </div>`);
+    const scope = PublishTaskScope.capture(doc, 'words');
+    const clicks: string[] = [];
+    const scrolls: string[] = [];
+    for (const button of doc.querySelectorAll('button')) {
+      button.onclick = () => {
+        clicks.push(button.id);
+        button.nextElementSibling!.toggleAttribute('hidden');
+      };
+    }
+    for (const row of doc.querySelectorAll('p')) {
+      row.scrollIntoView = () => scrolls.push(row.textContent!);
+    }
+    const controller = new AbortController();
+    const sleepFn = vi.fn(async () => {});
+    const runner = new TaskOrchestrator({ config: config(), win, sleepFn });
+    const solve = () => runner.solveV3InDocument({ doc, win, scope, signal: controller.signal });
+    return { doc, clicks, scrolls, controller, sleepFn, solve };
+  }
+
+  it('opens only closed panels, visiting rows in scope without opening the next quiz', async () => {
+    const { clicks, scrolls, solve } = fixture();
+    expect(await solve()).toMatchObject({ outcome: 'done', groups: 0 });
+    expect(clicks).toEqual(['viewing', 'reading2']);
+    expect(scrolls).toEqual(['viewing text', 'reading1 text', 'reading2 text']);
+  });
+
+  it('does not report success if a panel remains closed', async () => {
+    const { doc, solve } = fixture();
+    doc.getElementById('viewing')!.onclick = null;
+    expect((await solve()).outcome).toBe('error');
+  });
+
+  it('waits for text in an open panel instead of closing it', async () => {
+    const { doc, clicks, sleepFn, solve } = fixture();
+    const content = doc.getElementById('viewing')!.nextElementSibling!;
+    content.removeAttribute('hidden');
+    content.textContent = '';
+    sleepFn.mockImplementationOnce(async () => { content.textContent = 'Loaded'; });
+    expect((await solve()).outcome).toBe('done');
+    expect(clicks).toEqual(['reading2']);
+  });
+
+  it('stops during reading without opening later panels', async () => {
+    const { controller, clicks, sleepFn, solve } = fixture();
+    sleepFn.mockImplementationOnce(async () => controller.abort());
+    expect((await solve()).outcome).toBe('error');
+    expect(clicks).toEqual(['viewing']);
+  });
+
+  it('stops if the upper boundary disappears', async () => {
+    const { doc, clicks, sleepFn, solve } = fixture();
+    sleepFn.mockImplementationOnce(async () => doc.getElementById('test')!.remove());
+    expect((await solve()).outcome).toBe('error');
+    expect(clicks).toEqual(['viewing']);
+  });
+});

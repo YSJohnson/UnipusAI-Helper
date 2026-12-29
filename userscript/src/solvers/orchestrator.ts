@@ -2941,6 +2941,65 @@ export class TaskOrchestrator {
     }
   }
 
+  /** 纯词表没有题组。只操作当前标题下的折叠块，不沿祖先查找其他任务。 */
+  private async _readVocabularyPanels(
+    doc: Document,
+    scope: PublishTaskScope,
+    signal?: AbortSignal,
+  ): Promise<SolveV3Result | null> {
+    if (!scope.startAnchor || scope.blockOnly || !/^(vocabulary|词汇学习|词汇)$/i.test(scope.title.trim())) {
+      return null;
+    }
+    const select = (selector: string) => scope.select(doc, [...doc.querySelectorAll(selector)]);
+    const selector = '.editor-content [data-lexical-node-type="collapsible-block"]';
+    const panels = select(selector);
+    if (!panels?.length) return null;
+    const interactive =
+      '[data-ipublish-question-group-type], [data-lexical-node-type="quiz-paper-link"], video';
+    if (select(interactive)?.length !== 0 || panels.some(panel => panel.closest(interactive))) {
+      return null;
+    }
+
+    const win = doc.defaultView;
+    const valid = (el: Element) => !this._stop(signal) && scope.select(doc, [el])?.length === 1;
+    const failed = { outcome: 'error', reason: '词汇面板未展开、任务范围变化或已停止' } as const;
+    for (const panel of panels) {
+      const head = panel.querySelector(':scope > [data-lexical-node-type="collapsible-head"], :scope > summary');
+      const body = () => panel.querySelector(':scope > [data-lexical-node-type="collapsible-content"]');
+      const visible = () => {
+        const content = body();
+        return content && isReallyVisible(content, win) &&
+          win?.getComputedStyle(content).contentVisibility !== 'hidden';
+      };
+      if (!valid(panel) || !head || !isReallyVisible(head, win)) return failed;
+      const open = () => visible() && body()?.textContent?.trim();
+      if (!visible() && head.getAttribute('aria-expanded') !== 'true' && !safeClick(head, win)) {
+        return failed;
+      }
+      for (let i = 0; i < 20 && valid(panel) && !open(); i++) await this.sleepFn(100);
+      const content = body();
+      if (!content || !valid(panel) || !open() || content.querySelector(interactive)) return failed;
+
+      const rows = [...content.querySelectorAll('[data-lexical-node-type="base-paragraph"], li')]
+        .filter(row => row.textContent?.trim() && isReallyVisible(row, win));
+      for (const row of rows) {
+        if (!valid(row)) return failed;
+        row.scrollIntoView?.({ block: 'center' });
+        await this.sleepFn(1000);
+      }
+      if (!valid(content) || !open()) return failed;
+      content.scrollIntoView?.({ block: 'end' });
+      await this.sleepFn(1000);
+    }
+    const current = select(selector);
+    if (this._stop(signal) || current?.length !== panels.length ||
+        current.some((panel, i) => panel !== panels[i]) || select(interactive)?.length !== 0) {
+      return failed;
+    }
+    this._log(`已浏览 ${panels.length} 组词汇，请返回课程目录核对平台进度`, 'info');
+    return { outcome: 'done', groups: 0 };
+  }
+
   async solveV3InDocument(options: SolveV3Options = {}): Promise<SolveV3Result> {
     const doc = resolveDocument(options.doc ?? this._doc, options.win ?? this._win);
     if (!doc) return { outcome: 'error', reason: '无法定位当前文档' };
@@ -2952,6 +3011,10 @@ export class TaskOrchestrator {
       ...doc.querySelectorAll('[data-lexical-node-type="quiz-paper-link"]'),
     ];
     const scope = this._scopeFor(doc, options);
+    if (scope && !options.publishQuiz) {
+      const vocabulary = await this._readVocabularyPanels(doc, scope, signal);
+      if (vocabulary) return vocabulary;
+    }
     const scopedQuizLinks = scope
       ? scope.select(doc, quizLinks.map((element) => ({ element }))) ?? []
       : [];
