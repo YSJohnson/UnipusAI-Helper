@@ -691,18 +691,42 @@ export const WORKBENCH_STYLES = String.raw`
 
 .uph-study-meta {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
+  flex-direction: column;
   gap: 6px;
   min-width: 0;
 }
 
+.uph-study-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 20px;
+  min-width: 0;
+}
+
 .uph-study-meta-text {
-  flex: 1 1 140px;
+  flex: 1 1 auto;
   min-width: 0;
   color: var(--muted);
   font-size: 10.5px;
   line-height: 1.35;
+}
+
+.uph-study-select-all {
+  flex: 0 0 auto;
+  height: 20px;
+  min-height: 20px;
+  padding: 0 4px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.uph-study-options {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
 }
 
 .uph-study-mute,
@@ -710,10 +734,6 @@ export const WORKBENCH_STYLES = String.raw`
   flex: 0 0 auto;
   color: var(--muted);
   font-size: 10.5px;
-}
-
-.uph-study-mute {
-  margin-left: auto;
 }
 
 .uph-study-resume {

@@ -1123,15 +1123,23 @@ export class WorkbenchUI {
     presets.appendChild(inputWrap);
     root.appendChild(presets);
 
-    // ---- 预览文案 + 一键全选 + 自动静音 ---------------------------------- //
+    // ---- 预览文案行（含一键全选） + 固定选项行（自动静音 / 挂满后提交） ---- //
     const meta = this._el('div', 'uph-study-meta');
     this._studyMeta = meta;
+    const metaRow = this._el('div', 'uph-study-meta-row');
     this._studyMetaText = this._el('span', 'uph-study-meta-text', '');
-    const selectAll = this._el('button', 'uph-btn is-ghost is-small', '一键全选');
+    const selectAll = this._el(
+      'button',
+      'uph-btn is-ghost is-small uph-study-select-all',
+      '一键全选',
+    );
     selectAll.type = 'button';
     selectAll.dataset.action = 'study-select-all';
     selectAll.hidden = true;
     this._studySelectAll = selectAll;
+    metaRow.append(this._studyMetaText, selectAll);
+
+    const optionsRow = this._el('div', 'uph-study-options');
     const muteLabel = this._el('label', 'uph-check uph-study-mute');
     const mute = this._el('input');
     this._studyMute = mute;
@@ -1155,7 +1163,8 @@ export class WorkbenchUI {
       this._syncStudyPreview();
     });
     submitLabel.append(submit, this._el('span', undefined, '挂满后提交'));
-    meta.append(this._studyMetaText, selectAll, muteLabel, submitLabel);
+    optionsRow.append(muteLabel, submitLabel);
+    meta.append(metaRow, optionsRow);
     root.appendChild(meta);
 
     // ---- 上次进度 --------------------------------------------------------- //
