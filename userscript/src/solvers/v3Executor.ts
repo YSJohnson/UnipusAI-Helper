@@ -16,6 +16,7 @@ import {
   cleanDirectTextAnswer,
   extractAnswerByNumber,
   lettersFromOptionText,
+  limitTextAnswer,
   parseBankedAnswer,
   parseChoiceLetters,
   parseLinkAnswer,
@@ -32,6 +33,7 @@ import {
   safeClick,
   setReactInputValue,
   simulateDrag,
+  textAnswerMaxLength,
 } from '../browser/domUtils';
 import { readMonitor } from '../browser/navigator';
 import { getGmAdapter } from '../core/gm';
@@ -1055,9 +1057,19 @@ export class PublishAnswerExecutor {
     if (values.length !== count || values.some((value) => !value.trim())) return false;
     for (let index = 0; index < fields.length; index += 1) {
       if (signal?.aborted) return false;
-      if (!fillTextInputVerified(fields[index], values[index], this.win)) return false;
+      const value = this._fitTextLimit(fields[index], values[index]);
+      if (!fillTextInputVerified(fields[index], value, this.win)) return false;
     }
     return true;
+  }
+
+  /** 平台有字数上限时先截断，否则受控组件会截回原值、写入校验永远失败。 */
+  private _fitTextLimit(field: HTMLInputElement | HTMLTextAreaElement, value: string): string {
+    const max = textAnswerMaxLength(field);
+    if (!max || value.length <= max) return value;
+    const fitted = limitTextAnswer(value, max);
+    this.log(`  答案 ${value.length} 字超过平台上限 ${max}，已截断为 ${fitted.length} 字`);
+    return fitted;
   }
 
   // ----------------------------------------------------------------------- //

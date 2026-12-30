@@ -552,6 +552,39 @@ describe('V2AnswerExecutor', () => {
     return new V2AnswerExecutor({ win, ...extra });
   }
 
+  it('TEXT truncates the answer to the platform counter limit before writing', async () => {
+    // 复现：Unit 5 的 2224 字答案对上 data-count="0/1000" 的文本框，
+    // 旧实现原样写入被平台截回，反复输出「填空写入成功 0/1」且永远无法提交。
+    const { win, doc } = createWindow(`
+      <div class="layoutBody-container"><div class="question-inputbox">
+        <div class="question-inputbox-body">
+          <div data-count="0/1000" class="question-inputbox-input-container">
+            <textarea id="t1"></textarea>
+          </div>
+        </div>
+      </div></div>
+    `);
+    const long = `${'word '.repeat(500)}The end.`;
+    expect(long.length).toBeGreaterThan(1000);
+    const logs: string[] = [];
+    const ok = await executor(win, { log: (message: string) => logs.push(message) }).execute(
+      {
+        number: 1,
+        text: '',
+        q_type: QuestionType.TEXT,
+        element: doc.querySelector('.layoutBody-container'),
+        inputs: [doc.querySelector('#t1')],
+      },
+      long,
+    );
+    expect(ok).toBe(true);
+    const written = textInputValue(doc.querySelector('#t1'));
+    expect(written.length).toBeLessThanOrEqual(1000);
+    expect(written.length).toBeGreaterThan(0);
+    expect(long.startsWith(written)).toBe(true);
+    expect(logs.join('\n')).toContain('超过平台上限 1000');
+  });
+
   it('fills single/multiple choice, toggling only needed options', async () => {
     const { win, doc } = createWindow(`
       <div class="layoutBody-container"><div class="option-wrap">
