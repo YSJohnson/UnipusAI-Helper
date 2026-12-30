@@ -14,6 +14,7 @@
 import { DEFAULT_CONFIG, validateConfig } from '../core/config';
 import { gmGetValue, gmRegisterMenuCommand, gmSetValue } from '../core/gm';
 import { parseTargetAccuracy } from '../core/accuracyControl';
+import { formatStudyWindowRange, studyDateLabel } from '../core/taskGrading';
 import { validateAnswerApiHost } from '../api/answerApi';
 import { isLocalSpeechUrl } from '../api/speechApi';
 import type { ApiTestResult, FetchModelsResult } from '../api/aiClient';
@@ -105,6 +106,7 @@ export interface WorkbenchRunner {
   setSelection(ids: string[], selected: boolean): RunnerActionResult;
   selectTasks(mode: SelectTasksMode, ids: string[]): RunnerActionResult;
   setExcludeUngraded(enabled: boolean): RunnerActionResult;
+  setExcludeOutOfDate?(enabled: boolean): RunnerActionResult;
   updateConfig(partial: Partial<UserConfig>): RunnerActionResult;
   testApiConnection(): Promise<ApiTestResult>;
   /** `GET /models` 拉取模型清单（可选：旧版 runner / 假实现可能未提供）。 */
@@ -1044,6 +1046,13 @@ export class WorkbenchUI {
     exclude.dataset.role = 'exclude-ungraded';
     excludeLabel.append(exclude, this._el('span', undefined, '排除不计分'));
     quick.appendChild(excludeLabel);
+    const excludeDateLabel = this._el('label', 'uph-check');
+    excludeDateLabel.title = '超出学习日期（已截止或未开放）的任务不显示且不参与学习';
+    const excludeDate = this._el('input');
+    excludeDate.type = 'checkbox';
+    excludeDate.dataset.role = 'exclude-out-of-date';
+    excludeDateLabel.append(excludeDate, this._el('span', undefined, '排除超期'));
+    quick.appendChild(excludeDateLabel);
     this._countLabel = this._el('span', 'uph-count', '已选 0 / 共 0');
     quick.appendChild(this._countLabel);
     filterCard.appendChild(quick);
@@ -1748,6 +1757,13 @@ export class WorkbenchUI {
     );
     this._switchRow(
       group,
+      '排除超出学习日期',
+      'exclude_out_of_date',
+      '超出学习日期的任务不学习',
+      '自动隐藏并跳过已过截止日期或尚未开放的单元任务',
+    );
+    this._switchRow(
+      group,
       '词汇题录音',
       'vocab_record_enabled',
       '逐词跟读录音',
@@ -2300,6 +2316,7 @@ export class WorkbenchUI {
     const query = this._query.trim().toLowerCase();
     return snapshot.tasks.filter((task) => {
       if (snapshot.excludeUngraded && task.is_scored === false) return false;
+      if (snapshot.excludeOutOfDate && task.is_out_of_study_date === true) return false;
       const status = String(task.status ?? 'unknown');
       if (this._statusFilter === 'pending' && status !== 'todo') return false;
       if (this._statusFilter === 'doing' && status !== 'doing') return false;
@@ -2331,6 +2348,10 @@ export class WorkbenchUI {
       '[data-role="exclude-ungraded"]',
     );
     if (excludeInput) excludeInput.checked = snapshot.excludeUngraded;
+    const excludeDateInput = this._panel?.querySelector<HTMLInputElement>(
+      '[data-role="exclude-out-of-date"]',
+    );
+    if (excludeDateInput) excludeDateInput.checked = Boolean(snapshot.excludeOutOfDate);
 
     const visible = this._visibleTasks(snapshot);
     const selected = new Set(snapshot.selectedIds);
@@ -2341,7 +2362,7 @@ export class WorkbenchUI {
         return t.id !== prev.id || t._unit_id !== prev._unit_id || t.unit_label !== prev.unit_label ||
           t.unit_name !== prev.unit_name || t.l1_title !== prev.l1_title || t.display !== prev.display ||
           t.section !== prev.section || t.l2_title !== prev.l2_title || t.is_compulsory !== prev.is_compulsory ||
-          t.is_scored !== prev.is_scored;
+          t.is_scored !== prev.is_scored || t.is_out_of_study_date !== prev.is_out_of_study_date;
       });
     this._totalTasks = total;
     if (rebuild) {
@@ -2543,6 +2564,12 @@ export class WorkbenchUI {
     metaRow.appendChild(
       this._el('span', `uph-task-scoring ${scoring.className}`, scoring.text),
     );
+    const dateTag = studyDateLabel(task);
+    if (dateTag) {
+      const dateBadge = this._el('span', 'uph-task-scoring is-expired', dateTag);
+      dateBadge.title = `单元学习日期：${formatStudyWindowRange(task.study_start_time, task.study_end_time)}`;
+      metaRow.appendChild(dateBadge);
+    }
     const subText = taskSubtitle(task, !inUnit);
     if (subText) {
       const subEl = this._el('div', 'uph-task-sub', subText);
@@ -3402,6 +3429,11 @@ export class WorkbenchUI {
     if (role === 'exclude-ungraded') {
       const checked = Boolean((target as HTMLInputElement).checked);
       this._runSync(() => this._runner.setExcludeUngraded(checked));
+      return;
+    }
+    if (role === 'exclude-out-of-date') {
+      const checked = Boolean((target as HTMLInputElement).checked);
+      this._runSync(() => this._runner.setExcludeOutOfDate?.(checked) ?? { ok: true });
       return;
     }
     if (role === 'model-list') {

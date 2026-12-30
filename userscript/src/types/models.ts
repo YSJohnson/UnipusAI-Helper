@@ -191,6 +191,12 @@ export interface CatalogTask {
   is_scored?: boolean | null;
   score?: number | null;
   progress?: number | null;
+  /** 单元允许学习的开始时间戳（ms，`null` 表示无开始限制）。 */
+  study_start_time?: number | null;
+  /** 单元允许学习的截止时间戳（ms，`null` 表示无截止限制）。 */
+  study_end_time?: number | null;
+  /** 是否超出学习日期（`true` 已截止或未开放，`false` 在期内/无限制，`null` 未知）。 */
+  is_out_of_study_date?: boolean | null;
   score_abnormal?: boolean;
   unit_name?: string;
   skip_reason?: string;
@@ -223,6 +229,12 @@ export interface GradingNode {
 export interface UnitGradingResult {
   unit_id: string;
   tree: GradingNode[];
+}
+
+export interface UnitStudyWindow {
+  unit_id: string;
+  study_start_time: number | null;
+  study_end_time: number | null;
 }
 
 export interface GradingRecord {
@@ -274,6 +286,8 @@ export interface UserConfig {
   auto_submit: boolean;
   video_playback_rate: number;
   exclude_ungraded: boolean;
+  /** 扫描 / 批量 / 学习时长时排除超出学习日期（已截止或未开放）的任务。 */
+  exclude_out_of_date: boolean;
   /** 词汇跟读题是否逐词录音；关闭时直接翻到最后一词（不录音）。 */
   vocab_record_enabled: boolean;
 }

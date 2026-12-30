@@ -118,6 +118,7 @@ export interface AppSnapshot {
   tasks: CatalogTask[];
   selectedIds: string[];
   excludeUngraded: boolean;
+  excludeOutOfDate: boolean;
   progress: { completed: number; total: number };
   logs: LogEntry[];
   config: UserConfig;
@@ -904,8 +905,9 @@ export class AppRunner {
       options.session ??
       new SessionStore({ now: sessionNow, autoLoad: true });
     if (!options.session) this._session.load();
-    // 任务页的「排除不计分」是会话态；把它回写到 config，保证设置页展示一致
+    // 任务页的「排除不计分 / 排除超出学习日期」是会话态；回写到 config，保证设置页展示一致
     this._config.exclude_ungraded = this._session.state.excludeUngraded;
+    this._config.exclude_out_of_date = this._session.state.excludeOutOfDate;
 
     this._logger =
       options.logger ??
@@ -1159,6 +1161,7 @@ export class AppRunner {
       tasks: state.tasks.map((task) => ({ ...task, _element: null })),
       selectedIds: [...state.selectedIds],
       excludeUngraded: state.excludeUngraded,
+      excludeOutOfDate: state.excludeOutOfDate,
       progress: {
         completed: state.completedCount,
         total: state.totalCount,
@@ -1616,6 +1619,22 @@ export class AppRunner {
     }
 
     const tasksById = new Map(this._session.tasks.map((task) => [String(task.id), task]));
+    if (this._session.state.excludeOutOfDate) {
+      const outOfDateIds = this._session.selectedIds.filter(
+        (id) => tasksById.get(String(id))?.is_out_of_study_date === true,
+      );
+      if (outOfDateIds.length > 0) {
+        this._session.setSelection(outOfDateIds, false);
+        this._logger.info(`已跳过 ${outOfDateIds.length} 项超出学习日期的任务`);
+      }
+      if (!this._session.selectedIds.length) {
+        this._session.releaseOwnership(this.tabId);
+        const message = '已选任务均已超出学习日期';
+        this._logger.warn(message);
+        this.notify();
+        return { ok: false, error: message };
+      }
+    }
     const doneIds: string[] = [];
     const uncompletedIds: string[] = [];
     for (const id of this._session.selectedIds) {
@@ -1758,13 +1777,30 @@ export class AppRunner {
 
     const rawIds = ids?.length ? ids : state.selectedIds;
     const chosen = new Set(rawIds.map((value) => String(value)));
-    const selectedTasks = state.tasks.filter((task) => chosen.has(String(task.id)));
+    let selectedTasks = state.tasks.filter((task) => chosen.has(String(task.id)));
     if (!selectedTasks.length) {
       const message = '请先选择至少一项任务';
       this._logger.warn(message);
       return { ok: false, error: message };
     }
-    const partition = partitionStudyTasks(state.tasks, rawIds);
+    let effectiveRawIds = rawIds;
+    if (state.excludeOutOfDate) {
+      const skippedOutOfDate = selectedTasks.filter(
+        (task) => task.is_out_of_study_date === true,
+      );
+      if (skippedOutOfDate.length > 0) {
+        const dropped = new Set(skippedOutOfDate.map((task) => String(task.id)));
+        effectiveRawIds = rawIds.filter((id) => !dropped.has(String(id)));
+        selectedTasks = selectedTasks.filter((task) => !dropped.has(String(task.id)));
+        this._logger.info(`学习时长已跳过 ${skippedOutOfDate.length} 项超出学习日期的任务`);
+      }
+      if (!selectedTasks.length) {
+        const message = '已选任务均已超出学习日期';
+        this._logger.warn(message);
+        return { ok: false, error: message };
+      }
+    }
+    const partition = partitionStudyTasks(state.tasks, effectiveRawIds);
     const queue = partition.effectiveIds;
     const directoryUrl = this._directoryUrl();
     if (!directoryUrl) {
@@ -2843,6 +2879,21 @@ export class AppRunner {
     return { ok: true };
   }
 
+  setExcludeOutOfDate(enabled: boolean): RunnerActionResult {
+    if (this._operation) {
+      return { ok: false, error: '请先停止当前操作，再调整任务' };
+    }
+    this._session.setExcludeOutOfDate(enabled);
+    this._config.exclude_out_of_date = Boolean(enabled);
+    try {
+      saveConfig(this._config);
+    } catch {
+      // 存储失败不影响本次会话
+    }
+    this.notify();
+    return { ok: true };
+  }
+
   // ----------------------------------------------------------------------- //
   // 配置 / 接口 / 缓存
   // ----------------------------------------------------------------------- //
@@ -2887,6 +2938,9 @@ export class AppRunner {
     this._accuracy = AccuracyController.fromConfigValue(next.target_accuracy);
     if (this._session.state.excludeUngraded !== next.exclude_ungraded) {
       this._session.setExcludeUngraded(next.exclude_ungraded);
+    }
+    if (this._session.state.excludeOutOfDate !== next.exclude_out_of_date) {
+      this._session.setExcludeOutOfDate(next.exclude_out_of_date);
     }
     this._notifyIframeConfig(next);
     if (!isAiConfigured(next)) {

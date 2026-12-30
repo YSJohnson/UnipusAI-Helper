@@ -9,19 +9,22 @@
  * - 老版章节内嵌页兜底
  */
 
-import type { CatalogTask, LogLevel, TaskStatus, UnitGradingResult } from '../types/models';
+import type { CatalogTask, LogLevel, TaskStatus, UnitGradingResult, UnitStudyWindow } from '../types/models';
 import type { Logger } from '../core/logger';
 import { sleep } from '../core/py';
 import {
   ALLOWED_GRADING_ORIGINS,
   assignTaskRecords,
+  assignTaskStudyDates,
   buildRecordIndex,
   buildUnitNames,
   fetchUnitGradingRecords,
+  fetchUnitStudyWindows,
   findUnlinkedStudyRecords,
   formatUnlinkedStudyRecordWarnings,
   gradingText,
   scoreText,
+  studyDateLabel,
 } from '../core/taskGrading';
 import {
   cleanText,
@@ -806,6 +809,7 @@ export interface ScanCourseDirectoryOptions {
   signal?: AbortSignal;
   logger?: CatalogLogger;
   fetchGradingFn?: typeof fetchUnitGradingRecords;
+  fetchStudyWindowsFn?: typeof fetchUnitStudyWindows;
   selectUnitOptions?: Omit<SelectUnitOptions, 'doc' | 'win' | 'signal'>;
   nowFn?: () => number;
   sleepFn?: (ms: number) => Promise<void>;
@@ -821,6 +825,8 @@ export interface EnrichTaskGradingOptions {
   win?: Window | null;
   logger?: CatalogLogger;
   fetchGradingFn?: typeof fetchUnitGradingRecords;
+  fetchStudyWindowsFn?: typeof fetchUnitStudyWindows;
+  nowFn?: () => number;
   route?: string;
   signal?: AbortSignal;
 }
@@ -963,6 +969,8 @@ export async function scanCourseDirectory(
           win,
           logger,
           fetchGradingFn: options.fetchGradingFn,
+          fetchStudyWindowsFn: options.fetchStudyWindowsFn,
+          nowFn: options.nowFn,
           route,
           signal,
         });
@@ -1148,6 +1156,8 @@ export async function scanCourseDirectory(
       win,
       logger,
       fetchGradingFn: options.fetchGradingFn,
+      fetchStudyWindowsFn: options.fetchStudyWindowsFn,
+      nowFn: options.nowFn,
       route,
       signal,
     });
@@ -1218,6 +1228,8 @@ export async function enrichTaskGrading(
   let index = new Map<string, { scored: boolean | null; score: number | null; progress: number | null } | null>();
   let unitNames = new Map<string, string>();
   let units: UnitGradingResult[] = [];
+  let studyWindows: Map<string, UnitStudyWindow> | null = null;
+  const nowMs = (options.nowFn ?? Date.now)();
 
   let parsed: URL | null = null;
   try {
@@ -1235,12 +1247,19 @@ export async function enrichTaskGrading(
   ];
   const origin = parsed?.origin ?? '';
   if (ALLOWED_GRADING_ORIGINS.has(origin) && resourceId && unitIds.length) {
-    try {
-      emitCatalogLog(logger, '正在读取学习记录中的计分标记...');
-      const fetchGrading = options.fetchGradingFn ?? fetchUnitGradingRecords;
-      const result = await fetchGrading(resourceId, unitIds, {
+    emitCatalogLog(logger, '正在读取学习记录中的计分标记...');
+    const fetchGrading = options.fetchGradingFn ?? fetchUnitGradingRecords;
+    const fetchWindows = options.fetchStudyWindowsFn ?? fetchUnitStudyWindows;
+    const [gradingSettled, windowSettled] = await Promise.allSettled([
+      fetchGrading(resourceId, unitIds, {
         log: (message: string) => emitCatalogLog(logger, message, 'debug'),
-      });
+      }),
+      fetchWindows(resourceId, {
+        log: (message: string) => emitCatalogLog(logger, message, 'debug'),
+      }),
+    ]);
+    if (gradingSettled.status === 'fulfilled') {
+      const result = gradingSettled.value;
       units = result?.units ?? [];
       const failedUnits = result?.failed ?? 0;
       if (failedUnits > 0) {
@@ -1252,18 +1271,22 @@ export async function enrichTaskGrading(
       }
       index = buildRecordIndex(units);
       unitNames = buildUnitNames(units);
-    } catch {
+    } else {
       emitCatalogLog(
         logger,
         '学习记录计分标记读取失败，保留任务并标记为计分未知',
         'warning',
       );
     }
+    if (windowSettled.status === 'fulfilled' && windowSettled.value?.ok) {
+      studyWindows = windowSettled.value.windows;
+    }
   }
 
   const beforeStatusTexts = tasks.map((task) => task.status_text ?? '');
   const beforeUnitLabels = tasks.map((task) => task.unit_label ?? '');
   assignTaskRecords(tasks, index);
+  assignTaskStudyDates(tasks, studyWindows, nowMs);
 
   tasks.forEach((task, position) => {
     const oldStatusText = beforeStatusTexts[position];
@@ -1301,6 +1324,10 @@ export async function enrichTaskGrading(
     if (task.score !== null && task.score !== undefined) {
       task.display += ` · 已有 ${scoreText(task.score)} 分`;
     }
+    const dateTag = studyDateLabel(task, nowMs);
+    if (dateTag) {
+      task.display += ` · ${dateTag}`;
+    }
   });
 
   const ungraded = tasks.filter((task) => task.is_scored === false).length;
@@ -1313,6 +1340,15 @@ export async function enrichTaskGrading(
     `计分标记：计分 ${tasks.length - ungraded - unknown}，不计分 ${ungraded}，未知 ${unknown}` +
       (unknown ? '；未知任务不会被排除，请按需检查学习记录' : ''),
   );
+  const outOfDate = tasks.filter((task) => task.is_out_of_study_date === true).length;
+  const inDate = tasks.filter((task) => task.is_out_of_study_date === false).length;
+  if (outOfDate > 0 || inDate > 0) {
+    const dateUnknown = tasks.length - outOfDate - inDate;
+    emitCatalogLog(
+      logger,
+      `学习日期标记：在期内 ${inDate}，超出日期 ${outOfDate}，未知 ${dateUnknown}`,
+    );
+  }
   if (graded) {
     emitCatalogLog(logger, `学习记录里已有 ${graded} 个任务带分数`);
   }

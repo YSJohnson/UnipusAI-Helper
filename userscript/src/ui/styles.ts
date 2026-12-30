@@ -1633,6 +1633,14 @@ export const WORKBENCH_STYLES = String.raw`
   color: var(--muted);
 }
 
+/* 超出学习日期（已截止 / 未开放）：柔和告警红 */
+.uph-task-scoring.is-expired {
+  background: rgba(255, 59, 48, 0.12);
+  color: #c92a2a;
+  border: 0.5px solid rgba(255, 59, 48, 0.32);
+  font-weight: 600;
+}
+
 .uph-empty {
   display: flex;
   flex-direction: column;
@@ -2272,6 +2280,7 @@ export const WORKBENCH_STYLES = String.raw`
 :host([data-dark]) .uph-task-status.is-abnormal { color: white; background: #bf2727; }
 :host([data-dark]) :is(.uph-task-scoring.is-scored, .uph-stat.is-pending .uph-stat-value,
   .uph-study-resume, .uph-dirty-hint) { color: #ffc370; }
+:host([data-dark]) .uph-task-scoring.is-expired { color: #ff8787; border-color: rgba(255, 107, 107, 0.45); }
 :host([data-dark]) .uph-task.is-selected { background: #007aff30; }
 :host([data-dark]) :is(.uph-unit-check:not(:checked):not(:indeterminate), .uph-task input:not(:checked),
   .uph-req-badge.is-elective, .uph-task-scoring.is-ungraded) { border-color: #ffffff54; }
