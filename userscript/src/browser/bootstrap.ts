@@ -1185,14 +1185,20 @@ function dismissRulesPopup(doc: Document, win: Window | null): number {
       continue;
     }
     let ancestor: Element | null = candidate.parentElement;
-    while (ancestor && ancestor !== doc.documentElement) {
-      if (isReallyVisible(ancestor, win) && isRulesPopupText(compactText(ancestor))) {
-        if (safeClick(candidate, win) || clickIfVisible(candidate, win)) {
-          return 1;
+    let depth = 0;
+    while (ancestor && ancestor !== doc.body && ancestor !== doc.documentElement && depth < 8) {
+      if (isReallyVisible(ancestor, win)) {
+        const text = compactText(ancestor);
+        if (text.length > 2000) break;
+        if (isRulesPopupText(text)) {
+          if (safeClick(candidate, win) || clickIfVisible(candidate, win)) {
+            return 1;
+          }
+          break;
         }
-        break;
       }
       ancestor = ancestor.parentElement;
+      depth += 1;
     }
   }
   return 0;

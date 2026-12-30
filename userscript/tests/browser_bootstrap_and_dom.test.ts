@@ -1534,6 +1534,24 @@ describe('DOM visibility/click fallbacks and rules popup dismissal', () => {
     expect(clicked).toBe(true);
   });
 
+  it('dismissKnownPopups does not climb to document.body and click unrelated 我知道了 button', () => {
+    const { doc } = createWindow(`
+      <section class="page-sidebar">
+        <h3>本单元学习规则</h3>
+        <p>是否必修：必修；过关条件：完成全部测试</p>
+      </section>
+      <div class="unrelated-notice">
+        <button id="unrelated-know">我知道了</button>
+      </div>
+    `);
+    let clicked = false;
+    doc.getElementById('unrelated-know')!.addEventListener('click', () => {
+      clicked = true;
+    });
+    expect(dismissKnownPopups(doc)).toBe(0);
+    expect(clicked).toBe(false);
+  });
+
   it('safeClick dispatches a bubbling click event on SVGElement without native .click()', () => {
     const { win, doc } = createWindow(`
       <span id="wave-wrap"><svg id="wave-svg"></svg></span>
