@@ -1391,7 +1391,7 @@ describe('page hook target', () => {
     });
 
     const micA = installVirtualMicHook(pageA as unknown as Window)!;
-    expect(exported).toEqual(['getUserMedia', 'getDisplayMedia']);
+    expect(exported).toEqual(['getUserMedia', 'getDisplayMedia', 'enumerateDevices']);
     expect(typeof mediaDevicesA.getUserMedia).toBe('function');
     const decoded = await micA.decodeAudioBytes?.(new Uint8Array([1, 2, 3, 4]));
     expect(decoded?.duration).toBeCloseTo(0.004, 6);
@@ -1565,5 +1565,61 @@ describe('DOM visibility/click fallbacks and rules popup dismissal', () => {
     expect(typeof (svg as unknown as { click?: unknown }).click).toBe('undefined');
     expect(safeClick(svg, win)).toBe(true);
     expect(clicks).toBe(1);
+  });
+});
+
+describe('installVirtualMicHook Edge compatibility', () => {
+  it('reports virtual audioinput and granted microphone permission only when armed', async () => {
+    const { win } = createWindow('<div>mic</div>');
+    const nav = win.navigator as unknown as {
+      mediaDevices?: { enumerateDevices?: () => Promise<MediaDeviceInfo[]> };
+      permissions?: { query?: (desc: PermissionDescriptor) => Promise<PermissionStatus> };
+    };
+    nav.mediaDevices = {
+      enumerateDevices: async () => [],
+    };
+    nav.permissions = {
+      query: async () => ({ name: 'microphone', state: 'denied' } as PermissionStatus),
+    };
+    const mic = installVirtualMicHook(win);
+    expect(mic).not.toBeNull();
+    expect(await nav.mediaDevices.enumerateDevices!()).toEqual([]);
+    expect((await nav.permissions.query!({ name: 'microphone' } as PermissionDescriptor)).state).toBe('denied');
+
+    mic!.arm(true);
+    const devices = await nav.mediaDevices.enumerateDevices!();
+    expect(devices.some((d) => d.kind === 'audioinput')).toBe(true);
+    const perm = await nav.permissions.query!({ name: 'microphone' } as PermissionDescriptor);
+    expect(perm.state).toBe('granted');
+    mic!.arm(false);
+    expect(await nav.mediaDevices.enumerateDevices!()).toEqual([]);
+  });
+
+  it('resumes a suspended AudioContext on user gesture and detaches listeners once running', async () => {
+    const { win } = createWindow('<div>mic</div>');
+    const mic = installVirtualMicHook(win);
+    expect(mic).not.toBeNull();
+
+    let resumeCalls = 0;
+    const fakeCtx = {
+      state: 'suspended' as AudioContextState,
+      resume: () => {
+        resumeCalls += 1;
+        fakeCtx.state = 'running';
+        return Promise.resolve();
+      },
+    };
+    mic!.ctx = fakeCtx as unknown as AudioContext;
+
+    win.dispatchEvent(new win.Event('click'));
+    await Promise.resolve();
+    expect(resumeCalls).toBe(1);
+    expect(fakeCtx.state).toBe('running');
+
+    // 唤醒进入 running 后已自动注销监听，后续手势不再重复触发 resume
+    fakeCtx.state = 'suspended';
+    win.dispatchEvent(new win.Event('click'));
+    await Promise.resolve();
+    expect(resumeCalls).toBe(1);
   });
 });

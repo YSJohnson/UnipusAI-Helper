@@ -630,30 +630,52 @@ export function installVirtualMicHook(win?: Window | null): VirtualMicController
     }
   };
 
+  const defineTargetMethod = (
+    target: object,
+    name: string,
+    impl: (...args: never[]) => unknown,
+    warnOnExportFail = false,
+  ): void => {
+    if (typeof exportFn === 'function') {
+      try {
+        exportFn(impl, target, { defineAs: name });
+        return;
+      } catch (error) {
+        if (warnOnExportFail) {
+          try {
+            console.warn(
+              `[UnipusAI-Helper] exportFunction(${name}) 失败，回退直接赋值:`,
+              error instanceof Error ? error.message : String(error),
+            );
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+    const record = target as Record<string, unknown>;
+    try {
+      record[name] = impl;
+      if (record[name] === impl) return;
+    } catch {
+      // ignore
+    }
+    try {
+      Object.defineProperty(target, name, {
+        configurable: true,
+        writable: true,
+        value: impl,
+      });
+    } catch {
+      // ignore
+    }
+  };
+
   const defineMediaMethod = <K extends 'getUserMedia' | 'getDisplayMedia'>(
     name: K,
     impl: MediaDevices[K],
   ): void => {
-    if (typeof exportFn === 'function') {
-      try {
-        exportFn(impl as (...args: never[]) => unknown, mediaDevices, { defineAs: name });
-        return;
-      } catch (error) {
-        try {
-          console.warn(
-            `[UnipusAI-Helper] exportFunction(${name}) 失败，回退直接赋值:`,
-            error instanceof Error ? error.message : String(error),
-          );
-        } catch {
-          // ignore
-        }
-      }
-    }
-    try {
-      mediaDevices[name] = impl;
-    } catch {
-      // ignore
-    }
+    defineTargetMethod(mediaDevices, name, impl as (...args: never[]) => unknown, true);
   };
 
   const decodePageAudio = async (data: ArrayBuffer | Uint8Array): Promise<AudioBuffer> => {
@@ -914,6 +936,174 @@ export function installVirtualMicHook(win?: Window | null): VirtualMicController
     'getDisplayMedia',
     getDisplayMedia as typeof navigator.mediaDevices.getDisplayMedia,
   );
+
+  // 兼容通过 MediaDevices.prototype.getUserMedia 或旧版回调式 getUserMedia 调用的录音 SDK
+  try {
+    const mdProto = (page as unknown as { MediaDevices?: { prototype?: MediaDevices } })
+      .MediaDevices?.prototype;
+    if (mdProto && typeof mdProto.getUserMedia === 'function') {
+      const protoNative = mdProto.getUserMedia;
+      defineTargetMethod(
+        mdProto,
+        'getUserMedia',
+        function protoGetUserMedia(this: MediaDevices, ...args: unknown[]): Promise<MediaStream> {
+          if (api.armed && (api.buf || api.rolePlayQueue.length > 0)) {
+            try {
+              return PagePromise.resolve(api.stream());
+            } catch (error) {
+              return PagePromise.reject(error);
+            }
+          }
+          return (protoNative as (...rest: unknown[]) => Promise<MediaStream>).apply(this, args);
+        } as (...args: never[]) => unknown,
+      );
+    }
+  } catch {
+    // ignore
+  }
+
+  for (const legacyName of ['getUserMedia', 'webkitGetUserMedia'] as const) {
+    try {
+      const navRecord = nav as unknown as Record<string, unknown>;
+      if (typeof navRecord[legacyName] !== 'function') continue;
+      const nativeLegacy = (navRecord[legacyName] as (...a: unknown[]) => unknown).bind(nav);
+      defineTargetMethod(
+        navRecord,
+        legacyName,
+        function legacyGetUserMedia(
+          constraints: unknown,
+          onSuccess?: (stream: MediaStream) => void,
+          onError?: (err: unknown) => void,
+        ): void {
+          if (api.armed && (api.buf || api.rolePlayQueue.length > 0)) {
+            try {
+              onSuccess?.(api.stream());
+            } catch (error) {
+              onError?.(error);
+            }
+            return;
+          }
+          nativeLegacy(constraints, onSuccess, onError);
+        } as (...args: never[]) => unknown,
+      );
+    } catch {
+      // ignore
+    }
+  }
+
+  // 武装虚拟麦期间，确保 enumerateDevices 至少报告一个可用 audioinput（防止无物理麦时页面直接拦截录音）
+  try {
+    const nativeEnumerate =
+      typeof mediaDevices.enumerateDevices === 'function'
+        ? mediaDevices.enumerateDevices.bind(mediaDevices)
+        : null;
+    const virtualAudioInput = {
+      deviceId: 'default',
+      kind: 'audioinput' as MediaDeviceKind,
+      label: 'Virtual Microphone',
+      groupId: 'unipus-virtual-mic',
+      toJSON() {
+        return {
+          deviceId: 'default',
+          kind: 'audioinput',
+          label: 'Virtual Microphone',
+          groupId: 'unipus-virtual-mic',
+        };
+      },
+    };
+    defineTargetMethod(
+      mediaDevices,
+      'enumerateDevices',
+      function enumerateDevices(): Promise<MediaDeviceInfo[]> {
+        if (!api.armed) {
+          return nativeEnumerate ? nativeEnumerate() : PagePromise.resolve([]);
+        }
+        const ensureMic = (list: MediaDeviceInfo[]): MediaDeviceInfo[] => {
+          const hasAudioInput = Array.isArray(list) && list.some((d) => d?.kind === 'audioinput');
+          return hasAudioInput ? list : [...(Array.isArray(list) ? list : []), virtualAudioInput];
+        };
+        if (!nativeEnumerate) return PagePromise.resolve([virtualAudioInput]);
+        try {
+          return nativeEnumerate().then(ensureMic, () => [virtualAudioInput]);
+        } catch {
+          return PagePromise.resolve([virtualAudioInput]);
+        }
+      } as (...args: never[]) => unknown,
+    );
+  } catch {
+    // ignore
+  }
+
+  // 武装虚拟麦期间，permissions.query({ name: 'microphone' }) 直接返回 granted，避免页面前置拒绝
+  try {
+    const perms = (nav as Navigator & { permissions?: Permissions }).permissions;
+    if (perms && typeof perms.query === 'function') {
+      const nativeQuery = perms.query.bind(perms);
+      defineTargetMethod(
+        perms,
+        'query',
+        function permissionsQuery(descriptor: PermissionDescriptor): Promise<PermissionStatus> {
+          if (api.armed && descriptor && String(descriptor.name) === 'microphone') {
+            const fakeStatus = {
+              name: 'microphone',
+              state: 'granted',
+              onchange: null,
+              addEventListener() {},
+              removeEventListener() {},
+              dispatchEvent() {
+                return false;
+              },
+            } as unknown as PermissionStatus;
+            return PagePromise.resolve(fakeStatus);
+          }
+          return nativeQuery(descriptor);
+        } as (...args: never[]) => unknown,
+      );
+    }
+  } catch {
+    // ignore
+  }
+
+  // 真实用户手势时尝试唤醒挂起的 AudioContext，进入 running 后自动注销监听
+  try {
+    const gestureEvents = ['pointerdown', 'click', 'keydown'] as const;
+    const detachGestureListeners = (): void => {
+      for (const evt of gestureEvents) {
+        try {
+          page.removeEventListener?.(evt, resumeOnGesture, { capture: true });
+        } catch {
+          // ignore
+        }
+      }
+    };
+    const resumeOnGesture = (): void => {
+      const ctx = api.ctx;
+      if (!ctx) return;
+      if (ctx.state === 'running') {
+        detachGestureListeners();
+        return;
+      }
+      if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+        try {
+          const maybePromise = ctx.resume();
+          if (maybePromise && typeof maybePromise.then === 'function') {
+            void maybePromise.then(() => {
+              if (api.ctx?.state === 'running') detachGestureListeners();
+            }, () => undefined);
+          } else if (String(ctx.state) === 'running') {
+            detachGestureListeners();
+          }
+        } catch {
+          // ignore
+        }
+      }
+    };
+    for (const evt of gestureEvents) {
+      page.addEventListener?.(evt, resumeOnGesture, { capture: true, passive: true });
+    }
+  } catch {
+    // ignore
+  }
 
   page.__ucRec = api;
   return api;

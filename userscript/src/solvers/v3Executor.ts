@@ -43,6 +43,7 @@ import {
   SUBMITTED_KEYWORDS,
   isDropdownPlaceholder,
   normalizeDropdownText,
+  topLevelQuestionNodes,
   type PublishGroupKind,
   type PublishGroupRef,
   type PublishQuestion,
@@ -1577,9 +1578,12 @@ export class PublishAnswerExecutor {
     if (typeof question.prep_seconds === 'number' && question.prep_seconds > 0) {
       return question.prep_seconds;
     }
-    const text = textOf(groupEl.querySelector('[class*="i-record-count-down_title-wrapper"]'));
-    const match = /准备时长\s*(\d{2})\s*:\s*(\d{2})/.exec(text);
-    return match ? Number(match[1]) * 60 + Number(match[2]) : 0;
+    for (const box of groupEl.querySelectorAll('[class*="i-record-count-down_title-wrapper"]')) {
+      const compact = textOf(box).replace(/\s+/g, '');
+      const match = /准备时长(\d{2}):(\d{2})/.exec(compact);
+      if (match) return Number(match[1]) * 60 + Number(match[2]);
+    }
+    return 0;
   }
 
   private _recordButton(root: Element | null): Element | null {
@@ -1751,9 +1755,15 @@ export class PublishAnswerExecutor {
     liveNode = this._resolveLiveRecordNode(liveGroup, question) ?? liveNode;
     const prep = this._prepSeconds(liveGroup, question);
     const initialButton = this._recordButton(liveNode);
-    if (!initialButton) return false;
+    if (!initialButton) {
+      this.log('  v3 录音题未找到录音按钮');
+      return false;
+    }
     const mic = virtualMicOf(win);
-    if (!mic) return false;
+    if (!mic) {
+      this.log('  v3 录音题虚拟麦克风不可用');
+      return false;
+    }
     const beforeCalls = mic.calls;
     const beforeUploaded = new Set(
       [...liveGroup.querySelectorAll('audio[src]')]
@@ -1765,7 +1775,10 @@ export class PublishAnswerExecutor {
       const limit = recordingLimit(liveNode ?? liveGroup, '') ?? recordingLimit(liveGroup, question.directions ?? '');
       const maxSeconds = answer && limit ? Math.max(1, Math.min(105, limit - 1.8)) : 105;
       const loaded = await loadAudioIntoVirtualMic(win, bytes, prep + 0.8, synthesized ? maxSeconds : 0);
-      if (!loaded.ok) return false;
+      if (!loaded.ok) {
+        this.log(`  v3 虚拟麦克风加载音频失败：${loaded.error ?? '未知原因'}`);
+        return false;
+      }
       const clip = loaded.dur ?? 0;
       const source = synthesized ? (scriptAnswer ? `AI 写稿 + TTS（${scriptAnswer.split(/\s+/).length} 词）` : '原文朗读 + TTS') : '原声';
       this.log(`  v3 录音来源：${source}，音频 ${(loaded.srcDur ?? clip - prep - 0.8).toFixed(1)} 秒${limit ? `，录音上限 ${limit} 秒` : ''}`);
@@ -1774,26 +1787,58 @@ export class PublishAnswerExecutor {
       const startButton =
         (initialButton.isConnected ? initialButton : this._recordButton(liveNode)) ??
         initialButton;
-      safeClick(startButton, win) || jsMouseClick(startButton, win);
+      const clickRecordTrigger = (btn: Element): void => {
+        // 优先点击内部可交互的 button / img / 录音容器，避开内层 <svg> 与纯文案兄弟节点
+        const inner = btn.querySelector('button, img, [class*="recording-wrapper"]');
+        const target = inner && isReallyVisible(inner, win) ? inner : btn;
+        safeClick(target, win) || jsMouseClick(target, win);
+      };
+      clickRecordTrigger(startButton);
+      let startRetried = false;
+      const clickAt = this._now();
       const started = await this._waitUntil(
-        () => mic.calls > beforeCalls,
+        () => {
+          if (mic.calls > beforeCalls) return true;
+          if (!startRetried && this._now() - clickAt >= 1500) {
+            startRetried = true;
+            liveGroup = this._resolveLiveRecordGroup(liveGroup, sig, targetId);
+            liveNode = this._resolveLiveRecordNode(liveGroup, question) ?? liveNode;
+            const area =
+              liveNode?.querySelector('[class*="i-oral-reply_oral-block-view-oral"]') ??
+              liveGroup.querySelector('[class*="i-oral-reply_oral-block-view-oral"]');
+            const labelEl = area?.querySelector('[class*="text-record"]');
+            if (area && /点击开始|开始录音|点击录音/.test(textOf(labelEl ?? area))) {
+              const alt = labelEl && isReallyVisible(labelEl, win) ? labelEl : area;
+              safeClick(alt, win) || jsMouseClick(alt, win);
+            }
+          }
+          return false;
+        },
         (prep + 15) * 1000,
         100,
         signal,
       );
-      if (!started) return false;
+      if (!started) {
+        this.log('  v3 点击录音后未触发麦克风调用，跳过本题');
+        return false;
+      }
       await this._sleep(Math.max(0, clip + 1) * 1000);
       liveGroup = this._resolveLiveRecordGroup(liveGroup, sig, targetId);
       liveNode = this._resolveLiveRecordNode(liveGroup, question) ?? liveNode;
       const stopButton =
         this._recordButton(liveNode) ?? (initialButton.isConnected ? initialButton : null);
-      if (!stopButton) return false;
-      safeClick(stopButton, win) || jsMouseClick(stopButton, win);
+      if (!stopButton) {
+        this.log('  v3 录音结束时未找到停止按钮');
+        return false;
+      }
+      clickRecordTrigger(stopButton);
+      const stopAt = this._now();
+      let stopRetries = 0;
       const timeout = clamp(clip, 30, 120) * 1000;
-      return this._waitUntil(
+      const uploaded = await this._waitUntil(
         () => {
           liveGroup = this._resolveLiveRecordGroup(liveGroup, sig, targetId);
-          return [...liveGroup.querySelectorAll('audio[src]')].some((audio) => {
+          const hasAudio = [...liveGroup.querySelectorAll('audio[src]')].some((audio) => {
             const src = attr(audio, 'src');
             return (
               /^(?:https?:)?\/\//i.test(src) &&
@@ -1802,11 +1847,37 @@ export class PublishAnswerExecutor {
               !beforeUploaded.has(src)
             );
           });
+          if (hasAudio) return true;
+          const elapsed = this._now() - stopAt;
+          if ((stopRetries === 0 && elapsed >= 3500) || (stopRetries === 1 && elapsed >= 8000)) {
+            stopRetries += 1;
+            liveNode = this._resolveLiveRecordNode(liveGroup, question) ?? liveNode;
+            const area =
+              liveNode?.querySelector('[class*="i-oral-reply_oral-block-view-oral"]') ??
+              liveGroup.querySelector('[class*="i-oral-reply_oral-block-view-oral"]');
+            if (/点击结束|结束录音|停止录音|录音中|完成录音/.test(textOf(area ?? liveNode))) {
+              const retryBtn = this._recordButton(liveNode);
+              if (retryBtn) {
+                if (stopRetries === 1) {
+                  safeClick(retryBtn, win) || jsMouseClick(retryBtn, win);
+                } else {
+                  clickRecordTrigger(retryBtn);
+                }
+              } else if (area) {
+                safeClick(area, win) || jsMouseClick(area, win);
+              }
+            }
+          }
+          return false;
         },
         Math.min(timeout, this._recordTimeout),
         250,
         signal,
       );
+      if (!uploaded) {
+        this.log('  v3 录音停止后等待音频上传超时');
+      }
+      return uploaded;
     } finally {
       disarmVirtualMic(win);
     }
@@ -1827,13 +1898,19 @@ export class PublishAnswerExecutor {
     ).trim();
     const sig = groupSig ?? this._recordGroupSignature(groupEl);
     let liveGroup = this._resolveLiveRecordGroup(groupEl, sig, targetId);
-    const findNodes = (root: Element): Element[] =>
-      [...root.querySelectorAll('[data-question-id]')].filter(
-        (node) => !node.hasAttribute('data-option-value'),
-      );
+    const findNodes = (root: Element): Element[] => topLevelQuestionNodes(root);
     let nodes = findNodes(liveGroup);
     if (!nodes.length) return true;
     if (!targetId) return false;
+    if (nodes.length === 1 && attr(nodes[0], 'data-question-id') === targetId) {
+      try {
+        (nodes[0] as HTMLElement).scrollIntoView?.({ block: 'center', inline: 'nearest' });
+      } catch {
+        // ignore
+      }
+      question.element = nodes[0];
+      return true;
+    }
     let maxAttempts = Math.max(2, nodes.length + 1);
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       if ((signal ?? this.signal)?.aborted) return false;
@@ -1844,10 +1921,27 @@ export class PublishAnswerExecutor {
         (node) => attr(node, 'data-question-id') === targetId,
       );
       if (desired < 0) return false;
-      const visible = nodes
+      if (nodes.length === 1 && desired === 0) {
+        question.element = nodes[0];
+        return true;
+      }
+      let visible = nodes
         .map((node, index) => ({ node, index }))
         .filter(({ node }) => isReallyVisible(node, this.win))
         .map(({ index }) => index);
+      if (!visible.length) {
+        try {
+          (liveGroup as HTMLElement).scrollIntoView?.({ block: 'center', inline: 'nearest' });
+        } catch {
+          // ignore
+        }
+        visible = nodes
+          .map((node, index) => ({ node, index }))
+          .filter(
+            ({ node }) => isReallyVisible(node, this.win) || Boolean(this._recordButton(node)),
+          )
+          .map(({ index }) => index);
+      }
       if (visible.includes(desired)) {
         question.element = nodes[desired];
         return true;
