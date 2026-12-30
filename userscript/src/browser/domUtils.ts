@@ -122,11 +122,13 @@ export function isReallyVisible(el: Element | null | undefined, win?: Window | n
   const resolved = resolveWindow(win ?? el.ownerDocument?.defaultView);
   let node: Element | null = el;
   let depth = 0;
+  let selfDisplay = '';
   while (node && depth <= 3) {
     const style = styleOf(node, resolved);
     if (style) {
       const display = String(style.display ?? '');
       const visibility = String(style.visibility ?? '');
+      if (depth === 0) selfDisplay = display;
       if (display === 'none') return false;
       if (visibility === 'hidden' || visibility === 'collapse') return false;
     }
@@ -136,7 +138,15 @@ export function isReallyVisible(el: Element | null | undefined, win?: Window | n
 
   if (resolved && isLayoutAvailable(resolved)) {
     try {
-      return el.getClientRects().length > 0;
+      if (el.getClientRects().length > 0) return true;
+      // Chromium/Edge 中 `display: contents` 元素自身无盒模型（getClientRects 为空），
+      // 但其子元素正常参与布局渲染，需检查是否存在可见子节点。
+      if (selfDisplay === 'contents') {
+        for (const child of el.children) {
+          if (isReallyVisible(child, resolved)) return true;
+        }
+      }
+      return false;
     } catch {
       return false;
     }
@@ -209,8 +219,12 @@ export function safeClick(el: Element | null | undefined, win?: Window | null): 
     dispatchMouse(el, resolved, type, point);
   }
   try {
-    (el as HTMLElement).click?.();
-    return true;
+    const htmlEl = el as HTMLElement;
+    if (typeof htmlEl.click === 'function') {
+      htmlEl.click();
+      return true;
+    }
+    return dispatchMouse(el, resolved, 'click', point);
   } catch {
     return false;
   }
