@@ -747,12 +747,12 @@ describe('WorkbenchUI', () => {
     expect(shadow.querySelector<HTMLButtonElement>('[data-action="study-select-all"]')!.hidden)
       .toBe(true);
     expect(shadow.querySelector<HTMLElement>('.uph-study-meta-text')!.textContent).toBe(
-      '已选 3 题 · 每题约 10分0秒（自然波动）',
+      '时长较长，将分 2 轮轮播（每段约 7分30秒）（跳过 1 项非必修）',
     );
 
     const primary = shadow.querySelector<HTMLButtonElement>('[data-action="study-start"]')!;
     expect(primary.querySelector('.uph-btn-label')!.textContent).toBe(
-      '开始学习时长（30 分钟 · 3 题）',
+      '开始学习时长（30 分钟 · 2 题）',
     );
     expect(primary.disabled).toBe(false);
     primary.click();
@@ -944,7 +944,7 @@ describe('WorkbenchUI', () => {
     runner.state.selectedIds = ['task-0', 'task-1'];
     runner.emit();
     expect(primary.querySelector('.uph-btn-label')!.textContent).toBe(
-      '开始学习时长（30 分钟 · 2 题）',
+      '开始学习时长（30 分钟 · 1 题）',
     );
     const current = shadow.querySelector<HTMLButtonElement>('[data-action="study-current"]')!;
     expect(current.hidden).toBe(false);
@@ -6264,6 +6264,65 @@ describe('AppRunner · v3 content iframe readiness', () => {
     shadow3.querySelector<HTMLButtonElement>('[data-tab="settings"]')!.click();
     expect(shadow3.querySelector<HTMLSelectElement>('[data-role="tts-preset"]')!.value).toBe('local_kokoro');
     ui3.destroy();
+  });
+
+  it('auto-skips non-compulsory tasks in study mode when mixed, and warns when all selected are non-compulsory (#194)', async () => {
+    const { win, doc } = createWindow(
+      '<!doctype html><html><body></body></html>',
+      'https://ucloud.unipus.cn/app/cmgt/resource-detail/1',
+    );
+    const session = new SessionStore({ autoLoad: false });
+    const tasks = [
+      makeTask({ id: 'task-0', l1_title: '必修一', is_compulsory: true }),
+      makeTask({ id: 'task-1', l1_title: '选修一', is_compulsory: false }),
+      makeTask({ id: 'task-2', l1_title: '必修二', is_compulsory: true }),
+    ];
+    session.setTasks(tasks);
+    session.setSelection(['task-0', 'task-1', 'task-2'], true);
+    const runner = new AppRunner({
+      win,
+      doc,
+      session,
+      tabId: 'tab-study-194',
+      config: makeConfig(),
+      openTaskFn: async () => 'opened',
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+    });
+
+    // 1) 混合勾选：自动跳过非必修 task-1，仅安排必修 task-0 和 task-2
+    const mixed = await runner.startStudy(20, ['task-0', 'task-1', 'task-2']);
+    expect(mixed.ok).toBe(true);
+    expect(runner.snapshot().study?.ids).toEqual(['task-0', 'task-2']);
+    expect(
+      runner.snapshot().logs.some((entry) => entry.message.includes('已自动跳过 1 项非必修任务')),
+    ).toBe(true);
+    runner.stop();
+
+    // 2) 全选非必修：保留可执行，但输出 warning 提醒并在面板预览区提示
+    const electiveOnly = await runner.startStudy(10, ['task-1']);
+    expect(electiveOnly.ok).toBe(true);
+    expect(runner.snapshot().study?.ids).toEqual(['task-1']);
+    expect(
+      runner.snapshot().logs.some(
+        (entry) => entry.level === 'warning' && entry.message.includes('均为非必修'),
+      ),
+    ).toBe(true);
+    runner.stop();
+
+    // UI 预览区全选非必修提醒
+    const previewRunner = new FakeRunner(
+      makeSnapshot({ tasks, selectedIds: ['task-1'] }),
+    );
+    const ui = new WorkbenchUI({ win, doc, runner: previewRunner as unknown as AppRunner });
+    const shadow = doc.getElementById(PANEL_HOST_ID)!.shadowRoot!;
+    shadow.querySelector<HTMLButtonElement>('[data-work-mode="study"]')!.click();
+    expect(shadow.querySelector<HTMLElement>('.uph-study-meta-text')!.textContent).toContain(
+      '均为非必修，平台可能不计入时长',
+    );
+    ui.destroy();
+    runner.dispose();
   });
 
   it('skips already-done tasks when starting batch with mixed done and uncompleted selections', async () => {

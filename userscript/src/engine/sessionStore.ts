@@ -238,6 +238,49 @@ export function buildStudyPlan(options: BuildStudyPlanOptions): StudyPlan {
   };
 }
 
+export interface StudyTaskPartition {
+  /** 实际参与学习时长的任务 ID（按目录顺序；混合勾选时自动剔除非必修项）。 */
+  effectiveIds: string[];
+  /** 自动跳过的非必修任务数量（仅在存在必修项时 > 0）。 */
+  skippedElectiveCount: number;
+  /** 所选任务是否全部为非必修（此时保留执行但提醒用户平台可能不计入时长）。 */
+  allElective: boolean;
+}
+
+/**
+ * 为学习时长模式拆分勾选任务（Issue #194）：
+ * - 混合勾选必修与非必修时，自动过滤非必修项，只挂必修任务；
+ * - 若所选任务全部为非必修，保留原列表并标记 `allElective = true` 供 UI / 日志提醒。
+ */
+export function partitionStudyTasks(
+  tasks: readonly CatalogTask[],
+  selectedIds: readonly string[],
+): StudyTaskPartition {
+  const chosen = new Set(selectedIds.map((value) => String(value)));
+  const matched = tasks.filter((task) => chosen.has(String(task.id)));
+  if (!matched.length) {
+    return {
+      effectiveIds: selectedIds.map((value) => String(value)).filter(Boolean),
+      skippedElectiveCount: 0,
+      allElective: false,
+    };
+  }
+  const compulsory = matched.filter((task) => task.is_compulsory !== false);
+  const elective = matched.filter((task) => task.is_compulsory === false);
+  if (compulsory.length > 0) {
+    return {
+      effectiveIds: compulsory.map((task) => String(task.id)),
+      skippedElectiveCount: elective.length,
+      allElective: false,
+    };
+  }
+  return {
+    effectiveIds: matched.map((task) => String(task.id)),
+    skippedElectiveCount: 0,
+    allElective: elective.length > 0,
+  };
+}
+
 /** 当前正在计时的分段（越界返回 `null`）。 */
 export function studyCurrentSegment(plan: StudyPlan | null | undefined): StudySegment | null {
   if (!plan || !Array.isArray(plan.segments)) return null;

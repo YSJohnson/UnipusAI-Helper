@@ -7,7 +7,11 @@
 ## 未发布
 
 - `[feat]` 学习时长模式新增「挂满后提交」选项：每段停留时长挂满后在当前页面自动作答并提交，提交完成后再推进到下一题（边刷时长边提交）；支持目录批量与「仅挂当前页」，刷新 / 断点续挂可原地续提交且不重复计时或重复提交，默认关闭不影响原有行为
-- `[fix]` 修复文本 / 简答题答案超过平台字数上限时原地卡死：写入前从 `maxlength` 或相邻 `data-count` 字数统计读出上限，超出时按句末截断并记录日志，不再反复输出「填空写入成功 0/N」（`course-v2` 与 `course-v3` 同步）
+- `[fix]` 修复文本 / 简答题答案超过平台字数上限时原地卡死：写入前从 `maxlength` 或相邻 `data-count` 字数统计读出上限，超出时按句末截断并记录日志，不再反复输出「填空写入成功 0/N」（`course-v2` 与 `course-v3` 同步，[#199](https://github.com/YSJohnson/UnipusAI-Helper/pull/199)）
+- `[feat]` 新增本地 OpenAI 兼容 STT / TTS 免 Key 支持，并将语音设置页精简为独立的 `STT 方案` / `TTS 方案` 选择器（云端服务与本地服务分组展示，关闭态自动收起明细项，[#205](https://github.com/YSJohnson/UnipusAI-Helper/pull/205)）
+- `[fix]` 修复 `//` 协议相对音频地址导致词汇跟读「原声下载失败」与转写下载失败的问题（[#202](https://github.com/YSJohnson/UnipusAI-Helper/issues/202)）
+- `[fix]` 修复未配置 TTS 时仍向大模型请求口语写稿/补全的问题：`course-v2` 与 `course-v3` 均在调 AI 前校验 TTS 可用性，未启用时直接返回 `skipped_no_tts`（[#201](https://github.com/YSJohnson/UnipusAI-Helper/issues/201)）
+- `[feat]` 优化学习时长模式非必修处理：混合勾选必修与非必修任务时自动跳过非必修项并在预览区与日志说明；全选均为非必修时提醒平台可能不计入时长（[#194](https://github.com/YSJohnson/UnipusAI-Helper/issues/194)）
 
 ---
 

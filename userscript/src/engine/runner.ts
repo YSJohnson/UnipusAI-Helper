@@ -83,6 +83,7 @@ import type {
 import {
   SessionStore,
   buildStudyPlan,
+  partitionStudyTasks,
   studyCurrentSegment,
   studyHasPendingSubmit,
   studyRemainingSegmentMs,
@@ -1754,15 +1755,14 @@ export class AppRunner {
 
     const rawIds = ids?.length ? ids : state.selectedIds;
     const chosen = new Set(rawIds.map((value) => String(value)));
-    // 保留目录顺序，避免计划按调用方传入的任意顺序切段
-    const queue = state.tasks
-      .filter((task) => chosen.has(String(task.id)))
-      .map((task) => String(task.id));
-    if (!queue.length) {
+    const selectedTasks = state.tasks.filter((task) => chosen.has(String(task.id)));
+    if (!selectedTasks.length) {
       const message = '请先选择至少一项任务';
       this._logger.warn(message);
       return { ok: false, error: message };
     }
+    const partition = partitionStudyTasks(state.tasks, rawIds);
+    const queue = partition.effectiveIds;
     const directoryUrl = this._directoryUrl();
     if (!directoryUrl) {
       const message = '无法定位课程目录地址，请先扫描任务或从目录页开始';
@@ -1788,6 +1788,15 @@ export class AppRunner {
     this._session.startBatch(directoryUrl, plan);
     this._ensureRunOperation();
     this._status = '正在处理';
+    if (partition.skippedElectiveCount > 0) {
+      this._logger.info(
+        `已自动跳过 ${partition.skippedElectiveCount} 项非必修任务（平台仅对必修任务计入学习时长）`,
+      );
+    } else if (partition.allElective) {
+      this._logger.warn(
+        `提醒：所选 ${queue.length} 项任务均为非必修，平台可能不计入学习时长`,
+      );
+    }
     const uniqueCount = new Set(plan.segments.map((segment) => segment.taskId)).size;
     const rounds = uniqueCount ? Math.max(1, Math.round(plan.segments.length / uniqueCount)) : 1;
     const hint =

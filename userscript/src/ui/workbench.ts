@@ -23,7 +23,11 @@ import type {
   SnapshotListener,
 } from '../engine/runner';
 import type { SelectTasksMode } from '../engine/sessionStore';
-import { buildStudyPlan, studyHasPendingSubmit } from '../engine/sessionStore';
+import {
+  buildStudyPlan,
+  partitionStudyTasks,
+  studyHasPendingSubmit,
+} from '../engine/sessionStore';
 import type { PageStructureSnapshot } from '../browser/domSnapshot';
 import type {
   CatalogTask,
@@ -1235,9 +1239,11 @@ export class WorkbenchUI {
         : '先扫描课程目录，再选择要挂时长的题目';
     }
     if (!(minutes > 0)) return '请填写有效的学习时长';
+    const partition = partitionStudyTasks(snapshot.tasks, snapshot.selectedIds);
+    const effective = partition.effectiveIds;
     const plan = buildStudyPlan({
       kind: 'batch',
-      ids: snapshot.selectedIds,
+      ids: effective,
       totalMs: Math.round(minutes * 60_000),
       // 预览用均分（rng 固定），避免每次渲染数字乱跳
       jitterRatio: 0,
@@ -1247,14 +1253,20 @@ export class WorkbenchUI {
     if (!segments) return '请选择要挂时长的题目';
     const unique = new Set(plan.segments.map((segment) => segment.taskId)).size;
     const per = formatStudyChinese(Math.round(plan.totalMs / segments));
-    if (segments > selected) {
+    const skippedNote = partition.skippedElectiveCount
+      ? `（跳过 ${partition.skippedElectiveCount} 项非必修）`
+      : '';
+    if (partition.allElective) {
+      return `提醒：所选 ${effective.length} 题均为非必修，平台可能不计入时长`;
+    }
+    if (segments > effective.length) {
       const rounds = unique ? Math.max(1, Math.round(segments / unique)) : 1;
-      return `时长较长，将分 ${rounds} 轮轮播（每段约 ${per}）`;
+      return `时长较长，将分 ${rounds} 轮轮播（每段约 ${per}）${skippedNote}`;
     }
-    if (segments < selected) {
-      return `题目较多，将均匀抽取 ${unique} 题（每题约 ${per}）`;
+    if (segments < effective.length) {
+      return `题目较多，将均匀抽取 ${unique} 题（每题约 ${per}）${skippedNote}`;
     }
-    return `已选 ${selected} 题 · 每题约 ${per}（自然波动）`;
+    return `已选 ${effective.length} 题${skippedNote} · 每题约 ${per}（自然波动）`;
   }
 
   /** 输入变化时只重算预览文案（不重建列表）。 */
@@ -2153,10 +2165,11 @@ export class WorkbenchUI {
     // 分钟数无效（空 / 0）时禁用主按钮，不再静默回退到旧分钟数
     if (this._studyStart && this._studyStartLabel) {
       if (selected > 0) {
+        const effectiveCount = partitionStudyTasks(snapshot.tasks, snapshot.selectedIds).effectiveIds.length;
         this._studyStartLabel.textContent =
           minutes === null
             ? '开始学习时长'
-            : `开始学习时长（${minutes} 分钟 · ${selected} 题）`;
+            : `开始学习时长（${minutes} 分钟 · ${effectiveCount} 题）`;
         this._studyStart.disabled =
           minutes === null ||
           snapshot.busy ||
