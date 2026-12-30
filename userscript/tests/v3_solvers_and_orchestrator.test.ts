@@ -4516,3 +4516,110 @@ describe('Issue #175 · v3 作用域得分与已提交题组', () => {
     expect(logs.join('\n')).toContain('当前任务题组均已提交');
   });
 });
+
+describe('v3 oral recording stability and TTS fast-fail', () => {
+  it('selects single-question record group despite nested question-id and fails fast before AI when TTS is off', async () => {
+    const single = createWindow(`
+      <div data-ipublish-question-group-type="oral_personal_state_group" id="g-oral-nested">
+        <div data-question-id="r1" data-ipublish-question-type="oral_personal_state">
+          <div class="editor-content">Discuss AI bias.</div>
+          <div data-question-id="r1-inner">nested child</div>
+          <button class="i-record_record-wave-wrapper">record</button>
+        </div>
+      </div>
+    `);
+    const sp = parser(single.win);
+    const sq = sp.parseGroup(groupOf(single.doc, 'g-oral-nested'));
+    expect(sq).toHaveLength(1);
+    const logs: string[] = [];
+    const execWithLog = new PublishAnswerExecutor({
+      win: single.win,
+      ...fakeClock(),
+      log: (m) => logs.push(m),
+      synthesizer: { synthesize: async () => null },
+    });
+    await execWithLog.executeGroup(groupOf(single.doc, 'g-oral-nested'), sq, ['My answer.']);
+    expect(logs.join('\n')).not.toContain('无法切换到目标口语小题');
+
+    // TTS 关闭时无样音自主口语直接快速失败，零 AI 调用
+    const ask = vi.fn(async () => 'Long generated script...');
+    const orchestrator = new TaskOrchestrator({
+      config: config({ tts_engine: 'off' }),
+      win: single.win,
+      aiClient: { enabled: true, ask },
+      answerProvider: null,
+      ...fakeClock(),
+    });
+    const res = await orchestrator.solveV3InDocument({
+      doc: single.doc,
+      win: single.win,
+      scope: new PublishTaskScope({}),
+      autoSubmit: false,
+    });
+    expect(res.outcome).toBe('error');
+    expect(res.reason).toContain('未开启 TTS');
+    expect(ask).not.toHaveBeenCalled();
+  });
+
+  it('clicks img/wrapper trigger instead of inner <svg> when starting and stopping recording', async () => {
+    const { win, doc } = createWindow(`
+      <div data-ipublish-question-group-type="oral_personal_state_group" id="g-oral-svg">
+        <div data-question-id="r-svg" data-ipublish-question-type="oral_personal_state">
+          <div class="editor-content">Talk about engineering ethics.</div>
+          <div class="i-oral-reply_oral-block-view-oral">
+            <span class="i-record_record-wave-wrapper" id="wave-wrap">
+              <svg id="wave-svg"></svg>
+              <img id="wave-img" src="data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=" />
+            </span>
+            <div class="text-record">点击开始</div>
+          </div>
+        </div>
+      </div>
+    `);
+    const mic = {
+      armed: false,
+      calls: 0,
+      dur: 0,
+      srcDur: 0,
+      pad: 0,
+      maxDur: 0,
+      rolePlayQueue: [],
+      loadAudioBytes: async () => ({ ok: true, dur: 1.5, srcDur: 1 }),
+      arm(flag: boolean) {
+        mic.armed = flag;
+        return { armed: flag, hasBuffer: true, calls: mic.calls, dur: mic.dur, srcDur: mic.srcDur, pad: 0, maxDur: 0, queued: 0 };
+      },
+      ctxOf: () => ({ decodeAudioData: () => null }),
+      pushRolePlayBuffers: () => undefined,
+      clearRolePlayQueue: () => undefined,
+      getState: () => ({ armed: mic.armed, hasBuffer: true, calls: mic.calls, dur: mic.dur, srcDur: mic.srcDur, pad: 0, maxDur: 0, queued: 0 }),
+    };
+    (win as unknown as { __ucRec: typeof mic }).__ucRec = mic;
+
+    let stage: 'idle' | 'recording' | 'uploaded' = 'idle';
+    const wrap = doc.getElementById('wave-wrap')!;
+    wrap.addEventListener('click', () => {
+      if (stage === 'idle') {
+        stage = 'recording';
+        mic.calls += 1;
+        doc.querySelector('.text-record')!.textContent = '点击结束';
+      } else if (stage === 'recording') {
+        stage = 'uploaded';
+        const audio = doc.createElement('audio');
+        audio.setAttribute('src', 'https://cdn.example/uploaded-oral.mp3');
+        doc.getElementById('g-oral-svg')!.appendChild(audio);
+      }
+    });
+
+    const sp = parser(win);
+    const questions = sp.parseGroup(groupOf(doc, 'g-oral-svg'));
+    const exec = new PublishAnswerExecutor({
+      win,
+      ...fakeClock(),
+      synthesizer: { enabled: true, synthesize: async () => new ArrayBuffer(16) },
+    });
+    const ok = await exec.executeGroup(groupOf(doc, 'g-oral-svg'), questions, ['Ethics matter in engineering.']);
+    expect(ok).toBe(true);
+    expect(stage).toBe('uploaded');
+  });
+});

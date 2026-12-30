@@ -817,6 +817,22 @@ export class SpeechSynthesizer {
     return this.cache.size;
   }
 
+  get enabled(): boolean {
+    const engine = String(this._config.tts_engine ?? 'off');
+    if (engine === 'custom') {
+      return Boolean(String(this._config.tts_custom_url ?? '').trim());
+    }
+    if (engine === 'openai' || engine === 'local') {
+      const base = baseUrlOf(this._config.tts_base_url);
+      if (!base) return false;
+      if (engine === 'openai' && !isLocalSpeechUrl(base)) {
+        return Boolean(String(this._config.tts_api_key ?? '').trim());
+      }
+      return true;
+    }
+    return false;
+  }
+
   clearCache(): void {
     this.cache.clear();
   }

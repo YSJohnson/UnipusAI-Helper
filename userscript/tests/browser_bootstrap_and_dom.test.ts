@@ -1472,3 +1472,31 @@ describe('elementText media fallback stripping (#123)', () => {
     expect(elementText(mixed).trim()).toBe('Hello world');
   });
 });
+
+describe('installVirtualMicHook Edge compatibility', () => {
+  it('reports virtual audioinput and granted microphone permission when armed', async () => {
+    const { win } = createWindow('<div>mic</div>');
+    const nav = win.navigator as unknown as {
+      mediaDevices?: { enumerateDevices?: () => Promise<MediaDeviceInfo[]> };
+      permissions?: { query?: (desc: PermissionDescriptor) => Promise<PermissionStatus> };
+    };
+    nav.mediaDevices = {
+      enumerateDevices: async () => [],
+    };
+    nav.permissions = {
+      query: async () => ({ name: 'microphone', state: 'denied' } as PermissionStatus),
+    };
+    const mic = installVirtualMicHook(win);
+    expect(mic).not.toBeNull();
+    // 未武装时保持原行为
+    expect(await nav.mediaDevices.enumerateDevices!()).toEqual([]);
+    expect((await nav.permissions.query!({ name: 'microphone' } as PermissionDescriptor)).state).toBe('denied');
+    // 武装后提供虚拟 audioinput 与 granted 权限
+    mic!.arm(true);
+    const devices = await nav.mediaDevices.enumerateDevices!();
+    expect(devices.some((d) => d.kind === 'audioinput')).toBe(true);
+    const perm = await nav.permissions.query!({ name: 'microphone' } as PermissionDescriptor);
+    expect(perm.state).toBe('granted');
+    mic!.arm(false);
+  });
+});

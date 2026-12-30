@@ -651,6 +651,16 @@ export function installVirtualMicHook(win?: Window | null): VirtualMicController
     }
     try {
       mediaDevices[name] = impl;
+      if (mediaDevices[name] === impl) return;
+    } catch {
+      // ignore
+    }
+    try {
+      Object.defineProperty(mediaDevices, name, {
+        configurable: true,
+        writable: true,
+        value: impl,
+      });
     } catch {
       // ignore
     }
@@ -775,7 +785,25 @@ export function installVirtualMicHook(win?: Window | null): VirtualMicController
       source.buffer = buffer;
       const destination = ctx.createMediaStreamDestination();
       source.connect(destination);
-      source.start();
+      let sourceStarted = false;
+      const startSource = (): void => {
+        if (sourceStarted) return;
+        sourceStarted = true;
+        try {
+          source.start();
+        } catch {
+          // ignore
+        }
+      };
+      if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+        try {
+          void ctx.resume().then(startSource, startSource);
+        } catch {
+          startSource();
+        }
+      } else {
+        startSource();
+      }
       api.calls += 1;
       api.dur = buffer.duration;
       return destination.stream;
@@ -914,6 +942,171 @@ export function installVirtualMicHook(win?: Window | null): VirtualMicController
     'getDisplayMedia',
     getDisplayMedia as typeof navigator.mediaDevices.getDisplayMedia,
   );
+
+  // 兼容通过 MediaDevices.prototype.getUserMedia 调用的录音 SDK
+  try {
+    const mdProto = (page as unknown as { MediaDevices?: { prototype?: MediaDevices } })
+      .MediaDevices?.prototype;
+    if (mdProto && typeof mdProto.getUserMedia === 'function') {
+      const protoNative = mdProto.getUserMedia;
+      const protoHook = function protoGetUserMedia(
+        this: MediaDevices,
+        ...args: unknown[]
+      ): Promise<MediaStream> {
+        if (api.armed && (api.buf || api.rolePlayQueue.length > 0)) {
+          try {
+            return PagePromise.resolve(api.stream());
+          } catch (error) {
+            return PagePromise.reject(error);
+          }
+        }
+        return (protoNative as (...rest: unknown[]) => Promise<MediaStream>).apply(this, args);
+      };
+      try {
+        Object.defineProperty(mdProto, 'getUserMedia', {
+          configurable: true,
+          writable: true,
+          value: protoHook,
+        });
+      } catch {
+        // ignore
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  // 兼容旧版回调式 navigator.getUserMedia / webkitGetUserMedia
+  for (const legacyName of ['getUserMedia', 'webkitGetUserMedia'] as const) {
+    try {
+      const navRecord = nav as unknown as Record<string, unknown>;
+      const nativeLegacy =
+        typeof navRecord[legacyName] === 'function'
+          ? (navRecord[legacyName] as (...a: unknown[]) => unknown).bind(nav)
+          : null;
+      const legacyImpl = function legacyGetUserMedia(
+        constraints: unknown,
+        onSuccess?: (stream: MediaStream) => void,
+        onError?: (err: unknown) => void,
+      ): void {
+        if (api.armed && (api.buf || api.rolePlayQueue.length > 0)) {
+          try {
+            onSuccess?.(api.stream());
+          } catch (error) {
+            onError?.(error);
+          }
+          return;
+        }
+        if (nativeLegacy) {
+          nativeLegacy(constraints, onSuccess, onError);
+          return;
+        }
+        onError?.(new Error(`${legacyName} is not available`));
+      };
+      Object.defineProperty(navRecord, legacyName, {
+        configurable: true,
+        writable: true,
+        value: legacyImpl,
+      });
+    } catch {
+      // ignore
+    }
+  }
+
+  // 武装虚拟麦期间，确保 enumerateDevices 至少报告一个可用 audioinput（防止无物理麦时页面直接拦截录音）
+  try {
+    const nativeEnumerate =
+      typeof mediaDevices.enumerateDevices === 'function'
+        ? mediaDevices.enumerateDevices.bind(mediaDevices)
+        : null;
+    const virtualAudioInput = {
+      deviceId: 'default',
+      kind: 'audioinput' as MediaDeviceKind,
+      label: 'Virtual Microphone',
+      groupId: 'unipus-virtual-mic',
+      toJSON() {
+        return {
+          deviceId: 'default',
+          kind: 'audioinput',
+          label: 'Virtual Microphone',
+          groupId: 'unipus-virtual-mic',
+        };
+      },
+    };
+    const enumerateDevices = function enumerateDevices(): Promise<MediaDeviceInfo[]> {
+      if (!api.armed) {
+        return nativeEnumerate ? nativeEnumerate() : PagePromise.resolve([]);
+      }
+      const ensureMic = (list: MediaDeviceInfo[]): MediaDeviceInfo[] => {
+        const hasAudioInput = Array.isArray(list) && list.some((d) => d?.kind === 'audioinput');
+        return hasAudioInput ? list : [...(Array.isArray(list) ? list : []), virtualAudioInput];
+      };
+      if (!nativeEnumerate) return PagePromise.resolve([virtualAudioInput]);
+      try {
+        return nativeEnumerate().then(ensureMic, () => [virtualAudioInput]);
+      } catch {
+        return PagePromise.resolve([virtualAudioInput]);
+      }
+    };
+    Object.defineProperty(mediaDevices, 'enumerateDevices', {
+      configurable: true,
+      writable: true,
+      value: enumerateDevices,
+    });
+  } catch {
+    // ignore
+  }
+
+  // 武装虚拟麦期间，permissions.query({ name: 'microphone' }) 直接返回 granted，避免页面前置拒绝
+  try {
+    const perms = (nav as Navigator & { permissions?: Permissions }).permissions;
+    if (perms && typeof perms.query === 'function') {
+      const nativeQuery = perms.query.bind(perms);
+      const queryImpl = function permissionsQuery(
+        descriptor: PermissionDescriptor,
+      ): Promise<PermissionStatus> {
+        if (api.armed && descriptor && String(descriptor.name) === 'microphone') {
+          const fakeStatus = {
+            name: 'microphone',
+            state: 'granted',
+            onchange: null,
+            addEventListener() {},
+            removeEventListener() {},
+            dispatchEvent() {
+              return false;
+            },
+          } as unknown as PermissionStatus;
+          return PagePromise.resolve(fakeStatus);
+        }
+        return nativeQuery(descriptor);
+      };
+      Object.defineProperty(perms, 'query', {
+        configurable: true,
+        writable: true,
+        value: queryImpl,
+      });
+    }
+  } catch {
+    // ignore
+  }
+
+  // 在任意真实用户手势时提前唤醒挂起的 AudioContext，避免自动录音输出静音
+  try {
+    const resumeOnGesture = (): void => {
+      try {
+        if (api.ctx && api.ctx.state === 'suspended') {
+          void api.ctx.resume();
+        }
+      } catch {
+        // ignore
+      }
+    };
+    for (const evt of ['pointerdown', 'click', 'keydown'] as const) {
+      page.addEventListener?.(evt, resumeOnGesture, { capture: true, passive: true });
+    }
+  } catch {
+    // ignore
+  }
 
   page.__ucRec = api;
   return api;

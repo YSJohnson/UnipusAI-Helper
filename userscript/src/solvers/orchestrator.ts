@@ -141,6 +141,7 @@ export interface TranscriberLike {
 }
 
 export interface SynthesizerLike {
+  readonly enabled?: boolean;
   synthesize(text: string, options?: { voice?: string; model?: string }): Promise<ArrayBuffer | null>;
 }
 
@@ -3255,6 +3256,48 @@ export class TaskOrchestrator {
           const needsScript =
             !vocabNoRecord &&
             questions.some((question) => question.needs_speech_script === true);
+          const hasUploadedRecording = (question: PublishQuestion): boolean => {
+            const node = question.element as Element | null | undefined;
+            if (!node) return false;
+            const samples = new Set(question.sample_audio ?? []);
+            for (const audio of node.querySelectorAll('audio[src]')) {
+              if (
+                audio.closest(
+                  '[class*="answer_sample-audio-wrapper"], [class*="sample-audio"], ' +
+                    '[class*="q-oral-vocabulary-content_media"], [data-lexical-node-type="insert-audio"]',
+                )
+              ) {
+                continue;
+              }
+              const src = String(audio.getAttribute('src') ?? '').trim();
+              if (/^https?:\/\//i.test(src) && !samples.has(src)) return true;
+            }
+            return false;
+          };
+          const ttsDisabled =
+            !this._customV3Executor &&
+            (!this.synthesizer || this.synthesizer.enabled === false);
+          const confirmedNeedsTts =
+            !vocabNoRecord &&
+            questions.some(
+              (question) =>
+                !hasUploadedRecording(question) &&
+                question.needs_speech_script === true &&
+                question.speaking_intent !== 'unknown' &&
+                (question.speaking_intent === 'answer' || !question.sample_audio?.length),
+            );
+          if (confirmedNeedsTts && ttsDisabled) {
+            this._log(
+              '当前口语题缺少样音且未开启 TTS 语音合成，跳过 AI 写稿并保留未完成（请在配置中开启 TTS 或设置跳过录音题）',
+              'warning',
+            );
+            return {
+              outcome: 'error',
+              reason: '未开启 TTS，无法合成口语音频',
+              groups: groupsProcessed,
+              rejected: sawRejected,
+            };
+          }
           if (needsScript && !this._aiEnabled()) {
             this._log('主观口语题需要 AI 写稿，但未配置 AI 接口，跳过该任务', 'warning');
             return { outcome: 'skipped_no_ai', groups: groupsProcessed, rejected: sawRejected };
@@ -3308,6 +3351,27 @@ export class TaskOrchestrator {
               this._processedGroups.add(key);
               continue;
             }
+          }
+          if (
+            !vocabNoRecord &&
+            ttsDisabled &&
+            questions.some(
+              (question) =>
+                !hasUploadedRecording(question) &&
+                (question.speaking_intent === 'answer' ||
+                  (question.needs_speech_script === true && !question.sample_audio?.length)),
+            )
+          ) {
+            this._log(
+              '当前口语题缺少样音且未开启 TTS 语音合成，保留未完成（请在配置中开启 TTS 或设置跳过录音题）',
+              'warning',
+            );
+            return {
+              outcome: 'error',
+              reason: '未开启 TTS，无法合成口语音频',
+              groups: groupsProcessed,
+              rejected: sawRejected,
+            };
           }
         } else if (!answers.length) {
           if (!this._aiEnabled()) {
