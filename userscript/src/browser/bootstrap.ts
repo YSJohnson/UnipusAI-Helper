@@ -11,7 +11,7 @@
  */
 
 import { getPageWindow } from '../core/gm';
-import { isReallyVisible, resolveWindow, type AnyWindow } from './domUtils';
+import { isReallyVisible, resolveWindow, safeClick, type AnyWindow } from './domUtils';
 import { elementText } from './domUtils';
 
 // --------------------------------------------------------------------------- //
@@ -1134,27 +1134,68 @@ function clickIfVisible(el: Element, win: Window | null): boolean {
   }
 }
 
+function isRulesPopupText(text: string): boolean {
+  if (text.includes('单元学习规则')) return true;
+  return text.includes('是否必修') && text.includes('过关条件');
+}
+
+function findRulesPopupButton(scope: ParentNode, win: Window | null): Element | null {
+  const isCandidate = (el: Element): boolean => {
+    if (!isReallyVisible(el, win)) return false;
+    if ((el as HTMLButtonElement).disabled) return false;
+    return RULE_POPUP_LABELS.has(compactText(el));
+  };
+  const primary = [...scope.querySelectorAll('button, [role="button"], [class*="btn" i], a')].filter(
+    isCandidate,
+  );
+  if (primary.length) return primary[0];
+  const fallback = [...scope.querySelectorAll('span, div')].filter(isCandidate);
+  // 取最深层节点（不包含其他命中子节点），确保点击事件向上冒泡触发外层容器监听
+  return (
+    fallback.find((el) => !fallback.some((other) => other !== el && el.contains(other))) ??
+    fallback[0] ??
+    null
+  );
+}
+
 function dismissRulesPopup(doc: Document, win: Window | null): number {
-  let clicked = 0;
   const modals = doc.querySelectorAll(
-    '.ipublish-modal, [role="dialog"], [class*="modal"], [class*="dialog"]',
+    '.ipublish-modal, [role="dialog"], [class*="modal" i], [class*="dialog" i], [class*="popup" i], [class*="rule" i]',
   );
   for (const modal of modals) {
     if (!isReallyVisible(modal, win)) continue;
-    if (!compactText(modal).includes('单元学习规则')) continue;
-    const buttons = modal.querySelectorAll(
-      'button, [role="button"], [class*="btn"], a, span, div',
-    );
-    for (const button of buttons) {
-      if (!isReallyVisible(button, win)) continue;
-      if ((button as HTMLButtonElement).disabled) continue;
-      if (!RULE_POPUP_LABELS.has(compactText(button))) continue;
-      if (clickIfVisible(button, win)) clicked += 1;
-      break;
+    if (!isRulesPopupText(compactText(modal))) continue;
+    const button = findRulesPopupButton(modal, win);
+    if (button && (safeClick(button, win) || clickIfVisible(button, win))) {
+      return 1;
     }
-    if (clicked) break;
   }
-  return clicked;
+  // 兜底：部分版本「本单元学习规则」弹窗类名不含 modal/dialog（或带随机哈希），按「我知道了」向上核对容器文案
+  const knowLabels = new Set(['我知道了', '知道了']);
+  const knowCandidates = [
+    ...doc.querySelectorAll('button, [role="button"], [class*="btn" i], a, span, div'),
+  ].filter(
+    (el) =>
+      isReallyVisible(el, win) &&
+      !(el as HTMLButtonElement).disabled &&
+      knowLabels.has(compactText(el)),
+  );
+  for (const candidate of knowCandidates) {
+    if (knowCandidates.some((other) => other !== candidate && candidate.contains(other))) {
+      continue;
+    }
+    let ancestor: Element | null = candidate.parentElement;
+    while (ancestor && ancestor !== doc.documentElement) {
+      if (isReallyVisible(ancestor, win) && isRulesPopupText(compactText(ancestor))) {
+        if (safeClick(candidate, win) || clickIfVisible(candidate, win)) {
+          return 1;
+        }
+        break;
+      }
+      ancestor = ancestor.parentElement;
+    }
+  }
+  return 0;
 }
 
 /**
