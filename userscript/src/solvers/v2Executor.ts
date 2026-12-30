@@ -929,6 +929,29 @@ export class V2AnswerExecutor {
     return out;
   }
 
+  /**
+   * 读取下拉触发器当前已选中的图片列表：
+   * `.scoop-select-wrapper` 内部带有 `visibility: hidden` 的测宽占位层（含全部候选 `<img>`），
+   * 且弹层 `.ant-dropdown` 也可能挂载在 wrapper 内部；必须优先限定在 `.user-answer-text` /
+   * `.ant-select-selection-item` 内读取，否则 `beforeImgs` 会被全部候选图污染导致误判。
+   */
+  private _triggerImageSrcList(trigger: Element): string[] {
+    const selection = trigger.querySelector('.user-answer-text, .ant-select-selection-item');
+    if (selection) return this._imageSrcList(selection);
+    const out: string[] = [];
+    for (const img of trigger.querySelectorAll('img')) {
+      if (img.closest('.ant-dropdown, .ant-select-dropdown, [role="listbox"], [role="menu"]')) {
+        continue;
+      }
+      if (!isReallyVisible(img, this.win)) continue;
+      const src = this._normalizeImageSrc(
+        img.getAttribute('src') || (img as HTMLImageElement).currentSrc || (img as HTMLImageElement).src || '',
+      );
+      if (src && !out.includes(src)) out.push(src);
+    }
+    return out;
+  }
+
   private _isMediaOptionNode(option: Element): boolean {
     if (textOf(option)) return false;
     if (option.querySelector('img, svg, canvas')) return true;
@@ -1117,7 +1140,7 @@ export class V2AnswerExecutor {
         return false;
       }
 
-      const beforeImgs = this._imageSrcList(trigger);
+      const beforeImgs = this._triggerImageSrcList(trigger);
       const beforePopups = new Set(this._visibleDropdownPopups(trigger.ownerDocument, trigger));
       const clickTarget = this._dropdownClickTarget(trigger);
       safeClick(clickTarget, this.win);
@@ -1315,7 +1338,7 @@ export class V2AnswerExecutor {
         if (!optionText && normalizedChoice && normalizedText === normalizedChoice) {
           return true;
         }
-        const afterImgs = this._imageSrcList(trigger);
+        const afterImgs = this._triggerImageSrcList(trigger);
         const popupClosed =
           !context.popup.isConnected ||
           context.popup.classList.contains('ant-dropdown-hidden') ||
@@ -1377,7 +1400,7 @@ export class V2AnswerExecutor {
       if (signal?.aborted) return false;
       const text = this._selectedText(trigger);
       if (text && !this._isDropdownPlaceholder(text)) return true;
-      const afterImgs = this._imageSrcList(trigger);
+      const afterImgs = this._triggerImageSrcList(trigger);
       if (this._hasImagesChanged(beforeImgs, afterImgs)) return true;
       if (
         beforeText &&
