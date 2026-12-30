@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/YSJohnson/UnipusAI-Helper/releases"><img alt="Userscript" src="https://img.shields.io/badge/userscript-v1.0.0--rc.1-007AFF"></a>
+  <a href="https://github.com/YSJohnson/UnipusAI-Helper/releases"><img alt="Userscript" src="https://img.shields.io/badge/userscript-v1.0.0--rc.2-007AFF"></a>
   <a href="https://github.com/YSJohnson/UnipusAI-Helper/blob/main/LICENSE"><img alt="License" src="https://img.shields.io/badge/license-AGPLv3-blue.svg"></a>
   <img alt="Release 下载量" src="https://img.shields.io/github/downloads/YSJohnson/UnipusAI-Helper/total?label=Release%20%E4%B8%8B%E8%BD%BD%E9%87%8F&color=brightgreen">
   <img alt="jsDelivr 加载量" src="https://img.shields.io/jsdelivr/gh/hy/YSJohnson/UnipusAI-Helper?label=jsDelivr%20%E5%8A%A0%E8%BD%BD%E9%87%8F&color=blue">
@@ -41,8 +41,8 @@
 
 - **双代播放器适配**：覆盖旧版 `course-v2` 与新版 `course-v3`（跨域 iframe），自动感知 SPA 路由切换。
 - **官方答案优先 + AI 兜底**：客观题直取官方答案并按天缓存；主观题与未命中题交由 OpenAI 兼容模型作答，内置多家服务商预设与模型拉取。
-- **纯浏览器虚拟麦克风**：跟读、配音与角色扮演直接注入教材原声；配合在线 STT / TTS 处理听力转写与开放口语，无需虚拟声卡。
-- **自动作答与学习时长**：支持目录扫描、批量断点续跑、目标正确率控分、限流自动停跑，以及独立的学习时长挂机模式。
+- **纯浏览器虚拟麦克风**：跟读、配音与角色扮演直接注入教材原声；支持云端及本地 OpenAI 兼容（免 Key）STT / TTS 处理听力转写与开放口语，无需虚拟声卡。
+- **自动作答与学习时长**：支持目录扫描、批量断点续跑、目标正确率控分、限流自动停跑，以及学习时长模式（支持挂满后自动作答提交）。
 - **原生悬浮工作台**：Shadow DOM 样式隔离，支持浅 / 深色主题、位置记忆，以及一键导出脱敏日志与页面结构快照。
 
 ---
@@ -99,7 +99,7 @@ Edge / Chrome 首次使用需打开 `edge://extensions/`（或 `chrome://extensi
 大模型用于做主观题/开启了AI兜底的选项 建议填写
 
 - **主观题 / AI 兜底**：切到工作台 **「设置」** 页 → 在 **「选择提供商」** 中选用预设（或保持自定义 OpenAI 兼容接口）→ 填写 **接口地址**、**API Key** 与 **模型名称**（也可点击 **「拉取模型清单」** 直接选择）→ 点击 **「测试接口」** 确认连通 → 点击 **「保存配置」**。
-- **按需扩展**：带图题可在「更多模型参数」中开启 **「题目截图答题」** 并搭配多模态模型；听力转写与无样音自由口语可在 **「语音识别与合成 (STT / TTS)」** 中配置在线接口。
+- **按需扩展**：带图题可在「更多模型参数」中开启 **「题目截图答题」** 并搭配多模态模型；听力转写与无样音自由口语可在 **「语音识别与合成 (STT / TTS)」** 中按独立 `STT 方案` / `TTS 方案` 配置云端或本地 OpenAI 兼容（免 Key）接口。
 
 ### 2. 进入课程目录页并扫描任务
 
@@ -136,7 +136,8 @@ Edge / Chrome 首次使用需打开 `edge://extensions/`（或 `chrome://extensi
 
 1. 在工作台 **「任务」** 页顶部将工作模式从 **「自动作答」** 切换为 **「学习时长」**。
 2. 选择预设时长或输入自定义分钟数：在目录页扫描勾选题目后点击 **「开始学习时长」** 可自动分段轮播挂机；已打开具体题目页时也可直接点击 **「仅挂当前页」**。
-3. 运行中支持自动静音播放、**「跳过本题」** 动态重分摊剩余时长、随时停止与断点续挂。
+3. 勾选 **「挂满后提交」** 可在每段时长挂满后于当前页自动作答并提交，完成后再切下一题（支持目录批量、仅挂当前页及断点续提交）；混合勾选必修与非必修任务时会自动跳过非必修项，全选均为非必修时会给出提醒。
+4. 运行中支持自动静音播放、**「跳过本题」** 动态重分摊剩余时长、随时停止与断点续挂。
 
 <details>
 <summary>展开查看常用设置项与扩展菜单说明</summary>
@@ -152,7 +153,7 @@ Edge / Chrome 首次使用需打开 `edge://extensions/`（或 `chrome://extensi
 | **跳过录音模式** | 关闭 | 可选 `仅跟读`（跳过跟读/配音/角色扮演，保留自由口语）或 `全部录音` |
 | **目标正确率** | `100` | 可填单值（如 `85`）或区间（如 `80-90`），按题组配额控分并自动联动放宽重做阈值 |
 | **重做阈值与视频倍速** | `80` / `70` / `2` | 折叠项：普通题与录音题低于达标分自动重做，视频播放倍速支持 `0.25–4` |
-| **语音识别与合成 (STT / TTS)** | 关闭 | 折叠项：内置腾讯云 ASR、硅基流动、OpenAI、Groq 等预设，用于听力转写与无样音口语 |
+| **语音识别与合成 (STT / TTS)** | 关闭 | 折叠项：支持独立选择 `STT 方案` / `TTS 方案`，内置云端服务（腾讯云 ASR、硅基流动、OpenAI、Groq 等）与本地 OpenAI 兼容免 Key 服务 |
 | **调试与配置导入导出** | — | 折叠项：支持调试日志、JSON 配置导入/导出、恢复默认；「设置」页顶部支持切换深色模式 |
 
 #### 脚本管理器扩展菜单
@@ -186,7 +187,7 @@ Edge / Chrome 首次使用需打开 `edge://extensions/`（或 `chrome://extensi
 - **不想配大模型 API，或想纯 AI 作答？**
   官方答案接口默认开启并覆盖多数客观题，留空 API 即可使用（遇到主观题自动跳过）；想纯 AI 作答在设置中关闭「官方答案接口」即可。
 - **听力转写与无样音口语怎么处理？**
-  自带原声的跟读、配音与角色扮演无需配置；听力转写与自由 / 限时口语需在「设置 → 进阶选项」配置在线 STT / TTS 接口，未配置时自动跳过。
+  自带原声的跟读、配音与角色扮演无需配置；听力转写与自由 / 限时口语需在「设置 → 语音识别与合成 (STT / TTS)」选择云端或本地免 Key 接口，未配置时自动跳过且不消耗大模型调用。
 - **如何控分、跳过录音，以及遇到提交限流怎么办？**
   在设置中调整 `target_accuracy`（如 `85` 或 `80-90`）与 `skip_record_mode`（`follow_aloud` / `all`）。触发平台限流（`600001` / `600002`）时脚本会自动停跑并保留勾选，稍后重新点击继续即可。
 - **遇到未适配题型或作答异常如何反馈？**
@@ -194,15 +195,14 @@ Edge / Chrome 首次使用需打开 `edge://extensions/`（或 `chrome://extensi
 
 ---
 
-## 最新更新 · v1.0.0-rc.1
+## 最新更新 · v1.0.0-rc.2
 
-很高兴向大家宣布，**UnipusAI-Helper userscript版今天正式发布 `v1.0.0-rc.1`**！经过十余个早期版本的持续迭代与社区反馈，userscript版已正式成为项目唯一主线，原 Python 桌面版同步转入维护模式。欢迎升级体验并反馈细节问题，一起把 `v1.0.0` 正式版打磨完善。
+扩展学习时长与本地语音能力，新增可读版构建产物，并集中修复 `course-v2` / `course-v3` 的口语录音、单元测试、题型解析与弹窗交互问题。完整历史见 [CHANGELOG.md](https://github.com/YSJohnson/UnipusAI-Helper/blob/main/CHANGELOG.md)。
 
-完整历史见 [CHANGELOG.md](https://github.com/YSJohnson/UnipusAI-Helper/blob/main/CHANGELOG.md)
-- `[feat]` 适配 `course-v2` 限时自主口语题，支持识别录音时限与自动启停录音
-- `[fix]` 修复开放口语题复读题干并反复重录的问题，按指令区分跟读与自主回答并复核低分录音（[#180](https://github.com/YSJohnson/UnipusAI-Helper/issues/180)）
-- `[fix]` 适配角色扮演题的录音图标点击与整页自动提交
-- `[fix]` 识别平台提交限流回执（`600001` / `600002`），触发时停止批量任务并保留剩余勾选（[#181](https://github.com/YSJohnson/UnipusAI-Helper/issues/181)）
+- `[feat]` 学习时长模式新增「挂满后提交」，混合勾选时自动跳过非必修项并对全选非必修给出提醒（[PR #187](https://github.com/YSJohnson/UnipusAI-Helper/pull/187)、[#194](https://github.com/YSJohnson/UnipusAI-Helper/issues/194)）
+- `[feat]` 新增本地 OpenAI 兼容 STT / TTS 免 Key 支持，并将语音设置页优化为独立的 `STT 方案` / `TTS 方案` 选择器（[PR #205](https://github.com/YSJohnson/UnipusAI-Helper/pull/205)）
+- `[fix]` 集中修复 `course-v3` 单元测试跨 frame 确认与轮播补答、填空/富文本/连线与懒加载恢复、虚拟麦克风兼容与口语录音停录，以及规则弹窗关闭（[PR #207](https://github.com/YSJohnson/UnipusAI-Helper/pull/207)–[#210](https://github.com/YSJohnson/UnipusAI-Helper/pull/210)）
+- `[fix]` 修复文本超平台字数上限卡死、协议相对音频下载失败、未配置 TTS 误调 AI、口语异步切题失败及 `course-v2` 讨论题 / 共享材料 / 混合页视频等待等问题（[PR #199](https://github.com/YSJohnson/UnipusAI-Helper/pull/199)、[#202](https://github.com/YSJohnson/UnipusAI-Helper/issues/202)、[#201](https://github.com/YSJohnson/UnipusAI-Helper/issues/201)、[#193](https://github.com/YSJohnson/UnipusAI-Helper/issues/193)、[#125](https://github.com/YSJohnson/UnipusAI-Helper/issues/125)、[PR #184](https://github.com/YSJohnson/UnipusAI-Helper/pull/184)）
 
 ---
 
@@ -287,6 +287,8 @@ bash scripts/UnipusAI-Helper.command
 如果这个项目对你有帮助，欢迎点个 Star 支持一下！这对我非常重要！
 
 [![Star History Chart](https://api.star-history.com/svg?repos=YSJohnson/UnipusAI-Helper&type=Date)](https://www.star-history.com/#YSJohnson/UnipusAI-Helper&Date)
+
+![访问量](https://api.visitorbadge.io/api/visitors?path=YSJohnson%2FUnipusAI-Helper&label=%E8%AE%BF%E9%97%AE%E9%87%8F&countColor=%23007AFF&style=flat)
 
 ---
 
