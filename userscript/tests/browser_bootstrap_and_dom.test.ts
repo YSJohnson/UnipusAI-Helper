@@ -867,10 +867,12 @@ describe('dom utilities', () => {
           <textarea id="counted"></textarea>
         </div>
       </div></div>
-      <textarea id="plain"></textarea>
+      <div data-count="0/600"><div><div><textarea id="deep-counted"></textarea></div></div></div>
+      <div class="sibling-wrap"><div data-count="0/200"></div><textarea id="plain"></textarea></div>
     `);
     expect(textAnswerMaxLength(doc.getElementById('declared') as HTMLTextAreaElement)).toBe(300);
     expect(textAnswerMaxLength(doc.getElementById('counted') as HTMLTextAreaElement)).toBe(1000);
+    expect(textAnswerMaxLength(doc.getElementById('deep-counted') as HTMLTextAreaElement)).toBe(600);
     expect(textAnswerMaxLength(doc.getElementById('plain') as HTMLTextAreaElement)).toBe(0);
     expect(textAnswerMaxLength(null)).toBe(0);
   });

@@ -389,10 +389,10 @@ export function textAnswerMaxLength(
   const declared = Number(el.maxLength);
   if (Number.isFinite(declared) && declared > 0) return declared;
   let node: Element | null = el.parentElement;
-  for (let depth = 0; node && depth < 3; depth += 1) {
-    for (const counter of node.querySelectorAll('[data-count]')) {
-      if (!counter.contains(el)) continue;
-      const match = /(\d+)\s*\/\s*(\d+)/.exec(counter.getAttribute('data-count') ?? '');
+  for (let depth = 0; node && depth < 4; depth += 1) {
+    const raw = node.getAttribute('data-count');
+    if (raw) {
+      const match = /(\d+)\s*\/\s*(\d+)/.exec(raw);
       if (match) return Number(match[2]);
     }
     node = node.parentElement;
