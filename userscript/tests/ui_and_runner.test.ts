@@ -5836,6 +5836,8 @@ describe('AppRunner · v3 content iframe readiness', () => {
     const sttPreset = shadow.querySelector<HTMLSelectElement>('[data-role="stt-preset"]')!;
     expect([...sttPreset.options].map((option) => option.value)).toEqual([
       '',
+      'local_whisper',
+      'local_whisper_cpp',
       'cloud_tencent',
       'cloud_siliconflow',
       'cloud_openai',
@@ -5865,6 +5867,9 @@ describe('AppRunner · v3 content iframe readiness', () => {
     const ttsPreset = shadow.querySelector<HTMLSelectElement>('[data-role="tts-preset"]')!;
     expect([...ttsPreset.options].map((option) => option.value)).toEqual([
       '',
+      'local_kokoro',
+      'local_openai',
+      'local_custom',
       'cloud_siliconflow',
       'cloud_openai',
       'cloud_custom',
@@ -6137,6 +6142,115 @@ describe('AppRunner · v3 content iframe readiness', () => {
     expect(cfg.stt_api_key).toBe('');
     expect(cfg.tts_api_key).toBe('');
     ui.destroy();
+  });
+
+  it('applies local STT/TTS presets, clears cloud keys, toggles speech fields and syncs Kokoro by model name only', () => {
+    const { win, doc } = createWindow();
+    const runner = new AppRunner({
+      win,
+      doc,
+      config: makeConfig({
+        stt_enabled: true,
+        stt_engine: 'openai',
+        stt_base_url: 'https://api.openai.com/v1',
+        stt_api_key: 'sk-old-stt',
+        tts_engine: 'openai',
+        tts_base_url: 'https://api.openai.com/v1',
+        tts_api_key: 'sk-old-tts',
+      }),
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+    });
+    const ui = new WorkbenchUI({ win, doc, runner });
+    const shadow = doc.getElementById(PANEL_HOST_ID)!.shadowRoot!;
+    shadow.querySelector<HTMLButtonElement>('[data-tab="settings"]')!.click();
+
+    const field = (name: string) => shadow.querySelector<HTMLInputElement>(`[data-field="${name}"]`)!;
+    const rowHidden = (name: string) =>
+      shadow.querySelector(`[data-field="${name}"]`)!.closest<HTMLElement>('.uph-field')!.hidden;
+    const sttPreset = shadow.querySelector<HTMLSelectElement>('[data-role="stt-preset"]')!;
+    const ttsPreset = shadow.querySelector<HTMLSelectElement>('[data-role="tts-preset"]')!;
+
+    // 切换本地 whisper.cpp 预设并验证旧密钥被清空
+    sttPreset.value = 'local_whisper_cpp';
+    sttPreset.dispatchEvent(new win.Event('change', { bubbles: true }));
+    expect(field('stt_enabled').checked).toBe(true);
+    expect(field('stt_engine').value).toBe('local');
+    expect(field('stt_base_url').value).toBe('http://127.0.0.1:8080/inference');
+    expect(field('stt_api_key').value).toBe('');
+    expect(field('stt_model').value).toBe('');
+    expect(sttPreset.value).toBe('local_whisper_cpp');
+    expect(rowHidden('stt_base_url')).toBe(false);
+    expect(rowHidden('stt_tencent_app_id')).toBe(true);
+
+    // 切换本地 Kokoro TTS 预设并保存
+    ttsPreset.value = 'local_kokoro';
+    ttsPreset.dispatchEvent(new win.Event('change', { bubbles: true }));
+    expect(field('tts_engine').value).toBe('local');
+    expect(field('tts_base_url').value).toBe('http://127.0.0.1:8880/v1');
+    expect(field('tts_api_key').value).toBe('');
+    expect(field('tts_model').value).toBe('kokoro');
+    expect(field('tts_voice').value).toBe('af_heart');
+    expect(rowHidden('tts_base_url')).toBe(false);
+    expect(rowHidden('tts_custom_url')).toBe(true);
+    expect(rowHidden('tts_api_key')).toBe(false);
+    expect(rowHidden('tts_model')).toBe(false);
+    expect(rowHidden('tts_voice')).toBe(false);
+
+    shadow.querySelector<HTMLButtonElement>('[data-action="save-config"]')!.click();
+    expect(runner.snapshot().config.stt_engine).toBe('local');
+    expect(runner.snapshot().config.stt_api_key).toBe('');
+    expect(runner.snapshot().config.tts_engine).toBe('local');
+    expect(runner.snapshot().config.tts_api_key).toBe('');
+
+    // 本地自定义 HTTP TTS：显示 custom_url 与 key/model/voice，隐藏 base_url
+    ttsPreset.value = 'local_custom';
+    ttsPreset.dispatchEvent(new win.Event('change', { bubbles: true }));
+    expect(field('tts_engine').value).toBe('custom');
+    expect(field('tts_custom_url').value).toBe('http://127.0.0.1:9880/tts');
+    expect(ttsPreset.value).toBe('local_custom');
+    expect(rowHidden('tts_base_url')).toBe(true);
+    expect(rowHidden('tts_custom_url')).toBe(false);
+    expect(rowHidden('tts_api_key')).toBe(false);
+    expect(rowHidden('tts_model')).toBe(false);
+    expect(rowHidden('tts_voice')).toBe(false);
+    ui.destroy();
+
+    // 回显校验：端口 :8880 但模型名非 kokoro 应回显 local_openai；仅模型名含 kokoro 才回显 local_kokoro
+    const portOnlyRunner = new FakeRunner(
+      makeSnapshot({
+        config: makeConfig({
+          stt_enabled: true,
+          stt_engine: 'local',
+          stt_base_url: 'http://127.0.0.1:8000/v1',
+          tts_engine: 'local',
+          tts_base_url: 'http://127.0.0.1:8880/v1',
+          tts_model: 'tts-1',
+        }),
+      }),
+    );
+    const ui2 = new WorkbenchUI({ win, doc, runner: portOnlyRunner as unknown as AppRunner });
+    const shadow2 = doc.getElementById(PANEL_HOST_ID)!.shadowRoot!;
+    shadow2.querySelector<HTMLButtonElement>('[data-tab="settings"]')!.click();
+    expect(shadow2.querySelector<HTMLSelectElement>('[data-role="stt-preset"]')!.value).toBe('local_whisper');
+    expect(shadow2.querySelector<HTMLSelectElement>('[data-role="tts-preset"]')!.value).toBe('local_openai');
+    ui2.destroy();
+
+    const kokoroByModelRunner = new FakeRunner(
+      makeSnapshot({
+        config: makeConfig({
+          tts_engine: 'local',
+          tts_base_url: 'http://127.0.0.1:9000/v1',
+          tts_model: 'kokoro-v1',
+        }),
+      }),
+    );
+    const ui3 = new WorkbenchUI({ win, doc, runner: kokoroByModelRunner as unknown as AppRunner });
+    const shadow3 = doc.getElementById(PANEL_HOST_ID)!.shadowRoot!;
+    shadow3.querySelector<HTMLButtonElement>('[data-tab="settings"]')!.click();
+    expect(shadow3.querySelector<HTMLSelectElement>('[data-role="tts-preset"]')!.value).toBe('local_kokoro');
+    ui3.destroy();
   });
 
   it('skips already-done tasks when starting batch with mixed done and uncompleted selections', async () => {
