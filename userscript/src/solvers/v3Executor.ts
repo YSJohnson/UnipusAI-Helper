@@ -1758,7 +1758,7 @@ export class PublishAnswerExecutor {
     const beforeUploaded = new Set(
       [...liveGroup.querySelectorAll('audio[src]')]
         .map((audio) => attr(audio, 'src'))
-        .filter((src) => /^https?:\/\//i.test(src) && !sampleUrls.includes(src)),
+        .filter((src) => /^(?:https?:)?\/\//i.test(src) && !sampleUrls.includes(src)),
     );
 
     try {
@@ -1796,7 +1796,7 @@ export class PublishAnswerExecutor {
           return [...liveGroup.querySelectorAll('audio[src]')].some((audio) => {
             const src = attr(audio, 'src');
             return (
-              /^https?:\/\//i.test(src) &&
+              /^(?:https?:)?\/\//i.test(src) &&
               !src.startsWith('blob:') &&
               !sampleUrls.includes(src) &&
               !beforeUploaded.has(src)
@@ -1902,7 +1902,7 @@ export class PublishAnswerExecutor {
         continue;
       }
       const src = attr(audio, 'src');
-      if (/^https?:\/\//i.test(src) && !sampleUrls.includes(src)) return true;
+      if (/^(?:https?:)?\/\//i.test(src) && !sampleUrls.includes(src)) return true;
     }
     return false;
   }

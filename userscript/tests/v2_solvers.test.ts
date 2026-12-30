@@ -17,10 +17,12 @@ import { V2AnswerExecutor } from '../src/solvers/v2Executor';
 import { TaskOrchestrator } from '../src/solvers/orchestrator';
 import {
   clearAudioBytesCache,
+  fetchAudioBytes,
   solveOralAloud,
   solveRecordQuestion,
   solveRolePlay,
 } from '../src/solvers/speakingSolvers';
+import { SpeechSynthesizer } from '../src/api/speechApi';
 import {
   extractFiberRecordAudioUrl,
   extractFiberReferenceText,
@@ -6993,5 +6995,45 @@ describe('v2 multi-page pagination & choice stem extraction regressions', () => 
     const questions = parser.parseAll(doc);
     expect(questions).toHaveLength(1);
     expect(questions[0].q_type).toBe(QuestionType.VIDEO);
+  });
+
+  it('normalizes protocol-relative // audio URLs in fetchAudioBytes (#202)', async () => {
+    clearAudioBytesCache();
+    const fetched: string[] = [];
+    const sample = new Uint8Array([1, 2, 3, 4]).buffer;
+    const bytes = await fetchAudioBytes(
+      '//birdflock.unipus.cn/qs-gray/edx/course/resource/audio/adopt_96k.mp3#duration=1.3&t=.mp3',
+      {
+        cache: new Map(),
+        fetcher: async (url) => {
+          fetched.push(url);
+          return sample;
+        },
+      },
+    );
+    expect(bytes).toBe(sample);
+    expect(fetched).toEqual(['https://birdflock.unipus.cn/qs-gray/edx/course/resource/audio/adopt_96k.mp3']);
+  });
+
+  it('skips TTS-required speaking questions before calling AI when TTS is disabled (#201)', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layout-direction-container">Answer the following question in your own words.</div>
+      <div class="layoutBody-container"><div class="oral-study-sentence">
+        <div class="component-htmlview">What is your favorite book and why?</div>
+        <button class="record-icon button-record"></button>
+      </div></div>
+    `);
+    const ask = vi.fn(async () => 'My favorite book is Dune.');
+    const orchestrator = new TaskOrchestrator({
+      config: baseConfig({ tts_engine: 'off' }),
+      win,
+      aiClient: { enabled: true, ask },
+      synthesizer: new SpeechSynthesizer({ tts_engine: 'off' }),
+      answerProvider: null,
+      sleepFn: async () => undefined,
+    });
+    const result = await orchestrator.solveV2Task({ doc, win });
+    expect(result.outcome).toBe('skipped_no_tts');
+    expect(ask).not.toHaveBeenCalled();
   });
 });

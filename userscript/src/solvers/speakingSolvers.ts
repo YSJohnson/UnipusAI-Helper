@@ -89,8 +89,9 @@ export async function fetchAudioBytes(
   url: string,
   deps: AudioFetchDeps = {},
 ): Promise<ArrayBuffer | null> {
-  const source = String(url ?? '').trim();
+  let source = String(url ?? '').trim();
   if (!source) return null;
+  if (source.startsWith('//')) source = `https:${source}`;
   if (!/^https?:\/\//i.test(source) && !source.startsWith('data:')) return null;
   const key = source.split('#')[0];
   const cache = deps.cache ?? audioCache;
@@ -292,7 +293,7 @@ async function decodeBuffers(
 // 通用
 // --------------------------------------------------------------------------- //
 
-export type SpeakingOutcome = 'done' | 'failed' | 'skipped_record' | 'skipped_no_ai';
+export type SpeakingOutcome = 'done' | 'failed' | 'skipped_record' | 'skipped_no_ai' | 'skipped_no_tts';
 
 export interface SpeakingAiDeps {
   enabled?: boolean;
@@ -300,7 +301,12 @@ export interface SpeakingAiDeps {
 }
 
 export interface SpeakingSynthDeps {
+  readonly enabled?: boolean;
   synthesize?(text: string, options?: { voice?: string; model?: string }): Promise<ArrayBuffer | null>;
+}
+
+function isTtsEnabled(synth: SpeakingSynthDeps | null | undefined): boolean {
+  return Boolean(synth && typeof synth.synthesize === 'function' && synth.enabled !== false);
 }
 
 export type SolverLogLike =
@@ -1332,6 +1338,11 @@ export async function solveRecordItems(
     log('   口语题需要 AI 补全或写稿，但未配置 AI 接口，跳过该任务');
     return 'skipped_no_ai';
   }
+  const needsTts = !dub && resolvedSources.some((entry) => !entry.mediaUrl);
+  if (needsTts && !isTtsEnabled(deps.synthesizer)) {
+    log('   口语题需要语音合成，但未配置 TTS，跳过该题（未调用 AI）');
+    return 'skipped_no_tts';
+  }
 
   const skipped = new Set<number>();
   if (intent === 'unknown') {
@@ -1611,6 +1622,11 @@ export async function solveRecordQuestion(
     return (await solveVocabularyReadAloud(question, deps)) ? 'done' : 'failed';
   }
   if (isOralAloudQuestion(question)) {
+    const root = question.element?.querySelector('.p-oral-aloud') ?? question.element ?? null;
+    if (root && scoreOf(root) === null && !isTtsEnabled(deps.synthesizer)) {
+      (deps.log ?? (() => undefined))('   段落朗读需要语音合成，但未配置 TTS，跳过该题');
+      return 'skipped_no_tts';
+    }
     return (await solveOralAloud(question, deps)) ? 'done' : 'failed';
   }
   if (isRolePlayQuestion(question)) {

@@ -156,6 +156,7 @@ export type TaskOutcome =
   | 'skipped'
   | 'skipped_record'
   | 'skipped_no_ai'
+  | 'skipped_no_tts'
   | 'skipped_no_answer'
   /** 附件上传题等明确不在适配范围内的题型：跳过，不记失败。 */
   | 'skipped_unsupported'

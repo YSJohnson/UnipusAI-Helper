@@ -4515,4 +4515,35 @@ describe('Issue #175 · v3 作用域得分与已提交题组', () => {
     expect(result.score).toBe(80);
     expect(logs.join('\n')).toContain('当前任务题组均已提交');
   });
+
+  it('skips v3 open speaking group without calling AI when TTS is disabled (#201)', async () => {
+    const { win, doc } = createWindow(`
+      <div data-lexical-node-type="heading" data-lexical-node-anchor="unit-oral" id="unit-oral">Oral</div>
+      <div data-ipublish-question-group-type="oral_personal_state_group" id="g-oral">
+        <div class="title-content">Share your opinion on remote work.</div>
+        <div data-question-id="q-oral-1" data-ipublish-question-type="oral_personal_state">
+          <div class="editor-content">Talk about remote work for one minute.</div>
+          <button class="i-oral-reply_record-btn">开始录音</button>
+        </div>
+      </div>
+    `);
+    const ask = vi.fn(async () => 'Remote work offers flexibility.');
+    const logs: string[] = [];
+    const orchestrator = new TaskOrchestrator({
+      config: config({ tts_engine: 'off' }),
+      win,
+      aiClient: { enabled: true, ask },
+      answerProvider: null,
+      log: (message) => logs.push(message),
+      sleepFn: async () => undefined,
+    });
+    const result = await orchestrator.solveV3InDocument({
+      doc,
+      win,
+      scope: new PublishTaskScope({ startAnchor: 'unit-oral' }),
+    });
+    expect(result.outcome).toBe('skipped_no_tts');
+    expect(ask).not.toHaveBeenCalled();
+    expect(logs.join('\n')).toContain('未配置 TTS');
+  });
 });

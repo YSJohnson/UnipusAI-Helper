@@ -463,7 +463,9 @@ export class AudioTranscriber {
   }
 
   private _cacheKey(audioUrl: string): string {
-    return String(audioUrl ?? '').split('#')[0];
+    let raw = String(audioUrl ?? '').trim();
+    if (raw.startsWith('//')) raw = `https:${raw}`;
+    return raw.split('#')[0];
   }
 
   private async _download(url: string): Promise<ArrayBuffer | null> {
@@ -815,6 +817,21 @@ export class SpeechSynthesizer {
 
   get size(): number {
     return this.cache.size;
+  }
+
+  get enabled(): boolean {
+    const engine = String(this._config.tts_engine ?? 'off');
+    if (engine === 'custom') {
+      return Boolean(String(this._config.tts_custom_url ?? '').trim());
+    }
+    if (engine === 'local') {
+      return Boolean(baseUrlOf(this._config.tts_base_url));
+    }
+    if (engine === 'openai') {
+      const base = baseUrlOf(this._config.tts_base_url);
+      return Boolean(base && (isLocalSpeechUrl(base) || String(this._config.tts_api_key ?? '').trim()));
+    }
+    return false;
   }
 
   clearCache(): void {

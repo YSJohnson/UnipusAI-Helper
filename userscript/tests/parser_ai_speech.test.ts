@@ -1664,6 +1664,42 @@ describe('SpeechSynthesizer', () => {
     ).resolves.toBeNull();
     expect(cloudErrLogs.join('\n')).not.toContain('请检查本地 TTS 服务');
   });
+
+  it('exposes accurate enabled state across off/openai/local/custom engines and transcribes protocol-relative audio URLs', async () => {
+    expect(new SpeechSynthesizer({ tts_engine: 'off' }).enabled).toBe(false);
+    expect(
+      new SpeechSynthesizer({ tts_engine: 'openai', tts_base_url: 'https://api.openai.com/v1', tts_api_key: '' })
+        .enabled,
+    ).toBe(false);
+    expect(
+      new SpeechSynthesizer({ tts_engine: 'openai', tts_base_url: 'https://api.openai.com/v1', tts_api_key: 'sk-1' })
+        .enabled,
+    ).toBe(true);
+    expect(
+      new SpeechSynthesizer({ tts_engine: 'openai', tts_base_url: 'http://127.0.0.1:8880/v1', tts_api_key: '' })
+        .enabled,
+    ).toBe(true);
+    expect(new SpeechSynthesizer({ tts_engine: 'local', tts_base_url: 'http://127.0.0.1:8880/v1' }).enabled).toBe(true);
+    expect(new SpeechSynthesizer({ tts_engine: 'local', tts_base_url: '' }).enabled).toBe(false);
+    expect(new SpeechSynthesizer({ tts_engine: 'custom', tts_custom_url: 'https://tts.test/say' }).enabled).toBe(true);
+    expect(new SpeechSynthesizer({ tts_engine: 'custom', tts_custom_url: '' }).enabled).toBe(false);
+
+    const seenUrls: string[] = [];
+    const transcriber = new AudioTranscriber(
+      { stt_enabled: true, stt_engine: 'local', stt_base_url: 'http://127.0.0.1:8000/v1' },
+      {
+        transport: async (request) => {
+          seenUrls.push(request.url);
+          if (request.method === 'GET') {
+            return { status: 200, text: '', response: new Uint8Array([1, 2, 3]).buffer };
+          }
+          return { status: 200, text: JSON.stringify({ text: 'ok' }) };
+        },
+      },
+    );
+    await expect(transcriber.transcribe('//birdflock.unipus.cn/audio/a.mp3#duration=1.3')).resolves.toBe('ok');
+    expect(seenUrls[0]).toBe('https://birdflock.unipus.cn/audio/a.mp3');
+  });
 });
 
 // --------------------------------------------------------------------------- //

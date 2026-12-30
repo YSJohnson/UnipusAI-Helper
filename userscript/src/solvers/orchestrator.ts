@@ -141,6 +141,7 @@ export interface TranscriberLike {
 }
 
 export interface SynthesizerLike {
+  readonly enabled?: boolean;
   synthesize(text: string, options?: { voice?: string; model?: string }): Promise<ArrayBuffer | null>;
 }
 
@@ -1474,10 +1475,16 @@ export class TaskOrchestrator {
       }
 
       // 多道实际要执行的独立挖空口语小题共用词库且未命中官方答案时，先整页批量补全一次，避免词库短语重复选用
+      const ttsReadyForV2 = Boolean(
+        this.synthesizer &&
+          typeof this.synthesizer.synthesize === 'function' &&
+          this.synthesizer.enabled !== false,
+      );
       if (
         !recordOfficialScripts.length &&
         plainRecordQuestions.length > 1 &&
-        this._aiEnabled()
+        this._aiEnabled() &&
+        ttsReadyForV2
       ) {
         const blankBatch: Array<{
           index: number;
@@ -1541,6 +1548,14 @@ export class TaskOrchestrator {
         });
         if (outcome === 'skipped_no_ai') {
           return { outcome: 'skipped_no_ai', pages, question_types: questionTypes };
+        }
+        if (outcome === 'skipped_no_tts') {
+          return {
+            outcome: 'skipped_no_tts',
+            reason: '未配置 TTS，跳过语音合成题',
+            pages,
+            question_types: questionTypes,
+          };
         }
         if (outcome === 'skipped_record') {
           sawSkippedRecord = true;
@@ -3258,6 +3273,54 @@ export class TaskOrchestrator {
           if (needsScript && !this._aiEnabled()) {
             this._log('主观口语题需要 AI 写稿，但未配置 AI 接口，跳过该任务', 'warning');
             return { outcome: 'skipped_no_ai', groups: groupsProcessed, rejected: sawRejected };
+          }
+          const ttsReady =
+            this._customV3Executor ||
+            Boolean(
+              this.synthesizer &&
+                typeof this.synthesizer.synthesize === 'function' &&
+                this.synthesizer.enabled !== false,
+            );
+          const hasUploadedRecording = (question: PublishQuestion): boolean => {
+            const node = question.element as Element | null | undefined;
+            if (!node) return false;
+            const samples = new Set(question.sample_audio ?? []);
+            for (const audio of node.querySelectorAll('audio[src]')) {
+              if (
+                audio.closest(
+                  '[class*="answer_sample-audio-wrapper"], [class*="sample-audio"], ' +
+                    '[class*="q-oral-vocabulary-content_media"], [data-lexical-node-type="insert-audio"]',
+                )
+              ) {
+                continue;
+              }
+              const src = String(audio.getAttribute('src') ?? '').trim();
+              if (/^(?:https?:)?\/\//i.test(src) && !samples.has(src)) return true;
+            }
+            return false;
+          };
+          const groupNeedsTts =
+            !vocabNoRecord &&
+            questions.some((question) => {
+              if (hasUploadedRecording(question)) return false;
+              if (question.speaking_intent === 'answer') return true;
+              const hasItemAudio = (question.record_items ?? []).some((item) =>
+                Boolean(String(item.url ?? '').trim()),
+              );
+              const hasSampleAudio = (question.sample_audio ?? []).some((url) =>
+                Boolean(String(url ?? '').trim()),
+              );
+              if (question.speaking_intent === 'read') return !hasItemAudio && !hasSampleAudio;
+              return question.needs_speech_script === true && !hasItemAudio && !hasSampleAudio;
+            });
+          if (groupNeedsTts && !ttsReady) {
+            this._log('当前口语题需要语音合成，但未配置 TTS，已跳过（未调用 AI）', 'warning');
+            return {
+              outcome: 'skipped_no_tts',
+              reason: '未配置 TTS，跳过语音合成题',
+              groups: groupsProcessed,
+              rejected: sawRejected,
+            };
           }
           answers = [];
           for (const question of questions) {
