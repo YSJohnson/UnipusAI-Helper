@@ -23,7 +23,7 @@ import {
 } from '../src/browser/domSnapshot';
 import { base64UrlEncode, utf8Encode } from '../src/core/crypto';
 import { AnswerCache } from '../src/api/answerApi';
-import { FrameBridgeHost } from '../src/browser/frameBridge';
+import { BRIDGE_CHANNEL, FrameBridgeHost } from '../src/browser/frameBridge';
 import type { OpenTaskResult } from '../src/browser/navigator';
 import type {
   AppSnapshot,
@@ -6679,5 +6679,95 @@ describe('Issue #175 · v3 scoped score preservation', () => {
 
     expect(await runOnce(89.6)).toEqual({ session_score: 89.6, status: 'done' });
     expect(await runOnce(null)).toEqual({ session_score: null, status: 'done' });
+  });
+});
+
+describe('FrameBridge cross-origin confirmQuizInShell RPC (#210)', () => {
+  it('clicks top-shell confirm modal via child_request and rejects spoofed message sources', async () => {
+    const host = createWindow(
+      '<!doctype html><html><body>' +
+        '<iframe id="ipublish-pc-book-easy-iframe" src="https://ipub.unipus.cn/learner/course-v3/abc"></iframe>' +
+        '<div class="ant-modal" role="dialog"><div class="ant-modal-footer"><button id="shell-confirm">确 定</button></div></div>' +
+        '</body></html>',
+      'https://ucontent.unipus.cn/publishpc_default/pc.html',
+    );
+    const child = createWindow(
+      '<!doctype html><html><body><div id="g1" data-ipublish-question-group-type="single_choice_group"></div></body></html>',
+      'https://ipub.unipus.cn/learner/course-v3/abc',
+    );
+    const stranger = createWindow(
+      '<!doctype html><html><body></body></html>',
+      'https://other.unipus.cn/page',
+    );
+    linkWindows(host, child);
+    const frame = host.doc.querySelector('iframe') as HTMLIFrameElement;
+    Object.defineProperty(frame, 'contentDocument', { configurable: true, get: () => null });
+    Object.defineProperty(frame, 'contentWindow', { configurable: true, get: () => child.win });
+    const crossParent = Object.create(host.win);
+    Object.defineProperty(crossParent, 'document', {
+      configurable: true,
+      get() {
+        throw new Error('SecurityError: cross-origin');
+      },
+    });
+    Object.defineProperty(child.win, 'parent', {
+      configurable: true,
+      get: () => crossParent,
+    });
+
+    let shellConfirmClicks = 0;
+    host.doc.getElementById('shell-confirm')!.addEventListener('click', () => {
+      shellConfirmClicks += 1;
+    });
+
+    let confirmResult = false;
+    const childOrchestrator: FakeOrchestrator = new FakeOrchestrator();
+    childOrchestrator.solveV3InDocument = async (options) => {
+      childOrchestrator.v3Calls += 1;
+      // 伪造非已知子窗口向 host 发送 confirmQuizInShell，必须被拒绝
+      host.win.dispatchEvent(
+        new host.win.MessageEvent('message', {
+          origin: 'https://other.unipus.cn',
+          source: stranger.win as unknown as MessageEventSource,
+          data: {
+            channel: BRIDGE_CHANNEL,
+            kind: 'child_request',
+            requestId: 'spoof-1',
+            action: 'confirmQuizInShell',
+          },
+        }),
+      );
+      await Promise.resolve();
+      expect(shellConfirmClicks).toBe(0);
+      confirmResult = (await options?.confirmInParent?.()) === true;
+      return { outcome: 'done', groups: 1 };
+    };
+
+    const worker = attachIframeWorker(child.win, child.doc, {
+      parent: host.win,
+      config: makeConfig(),
+      sleepFn: async () => undefined,
+      orchestratorFactory: () => childOrchestrator,
+    });
+    const runner = new AppRunner({
+      win: host.win,
+      doc: host.doc,
+      config: makeConfig(),
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+    });
+    try {
+      const res = await runner.quickSolve();
+      expect(res.ok).toBe(true);
+      expect(confirmResult).toBe(true);
+      expect(shellConfirmClicks).toBe(1);
+    } finally {
+      runner.dispose();
+      worker.dispose();
+      host.dom.window.close();
+      child.dom.window.close();
+      stranger.dom.window.close();
+    }
   });
 });

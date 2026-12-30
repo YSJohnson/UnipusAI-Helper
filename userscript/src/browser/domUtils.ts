@@ -206,11 +206,18 @@ function dispatchMouse(
 }
 
 /** `scrollIntoView` + pointer/mouse 序列 + `el.click()`。 */
-export function safeClick(el: Element | null | undefined, win?: Window | null): boolean {
+export function safeClick(
+  el: Element | null | undefined,
+  win?: Window | null,
+  options?: { block?: ScrollLogicalPosition; inline?: ScrollLogicalPosition },
+): boolean {
   if (!el) return false;
   const resolved = resolveWindow(win ?? el.ownerDocument?.defaultView);
   try {
-    (el as HTMLElement).scrollIntoView?.({ block: 'center', inline: 'center' });
+    (el as HTMLElement).scrollIntoView?.({
+      block: options?.block ?? 'center',
+      inline: options?.inline ?? 'center',
+    });
   } catch {
     // scrollIntoView 在部分环境下不支持 options
   }

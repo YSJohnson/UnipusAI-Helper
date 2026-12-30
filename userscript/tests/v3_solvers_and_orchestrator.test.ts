@@ -4944,3 +4944,286 @@ describe('course-v3 parser, fill/text execution, and lazy-load recovery (#209)',
     expect(res2.outcome).toBe('already_done');
   });
 });
+
+describe('course-v3 unit quiz carousel, missed-question retry, and score submission (#210)', () => {
+  it('recognizes bare 本轮得分 100 and waits for confirm modal even if 成绩提交 becomes disabled during loading', async () => {
+    const { win, doc } = createWindow(`
+      <div class="quiz-header">要求本轮得分 80 分及以上方可过关</div>
+      <div data-ipublish-question-group-type="single_choice_group" id="q-bare-1">
+        <div data-question-id="qb1" data-ipublish-question-type="single_choice">
+          <div class="editor-content">Question 1</div>
+          <div class="strongListView"><span class="strongItem">A</span><div class="editor-content">Yes</div></div>
+          <div class="strongListView"><span class="strongItem">B</span><div class="editor-content">No</div></div>
+        </div>
+      </div>
+      <button id="quiz-submit">提交</button>
+      <div id="quiz-result"></div>
+    `);
+    let modalConfirmed = false;
+    let scoreSubmitClicked = false;
+    const clock = fakeClock();
+    let pollsAfterScoreClick = 0;
+
+    doc.getElementById('quiz-submit')!.addEventListener('click', () => {
+      doc.getElementById('quiz-submit')!.style.display = 'none';
+      const box = doc.getElementById('quiz-result')!;
+      box.innerHTML = '<div>您的本轮得分 100</div><button id="score-submit">成绩提交</button>';
+      box.querySelector('#score-submit')!.addEventListener('click', () => {
+        scoreSubmitClicked = true;
+        // 模拟点击「成绩提交」后按钮立刻进入 disabled loading 态，二次确认弹窗延迟 1 轮出现
+        (box.querySelector('#score-submit') as HTMLButtonElement).disabled = true;
+      });
+    });
+
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      aiClient: { enabled: true, ask: async () => 'A' },
+      answerProvider: null,
+      now: clock.now,
+      sleepFn: async (ms) => {
+        await clock.sleepFn(ms);
+        if (scoreSubmitClicked && !doc.getElementById('late-confirm-modal')) {
+          pollsAfterScoreClick += 1;
+          if (pollsAfterScoreClick === 1) {
+            const modal = doc.createElement('div');
+            modal.id = 'late-confirm-modal';
+            modal.className = 'ant-modal';
+            modal.setAttribute('role', 'dialog');
+            modal.innerHTML =
+              '<div class="ant-modal-footer"><button id="modal-confirm">确认</button></div>';
+            modal.querySelector('#modal-confirm')!.addEventListener('click', () => {
+              modalConfirmed = true;
+              modal.remove();
+              doc.getElementById('quiz-result')!.innerHTML = '<div>最终得分 100</div>';
+            });
+            doc.body.appendChild(modal);
+          }
+        }
+      },
+    });
+    const ok = await orchestrator.solvePublishQuizInDocument({
+      doc,
+      win,
+      quizDocument: doc,
+      publishQuiz: true,
+      confirmTimeoutMs: 1000,
+      quizTimeoutMs: 1000,
+      quizPollMs: 20,
+    });
+    expect(ok).toBe(true);
+    expect(orchestrator.lastQuizOutcome).toBe('done');
+    expect(scoreSubmitClicked).toBe(true);
+    expect(modalConfirmed).toBe(true);
+  });
+
+  it('slides carousel only when group is genuinely off-right and does not misfire on right-column layout', async () => {
+    const { win, doc } = createWindow(`
+      <div data-ipublish-question-group-type="single_choice_group" id="car-g1">
+        <div data-question-id="cq1" data-ipublish-question-type="single_choice">
+          <div class="editor-content">Right column question</div>
+          <div class="strongListView"><span class="strongItem">A</span><div class="editor-content">Yes</div></div>
+        </div>
+      </div>
+      <div data-ipublish-question-group-type="single_choice_group" id="car-g2">
+        <div data-question-id="cq2" data-ipublish-question-type="single_choice">
+          <div class="editor-content">Offscreen slide</div>
+          <div class="strongListView"><span class="strongItem">A</span><div class="editor-content">Ok</div></div>
+        </div>
+      </div>
+      <button id="next-slide">下一题</button>
+      <button id="car-submit">提交</button>
+      <div id="car-result"></div>
+    `);
+    let slideIndex = 0;
+    let nextClicks = 0;
+    doc.getElementById('next-slide')!.addEventListener('click', () => {
+      nextClicks += 1;
+      slideIndex += 1;
+    });
+    doc.getElementById('car-submit')!.addEventListener('click', () => {
+      doc.getElementById('car-submit')!.style.display = 'none';
+      doc.getElementById('car-result')!.textContent = '本次得分：100 分';
+    });
+
+    Object.defineProperty(win, 'innerWidth', { configurable: true, value: 1000 });
+    const proto = win.Element.prototype as unknown as {
+      getBoundingClientRect: () => DOMRect;
+      getClientRects: () => DOMRectList;
+    };
+    const origRect = proto.getBoundingClientRect;
+    const origRects = proto.getClientRects;
+    proto.getBoundingClientRect = function (this: Element) {
+      if (this.id === 'car-g1') {
+        // 位于右半区（left = 550 >= vw * 0.5）但仍在视口内，绝不能误触发下一题
+        return { width: 400, height: 200, left: 550, top: 20, right: 950, bottom: 220 } as DOMRect;
+      }
+      if (this.id === 'car-g2') {
+        const left = slideIndex === 0 ? 1050 : 20;
+        return { width: 800, height: 200, left, top: 20, right: left + 800, bottom: 220 } as DOMRect;
+      }
+      return { width: 80, height: 32, left: 20, top: 400, right: 100, bottom: 432 } as DOMRect;
+    };
+    proto.getClientRects = function () {
+      return [{ width: 80, height: 32 }] as unknown as DOMRectList;
+    };
+    try {
+      const orchestrator = new TaskOrchestrator({
+        config: config(),
+        win,
+        aiClient: { enabled: true, ask: async () => 'A' },
+        answerProvider: null,
+        ...fakeClock(),
+      });
+      const ok = await orchestrator.solvePublishQuizInDocument({
+        doc,
+        win,
+        quizDocument: doc,
+        publishQuiz: true,
+        confirmTimeoutMs: 500,
+        quizTimeoutMs: 1000,
+        quizPollMs: 20,
+      });
+      expect(ok).toBe(true);
+      expect(nextClicks).toBe(1);
+    } finally {
+      proto.getBoundingClientRect = origRect;
+      proto.getClientRects = origRects;
+    }
+  });
+
+  it('retries missed carousel group with cached answers (0 extra AI) and advances 问题 4/5 to unlock 提交', async () => {
+    const { win, doc } = createWindow(`
+      <div id="prog">第 1 轮 问题 1 / 2</div>
+      <div data-ipublish-question-group-type="single_choice_group" id="miss-g1">
+        <div data-question-id="mq1" data-ipublish-question-type="single_choice">
+          <div class="editor-content">Q1</div>
+          <div class="strongListView"><span id="opt-m1" class="strongItem">A</span><div class="editor-content">One</div></div>
+        </div>
+      </div>
+      <div data-ipublish-question-group-type="single_choice_group" id="miss-g2">
+        <div data-question-id="mq2" data-ipublish-question-type="single_choice">
+          <div class="editor-content">Q2</div>
+          <div class="strongListView"><span id="opt-m2" class="strongItem">A</span><div class="editor-content">Two</div></div>
+        </div>
+      </div>
+      <div id="miss-next" class="i-button_default-container__x"><span class="i-button_btn-text__z">下一题</span></div>
+      <div id="miss-submit" class="i-button_default-container__x i-button_disabled__y">
+        <span class="i-button_btn-text__z">提交</span>
+      </div>
+      <div id="miss-result"></div>
+    `);
+    let q1Clicks = 0;
+    let q1Selected = false;
+    let q2Selected = false;
+    let atLastSlide = false;
+    const syncSubmit = (): void => {
+      if (q1Selected && q2Selected && atLastSlide) {
+        doc.getElementById('miss-submit')!.className = 'i-button_default-container__x';
+      }
+    };
+    doc.getElementById('opt-m1')!.addEventListener('click', () => {
+      q1Clicks += 1;
+      if (q1Clicks >= 2) {
+        q1Selected = true;
+        doc.getElementById('opt-m1')!.classList.add('selected');
+      }
+      syncSubmit();
+    });
+    doc.getElementById('opt-m2')!.addEventListener('click', () => {
+      q2Selected = true;
+      doc.getElementById('opt-m2')!.classList.add('selected');
+      syncSubmit();
+    });
+    doc.getElementById('miss-next')!.addEventListener('click', () => {
+      atLastSlide = true;
+      doc.getElementById('prog')!.textContent = '第 1 轮 问题 2 / 2';
+      syncSubmit();
+    });
+    doc.getElementById('miss-submit')!.addEventListener('click', () => {
+      if (!doc.getElementById('miss-submit')!.className.includes('disabled')) {
+        doc.getElementById('miss-result')!.textContent = '本轮得分 100';
+      }
+    });
+
+    const ask = vi.fn(async () => 'A');
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win,
+      doc,
+      aiClient: { enabled: true, ask },
+      answerProvider: null,
+      ...fakeClock(),
+    });
+    const ok = await orchestrator.solvePublishQuizInDocument({
+      doc,
+      win,
+      quizDocument: doc,
+      publishQuiz: true,
+      confirmTimeoutMs: 500,
+      quizTimeoutMs: 1000,
+      quizPollMs: 20,
+    });
+    expect(ok).toBe(true);
+    expect(ask).toHaveBeenCalledTimes(2);
+    expect(q1Clicks).toBe(2);
+  });
+
+  it('tracks newly opened quiz iframe without link paper-id, promotes i-button container, and finalizes 成绩提交', async () => {
+    const { win: outerWin, doc: outerDoc } = createWindow(`
+      <div data-lexical-node-type="quiz-paper-link" id="anon-link">
+        <div class="decorator_coverContainer__x">Start</div>
+      </div>
+    `);
+    const { win: innerWin, doc: innerDoc } = createWindow(`
+      <div data-ipublish-question-group-type="single_choice_group" id="anon-g1">
+        <div data-question-id="aq1" data-ipublish-question-type="single_choice">
+          <div class="editor-content">Q1</div>
+          <div class="strongListView"><span id="aopt1" class="strongItem">A</span><div class="editor-content">Yes</div></div>
+        </div>
+      </div>
+      <div id="asubmit" class="i-button_default-container__x"><span class="i-button_btn-text__z">提交</span></div>
+      <div id="aresult"></div>
+    `);
+    let clickedSubmitId = '';
+    let scoreSubmitClicked = false;
+    outerDoc.querySelector('.decorator_coverContainer__x')!.addEventListener('click', () => {
+      if (outerDoc.getElementById('late-quiz-frame')) return;
+      const iframe = outerDoc.createElement('iframe');
+      iframe.id = 'late-quiz-frame';
+      iframe.setAttribute('src', 'https://ucontent.unipus.cn/learner/testing/anon-paper');
+      Object.defineProperty(iframe, 'contentDocument', { configurable: true, get: () => innerDoc });
+      Object.defineProperty(iframe, 'contentWindow', { configurable: true, get: () => innerWin });
+      outerDoc.body.appendChild(iframe);
+    });
+    innerDoc.getElementById('asubmit')!.addEventListener('click', (ev) => {
+      clickedSubmitId = (ev.target as Element)?.id ?? '';
+      innerDoc.getElementById('asubmit')!.style.display = 'none';
+      innerDoc.getElementById('aresult')!.innerHTML =
+        '<div>本轮得分 100</div><div id="ascore-btn" class="i-button_default-container__x"><span>成绩提交</span></div>';
+      innerDoc.getElementById('ascore-btn')!.addEventListener('click', () => {
+        scoreSubmitClicked = true;
+        innerDoc.getElementById('aresult')!.innerHTML = '<div>最终得分 100</div>';
+      });
+    });
+
+    const orchestrator = new TaskOrchestrator({
+      config: config(),
+      win: outerWin,
+      doc: outerDoc,
+      aiClient: { enabled: true, ask: async () => 'A' },
+      answerProvider: null,
+      ...fakeClock(),
+    });
+    const ok = await orchestrator.solvePublishQuizInDocument({
+      doc: outerDoc,
+      win: outerWin,
+      confirmTimeoutMs: 500,
+      quizTimeoutMs: 1000,
+      quizPollMs: 20,
+    });
+    expect(ok).toBe(true);
+    expect(clickedSubmitId).toBe('asubmit');
+    expect(scoreSubmitClicked).toBe(true);
+  });
+});
