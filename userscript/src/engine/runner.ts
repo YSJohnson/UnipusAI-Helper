@@ -555,19 +555,21 @@ function confirmButtonText(element: Element): string {
  */
 function findVisibleConfirmButton(doc: Document): Element | null {
   const win = doc.defaultView ?? null;
-  const clickable = (element: Element): boolean => {
-    if (!/^确定$/.test(confirmButtonText(element))) return false;
+  const clickable = (matcher: RegExp) => (element: Element): boolean => {
+    if (!matcher.test(confirmButtonText(element))) return false;
     if (!isReallyVisible(element, win)) return false;
     if ((element as HTMLButtonElement).disabled) return false;
     return true;
   };
+  const inDialog = clickable(/^(?:确定|确认|确认提交|确定提交|确认交卷)$/);
+  const outsideDialog = clickable(/^(?:确定|确认提交|确定提交)$/);
   try {
     for (const scope of doc.querySelectorAll(CONFIRM_DIALOG_SCOPES)) {
       if (!isReallyVisible(scope, win)) continue;
-      const button = [...scope.querySelectorAll(CONFIRM_BUTTON_SELECTOR)].find(clickable);
+      const button = [...scope.querySelectorAll(CONFIRM_BUTTON_SELECTOR)].find(inDialog);
       if (button) return button;
     }
-    return [...doc.querySelectorAll(CONFIRM_BUTTON_SELECTOR)].find(clickable) ?? null;
+    return [...doc.querySelectorAll(CONFIRM_BUTTON_SELECTOR)].find(outsideDialog) ?? null;
   } catch {
     return null;
   }
@@ -821,6 +823,7 @@ export class AppRunner {
 
   private _bridgeHost: FrameBridgeHost | null = null;
   private _bridgeLogOff: (() => void) | null = null;
+  private _bridgeConfirmOff: (() => void) | null = null;
   private _activeFrameWindow: Window | null = null;
 
   constructor(options: AppRunnerOptions = {}) {
@@ -3016,6 +3019,8 @@ export class AppRunner {
     }
     this._bridgeLogOff?.();
     this._bridgeLogOff = null;
+    this._bridgeConfirmOff?.();
+    this._bridgeConfirmOff = null;
     this._bridgeHost?.dispose();
     this._bridgeHost = null;
     this._unsubscribeLogger();
@@ -3811,6 +3816,9 @@ export class AppRunner {
       const level: LogLevel = payload.level;
       this._logger.log(`[子页面] ${payload.message}`, level);
     });
+    this._bridgeConfirmOff = this._bridgeHost.registerHandler('confirmQuizInShell', () =>
+      this._confirmQuizInShell(),
+    );
     return this._bridgeHost;
   }
 }
@@ -3956,10 +3964,40 @@ export function attachIframeWorker(
     controller.abort();
     controller = new AbortController();
     const signal = controller.signal;
+    const confirmInParent = async (): Promise<boolean> => {
+      const docs: Document[] = [];
+      if (pageDoc) docs.push(pageDoc);
+      try {
+        const parentDoc = pageWin?.parent?.document;
+        if (parentDoc) docs.push(parentDoc);
+      } catch {
+        // 跨域父文档不可读
+      }
+      for (const doc of docs) {
+        try {
+          const button = findVisibleConfirmButton(doc);
+          if (button && safeClick(button, pageWin)) return true;
+        } catch {
+          // ignore
+        }
+      }
+      // 跨域父窗口（如 ucontent.unipus.cn 外壳）：通过 FrameBridge 请求顶层点击确认弹窗
+      try {
+        const clicked = await bridge.callParent<boolean>('confirmQuizInShell', undefined, {
+          timeoutMs: 2500,
+          signal,
+        });
+        if (clicked === true) return true;
+      } catch {
+        // 父窗口不支持或超时，继续由调用方轮询
+      }
+      return false;
+    };
     const ensureNestedHost = (): FrameBridgeHost | null => {
       if (nestedHost) return nestedHost;
       if (!pageWin) return null;
       nestedHost = new FrameBridgeHost({ win: pageWin });
+      nestedHost.registerHandler('confirmQuizInShell', () => confirmInParent());
       return nestedHost;
     };
     const onCrossOriginQuizFrame = async (frameWin: Window): Promise<boolean> => {
@@ -3986,25 +4024,6 @@ export function attachIframeWorker(
         logger.warn(`跨域单元测试子页面调用失败：${errorMessage(error)}`);
         return false;
       }
-    };
-    const confirmInParent = async (): Promise<boolean> => {
-      const docs: Document[] = [];
-      if (pageDoc) docs.push(pageDoc);
-      try {
-        const parentDoc = pageWin?.parent?.document;
-        if (parentDoc) docs.push(parentDoc);
-      } catch {
-        // 跨域父文档不可读
-      }
-      for (const doc of docs) {
-        try {
-          const button = findVisibleConfirmButton(doc);
-          if (button && safeClick(button, pageWin)) return true;
-        } catch {
-          // ignore
-        }
-      }
-      return false;
     };
     try {
       const orchestrator = orchestratorFactory({

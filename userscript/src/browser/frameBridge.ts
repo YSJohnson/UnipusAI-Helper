@@ -16,7 +16,7 @@ export type OriginMatcher = string | RegExp | ((origin: string) => boolean);
 
 export interface BridgeMessage {
   channel: string;
-  kind: 'request' | 'response' | 'notification';
+  kind: 'request' | 'response' | 'notification' | 'child_request' | 'child_response';
   requestId?: string;
   action?: string;
   payload?: unknown;
@@ -94,7 +94,9 @@ function isBridgeMessage(data: unknown): data is BridgeMessage {
     message.channel === BRIDGE_CHANNEL &&
     (message.kind === 'request' ||
       message.kind === 'response' ||
-      message.kind === 'notification')
+      message.kind === 'notification' ||
+      message.kind === 'child_request' ||
+      message.kind === 'child_response')
   );
 }
 
@@ -114,6 +116,7 @@ export class FrameBridgeHost {
   private readonly defaultTimeoutMs: number;
   private readonly pending = new Map<string, PendingCall>();
   private readonly notifications = new Map<string, Set<NotificationHandler>>();
+  private readonly handlers = new Map<string, BridgeHandler>();
   private disposed = false;
   private readonly listener: (event: MessageEvent) => void;
 
@@ -155,6 +158,46 @@ export class FrameBridgeHost {
           // 通知处理器异常不能影响其它订阅者
         }
       }
+      return;
+    }
+
+    if (data.kind === 'child_request') {
+      void this.handleChildRequest(event, data);
+    }
+  }
+
+  private async handleChildRequest(event: MessageEvent, data: BridgeMessage): Promise<void> {
+    const action = String(data.action ?? '');
+    const handler = this.handlers.get(action);
+    if (!handler) return;
+    const source = (event.source ?? null) as Window | null;
+    const reply = (message: BridgeMessage): void => {
+      if (!source) return;
+      try {
+        source.postMessage(message, this.targetOrigin);
+      } catch {
+        // ignore
+      }
+    };
+    try {
+      const result = await handler(data.payload);
+      reply({
+        channel: BRIDGE_CHANNEL,
+        kind: 'child_response',
+        requestId: data.requestId,
+        action,
+        ok: true,
+        result,
+      });
+    } catch (error) {
+      reply({
+        channel: BRIDGE_CHANNEL,
+        kind: 'child_response',
+        requestId: data.requestId,
+        action,
+        ok: false,
+        error: errorMessage(error),
+      });
     }
   }
 
@@ -267,6 +310,15 @@ export class FrameBridgeHost {
     };
   }
 
+  /** 注册供子 iframe 回调的宿主机命令处理器（如 `confirmQuizInShell`）。 */
+  registerHandler(action: string, handler: BridgeHandler): () => void {
+    const key = String(action ?? '');
+    this.handlers.set(key, handler);
+    return () => {
+      if (this.handlers.get(key) === handler) this.handlers.delete(key);
+    };
+  }
+
   /** 移除 message 监听、清理所有挂起请求与订阅。 */
   dispose(): void {
     if (this.disposed) return;
@@ -274,6 +326,7 @@ export class FrameBridgeHost {
     this.win?.removeEventListener('message', this.listener as EventListener);
     this.rejectAll(new Error('Bridge disposed'));
     this.notifications.clear();
+    this.handlers.clear();
   }
 }
 
@@ -283,6 +336,7 @@ export class FrameBridgeChild {
   private readonly allowOrigin: (origin: string) => boolean;
   private readonly targetOrigin: string;
   private readonly handlers = new Map<string, BridgeHandler>();
+  private readonly pendingParent = new Map<string, PendingCall>();
   private disposed = false;
   private readonly listener: (event: MessageEvent) => void;
 
@@ -302,7 +356,19 @@ export class FrameBridgeChild {
     if (this.disposed) return;
     if (!this.allowOrigin(String(event.origin ?? ''))) return;
     const data = event.data;
-    if (!isBridgeMessage(data) || data.kind !== 'request') return;
+    if (!isBridgeMessage(data)) return;
+
+    if (data.kind === 'child_response' && data.requestId) {
+      const pending = this.pendingParent.get(data.requestId);
+      if (!pending) return;
+      this.pendingParent.delete(data.requestId);
+      this.cleanupPending(pending);
+      if (data.ok) pending.resolve(data.result);
+      else pending.reject(new Error(String(data.error ?? `Parent call failed: ${pending.action}`)));
+      return;
+    }
+
+    if (data.kind !== 'request') return;
 
     const source = (event.source ?? null) as Window | null;
     if (source && this.parent && source !== this.parent) return;
@@ -369,11 +435,85 @@ export class FrameBridgeChild {
     }
   }
 
+  private cleanupPending(pending: PendingCall): void {
+    if (pending.timer !== null) {
+      clearTimeout(pending.timer);
+      pending.timer = null;
+    }
+    if (pending.signal && pending.onAbort) {
+      pending.signal.removeEventListener('abort', pending.onAbort);
+    }
+  }
+
+  /** 向父窗口发起 RPC 请求（如请求顶层外壳点击跨域确认弹窗）。 */
+  callParent<T>(
+    action: string,
+    payload?: unknown,
+    options?: { timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<T> {
+    if (this.disposed) return Promise.reject(new Error('Bridge disposed'));
+    const target = this.parent;
+    if (!target) return Promise.reject(new Error('No parent window'));
+    const timeoutMs = Math.max(1, options?.timeoutMs ?? 5000);
+    const abortSignal = options?.signal;
+    return new Promise<T>((resolve, reject) => {
+      if (abortSignal?.aborted) {
+        reject(new Error(`Parent call aborted: ${action}`));
+        return;
+      }
+      const requestId = nextRequestId();
+      const pending: PendingCall = {
+        action,
+        resolve: resolve as (value: unknown) => void,
+        reject,
+        timer: null,
+        signal: abortSignal,
+      };
+      if (abortSignal) {
+        pending.onAbort = () => {
+          if (!this.pendingParent.has(requestId)) return;
+          this.pendingParent.delete(requestId);
+          this.cleanupPending(pending);
+          reject(new Error(`Parent call aborted: ${action}`));
+        };
+        abortSignal.addEventListener('abort', pending.onAbort, { once: true });
+      }
+      pending.timer = setTimeout(() => {
+        if (!this.pendingParent.has(requestId)) return;
+        this.pendingParent.delete(requestId);
+        this.cleanupPending(pending);
+        reject(new Error(`Parent call timeout: ${action}`));
+      }, timeoutMs);
+      this.pendingParent.set(requestId, pending);
+      try {
+        target.postMessage(
+          {
+            channel: BRIDGE_CHANNEL,
+            kind: 'child_request',
+            requestId,
+            action: String(action ?? ''),
+            payload,
+          } satisfies BridgeMessage,
+          this.targetOrigin,
+        );
+      } catch (error) {
+        this.pendingParent.delete(requestId);
+        this.cleanupPending(pending);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      }
+    });
+  }
+
   /** 移除 message 监听并清空所有处理器。 */
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
     this.win?.removeEventListener('message', this.listener as EventListener);
+    for (const [requestId, pending] of [...this.pendingParent]) {
+      this.pendingParent.delete(requestId);
+      this.cleanupPending(pending);
+      pending.reject(new Error('Bridge disposed'));
+    }
     this.handlers.clear();
   }
 }
