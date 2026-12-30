@@ -1974,14 +1974,17 @@ export const WORKBENCH_STYLES = String.raw`
 }
 
 .uph-field-control .uph-select {
-  flex: 0 0 auto;
+  flex: 0 1 auto;
   width: auto;
+  max-width: 100%;
   height: 24px;
   padding: 0 6px;
   border-radius: 6px;
   background: rgba(118, 118, 128, 0.10);
   color: var(--ink);
   font-size: 11.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .uph-field-control .uph-btn.is-small {
@@ -2253,6 +2256,7 @@ export const WORKBENCH_STYLES = String.raw`
 :host([data-dark]) :is(.uph-unit-check:not(:checked):not(:indeterminate), .uph-task input:not(:checked),
   .uph-req-badge.is-elective, .uph-task-scoring.is-ungraded) { border-color: #ffffff54; }
 :host([data-dark]) .uph-select option { color: var(--ink); background: var(--surface); }
+:host([data-dark]) .uph-select optgroup { color: var(--muted); background: var(--surface); }
 
 /* ------------------------------------------------------------- small screen */
 

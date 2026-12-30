@@ -5835,51 +5835,57 @@ describe('AppRunner · v3 content iframe readiness', () => {
 
     const sttPreset = shadow.querySelector<HTMLSelectElement>('[data-role="stt-preset"]')!;
     expect([...sttPreset.options].map((option) => option.value)).toEqual([
-      '',
-      'local_whisper',
-      'local_whisper_cpp',
+      'off',
       'cloud_tencent',
       'cloud_siliconflow',
       'cloud_openai',
       'cloud_groq',
-      'off',
+      'cloud_custom',
+      'local_whisper',
+      'local_whisper_cpp',
     ]);
+    // 不再重复渲染冗余的 stt_enabled / stt_engine / tts_engine 表单行
+    expect(shadow.querySelector('[data-field="stt_enabled"]')).toBeNull();
+    expect(shadow.querySelector('[data-field="stt_engine"]')).toBeNull();
+    expect(shadow.querySelector('[data-field="tts_engine"]')).toBeNull();
+    // 默认关闭态：所有 STT / TTS 明细输入行均折叠隐藏
+    expect(shadow.querySelector('[data-field="stt_base_url"]')!.closest<HTMLElement>('.uph-field')!.hidden).toBe(true);
+    expect(shadow.querySelector('[data-field="tts_base_url"]')!.closest<HTMLElement>('.uph-field')!.hidden).toBe(true);
+
     sttPreset.value = 'cloud_tencent';
     sttPreset.dispatchEvent(new win.Event('change', { bubbles: true }));
-    expect(field('stt_engine').value).toBe('tencent');
     expect(sttPreset.value).toBe('cloud_tencent');
     expect(shadow.querySelector('[data-field="stt_tencent_app_id"]')!.closest<HTMLElement>('.uph-field')!.hidden).toBe(false);
     expect(shadow.querySelector('[data-field="stt_base_url"]')!.closest<HTMLElement>('.uph-field')!.hidden).toBe(true);
 
     sttPreset.value = 'cloud_siliconflow';
     sttPreset.dispatchEvent(new win.Event('change', { bubbles: true }));
-    expect(field('stt_enabled').checked).toBe(true);
-    expect(field('stt_engine').value).toBe('openai');
     expect(field('stt_base_url').value).toBe('https://api.siliconflow.cn/v1');
     expect(sttPreset.value).toBe('cloud_siliconflow');
+    expect(shadow.querySelector('[data-field="stt_base_url"]')!.closest<HTMLElement>('.uph-field')!.hidden).toBe(false);
     expect(shadow.querySelector('[data-field="stt_tencent_app_id"]')!.closest<HTMLElement>('.uph-field')!.hidden).toBe(true);
 
     sttPreset.value = 'off';
     sttPreset.dispatchEvent(new win.Event('change', { bubbles: true }));
-    expect(field('stt_enabled').checked).toBe(false);
     expect(sttPreset.value).toBe('off');
+    expect(shadow.querySelector('[data-field="stt_base_url"]')!.closest<HTMLElement>('.uph-field')!.hidden).toBe(true);
 
     const ttsPreset = shadow.querySelector<HTMLSelectElement>('[data-role="tts-preset"]')!;
     expect([...ttsPreset.options].map((option) => option.value)).toEqual([
-      '',
-      'local_kokoro',
-      'local_openai',
-      'local_custom',
+      'off',
       'cloud_siliconflow',
       'cloud_openai',
+      'cloud_openai_custom',
       'cloud_custom',
-      'off',
+      'local_openai',
+      'local_kokoro',
     ]);
     ttsPreset.value = 'cloud_openai';
     ttsPreset.dispatchEvent(new win.Event('change', { bubbles: true }));
     expect(runner.calls.updateConfig).toHaveLength(0);
     shadow.querySelector<HTMLButtonElement>('[data-action="save-config"]')!.click();
     expect(runner.calls.updateConfig).toHaveLength(1);
+    expect(runner.snapshot().config.stt_enabled).toBe(false);
     expect(runner.snapshot().config.tts_engine).toBe('openai');
     expect(runner.snapshot().config.tts_model).toBe('gpt-4o-mini-tts');
     expect(runner.snapshot().config.tts_voice).toBe('coral');
@@ -6172,14 +6178,19 @@ describe('AppRunner · v3 content iframe readiness', () => {
     const sttPreset = shadow.querySelector<HTMLSelectElement>('[data-role="stt-preset"]')!;
     const ttsPreset = shadow.querySelector<HTMLSelectElement>('[data-role="tts-preset"]')!;
 
-    // 切换本地 whisper.cpp 预设并验证旧密钥被清空
+    // 云端模式下 Key 不应提示「可留空」
+    expect(field('stt_api_key').placeholder).toBe('');
+    expect(field('stt_model').placeholder).toBe('whisper-1');
+    expect(field('tts_api_key').placeholder).toBe('');
+
+    // 切换本地 whisper.cpp 预设并验证旧密钥被清空且占位提示动态切为本地模式
     sttPreset.value = 'local_whisper_cpp';
     sttPreset.dispatchEvent(new win.Event('change', { bubbles: true }));
-    expect(field('stt_enabled').checked).toBe(true);
-    expect(field('stt_engine').value).toBe('local');
     expect(field('stt_base_url').value).toBe('http://127.0.0.1:8080/inference');
     expect(field('stt_api_key').value).toBe('');
+    expect(field('stt_api_key').placeholder).toBe('可留空');
     expect(field('stt_model').value).toBe('');
+    expect(field('stt_model').placeholder).toBe('可留空');
     expect(sttPreset.value).toBe('local_whisper_cpp');
     expect(rowHidden('stt_base_url')).toBe(false);
     expect(rowHidden('stt_tencent_app_id')).toBe(true);
@@ -6187,9 +6198,9 @@ describe('AppRunner · v3 content iframe readiness', () => {
     // 切换本地 Kokoro TTS 预设并保存
     ttsPreset.value = 'local_kokoro';
     ttsPreset.dispatchEvent(new win.Event('change', { bubbles: true }));
-    expect(field('tts_engine').value).toBe('local');
     expect(field('tts_base_url').value).toBe('http://127.0.0.1:8880/v1');
     expect(field('tts_api_key').value).toBe('');
+    expect(field('tts_api_key').placeholder).toBe('可留空');
     expect(field('tts_model').value).toBe('kokoro');
     expect(field('tts_voice').value).toBe('af_heart');
     expect(rowHidden('tts_base_url')).toBe(false);
@@ -6199,22 +6210,24 @@ describe('AppRunner · v3 content iframe readiness', () => {
     expect(rowHidden('tts_voice')).toBe(false);
 
     shadow.querySelector<HTMLButtonElement>('[data-action="save-config"]')!.click();
+    expect(runner.snapshot().config.stt_enabled).toBe(true);
     expect(runner.snapshot().config.stt_engine).toBe('local');
     expect(runner.snapshot().config.stt_api_key).toBe('');
     expect(runner.snapshot().config.tts_engine).toBe('local');
     expect(runner.snapshot().config.tts_api_key).toBe('');
 
-    // 本地自定义 HTTP TTS：显示 custom_url 与 key/model/voice，隐藏 base_url
-    ttsPreset.value = 'local_custom';
+    // 自定义 HTTP TTS：统一走 cloud_custom，显示 custom_url 与 key/model/voice，隐藏 base_url
+    ttsPreset.value = 'cloud_custom';
     ttsPreset.dispatchEvent(new win.Event('change', { bubbles: true }));
-    expect(field('tts_engine').value).toBe('custom');
-    expect(field('tts_custom_url').value).toBe('http://127.0.0.1:9880/tts');
-    expect(ttsPreset.value).toBe('local_custom');
+    expect(ttsPreset.value).toBe('cloud_custom');
+    expect(field('tts_api_key').placeholder).toBe('可留空');
     expect(rowHidden('tts_base_url')).toBe(true);
     expect(rowHidden('tts_custom_url')).toBe(false);
     expect(rowHidden('tts_api_key')).toBe(false);
     expect(rowHidden('tts_model')).toBe(false);
     expect(rowHidden('tts_voice')).toBe(false);
+    shadow.querySelector<HTMLButtonElement>('[data-action="save-config"]')!.click();
+    expect(runner.snapshot().config.tts_engine).toBe('custom');
     ui.destroy();
 
     // 回显校验：端口 :8880 但模型名非 kokoro 应回显 local_openai；仅模型名含 kokoro 才回显 local_kokoro

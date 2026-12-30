@@ -29,6 +29,8 @@ import type {
   CatalogTask,
   LogEntry,
   LogLevel,
+  SttEngine,
+  TtsEngine,
   UserConfig,
 } from '../types/models';
 import { WORKBENCH_STYLES } from './styles';
@@ -408,6 +410,10 @@ export class WorkbenchUI {
   private _dirtyHint: HTMLElement | null = null;
   private _discardBtn: HTMLButtonElement | null = null;
   private _speechBadge: HTMLElement | null = null;
+  /** 表单草稿态的语音开关与底层协议（由「STT 方案 / TTS 方案」统一下拉框驱动，保持配置结构兼容）。 */
+  private _sttEnabled = false;
+  private _sttEngine: SttEngine = 'openai';
+  private _ttsEngine: TtsEngine = 'off';
   private _thresholdBadge: HTMLElement | null = null;
   private _advancedDetails: HTMLDetailsElement | null = null;
   private _collapseBtn: HTMLButtonElement | null = null;
@@ -1820,76 +1826,65 @@ export class WorkbenchUI {
     this._speechBadge = folded.badge;
     const body = folded.body;
 
+    const appendPlanOptions = (
+      select: HTMLSelectElement,
+      groups: ReadonlyArray<{ label: string; items: ReadonlyArray<readonly [string, string]> }>,
+    ): void => {
+      const offOpt = this._el('option', undefined, '关闭');
+      offOpt.value = 'off';
+      select.appendChild(offOpt);
+      for (const group of groups) {
+        const optgroup = this._el('optgroup');
+        optgroup.label = group.label;
+        for (const [value, label] of group.items) {
+          const opt = this._el('option', undefined, label);
+          opt.value = value;
+          optgroup.appendChild(opt);
+        }
+        select.appendChild(optgroup);
+      }
+    };
+
     const sttPreset = this._el('select', 'uph-select');
     sttPreset.dataset.role = 'stt-preset';
-    for (const [value, label] of [
-      ['', '选择 STT 方案...'],
-      ['local_whisper', '本地 Whisper / Speaches（OpenAI 兼容，免 Key）'],
-      ['local_whisper_cpp', '本地 whisper.cpp（/inference，免 Key）'],
-      ['cloud_tencent', '腾讯云 ASR（推荐，支持防盗链音频）'],
-      ['cloud_siliconflow', '硅基流动 SiliconFlow'],
-      ['cloud_openai', 'OpenAI'],
-      ['cloud_groq', 'Groq'],
-      ['off', '关闭 STT'],
-    ] as const) {
-      const opt = this._el('option', undefined, label);
-      opt.value = value;
-      sttPreset.appendChild(opt);
-    }
+    appendPlanOptions(sttPreset, [
+      {
+        label: '云端服务',
+        items: [
+          ['cloud_tencent', '腾讯云 ASR'],
+          ['cloud_siliconflow', '硅基流动 SiliconFlow'],
+          ['cloud_openai', 'OpenAI'],
+          ['cloud_groq', 'Groq'],
+          ['cloud_custom', '自定义 OpenAI 兼容'],
+        ],
+      },
+      {
+        label: '本地服务（免 Key）',
+        items: [
+          ['local_whisper', '本地 Whisper'],
+          ['local_whisper_cpp', '本地 whisper.cpp'],
+        ],
+      },
+    ]);
     const sttPresetRow = this._el('div', 'uph-field');
-    sttPresetRow.appendChild(this._el('label', 'uph-field-label', 'STT 预设'));
+    sttPresetRow.appendChild(this._el('label', 'uph-field-label', 'STT 方案'));
     const sttPresetCtrl = this._el('div', 'uph-field-control');
     sttPresetCtrl.appendChild(sttPreset);
     sttPresetRow.appendChild(sttPresetCtrl);
     body.appendChild(sttPresetRow);
 
-    const ttsPreset = this._el('select', 'uph-select');
-    ttsPreset.dataset.role = 'tts-preset';
-    for (const [value, label] of [
-      ['', '选择 TTS 方案...'],
-      ['local_kokoro', '本地 Kokoro-FastAPI（免 Key）'],
-      ['local_openai', '本地 OpenAI 兼容 TTS（Piper / Speaches / Edge-TTS，免 Key）'],
-      ['local_custom', '本地自定义 HTTP TTS（免 Key）'],
-      ['cloud_siliconflow', '硅基流动 SiliconFlow'],
-      ['cloud_openai', 'OpenAI'],
-      ['cloud_custom', '自定义 HTTP 网关'],
-      ['off', '关闭 TTS'],
-    ] as const) {
-      const opt = this._el('option', undefined, label);
-      opt.value = value;
-      ttsPreset.appendChild(opt);
-    }
-    const ttsPresetRow = this._el('div', 'uph-field');
-    ttsPresetRow.appendChild(this._el('label', 'uph-field-label', 'TTS 预设'));
-    const ttsPresetCtrl = this._el('div', 'uph-field-control');
-    ttsPresetCtrl.appendChild(ttsPreset);
-    ttsPresetRow.appendChild(ttsPresetCtrl);
-    body.appendChild(ttsPresetRow);
-
-    this._switchRow(body, '启用 STT', 'stt_enabled', '语音转写（STT）');
-    this._field(
-      body,
-      'STT 引擎',
-      'stt_engine',
-      this._selectInput('stt_engine', [
-        ['openai', 'OpenAI 兼容 (Whisper)'],
-        ['local', '本地模型服务 (免 Key)'],
-        ['tencent', '腾讯云语音识别 (ASR)'],
-      ]),
-    );
     this._field(
       body,
       'STT 地址',
       'stt_base_url',
-      this._textWithPlaceholder('stt_base_url', 'http://127.0.0.1:8000/v1 或 https://api.example.com/v1'),
-      { hint: '支持 /v1（自动拼 /audio/transcriptions）或直填 /inference、/asr 等完整地址' },
+      this._textWithPlaceholder('stt_base_url', 'https://api.example.com/v1'),
     );
-    this._secretRow(body, 'STT Key', 'stt_api_key', '本地模型服务可留空');
+    this._secretRow(body, 'STT Key', 'stt_api_key');
     this._field(
       body,
       'STT 模型',
       'stt_model',
-      this._textWithPlaceholder('stt_model', 'whisper-1（单模型本地服务可留空）'),
+      this._textWithPlaceholder('stt_model', 'whisper-1'),
     );
     this._field(
       body,
@@ -1910,42 +1905,58 @@ export class WorkbenchUI {
       'stt_tencent_engine_type',
       this._textWithPlaceholder('stt_tencent_engine_type', '16k_en（英语）或 16k_zh'),
     );
-    this._field(
-      body,
-      'TTS 引擎',
-      'tts_engine',
-      this._selectInput('tts_engine', [
-        ['off', '关闭'],
-        ['local', '本地模型服务 (免 Key)'],
-        ['openai', 'OpenAI 兼容'],
-        ['custom', '自定义 HTTP'],
-      ]),
-    );
+
+    const ttsPreset = this._el('select', 'uph-select');
+    ttsPreset.dataset.role = 'tts-preset';
+    appendPlanOptions(ttsPreset, [
+      {
+        label: '云端服务',
+        items: [
+          ['cloud_siliconflow', '硅基流动 SiliconFlow'],
+          ['cloud_openai', 'OpenAI'],
+          ['cloud_openai_custom', '自定义 OpenAI 兼容'],
+          ['cloud_custom', '自定义 HTTP'],
+        ],
+      },
+      {
+        label: '本地服务（免 Key）',
+        items: [
+          ['local_openai', '本地 OpenAI 兼容'],
+          ['local_kokoro', '本地 Kokoro'],
+        ],
+      },
+    ]);
+    const ttsPresetRow = this._el('div', 'uph-field');
+    ttsPresetRow.appendChild(this._el('label', 'uph-field-label', 'TTS 方案'));
+    const ttsPresetCtrl = this._el('div', 'uph-field-control');
+    ttsPresetCtrl.appendChild(ttsPreset);
+    ttsPresetRow.appendChild(ttsPresetCtrl);
+    body.appendChild(ttsPresetRow);
+
     this._field(
       body,
       'TTS 地址',
       'tts_base_url',
-      this._textWithPlaceholder('tts_base_url', 'http://127.0.0.1:8880/v1 或 https://api.example.com/v1'),
-      { hint: '自动拼接 /audio/speech（若地址已包含则直接使用）' },
-    );
-    this._secretRow(body, 'TTS Key', 'tts_api_key', '本地模型服务可留空');
-    this._field(
-      body,
-      'TTS 模型',
-      'tts_model',
-      this._textWithPlaceholder('tts_model', 'tts-1 / kokoro'),
-    );
-    this._field(
-      body,
-      'TTS 音色',
-      'tts_voice',
-      this._textWithPlaceholder('tts_voice', 'alloy / af_heart'),
+      this._textWithPlaceholder('tts_base_url', 'https://api.example.com/v1'),
     );
     this._field(
       body,
       '自定义 TTS 地址',
       'tts_custom_url',
-      this._textWithPlaceholder('tts_custom_url', 'http://127.0.0.1:9880/tts'),
+      this._textWithPlaceholder('tts_custom_url', 'https://api.example.com/tts'),
+    );
+    this._secretRow(body, 'TTS Key', 'tts_api_key');
+    this._field(
+      body,
+      'TTS 模型',
+      'tts_model',
+      this._textWithPlaceholder('tts_model', 'tts-1'),
+    );
+    this._field(
+      body,
+      'TTS 音色',
+      'tts_voice',
+      this._textWithPlaceholder('tts_voice', 'alloy'),
     );
     return folded.details;
   }
@@ -2668,6 +2679,9 @@ export class WorkbenchUI {
   }
 
   private _fillSettings(config: UserConfig, fields: Iterable<string> = this._fields.keys()): void {
+    this._sttEnabled = Boolean(config.stt_enabled);
+    this._sttEngine = (config.stt_engine ?? 'openai') as SttEngine;
+    this._ttsEngine = (config.tts_engine ?? 'off') as TtsEngine;
     for (const field of fields) {
       const input = this._fields.get(field);
       if (!input) continue;
@@ -2709,20 +2723,17 @@ export class WorkbenchUI {
                 ? 'cloud_siliconflow'
                 : sttUrl.includes('api.groq.com')
                   ? 'cloud_groq'
-                  : '';
+                  : 'cloud_custom';
     }
     const ttsSelect = root.querySelector<HTMLSelectElement>('[data-role="tts-preset"]');
     if (ttsSelect) {
       const ttsUrl = String(config.tts_base_url ?? '').toLowerCase();
-      const ttsCustomUrl = String(config.tts_custom_url ?? '').toLowerCase();
       const ttsModel = String(config.tts_model ?? '').toLowerCase();
       ttsSelect.value =
         config.tts_engine === 'off'
           ? 'off'
           : config.tts_engine === 'custom'
-            ? isLocalSpeechUrl(ttsCustomUrl)
-              ? 'local_custom'
-              : 'cloud_custom'
+            ? 'cloud_custom'
             : config.tts_engine === 'local' || isLocalSpeechUrl(ttsUrl)
               ? ttsModel.includes('kokoro')
                 ? 'local_kokoro'
@@ -2731,7 +2742,7 @@ export class WorkbenchUI {
                 ? 'cloud_openai'
                 : ttsUrl.includes('api.siliconflow.cn')
                   ? 'cloud_siliconflow'
-                  : '';
+                  : 'cloud_openai_custom';
     }
   }
 
@@ -2740,12 +2751,20 @@ export class WorkbenchUI {
     if (row) row.hidden = !visible;
   }
 
+  private _setFieldPlaceholder(field: string, placeholder: string): void {
+    const input = this._fields.get(field);
+    if (input && input.tagName.toLowerCase() === 'input') {
+      (input as HTMLInputElement).placeholder = placeholder;
+    }
+  }
+
   private _syncSpeechFieldVisibility(): void {
-    const sttEngine = (this._fields.get('stt_engine') as HTMLSelectElement | undefined)?.value ?? 'openai';
-    const ttsEngine = (this._fields.get('tts_engine') as HTMLSelectElement | undefined)?.value ?? 'off';
-    const isTencent = sttEngine === 'tencent';
+    const sttOn = this._sttEnabled;
+    const isTencent = sttOn && this._sttEngine === 'tencent';
+    const isSttOpenaiLike = sttOn && !isTencent;
+    const isSttLocal = isSttOpenaiLike && this._sttEngine === 'local';
     for (const f of ['stt_base_url', 'stt_api_key', 'stt_model']) {
-      this._setFieldRowVisible(f, !isTencent);
+      this._setFieldRowVisible(f, isSttOpenaiLike);
     }
     for (const f of [
       'stt_tencent_app_id',
@@ -2755,14 +2774,27 @@ export class WorkbenchUI {
     ]) {
       this._setFieldRowVisible(f, isTencent);
     }
-    const isTtsBase = ttsEngine === 'openai' || ttsEngine === 'local';
-    const isTtsCustom = ttsEngine === 'custom';
+    this._setFieldPlaceholder(
+      'stt_base_url',
+      isSttLocal ? 'http://127.0.0.1:8000/v1' : 'https://api.example.com/v1',
+    );
+    this._setFieldPlaceholder('stt_api_key', isSttLocal ? '可留空' : '');
+    this._setFieldPlaceholder('stt_model', isSttLocal ? '可留空' : 'whisper-1');
+
+    const isTtsLocal = this._ttsEngine === 'local';
+    const isTtsBase = this._ttsEngine === 'openai' || isTtsLocal;
+    const isTtsCustom = this._ttsEngine === 'custom';
     const hasTts = isTtsBase || isTtsCustom;
     this._setFieldRowVisible('tts_base_url', isTtsBase);
     this._setFieldRowVisible('tts_custom_url', isTtsCustom);
     for (const f of ['tts_api_key', 'tts_model', 'tts_voice']) {
       this._setFieldRowVisible(f, hasTts);
     }
+    this._setFieldPlaceholder(
+      'tts_base_url',
+      isTtsLocal ? 'http://127.0.0.1:8880/v1' : 'https://api.example.com/v1',
+    );
+    this._setFieldPlaceholder('tts_api_key', isTtsLocal || isTtsCustom ? '可留空' : '');
   }
 
   /** 披露行右侧的实时摘要文案（闭合状态也能一眼看出当前配置）。 */
@@ -2805,6 +2837,9 @@ export class WorkbenchUI {
   private _collectSettings(): UserConfig {
     const base = this._snapshot?.config ?? DEFAULT_CONFIG;
     const config = { ...base } as unknown as Record<string, unknown>;
+    config.stt_enabled = this._sttEnabled;
+    config.stt_engine = this._sttEngine;
+    config.tts_engine = this._ttsEngine;
     for (const [field, input] of this._fields) {
       const tag = input.tagName.toLowerCase();
       const current = config[field];
@@ -2925,7 +2960,7 @@ export class WorkbenchUI {
           stt_api_key: '',
           stt_model: 'whisper-1',
         },
-        note: '已应用本地 STT（OpenAI 兼容，如 faster-whisper-server / Speaches / LocalAI），免 API Key，按需修改地址与模型',
+        note: '已应用本地 Whisper（免 Key，按需修改地址与模型）',
       },
       local_whisper_cpp: {
         patch: {
@@ -2935,7 +2970,7 @@ export class WorkbenchUI {
           stt_api_key: '',
           stt_model: '',
         },
-        note: '已应用本地 whisper.cpp 服务（/inference），免 API Key 与模型名，按需修改端口或地址',
+        note: '已应用本地 whisper.cpp（免 Key，按需修改端口）',
       },
       cloud_tencent: {
         patch: { stt_enabled: true, stt_engine: 'tencent', stt_tencent_engine_type: '16k_en' },
@@ -2952,6 +2987,10 @@ export class WorkbenchUI {
       cloud_groq: {
         patch: { stt_enabled: true, stt_engine: 'openai', stt_base_url: 'https://api.groq.com/openai/v1', stt_model: 'whisper-large-v3-turbo' },
         note: '已应用 Groq Whisper STT（请填写 STT Key）',
+      },
+      cloud_custom: {
+        patch: { stt_enabled: true, stt_engine: 'openai', stt_base_url: '', stt_api_key: '', stt_model: '' },
+        note: '已切换自定义 OpenAI 兼容 STT，请填写地址、Key 与模型',
       },
       off: {
         patch: { stt_enabled: false },
@@ -2971,20 +3010,13 @@ export class WorkbenchUI {
       patch.stt_api_key = '';
     }
     this._applyConfigPatch(patch, item.note);
+    if (preset === 'cloud_custom') {
+      this._fields.get('stt_base_url')?.focus();
+    }
   }
 
   private _applyTtsPreset(preset: string): void {
     const map: Record<string, { patch: Partial<UserConfig>; note: string }> = {
-      local_kokoro: {
-        patch: {
-          tts_engine: 'local',
-          tts_base_url: 'http://127.0.0.1:8880/v1',
-          tts_api_key: '',
-          tts_model: 'kokoro',
-          tts_voice: 'af_heart',
-        },
-        note: '已应用本地 Kokoro-FastAPI TTS（免 API Key），按需修改地址与音色',
-      },
       local_openai: {
         patch: {
           tts_engine: 'local',
@@ -2993,15 +3025,17 @@ export class WorkbenchUI {
           tts_model: 'tts-1',
           tts_voice: 'alloy',
         },
-        note: '已应用本地 OpenAI 兼容 TTS（如 OpenedAI-Speech / Speaches / OpenAI-Edge-TTS），免 API Key，按需修改地址、模型与音色',
+        note: '已应用本地 OpenAI 兼容 TTS（免 Key，按需修改地址）',
       },
-      local_custom: {
+      local_kokoro: {
         patch: {
-          tts_engine: 'custom',
-          tts_custom_url: 'http://127.0.0.1:9880/tts',
+          tts_engine: 'local',
+          tts_base_url: 'http://127.0.0.1:8880/v1',
           tts_api_key: '',
+          tts_model: 'kokoro',
+          tts_voice: 'af_heart',
         },
-        note: '已应用本地自定义 HTTP TTS（POST JSON {text, voice, model}），免 API Key，请按本地服务修改地址',
+        note: '已应用本地 Kokoro TTS（免 Key，按需修改地址与音色）',
       },
       cloud_openai: {
         patch: { tts_engine: 'openai', tts_base_url: 'https://api.openai.com/v1', tts_model: 'gpt-4o-mini-tts', tts_voice: 'coral' },
@@ -3010,6 +3044,10 @@ export class WorkbenchUI {
       cloud_siliconflow: {
         patch: { tts_engine: 'openai', tts_base_url: 'https://api.siliconflow.cn/v1', tts_model: 'FunAudioLLM/CosyVoice2-0.5B', tts_voice: 'FunAudioLLM/CosyVoice2-0.5B:alex' },
         note: '已应用硅基流动 CosyVoice TTS（请填写 TTS Key）',
+      },
+      cloud_openai_custom: {
+        patch: { tts_engine: 'openai', tts_base_url: '', tts_api_key: '', tts_model: 'tts-1', tts_voice: 'alloy' },
+        note: '已切换自定义 OpenAI 兼容 TTS，请填写地址与 Key',
       },
       cloud_custom: {
         patch: { tts_engine: 'custom' },
@@ -3033,6 +3071,9 @@ export class WorkbenchUI {
       patch.tts_api_key = '';
     }
     this._applyConfigPatch(patch, item.note);
+    if (preset === 'cloud_openai_custom') {
+      this._fields.get('tts_base_url')?.focus();
+    }
   }
 
   private _showFormError(message: string): void {
@@ -3355,10 +3396,6 @@ export class WorkbenchUI {
     }
     if (role === 'tts-preset') {
       if (target.value) this._applyTtsPreset(target.value);
-      return;
-    }
-    if (target.dataset.field === 'stt_engine' || target.dataset.field === 'tts_engine') {
-      this._syncSpeechFieldVisibility();
       return;
     }
     if (role === 'log-filter') {
