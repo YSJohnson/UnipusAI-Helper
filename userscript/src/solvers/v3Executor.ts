@@ -837,7 +837,7 @@ export class PublishAnswerExecutor {
       case 'true_false':
         return this._answerTrueFalse(question, answer, options.signal);
       case 'fill':
-        return this._answerFill(question, answer, options.signal);
+        return this._answerFill(question, answer, options.signal, groupRef);
       case 'dropdown':
         return this._answerDropdown(question, answer, options.signal);
       case 'text':
@@ -994,28 +994,124 @@ export class PublishAnswerExecutor {
     return true;
   }
 
-  private _answerFill(
+  private _blankTextWithoutIndex(blank: Element): string {
+    const clone = blank.cloneNode(true) as Element;
+    for (const noise of clone.querySelectorAll(
+      '[class*="digEmptyIndexIcon"], svg, input, textarea',
+    )) {
+      noise.remove();
+    }
+    const text = cleanText(clone.textContent ?? '');
+    if (!text || /^\(\s*\d+\s*\)$/.test(text) || /^_+$/.test(text)) return '';
+    return text;
+  }
+
+  private _findWordBankChip(
+    root: Element,
+    value: string,
+    usedChips: Set<Element>,
+  ): Element | null {
+    const chips = [...root.querySelectorAll('[data-option-value]')];
+    if (!chips.length) return null;
+    const target = cleanText(value);
+    const targetLower = target.toLowerCase();
+    const pick = (candidates: Element[]): Element | null =>
+      candidates.find((chip) => !usedChips.has(chip)) ?? null;
+
+    // 1. 精确匹配 data-option-value 或芯片正文（大小写不敏感）
+    const exact = chips.filter((chip) => {
+      const val = cleanText(attr(chip, 'data-option-value')).toLowerCase();
+      const body = textOf(chip).toLowerCase();
+      return val === targetLower || body === targetLower;
+    });
+    if (exact.length) return pick(exact);
+
+    // 2. 单字母答案仅匹配带显式字母前缀（如 "A. transform"）的词库项，避免按下标误点
+    if (/^[A-Za-z]$/.test(target)) {
+      const prefixRe = new RegExp(`^${target.toUpperCase()}\\s*[.、:：)）\\]]`, 'i');
+      const byLetterPrefix = chips.filter((chip) => prefixRe.test(textOf(chip)));
+      if (byLetterPrefix.length) return pick(byLetterPrefix);
+    }
+    return null;
+  }
+
+  private async _answerFillByWordBank(
+    groupEl: Element,
+    blanks: readonly Element[],
+    values: readonly string[],
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    if (!groupEl.querySelector('[data-option-value]')) return false;
+    const usedChips = new Set<Element>();
+    for (let index = 0; index < blanks.length; index += 1) {
+      if (signal?.aborted) return false;
+      const blank = blanks[index];
+      const value = values[index];
+      const targetLower = value.toLowerCase();
+      const existing = this._blankTextWithoutIndex(blank).toLowerCase();
+      if (existing === targetLower) continue;
+      const chip = this._findWordBankChip(groupEl, value, usedChips);
+      if (!chip) {
+        this.log(`  v3 选词填空第 ${index + 1} 空未找到匹配词库项`);
+        return false;
+      }
+      const chipValLower = cleanText(attr(chip, 'data-option-value')).toLowerCase();
+      const chipBodyLower = textOf(chip).toLowerCase();
+      safeClick(blank, this.win) || jsMouseClick(blank, this.win);
+      safeClick(chip, this.win) || jsMouseClick(chip, this.win);
+      const confirmed = await this._waitUntil(
+        () => {
+          const cur = this._blankTextWithoutIndex(blank).toLowerCase();
+          return (
+            Boolean(cur) &&
+            (cur === targetLower ||
+              (Boolean(chipValLower) && cur === chipValLower) ||
+              (Boolean(chipBodyLower) && cur === chipBodyLower))
+          );
+        },
+        800,
+        50,
+        signal,
+      );
+      if (!confirmed) {
+        this.log(`  v3 选词填空第 ${index + 1} 空未能确认填入`);
+        return false;
+      }
+      usedChips.add(chip);
+    }
+    return true;
+  }
+
+  private async _answerFill(
     question: PublishQuestion,
     answer: string,
     signal?: AbortSignal,
-  ): boolean {
+    groupRef?: PublishGroupRef,
+  ): Promise<boolean> {
     const blanks = question.banked_blanks ?? [];
     const count = Math.max(blanks.length, questionAnswerCount(question));
     if (!count) return false;
     const values = parseBankedAnswer(answer, count).map((value) => cleanText(value));
     if (values.length !== count || values.some((value) => !value)) return false;
 
-    const fields = (question.inputs ?? []).map((item) =>
-      item && typeof item === 'object' && (item as Node).nodeType === 1
-        ? nativeInput(item as Element)
-        : null,
+    const inputElements = (question.inputs ?? []).filter(
+      (item): item is Element =>
+        Boolean(item) && typeof item === 'object' && (item as Node).nodeType === 1,
     );
-    if (fields.length !== count || fields.some((field) => !field)) return false;
-    for (let index = 0; index < fields.length; index += 1) {
-      if (signal?.aborted) return false;
-      if (!fillTextInputVerified(fields[index], values[index], this.win)) return false;
+    const fields = inputElements.map((item) => nativeInput(item));
+    if (fields.length === count && fields.every((field) => Boolean(field))) {
+      for (let index = 0; index < fields.length; index += 1) {
+        if (signal?.aborted) return false;
+        if (!fillTextInputVerified(fields[index], values[index], this.win)) return false;
+      }
+      return true;
     }
-    return true;
+
+    // 兜底：无原生输入框的词库选词填空（点击空位 + 点击词库芯片）
+    if (groupRef && inputElements.length === count) {
+      return this._answerFillByWordBank(groupRef.element, inputElements, values, signal);
+    }
+    return false;
   }
 
   /**
@@ -1031,17 +1127,33 @@ export class PublishAnswerExecutor {
       (item): item is Element =>
         Boolean(item) && typeof item === 'object' && (item as Node).nodeType === 1,
     );
-    const declaredFields = declared
+    const rawDeclared = declared
       .map((element) => nativeInput(element))
-      .filter(
-        (field): field is HTMLInputElement | HTMLTextAreaElement =>
-          Boolean(field) && attr(field, 'placeholder') !== '请输入',
-      );
-    const fields = declaredFields.length
+      .filter((field): field is HTMLInputElement | HTMLTextAreaElement => Boolean(field));
+    const filteredDeclared = rawDeclared.filter(
+      (field) => attr(field, 'placeholder') !== '请输入',
+    );
+    const declaredFields = filteredDeclared.length ? filteredDeclared : rawDeclared;
+
+    const rawFallback = declaredFields.length
+      ? []
+      : inputFields(question.element as Element, this.win);
+    const filteredFallback = rawFallback.filter(
+      (field) => attr(field, 'placeholder') !== '请输入',
+    );
+    const nativeFields = declaredFields.length
       ? declaredFields
-      : inputFields(question.element as Element, this.win).filter(
-          (field) => attr(field, 'placeholder') !== '请输入',
+      : filteredFallback.length
+        ? filteredFallback
+        : rawFallback;
+    const editableFields = nativeFields.length
+      ? []
+      : declared.filter(
+          (el) =>
+            el.getAttribute('contenteditable') === 'true' &&
+            el.getAttribute('aria-readonly') !== 'true',
         );
+    const fields: Array<Element> = nativeFields.length ? nativeFields : editableFields;
     if (!fields.length) return false;
     const count = fields.length;
     const numbered = extractAnswerByNumber(answer, question.number);
@@ -1058,8 +1170,23 @@ export class PublishAnswerExecutor {
     if (values.length !== count || values.some((value) => !value.trim())) return false;
     for (let index = 0; index < fields.length; index += 1) {
       if (signal?.aborted) return false;
-      const value = this._fitTextLimit(fields[index], values[index]);
-      if (!fillTextInputVerified(fields[index], value, this.win)) return false;
+      const targetField = fields[index];
+      const value = this._fitTextLimit(
+        targetField as unknown as HTMLInputElement | HTMLTextAreaElement,
+        values[index],
+      );
+      if (targetField.tagName === 'INPUT' || targetField.tagName === 'TEXTAREA') {
+        if (!fillTextInputVerified(targetField as HTMLInputElement | HTMLTextAreaElement, value, this.win)) {
+          return false;
+        }
+      } else {
+        const written = setReactInputValue(
+          targetField as unknown as HTMLInputElement,
+          value,
+          this.win,
+        );
+        if (cleanText(written) !== cleanText(value)) return false;
+      }
     }
     return true;
   }
@@ -1459,7 +1586,12 @@ export class PublishAnswerExecutor {
   }
 
   private _reactFlowNodes(root: Element, side: 'left' | 'right'): Element[] {
-    return queryAll(root, '.react-flow__node', this.win).filter((node) => {
+    // 与 `_parseLinkMatch` 和 Python `LINK_ONCE_JS` 对齐：不做 `getClientRects` 可见性过滤，
+    // 避免长画布未测量节点被丢弃导致下标错位，同时排除显式隐藏节点。
+    return [...root.querySelectorAll('.react-flow__node')].filter((node) => {
+      const html = node as HTMLElement;
+      if (html.hidden === true || node.hasAttribute('hidden')) return false;
+      if (String(html.style?.display ?? '').toLowerCase() === 'none') return false;
       const handle = node.querySelector('.react-flow__handle');
       return attr(handle, 'data-handlepos') === side;
     });

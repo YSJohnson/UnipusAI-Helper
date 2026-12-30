@@ -49,6 +49,7 @@ import {
 import {
   isReallyVisible,
   isLayoutAvailable,
+  jsMouseClick,
   readPageScore,
   readPublishGroupScore,
   readPublishGroupsAnalysis,
@@ -2493,7 +2494,7 @@ export class TaskOrchestrator {
     return '';
   }
 
-  /** 若视频容器尚未挂载 `<video>`（如懒加载封面），滚动并点击封面触发挂载。 */
+  /** 若视频容器尚未挂载 `<video>`（如懒加载封面），按内层播放按钮优先级点击唤醒并跟踪替换后的容器。 */
   private async _ensureMediaElement(
     wrapper: Element,
     isVideo: boolean,
@@ -2501,44 +2502,86 @@ export class TaskOrchestrator {
     timeoutMs = 8000,
   ): Promise<HTMLMediaElement | null> {
     const tag = isVideo ? 'video' : 'audio';
-    const existing = wrapper.querySelector(tag) as HTMLMediaElement | null;
+    const doc = wrapper.ownerDocument;
+    const videoUrl = isVideo ? attrOf(wrapper, 'data-video-url') : '';
+    const resolveLiveWrapper = (): Element => {
+      if (wrapper.isConnected) return wrapper;
+      if (videoUrl) {
+        const matched = [...doc.querySelectorAll('[data-lexical-node-type="insert-video"]')].find(
+          (candidate) => attrOf(candidate, 'data-video-url') === videoUrl,
+        );
+        if (matched) return matched;
+      }
+      return wrapper;
+    };
+    const findMounted = (): HTMLMediaElement | null =>
+      resolveLiveWrapper().querySelector(tag) as HTMLMediaElement | null;
+    const existing = findMounted();
     if (existing) return existing;
     if (!isVideo) return null;
-    const findPoster = (): Element | null =>
-      wrapper.querySelector(
-        '[class*="i-adaptive-video_container"], [class*="videoNodeView"], [class*="poster"], ' +
-          '.vjs-big-play-button, [class*="play"], img, button',
-      );
-    const poster = findPoster();
-    if (!poster) return null;
-    const win = wrapper.ownerDocument.defaultView ?? this._win;
+
+    const triggerSelectors = [
+      '.vjs-big-play-button',
+      '[class*="playBtn"]',
+      '[class*="play-btn"]',
+      '[class*="playIcon"]',
+      '[class*="poster"]',
+      'img',
+      'button',
+      '[class*="i-adaptive-video_container"]',
+      '[class*="videoNodeView"]',
+    ];
+    const collectTriggers = (): Element[] => {
+      const live = resolveLiveWrapper();
+      const list: Element[] = [];
+      const seen = new Set<Element>();
+      for (const selector of triggerSelectors) {
+        for (const candidate of live.querySelectorAll(selector)) {
+          if (seen.has(candidate)) continue;
+          seen.add(candidate);
+          list.push(candidate);
+        }
+      }
+      if (!seen.has(live)) list.push(live);
+      return list;
+    };
+    const initialTriggers = collectTriggers();
+    if (!initialTriggers.length) return null;
+    const win = doc.defaultView ?? this._win;
     try {
       wrapper.scrollIntoView?.({ block: 'center' });
     } catch {
       // ignore
     }
-    safeClick(poster, win);
+    safeClick(initialTriggers[0], win);
     const start = this.now();
     const pollMs = 200;
     const maxAttempts = Math.max(1, Math.ceil(timeoutMs / pollMs) + 1);
-    let retriedClick = false;
+    let retryIndex = 0;
+    let lastRetryAt = start;
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       if (this._stop(signal)) return null;
-      const mounted = wrapper.querySelector('video') as HTMLMediaElement | null;
+      const mounted = findMounted();
       if (mounted) return mounted;
-      if (!retriedClick && this.now() - start >= 2500) {
-        retriedClick = true;
-        const again = findPoster();
-        if (again) safeClick(again, win);
+      const now = this.now();
+      if (now - lastRetryAt >= 2000 && retryIndex < 2) {
+        lastRetryAt = now;
+        retryIndex += 1;
+        const triggers = collectTriggers();
+        const nextTrigger = triggers[Math.min(retryIndex, triggers.length - 1)];
+        if (nextTrigger) {
+          if (retryIndex === 1) safeClick(nextTrigger, win);
+          else jsMouseClick(nextTrigger, win);
+        }
       }
-      if (this.now() - start >= timeoutMs) break;
+      if (now - start >= timeoutMs) break;
       try {
         await this.sleepFn(pollMs);
       } catch {
         return null;
       }
     }
-    return wrapper.querySelector('video') as HTMLMediaElement | null;
+    return findMounted();
   }
 
   /**
@@ -3094,6 +3137,11 @@ export class TaskOrchestrator {
           continue;
         }
 
+        try {
+          group.element.scrollIntoView?.({ block: 'center' });
+        } catch {
+          // ignore
+        }
         await this._revealGroup(group.element);
         // 口语题外壳会先于小题挂载，直接解析会把外壳当作无 ID 的整题。
         if (group.type === 'oral_personal_state_group' && !topLevelQuestionNodes(group.element).length) {
@@ -3116,17 +3164,38 @@ export class TaskOrchestrator {
             continue;
           }
         }
+        const isGroupSpinning = (el: Element): boolean =>
+          Boolean(el.querySelector('.ant-spin-spinning')) ||
+          Boolean(
+            el
+              .closest('.ant-spin-nested-loading')
+              ?.querySelector(':scope > div > .ant-spin-spinning, :scope > .ant-spin-spinning'),
+          );
+        const fillNeedsHydration = (el: Element, parsed: readonly PublishQuestion[]): boolean => {
+          if (group.kind !== 'fill') return false;
+          if (!parsed.length) return true;
+          const hasNativeInput = Boolean(el.querySelector('input:not([type="hidden"]), textarea'));
+          const hasWordBankChips = Boolean(el.querySelector('[data-option-value]'));
+          return !hasNativeInput && !hasWordBankChips;
+        };
+        if (this.v3Parser.groupSubmitted(group.element)) {
+          submittedKeys.add(key);
+          this._processedGroups.add(key);
+          continue;
+        }
         pending += 1;
         let questions = this.v3Parser.parseGroup(group);
-        // C-24：滚动后题组仍未渲染（正文为空）时短轮询等待懒渲染，避免误判为未解析
-        if (
-          !questions.length &&
-          !String((group.element as HTMLElement).textContent ?? '').trim() &&
-          groupRenderTimeoutMs > 0
-        ) {
+        // C-24：滚动后题组仍在 ant-spin 加载或尚未水合出选项/输入控件时，按调用方超时短轮询等待
+        const needsHydrationWait =
+          groupRenderTimeoutMs > 0 &&
+          (isGroupSpinning(group.element) ||
+            !questions.length ||
+            fillNeedsHydration(group.element, questions));
+        if (needsHydrationWait) {
           const renderStart = this.now();
+          let becameSubmitted = false;
           while (!this._stop(signal) && this.now() - renderStart < groupRenderTimeoutMs) {
-            await this.sleepFn(50);
+            await this.sleepFn(80);
             const relocated = this.v3Parser
               .collectGroups(doc)
               .find(
@@ -3134,13 +3203,26 @@ export class TaskOrchestrator {
                   this.v3Parser.groupKey(candidate.element, candidate.type) === key,
               );
             if (relocated) group.element = relocated.element;
-            if (!String((group.element as HTMLElement).textContent ?? '').trim()) continue;
+            if (this.v3Parser.groupSubmitted(group.element)) {
+              becameSubmitted = true;
+              break;
+            }
+            if (isGroupSpinning(group.element)) continue;
             questions = this.v3Parser.parseGroup(group);
-            if (questions.length) break;
+            if (questions.length && !fillNeedsHydration(group.element, questions)) break;
+          }
+          if (becameSubmitted || this.v3Parser.groupSubmitted(group.element)) {
+            submittedKeys.add(key);
+            this._processedGroups.add(key);
+            continue;
           }
         }
         if (!questions.length) {
           this._log(`题组没有解析出题目：${group.type}`, 'warning');
+          this._log(
+            `[v3-diag] unparsed ${group.type} inputs=${group.element.querySelectorAll('input:not([type="hidden"])').length} textareas=${group.element.querySelectorAll('textarea').length} editable=${group.element.querySelectorAll('[contenteditable="true"]').length} spinning=${isGroupSpinning(group.element)}`,
+            'debug',
+          );
           unparsedGroups += 1;
           this._processedGroups.add(key);
           continue;
@@ -3426,6 +3508,36 @@ export class TaskOrchestrator {
           answers = applied[0];
         }
 
+        // 查官方答案 / 调 AI 期间题组可能已完成异步水合（切换为已提交或新挂载输入框）
+        const refreshedBeforeExec = this.v3Parser
+          .collectGroups(doc)
+          .find(
+            (candidate) =>
+              this.v3Parser.groupKey(candidate.element, candidate.type) === key,
+          );
+        if (refreshedBeforeExec) group.element = refreshedBeforeExec.element;
+        if (this.v3Parser.groupSubmitted(group.element)) {
+          submittedKeys.add(key);
+          this._processedGroups.add(key);
+          continue;
+        }
+        if (
+          group.kind === 'fill' &&
+          questions.some((q) =>
+            (q.inputs ?? []).some(
+              (el) =>
+                Boolean(el) &&
+                typeof el === 'object' &&
+                (el as Element).tagName !== 'INPUT' &&
+                (el as Element).tagName !== 'TEXTAREA',
+            ),
+          ) &&
+          group.element.querySelector('input:not([type="hidden"]), textarea')
+        ) {
+          const reparsed = this.v3Parser.parseGroup(group);
+          if (reparsed.length === questions.length) questions = reparsed;
+        }
+
         const ok = await this.v3Executor.executeGroup(group, questions, answers, {
           exactOfficialMode,
           signal,
@@ -3510,13 +3622,61 @@ export class TaskOrchestrator {
       }
 
       if (pending === 0) {
-        // 作用域被滚动出视口后题组会整个消失：先滚回任务起始锚点再重扫
-        if (selected.length === 0 && idleReveals === 0 && scope.startAnchor) {
-          const anchorElement = this._findScopeAnchor(doc, scope.startAnchor);
-          try {
-            anchorElement?.scrollIntoView({ block: 'start' });
-          } catch {
-            // ignore
+        // 作用域内题组可能位于长说明文本下方且被虚拟化懒加载：先滚向未水合的 question-block，否则从起始锚点向下步进滚动
+        if (selected.length === 0 && idleReveals < 3 && scope.startAnchor) {
+          const lazyBlocks = (() => {
+            try {
+              const allBlocks = [...doc.querySelectorAll('[data-lexical-node-type="question-block"]')];
+              const scopedBlocks = scope.select(doc, allBlocks) ?? [];
+              return scopedBlocks.filter(
+                (block) => !block.querySelector('[data-ipublish-question-group-type]'),
+              );
+            } catch {
+              return [];
+            }
+          })();
+          if (lazyBlocks.length > 0) {
+            const targetBlock = lazyBlocks[Math.min(idleReveals, lazyBlocks.length - 1)];
+            try {
+              targetBlock.scrollIntoView({ block: 'center' });
+            } catch {
+              // ignore
+            }
+          } else {
+            const anchorElement = this._findScopeAnchor(doc, scope.startAnchor);
+            try {
+              if (idleReveals === 0) {
+                anchorElement?.scrollIntoView({ block: 'start' });
+              } else {
+                const win = doc.defaultView;
+                const stepY = Math.max(450, Math.floor((win?.innerHeight ?? 800) * 0.85));
+                let scroller: Element | null = null;
+                for (let cur = anchorElement?.parentElement ?? null; cur; cur = cur.parentElement) {
+                  try {
+                    const oy = win?.getComputedStyle?.(cur)?.overflowY ?? '';
+                    if (/(?:auto|scroll|overlay)/.test(oy) && cur.scrollHeight > cur.clientHeight + 20) {
+                      scroller = cur;
+                      break;
+                    }
+                  } catch {
+                    // ignore
+                  }
+                }
+                if (!scroller) {
+                  const docScroller = doc.scrollingElement ?? doc.documentElement;
+                  if (docScroller && docScroller.scrollHeight > docScroller.clientHeight + 20) {
+                    scroller = docScroller;
+                  }
+                }
+                if (scroller) {
+                  scroller.scrollTop += stepY;
+                } else {
+                  win?.scrollBy?.(0, stepY);
+                }
+              }
+            } catch {
+              // ignore
+            }
           }
         }
         const last = [...selected].at(-1);
@@ -3528,9 +3688,29 @@ export class TaskOrchestrator {
         await this.sleepFn(1200);
         const afterGroups = scope.select(doc, this.v3Parser.collectGroups(doc));
         if (afterGroups === null) return { outcome: 'error', reason: '任务范围越界' };
-        if (!afterGroups.some((group) =>
-          group.kind !== 'skip' && !this._processedGroups.has(this.v3Parser.groupKey(group.element, group.type)),
-        )) break;
+        let hasUnprocessed = false;
+        for (const group of afterGroups) {
+          if (group.kind === 'skip') continue;
+          const afterKey = this.v3Parser.groupKey(group.element, group.type);
+          if (this.v3Parser.groupSubmitted(group.element)) {
+            submittedKeys.add(afterKey);
+            this._processedGroups.add(afterKey);
+            continue;
+          }
+          if (!this._processedGroups.has(afterKey)) hasUnprocessed = true;
+        }
+        if (!hasUnprocessed) {
+          if (
+            selected.length === 0 &&
+            submittedKeys.size === 0 &&
+            idleReveals < 3 &&
+            isLayoutAvailable(doc.defaultView)
+          ) {
+            idleReveals += 1;
+            continue;
+          }
+          break;
+        }
         idleReveals = madeProgress ? 0 : idleReveals + 1;
         continue;
       }
