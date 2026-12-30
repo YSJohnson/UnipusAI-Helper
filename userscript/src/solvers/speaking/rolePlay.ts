@@ -8,7 +8,7 @@
  * - 支持 Step 1（未选角）→ 选角 → 等座位与台词列表渲染 → 队列注入 → 全行出分收敛（不因队列未排空卡满 90s）。
  */
 
-import type { Question } from '../../types/models';
+import type { LogLevel, Question } from '../../types/models';
 import type { VirtualMicController } from '../../browser/bootstrap';
 import {
   cleanText,
@@ -33,7 +33,7 @@ export interface RolePlayChild {
 export interface RolePlayDeps {
   win?: Window | null;
   config?: Record<string, unknown>;
-  log?: (message: string) => void;
+  log?: (message: string, level?: LogLevel) => void;
   now?: () => number;
   sleepFn?: (ms: number) => Promise<void>;
   signal?: AbortSignal;
@@ -242,7 +242,7 @@ function selectUniqueRoleItems<T>(
   items: readonly T[],
   getLabel: (item: T) => string,
   roleName: string,
-  log: (message: string) => void,
+  log: (message: string, level?: LogLevel) => void,
 ): T[] {
   if (!items.length) return [];
   const normalizedTarget = normalizeRoleName(roleName);
@@ -251,8 +251,10 @@ function selectUniqueRoleItems<T>(
   if (!normalizedTarget) {
     const distinctNormalized = new Set(availableLabels.map(normalizeRoleName));
     if (distinctNormalized.size !== 1) {
+      log('角色扮演无法确认目标角色，已跳过', 'warning');
       log(
-        `   角色扮演未确认目标角色且存在多角色或无角色标注（可选：${availableLabels.join(' / ') || '无'}），拒绝排队`,
+        `角色扮演未确认目标角色且存在多角色或无角色标注（可选：${availableLabels.join(' / ') || '无'}），拒绝排队`,
+        'debug',
       );
       return [];
     }
@@ -277,14 +279,18 @@ function selectUniqueRoleItems<T>(
     const matchedDisplay = [
       ...new Set(fuzzyMatching.map((item) => cleanText(getLabel(item))).filter(Boolean)),
     ];
+    log(`角色扮演目标角色「${roleName}」匹配不唯一，已跳过`, 'warning');
     log(
-      `   角色扮演目标角色「${roleName}」同时命中多个不同角色（${matchedDisplay.join(' / ')}），无法唯一确认归属，拒绝排队`,
+      `角色扮演目标角色「${roleName}」同时命中多个不同角色（${matchedDisplay.join(' / ')}），无法唯一确认归属，拒绝排队`,
+      'debug',
     );
     return [];
   }
 
+  log(`角色扮演未找到目标角色「${roleName}」的原声台词，已跳过`, 'warning');
   log(
-    `   角色扮演未在台词节点中匹配到目标角色「${roleName}」（可选：${availableLabels.join(' / ') || '无'}），拒绝兜底播放全部角色`,
+    `角色扮演未在台词节点中匹配到目标角色「${roleName}」（可选：${availableLabels.join(' / ') || '无'}），拒绝兜底播放全部角色`,
+    'debug',
   );
   return [];
 }
@@ -301,7 +307,7 @@ export function rolePlayAudioUrls(
   options: {
     fallbackHost?: Element | null;
     recordTimeMs?: number;
-    log?: (message: string) => void;
+    log?: (message: string, level?: LogLevel) => void;
   } = {},
 ): string[] {
   const log = options.log ?? (() => undefined);
@@ -357,8 +363,10 @@ export function rolePlayAudioUrls(
   }
   if (hasUnattributedAudio || !domEntries.length) {
     if (hasUnattributedAudio) {
+      log('角色扮演页面音频缺少角色标注，无法安全匹配，已跳过', 'warning');
       log(
-        `   角色扮演无 Fiber 台词节点且页面音频缺少明确角色归属（目标：${roleName || '未知'}），拒绝盲扫排队`,
+        `角色扮演无 Fiber 台词节点且页面音频缺少明确角色归属（目标：${roleName || '未知'}），拒绝盲扫排队`,
+        'debug',
       );
     }
     return [];

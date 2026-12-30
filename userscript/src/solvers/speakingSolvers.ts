@@ -9,7 +9,7 @@
  * 所有等待都通过注入的 `now` / `sleepFn` 驱动，便于离线验证重试、超时与跳过语义。
  */
 
-import type { Question, RecordItem, UserConfig } from '../types/models';
+import type { LogLevel, Question, RecordItem, UserConfig } from '../types/models';
 import { questionTypeName } from '../types/models';
 import { PromptBuilder } from '../api/aiClient';
 import { installVirtualMicHook, type VirtualMicController } from '../browser/bootstrap';
@@ -310,16 +310,16 @@ function isTtsEnabled(synth: SpeakingSynthDeps | null | undefined): boolean {
 }
 
 export type SolverLogLike =
-  | ((message: string) => void)
-  | { log(message: string): unknown };
+  | ((message: string, level?: LogLevel) => void)
+  | { log(message: string, level?: LogLevel): unknown };
 
 function loggerOf(
-  log?: (message: string) => void,
+  log?: (message: string, level?: LogLevel) => void,
   logger?: SolverLogLike | null,
-): (message: string) => void {
+): (message: string, level?: LogLevel) => void {
   if (log) return log;
   if (typeof logger === 'function') return logger;
-  if (logger && typeof logger.log === 'function') return (message) => logger.log(message);
+  if (logger && typeof logger.log === 'function') return (message, level) => logger.log(message, level);
   return () => undefined;
 }
 
@@ -331,7 +331,7 @@ export interface SpeakingDeps {
   aiClient?: SpeakingAiDeps | null;
   synthesizer?: SpeakingSynthDeps | null;
   promptBuilder?: PromptBuilder;
-  log?: (message: string) => void;
+  log?: (message: string, level?: LogLevel) => void;
   now?: () => number;
   sleepFn?: (ms: number) => Promise<void>;
   signal?: AbortSignal;
@@ -800,9 +800,10 @@ export async function solveVocabularyReadAloud(
     return false;
   }
   log(
-    `   词汇跟读：共 ${total} 张卡片，${
-      recordEnabled ? '使用页面原声逐张跟读（不调用 AI）' : '已关闭词汇录音，仅遍历卡片'
-    }`,
+    `词汇跟读：共 ${total} 张卡片（${
+      recordEnabled ? '原声逐词跟读' : '已关闭录音，仅浏览卡片'
+    }）`,
+    'info',
   );
 
   try {
@@ -827,13 +828,13 @@ export async function solveVocabularyReadAloud(
       }
       const word = info.word;
       if (!recordEnabled) {
-        log(`   词汇学习 [${targetIndex}/${total}] ${word}（已关闭词汇录音，直接切换下一词）`);
+        log(`词汇学习 [${targetIndex}/${total}] ${word}（仅浏览）`, 'info');
         await sleepFn(400);
         done += 1;
       } else {
         let ok = await recordVocabCard(wrapper, info, deps);
         if (!ok && !deps.signal?.aborted) {
-          log(`   词汇跟读 [${targetIndex}/${total}] ${word} 首次失败，重试一次...`);
+          log(`词汇跟读 [${targetIndex}/${total}] ${word} 首次未成功，重试一次…`, 'warning');
           await sleepFn(500);
           let retryInfo = await waitVocabCard(wrapper, targetIndex, deps, true);
           if (retryInfo?.recording) {
@@ -844,7 +845,7 @@ export async function solveVocabularyReadAloud(
             info = retryInfo;
           }
         }
-        log(`   词汇跟读 [${targetIndex}/${total}] ${word} -> ${ok ? 'OK' : '失败'}`);
+        log(`词汇跟读 [${targetIndex}/${total}] ${word}：${ok ? '完成' : '失败'}`, ok ? 'info' : 'error');
         if (!ok || deps.signal?.aborted) return false;
         done += 1;
       }
@@ -871,7 +872,7 @@ export async function solveVocabularyReadAloud(
     // 中止（sleep 被 reject）或卡片 DOM 异常：一律按未完成处理
     return false;
   }
-  log(`   词汇跟读完成 ${done}/${total} 张`);
+  log(`词汇跟读完成（${done}/${total} 张）`, done === total ? 'info' : 'warning');
   return done === total && !deps.signal?.aborted;
 }
 
@@ -1575,7 +1576,14 @@ export async function solveRecordItems(
           }
         }
       }
-      log(`${label}${score === null ? '未获得新评分或录音' : '录音未通过'}（pad=${pad}s），${attempt + 1 < attempts ? '用 1.3s 重试' : '本轮结束'}`);
+      log(
+        `${label}${score === null ? '未获得新评分或录音' : '录音未通过'}，${attempt + 1 < attempts ? '调整时序重试…' : '本轮结束'}`,
+        'warning',
+      );
+      log(
+        `${label}${score === null ? '未获得新评分或录音' : '录音未通过'}（pad=${pad}s），${attempt + 1 < attempts ? '用 1.3s 重试' : '本轮结束'}`,
+        'debug',
+      );
     }
     return false;
   };

@@ -7,7 +7,7 @@
  * 空字符串 / null（保留 Python「失败即阻断」的调用方语义）。
  */
 
-import type { UserConfig } from '../types/models';
+import type { LogLevel, UserConfig } from '../types/models';
 import { gmRequestPromise } from '../core/gm';
 
 export interface SpeechTransportRequest {
@@ -33,7 +33,7 @@ export type SpeechTransport = (
 
 export interface SpeechDeps {
   transport?: SpeechTransport;
-  log?: (message: string) => void;
+  log?: (message: string, level?: LogLevel) => void;
   cache?: Map<string, string>;
   sleepFn?: (ms: number) => Promise<void>;
   pollIntervalMs?: number;
@@ -43,7 +43,7 @@ export interface SpeechDeps {
 
 export interface SynthDeps {
   transport?: SpeechTransport;
-  log?: (message: string) => void;
+  log?: (message: string, level?: LogLevel) => void;
   cache?: Map<string, ArrayBuffer>;
 }
 
@@ -422,7 +422,7 @@ export class AudioTranscriber {
   readonly enabled: boolean;
   private readonly _config: Partial<UserConfig>;
   private readonly _transport: SpeechTransport;
-  private readonly _log: (message: string) => void;
+  private readonly _log: (message: string, level?: LogLevel) => void;
   private readonly _sleep: (ms: number) => Promise<void>;
   private readonly _pollIntervalMs: number;
   private readonly _maxPollAttempts: number;
@@ -508,11 +508,11 @@ export class AudioTranscriber {
   async transcribe(audioUrl: string, language = 'en'): Promise<string> {
     const key = this._cacheKey(audioUrl);
     if (key && this.transcriptCache.has(key)) {
-      this._log('       使用缓存的识别结果');
+      this._log('音频转写命中缓存', 'debug');
       return this.transcriptCache.get(key) ?? '';
     }
     if (!this.enabled) {
-      this._log('       未启用音频转写（请检查 STT 配置）');
+      this._log('未启用音频转写（请检查 STT 配置）', 'warning');
       return '';
     }
 
@@ -523,15 +523,15 @@ export class AudioTranscriber {
           : await this._transcribeOpenAI(key, language);
 
       if (!text) {
-        this._log('       音频转写为空');
+        this._log('音频转写结果为空', 'warning');
         return '';
       }
       if (key) this.transcriptCache.set(key, text);
-      this._log(`       识别成功 (${text.length} 字符)`);
-      this._log(`       音频识别结果${text}`);
+      this._log(`音频转写完成（${text.length} 字）`, 'info');
+      this._log(`音频识别结果：${text}`, 'debug');
       return text;
     } catch (error) {
-      this._log(`       识别失败：${error instanceof Error ? error.message : String(error)}`);
+      this._log(`音频识别失败：${error instanceof Error ? error.message : String(error)}`, 'error');
       return '';
     }
   }
@@ -539,7 +539,7 @@ export class AudioTranscriber {
   private async _transcribeOpenAI(key: string, language: string): Promise<string> {
     let bytes = await this._download(key);
     if (!bytes) {
-      this._log('       下载音频失败');
+      this._log('下载音频失败', 'error');
       return '';
     }
     let filename = 'audio.mp3';
@@ -573,12 +573,12 @@ export class AudioTranscriber {
       const localHint = isLocalSpeechUrl(endpoint)
         ? '（请检查本地 STT 服务是否已启动且端口可访问）'
         : '';
-      this._log(`       识别失败：${msg}${localHint}`);
+      this._log(`识别失败：${msg}${localHint}`, 'error');
       return '';
     }
     if (response.status < 200 || response.status >= 300) {
       const summary = errorSummaryFromText(decodeErrorText(response));
-      this._log(`       识别失败（HTTP ${response.status}${summary ? `：${summary}` : ''}）`);
+      this._log(`识别失败（HTTP ${response.status}${summary ? `：${summary}` : ''}）`, 'error');
       return '';
     }
     const rawText = String(response.text ?? '').trim();
@@ -597,7 +597,7 @@ export class AudioTranscriber {
       return typeof raw === 'string' ? raw.trim() : '';
     } catch {
       if (!/^[<{[]/.test(rawText)) return rawText;
-      this._log('       识别失败（响应不是 JSON）');
+      this._log('识别失败（响应不是 JSON）', 'error');
       return '';
     }
   }
@@ -752,16 +752,19 @@ export class AudioTranscriber {
 
     if (isMp4Url(mediaUrl)) {
       try {
-        this._log('       使用腾讯云 CreateRecTask 识别 MP4 视频...');
+        this._log('正在使用腾讯云识别视频音轨…', 'info');
+        this._log('使用腾讯云 CreateRecTask 识别 MP4 视频...', 'debug');
         return await this._transcribeTencentByUrl(mediaUrl, engineType, secretId, secretKey);
       } catch (err) {
         if (!appId) throw err;
+        this._log('视频直连识别失败，改用本地提取音轨重试', 'warning');
         this._log(
-          `       URL 直连识别失败（${err instanceof Error ? err.message : String(err)}），回退本地抽音轨 + 极速版`,
+          `URL 直连识别失败（${err instanceof Error ? err.message : String(err)}），回退本地抽音轨 + 极速版`,
+          'debug',
         );
         const mp4Bytes = await this._download(mediaUrl);
         if (!mp4Bytes) {
-          this._log('       下载 MP4 失败');
+          this._log('下载视频失败', 'error');
           return '';
         }
         const wavBytes = await this._decodeMp4ToWav(mp4Bytes);
@@ -779,7 +782,7 @@ export class AudioTranscriber {
     if (appId) {
       const audioBytes = await this._download(mediaUrl);
       if (!audioBytes) {
-        this._log('       下载音频失败');
+        this._log('下载音频失败', 'error');
         return '';
       }
       return await this._transcribeTencentFlash(
@@ -806,7 +809,7 @@ export class SpeechSynthesizer {
   readonly cache: Map<string, ArrayBuffer>;
   private readonly _config: Partial<UserConfig>;
   private readonly _transport: SpeechTransport;
-  private readonly _log: (message: string) => void;
+  private readonly _log: (message: string, level?: LogLevel) => void;
 
   constructor(config: Partial<UserConfig>, deps: SynthDeps = {}) {
     this._config = config;
@@ -856,7 +859,7 @@ export class SpeechSynthesizer {
     if (!value) return null;
     const engine = String(this._config.tts_engine ?? 'off');
     if (engine === 'off') {
-      this._log('       TTS 已关闭，跳过合成');
+      this._log('TTS 已关闭，跳过合成', 'warning');
       return null;
     }
 
@@ -871,24 +874,24 @@ export class SpeechSynthesizer {
     if (engine === 'custom') {
       url = String(this._config.tts_custom_url ?? '').trim();
       if (!url) {
-        this._log('       自定义 TTS 地址为空，跳过合成');
+        this._log('自定义 TTS 地址为空，跳过合成', 'warning');
         return null;
       }
       body = { text: value, voice, model };
     } else if (engine === 'openai' || engine === 'local') {
       const base = baseUrlOf(this._config.tts_base_url);
       if (!base) {
-        this._log(`       ${engine === 'local' ? '本地' : 'OpenAI'} TTS 未配置地址，跳过合成`);
+        this._log(`${engine === 'local' ? '本地' : 'OpenAI'} TTS 未配置地址，跳过合成`, 'warning');
         return null;
       }
       if (engine === 'openai' && !isLocalSpeechUrl(base) && !String(this._config.tts_api_key ?? '').trim()) {
-        this._log('       OpenAI TTS 未配置 base_url / api_key，跳过合成');
+        this._log('OpenAI TTS 未配置接口地址或密钥，跳过合成', 'warning');
         return null;
       }
       url = resolveTtsEndpoint(this._config.tts_base_url);
       body = { model, input: value, voice, response_format: 'mp3' };
     } else {
-      this._log(`       未知 TTS 引擎：${engine}`);
+      this._log(`未知 TTS 引擎：${engine}`, 'warning');
       return null;
     }
 
@@ -896,7 +899,8 @@ export class SpeechSynthesizer {
     if (debugMode) {
       const preview = value.replace(/\s+/g, ' ').slice(0, 120);
       this._log(
-        `       [DEBUG] TTS 请求：url=${url}，model=${model}，voice=${voice}，文本="${preview}"`,
+        `TTS 请求：url=${url}，model=${model}，voice=${voice}，文本="${preview}"`,
+        'debug',
       );
     }
 
@@ -917,12 +921,14 @@ export class SpeechSynthesizer {
         const rawError = decodeErrorText(response);
         const summary = errorSummaryFromText(rawError);
         this._log(
-          `       TTS 合成失败（HTTP ${response.status}${summary ? `：${summary}` : ''}）`,
+          `TTS 合成失败（HTTP ${response.status}${summary ? `：${summary}` : ''}）`,
+          'error',
         );
         if (debugMode) {
           const detail = (rawError || '(无响应体)').replace(/\s+/g, ' ').slice(0, 300);
           this._log(
-            `       [DEBUG] TTS 失败详情：url=${url}，HTTP ${response.status}，响应=${detail}`,
+            `TTS 失败详情：url=${url}，HTTP ${response.status}，响应=${detail}`,
+            'debug',
           );
         }
         return null;
@@ -932,19 +938,21 @@ export class SpeechSynthesizer {
         const rawError = decodeErrorText(response);
         const summary = errorSummaryFromText(rawError);
         this._log(
-          `       TTS 返回非音频内容（${contentType}${summary ? `：${summary}` : ''}）`,
+          `TTS 返回非音频内容（${contentType}${summary ? `：${summary}` : ''}）`,
+          'error',
         );
         if (debugMode) {
           const detail = (rawError || '(无响应体)').replace(/\s+/g, ' ').slice(0, 300);
           this._log(
-            `       [DEBUG] TTS 失败详情：url=${url}，Content-Type=${contentType}，响应=${detail}`,
+            `TTS 失败详情：url=${url}，Content-Type=${contentType}，响应=${detail}`,
+            'debug',
           );
         }
         return null;
       }
       const buffer = toArrayBuffer(response.response);
       if (!buffer || buffer.byteLength === 0) {
-        this._log('       TTS 返回空音频');
+        this._log('TTS 返回空音频', 'error');
         return null;
       }
       this._remember(key, buffer);
@@ -954,9 +962,9 @@ export class SpeechSynthesizer {
       const localHint = isLocalSpeechUrl(url)
         ? '（请检查本地 TTS 服务是否已启动且端口可访问）'
         : '';
-      this._log(`       TTS 合成失败：${msg}${localHint}`);
+      this._log(`TTS 合成失败：${msg}${localHint}`, 'error');
       if (debugMode) {
-        this._log(`       [DEBUG] TTS 失败详情：url=${url}，异常=${msg.slice(0, 200)}`);
+        this._log(`TTS 失败详情：url=${url}，异常=${msg.slice(0, 200)}`, 'debug');
       }
       return null;
     }

@@ -262,21 +262,34 @@ export function TaskTab({ demo }: TaskTabProps) {
               </label>
             </div>
             <div className="wb-study-meta">
-              <span>{demo.studyPreview}</span>
-              {demo.selectedCount === 0 && demo.tasks.length > 0 ? (
-                <button type="button" className="wb-btn wb-btn--small" onClick={demo.selectAll}>
-                  一键全选（{demo.tasks.length} 题）
-                </button>
-              ) : null}
-              <label>
-                <input
-                  type="checkbox"
-                  checked={demo.studyMuteMedia}
-                  disabled={demo.running}
-                  onChange={() => demo.setStudyMuteMedia((value) => !value)}
-                />
-                自动静音
-              </label>
+              <div className="wb-study-meta-row">
+                <span>{demo.studyPreview}</span>
+                {demo.selectedCount === 0 && demo.tasks.length > 0 ? (
+                  <button type="button" className="wb-btn wb-btn--small" onClick={demo.selectAll}>
+                    一键全选（{demo.tasks.length} 题）
+                  </button>
+                ) : null}
+              </div>
+              <div className="wb-study-options">
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={demo.studyMuteMedia}
+                    disabled={demo.running}
+                    onChange={() => demo.setStudyMuteMedia((value) => !value)}
+                  />
+                  自动静音
+                </label>
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={demo.studySubmitAfter}
+                    disabled={demo.running}
+                    onChange={() => demo.setStudySubmitAfter((value) => !value)}
+                  />
+                  挂满后提交
+                </label>
+              </div>
             </div>
             {demo.studyResumeElapsed !== null ? (
               <div className="wb-study-resume">

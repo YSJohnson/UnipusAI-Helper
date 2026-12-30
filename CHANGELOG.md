@@ -4,14 +4,24 @@
 
 ---
 
-## 未发布
+## Userscript v1.0.0-rc.2（2026-12-30）
 
-- `[feat]` 学习时长模式新增「挂满后提交」选项：每段停留时长挂满后在当前页面自动作答并提交，提交完成后再推进到下一题（边刷时长边提交）；支持目录批量与「仅挂当前页」，刷新 / 断点续挂可原地续提交且不重复计时或重复提交，默认关闭不影响原有行为
-- `[fix]` 修复文本 / 简答题答案超过平台字数上限时原地卡死：写入前从 `maxlength` 或相邻 `data-count` 字数统计读出上限，超出时按句末截断并记录日志，不再反复输出「填空写入成功 0/N」（`course-v2` 与 `course-v3` 同步，[#199](https://github.com/YSJohnson/UnipusAI-Helper/pull/199)）
-- `[feat]` 新增本地 OpenAI 兼容 STT / TTS 免 Key 支持，并将语音设置页精简为独立的 `STT 方案` / `TTS 方案` 选择器（云端服务与本地服务分组展示，关闭态自动收起明细项，[#205](https://github.com/YSJohnson/UnipusAI-Helper/pull/205)）
-- `[fix]` 修复 `//` 协议相对音频地址导致词汇跟读「原声下载失败」与转写下载失败的问题（[#202](https://github.com/YSJohnson/UnipusAI-Helper/issues/202)）
-- `[fix]` 修复未配置 TTS 时仍向大模型请求口语写稿/补全的问题：`course-v2` 与 `course-v3` 均在调 AI 前校验 TTS 可用性，未启用时直接返回 `skipped_no_tts`（[#201](https://github.com/YSJohnson/UnipusAI-Helper/issues/201)）
-- `[feat]` 优化学习时长模式非必修处理：混合勾选必修与非必修任务时自动跳过非必修项并在预览区与日志说明；全选均为非必修时提醒平台可能不计入时长（[#194](https://github.com/YSJohnson/UnipusAI-Helper/issues/194)）
+扩展学习时长与本地语音能力，新增可读版构建产物，并集中修复 `course-v2` / `course-v3` 的口语录音、单元测试、题型解析与弹窗交互问题。
+
+- `[feat]` 学习时长模式新增「挂满后提交」选项：每段停留时长挂满后在当前页面自动作答并提交，提交完成后再推进到下一题（边刷时长边提交）；支持目录批量与「仅挂当前页」，刷新 / 断点续挂可原地续提交且不重复计时或重复提交，默认关闭不影响原有行为（[PR #187](https://github.com/YSJohnson/UnipusAI-Helper/pull/187)）
+- `[feat]` 优化学习时长模式非必修处理与面板布局：混合勾选必修与非必修任务时自动跳过非必修项并在预览区与日志说明；全选均为非必修时提醒平台可能不计入时长，同时固定选项行布局避免按钮跳动与文案孤字换行（[#194](https://github.com/YSJohnson/UnipusAI-Helper/issues/194)）
+- `[feat]` 新增本地 OpenAI 兼容 STT / TTS 免 Key 支持，并将语音设置页精简为独立的 `STT 方案` / `TTS 方案` 选择器（云端服务与本地服务分组展示，关闭态自动收起明细项并补齐窄面板适配，[PR #205](https://github.com/YSJohnson/UnipusAI-Helper/pull/205)）
+- `[feat]` 新增面向脚本分发平台的未压缩可读版构建产物，并内联项目图标至脚本 `@icon` 元数据
+- `[refactor]` 优化运行日志默认展示：精简重复与过长日志（保留词汇逐词进度与关键操作节点），将音频转写全文、目录 URL、AI 上下文及底层诊断参数沉入「调试日志」模式，并修复自动重试/回退误标错误色标及子模块日志级别透传问题
+- `[fix]` 修复 `course-v3` 单元测试跨 frame 确认、轮播漏题补答与成绩提交：新增跨域弹窗确认桥接、兼容裸分数回执与新开试卷 iframe、复用缓存答案补答轮播漏题并自动推进解锁交卷（[PR #210](https://github.com/YSJohnson/UnipusAI-Helper/pull/210)）
+- `[fix]` 修复 `course-v3` 填空与富文本解析作答、React Flow 连线节点识别、长页懒加载视频与选项恢复，以及已提交题组误判（[PR #209](https://github.com/YSJohnson/UnipusAI-Helper/pull/209)）
+- `[fix]` 增强虚拟麦克风 Edge 兼容性（启用态按需上报设备与权限、手势恢复挂起的 `AudioContext`），并修复 `course-v3` 口语录音嵌套题号识别、按钮点击与停录重试（[PR #208](https://github.com/YSJohnson/UnipusAI-Helper/pull/208)）
+- `[fix]` 兼容 `display:contents` 节点可见性判断与 SVG 图标点击，增强本单元学习规则弹窗关闭并限制兜底遍历范围，避免扫描全页（[PR #207](https://github.com/YSJohnson/UnipusAI-Helper/pull/207)）
+- `[fix]` 修复文本 / 简答题答案超过平台字数上限时原地卡死：写入前从 `maxlength` 或相邻 `data-count` 字数统计读出上限，超出时按句末截断并记录日志，不再反复输出「填空写入成功 0/N」（`course-v2` 与 `course-v3` 同步，[PR #199](https://github.com/YSJohnson/UnipusAI-Helper/pull/199)）
+- `[fix]` 修复 `//` 协议相对音频地址导致词汇跟读原声与转写下载失败，以及未配置 TTS 时仍向大模型请求口语写稿的问题（[#202](https://github.com/YSJohnson/UnipusAI-Helper/issues/202)、[#201](https://github.com/YSJohnson/UnipusAI-Helper/issues/201)）
+- `[fix]` 修复口语题异步加载导致的批量作答切题失败（[#193](https://github.com/YSJohnson/UnipusAI-Helper/issues/193)）
+- `[fix]` 修复 `course-v2` 讨论题异步评论框识别、评论数匹配与重复发帖（[#125](https://github.com/YSJohnson/UnipusAI-Helper/issues/125)），修复共享材料页漏注阅读上下文、U 校园作业混合题型解析，以及混合页视频按实时时长动态计算等待上限避免未播完判超时（[PR #184](https://github.com/YSJohnson/UnipusAI-Helper/pull/184)）
+- **致谢**：感谢 [@Irris251](https://github.com/Irris251)（[PR #207](https://github.com/YSJohnson/UnipusAI-Helper/pull/207)、[#208](https://github.com/YSJohnson/UnipusAI-Helper/pull/208)、[#209](https://github.com/YSJohnson/UnipusAI-Helper/pull/209)、[#210](https://github.com/YSJohnson/UnipusAI-Helper/pull/210)）、[@Dream940-code](https://github.com/Dream940-code)（[PR #205](https://github.com/YSJohnson/UnipusAI-Helper/pull/205)）、[@AkiroMusic](https://github.com/AkiroMusic)（[PR #199](https://github.com/YSJohnson/UnipusAI-Helper/pull/199)）、[@reyiof55555](https://github.com/reyiof55555)（[PR #187](https://github.com/YSJohnson/UnipusAI-Helper/pull/187)）、[@God-2077](https://github.com/God-2077)（[PR #184](https://github.com/YSJohnson/UnipusAI-Helper/pull/184)）与 [@lispringinged](https://github.com/lispringinged)（[#125](https://github.com/YSJohnson/UnipusAI-Helper/issues/125)）。
 
 ---
 

@@ -1542,12 +1542,42 @@
   min-width: 0;
 }
 
-.wb-study-presets,
-.wb-study-meta {
+.wb-study-presets {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
+}
+
+.wb-study-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  color: rgba(60, 60, 67, 0.7);
+  font-size: 10px;
+}
+
+.wb-study-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 20px;
+  min-width: 0;
+}
+
+.wb-study-meta-row > span {
+  flex: 1 1 auto;
+  min-width: 0;
+  line-height: 1.35;
+}
+
+.wb-study-options {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
 }
 
 .wb-study-presets button {
@@ -1586,16 +1616,11 @@
   font: inherit;
 }
 
-.wb-study-meta {
-  justify-content: space-between;
-  color: rgba(60, 60, 67, 0.7);
-  font-size: 10px;
-}
-
 .wb-study-meta label {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  white-space: nowrap;
 }
 
 .wb-tab-panel {

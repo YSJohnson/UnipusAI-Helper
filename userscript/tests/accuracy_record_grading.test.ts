@@ -653,6 +653,9 @@ describe('logLevel & Logger', () => {
     expect(logLevel('任务执行失败：超时')).toBe('error');
     expect(logLevel('Unhandled Exception occurred')).toBe('error');
     expect(logLevel('请求超时，正在重试')).toBe('warning');
+    expect(logLevel('词汇跟读 [1/10] apple 首次失败，重试一次...')).toBe('warning');
+    expect(logLevel('URL 直连识别失败（400），回退本地抽音轨')).toBe('warning');
+    expect(logLevel('[DEBUG] TTS 请求：url=http://localhost')).toBe('debug');
     expect(logLevel('未检测到提交按钮')).toBe('warning');
     expect(logLevel('任务已完成')).toBe('success');
     expect(logLevel('正在读取页面内容')).toBe('info');

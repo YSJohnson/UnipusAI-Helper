@@ -6,7 +6,7 @@
  *   推理耗尽重试、多模态降级、材料去重与历史上限。
  */
 
-import type { Question, UserConfig } from '../types/models';
+import type { LogLevel, Question, UserConfig } from '../types/models';
 import { isPhraseMode, questionAnswerCount, questionTypeName } from '../types/models';
 import {
   blankCjkHints,
@@ -976,7 +976,7 @@ export class AiRequestError extends Error {
 export interface OpenAICompatibleClientOptions {
   config: Partial<UserConfig> | UserConfig;
   transport?: AiTransport;
-  log?: (message: string) => void;
+  log?: (message: string, level?: LogLevel) => void;
   sleep?: (seconds: number) => Promise<void>;
   random?: () => number;
   stopRequested?: () => boolean;
@@ -1053,7 +1053,7 @@ export class OpenAICompatibleClient {
   private _omitTemperature = false;
 
   private readonly _transport: AiTransport;
-  private readonly _log: (message: string) => void;
+  private readonly _log: (message: string, level?: LogLevel) => void;
   private readonly _sleep: (seconds: number) => Promise<void>;
   private readonly _random: () => number;
   private readonly _stopRequested: () => boolean;
@@ -1070,7 +1070,7 @@ export class OpenAICompatibleClient {
 
   startNewChapter(chapterId: string): void {
     this.currentChapterId = String(chapterId ?? '');
-    this._log(` 记录章节: ${this.currentChapterId.slice(0, 50)}`);
+    this._log(`记录章节：${this.currentChapterId.slice(0, 50)}`, 'debug');
   }
 
   forceReset(chapterId: string): void {
@@ -1078,7 +1078,7 @@ export class OpenAICompatibleClient {
     this.materialMessages = [];
     this.currentChapterId = String(chapterId ?? '');
     this.accumulatedPassages = new Set();
-    this._log(` 强制重置章节: ${this.currentChapterId.slice(0, 50)}`);
+    this._log(`重置章节上下文：${this.currentChapterId.slice(0, 50)}`, 'debug');
   }
 
   addPassageIfNew(passage: string): boolean {
@@ -1098,7 +1098,7 @@ export class OpenAICompatibleClient {
     if (!text.trim() || (label === '阅读材料' && text.length < 50)) return false;
     const passageHash = md5Hex(text).slice(0, 16);
     if (this.accumulatedPassages.has(passageHash)) {
-      this._log(`    ${ackLabel}已存在，跳过`);
+      this._log(`${ackLabel}已存在，跳过重复注入`, 'debug');
       return false;
     }
     this.accumulatedPassages.add(passageHash);
@@ -1112,7 +1112,8 @@ export class OpenAICompatibleClient {
       content: `我已理解${ackLabel} ${materialIndex}。请提出问题。`,
     });
     this._log(
-      `    新增${ackLabel}（${text.length}字符），当前共${this.accumulatedPassages.size}份上下文`,
+      `已注入${ackLabel}（${text.length} 字），当前共 ${this.accumulatedPassages.size} 份上下文`,
+      'debug',
     );
     return true;
   }
@@ -1297,12 +1298,12 @@ export class OpenAICompatibleClient {
    */
   async ask(prompt: string, options: AskOptions = {}): Promise<string | null> {
     if (!this.enabled) {
-      this._log('    未配置 AI 接口，无法调用大模型作答');
+      this._log('未配置 AI 接口，无法调用大模型作答', 'warning');
       return null;
     }
     let screenshot = this._screenshotDataUrl(options.screenshot);
     if (options.requireImage && !screenshot) {
-      this._log('   需要题目图片上下文但截图不可用，停止作答');
+      this._log('需要题目图片上下文但截图不可用，停止作答', 'warning');
       return null;
     }
     const retryCount = Math.max(1, Math.trunc(options.retryCount ?? 3));
@@ -1360,9 +1361,9 @@ export class OpenAICompatibleClient {
           }
           return sum + 4;
         }, 0);
-        this._log(
-          `    正在发送题目并等待大模型回答（约 ${estimatedTokens} tokens，模型 ${this.config.model || '未指定'}）...`,
-        );
+        const modelLabel = this.config.model || '未指定';
+        this._log(`正在请求 AI 作答（${modelLabel}）…`, 'info');
+        this._log(`AI 请求估算：约 ${estimatedTokens} tokens，模型 ${modelLabel}`, 'debug');
 
         requestTokens = maxTokens;
         let response: Record<string, unknown>;
@@ -1375,18 +1376,18 @@ export class OpenAICompatibleClient {
             if (!downgraded.maxTokensField && this._rejectsMaxTokensField(message)) {
               downgraded.maxTokensField = true;
               this._useMaxCompletionTokens = true;
-              this._log('    接口不支持 max_tokens，改用 max_completion_tokens 重试');
+              this._log('接口不支持 max_tokens，改用 max_completion_tokens 重试', 'debug');
               continue;
             }
             if (!downgraded.temperature && this._rejectsTemperature(message)) {
               downgraded.temperature = true;
               this._omitTemperature = true;
-              this._log('    接口不支持自定义 temperature，省略该参数重试');
+              this._log('接口不支持自定义 temperature，省略该参数重试', 'debug');
               continue;
             }
             if (this._isBudgetRejection(message) && requestTokens > 4096) {
               requestTokens = Math.floor(requestTokens / 2);
-              this._log(`    模型不接受 max_tokens，减半到 ${requestTokens} 重试`);
+              this._log(`模型不接受当前 max_tokens，减半到 ${requestTokens} 重试`, 'debug');
               continue;
             }
             throw error;
@@ -1407,20 +1408,23 @@ export class OpenAICompatibleClient {
         if (!answer) {
           if (finishReason === 'length') {
             if (attempt === retryCount - 1) {
-              this._log('推理耗尽 token，已达到最大重试次数');
+              this._log('模型输出长度耗尽，已达最大重试次数', 'error');
               return null;
             }
             if (maxTokens < 32768) maxTokens = Math.min(maxTokens * 2, 32768);
+            this._log('模型输出被截断，简化提示后重试…', 'warning');
             this._log(
               `推理耗尽 token（finish_reason=length），使用 max_tokens=${maxTokens} 和简化问法重试`,
+              'debug',
             );
             continue;
           }
-          this._log(`模型返回空内容（finish_reason=${String(finishReason)}）`);
+          this._log('模型返回空内容', 'warning');
+          this._log(`模型返回空内容（finish_reason=${String(finishReason)}）`, 'debug');
           return null;
         }
 
-        this._log(`    已收到大模型回答（${answer.length} 字）`);
+        this._log(`已收到 AI 回答（${answer.length} 字）`, 'info');
 
         if (options.remember !== false) {
           this.conversationHistory.push({ role: 'user', content: prompt });
@@ -1431,18 +1435,18 @@ export class OpenAICompatibleClient {
       } catch (error) {
         if (screenshot && this._isImageUnsupportedError(error)) {
           if (options.requireImage) {
-            this._log('   接口无法识别题目图片，停止作答');
+            this._log('接口无法识别题目图片，停止作答', 'error');
             return null;
           }
           screenshot = null;
-          this._log('   接口拒绝图片，改用纯文本重试');
+          this._log('接口不支持图片输入，改用纯文本重试', 'warning');
         }
         if (attempt < retryCount - 1) {
           const delay = 2 ** attempt + this._random();
           await this._sleep(delay);
         }
         const message = error instanceof Error ? error.message : String(error);
-        this._log(`AI调用失败: ${message.slice(0, 200)}`);
+        this._log(`AI 调用失败：${message.slice(0, 200)}`, 'error');
       }
     }
     return null;

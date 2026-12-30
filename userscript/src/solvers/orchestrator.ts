@@ -640,7 +640,7 @@ export class TaskOrchestrator {
         : isAiConfigured(this.config)
           ? (new OpenAICompatibleClient({
               config: this.config,
-              log: (message: string) => this._log(message),
+              log: (message, level) => this._log(message, level),
             }) as unknown as AiClientLike)
           : null;
     this.vocabStore = options.vocabStore ?? new VocabularyStore();
@@ -648,16 +648,16 @@ export class TaskOrchestrator {
     this.transcriber =
       options.transcriber !== undefined
         ? options.transcriber
-        : new AudioTranscriber(this.config, { log: (message) => this._log(message) });
+        : new AudioTranscriber(this.config, { log: (message, level) => this._log(message, level) });
     this.synthesizer =
       options.synthesizer !== undefined
         ? options.synthesizer
-        : new SpeechSynthesizer(this.config, { log: (message) => this._log(message) });
+        : new SpeechSynthesizer(this.config, { log: (message, level) => this._log(message, level) });
     this.answerProvider =
       options.answerProvider !== undefined
         ? options.answerProvider
         : new OfficialAnswerProvider(this.config, {
-            log: (message) => this._log(message),
+            log: (message, level) => this._log(message, level),
             document: this._doc,
             win: this._win,
             openId: openIdFromToken(readLiveToken(this._win as (Window & typeof globalThis) | null)) ?? '',
@@ -719,8 +719,7 @@ export class TaskOrchestrator {
       // ignore
     }
     try {
-      if (level) this.logger.log(message, level);
-      else this.logger.info(message);
+      this.logger.log(message, level);
     } catch {
       // ignore
     }
@@ -1024,7 +1023,7 @@ export class TaskOrchestrator {
               if (this.v2Parser.parseAll(doc).length > 0) break;
             }
             if (capture && capture.urls.length > 0) {
-              this._log(`已捕获单元测试地址：${capture.urls[0].slice(0, 80)}`);
+              this._log(`已捕获单元测试地址：${capture.urls[0].slice(0, 80)}`, 'debug');
             }
           });
           utFrame = utFrame ?? findUnitTestIframe(doc);
@@ -1275,7 +1274,7 @@ export class TaskOrchestrator {
           answers = converted;
           exactOfficialMode = true;
           official.consume?.(index);
-          this._log(`官方答案命中本页（${converted.length} 题），跳过转写与 AI`);
+          this._log(`使用官方答案作答（${converted.length} 题）`, 'info');
         } else {
           official.markFallback?.();
           official.abandon?.('本页题目无可用官方答案（主观题或结构不匹配）');
@@ -1741,8 +1740,8 @@ export class TaskOrchestrator {
       return { outcome: 'skipped_record', reason: '录音题已跳过', pages, question_types: questionTypes };
     }
     this._log(
-      `v2 任务完成：${answered === 0 && questionTypes.every((type) => ['VIDEO', 'AUDIO'].includes(type)) ? '媒体内容已完成' : `${answered} 题`}${finalScore !== null ? `，得分 ${finalScore}` : ''}`,
-      'success',
+      `页面作答完成：${answered === 0 && questionTypes.every((type) => ['VIDEO', 'AUDIO'].includes(type)) ? '媒体内容已完成' : `${answered} 题`}${finalScore !== null ? `，得分 ${finalScore}` : ''}`,
+      'info',
     );
     return {
       outcome: 'done',
@@ -1824,7 +1823,7 @@ export class TaskOrchestrator {
     extra: { officialScripts?: readonly string[] } = {},
   ): Promise<SpeakingOutcome> {
     if (shouldSkipRecordQuestion(question, this.config.skip_record_mode)) {
-      this._log('命中 skip_record_mode，跳过录音题', 'warning');
+      this._log('按设置跳过录音题', 'warning');
       return 'skipped_record';
     }
     const outcome = await this._solvesMedia.solveRecordQuestion(question, {
@@ -1836,9 +1835,19 @@ export class TaskOrchestrator {
       // #9.4：用户主动「停止处理」是 cancelled，不是 failed。
       const aborted = Boolean(signal?.aborted) || this._stop(signal);
       if (aborted) {
-        this._log('用户已停止，录音题中止（cancelled）', 'warning');
+        this._log('已手动停止录音', 'warning');
       } else {
-        this._log(`录音题未完成（${outcome}）`, outcome === 'skipped_record' ? 'warning' : 'error');
+        const outcomeLabel =
+          outcome === 'skipped_record'
+            ? '已按设置跳过录音'
+            : outcome === 'skipped_no_tts'
+              ? '未配置 TTS 语音合成'
+              : outcome === 'skipped_no_ai'
+                ? '未配置 AI 接口'
+                : outcome === 'failed'
+                  ? '录制或上传未确认'
+                  : String(outcome);
+        this._log(`录音题未完成（${outcomeLabel}）`, outcome.startsWith('skipped') ? 'warning' : 'error');
       }
     }
     return outcome;
@@ -1911,14 +1920,16 @@ export class TaskOrchestrator {
     try {
       const ok = await provider.prepare(current, null, candidates);
       if (ok) {
+        this._log(`已获取官方答案（${provider.itemCount ?? 0} 个大题）`, 'info');
         this._log(
           `官方答案接口已就绪：${provider.instance ?? ''}/${provider.node ?? ''}` +
             `（${provider.itemCount ?? 0} 个大题）`,
-          'success',
+          'debug',
         );
       } else {
         const reason = String(provider.reason ?? '').trim() || '未知原因';
-        this._log(`官方答案接口未命中：${reason}`, 'warning');
+        this._log(`未匹配到官方答案，将使用 AI 作答（${reason}）`, 'info');
+        this._log(`官方答案接口未命中：${reason}`, 'debug');
         if (this.config.debug_mode) {
           this._log(
             `官方答案候选地址（已脱敏）：${candidates.map(maskUrlForLog).join(' | ') || '(空)'}`,
@@ -3126,7 +3137,7 @@ export class TaskOrchestrator {
           group.kind === 'record' &&
           shouldSkipPublishGroupFast(group.type, this.config.skip_record_mode) === true
         ) {
-          this._log('命中 skip_record_mode，跳过录音题组', 'warning');
+          this._log('按设置跳过录音题组', 'warning');
           recordSkippedGroups += 1;
           this._processedGroups.add(key);
           continue;
@@ -3251,7 +3262,7 @@ export class TaskOrchestrator {
             shouldSkipRecordQuestion(question, this.config.skip_record_mode),
           )
         ) {
-          this._log('命中 skip_record_mode，跳过录音题组', 'warning');
+          this._log('按设置跳过录音题组', 'warning');
           recordSkippedGroups += 1;
           this._processedGroups.add(key);
           continue;
@@ -3305,9 +3316,10 @@ export class TaskOrchestrator {
               if (converted) {
                 answers = converted;
                 exactOfficialMode = true;
+                this._log(`使用官方答案作答（${converted.length} 题）`, 'info');
                 this._log(
                   `官方答案按题组 ID 命中：${groupAnswer.node}（${converted.length} 题），跳过 AI`,
-                  'success',
+                  'debug',
                 );
                 break;
               }
@@ -4123,9 +4135,10 @@ export class TaskOrchestrator {
         }
       }
       if (!iframe) {
+        this._log('单元测试页面未按时加载，保留未完成', 'error');
         this._log(
           `单元测试 iframe 未在预期时间内出现（ackClicked=${ackClicked}），保留未完成`,
-          'error',
+          'debug',
         );
         return null;
       }
@@ -4155,7 +4168,7 @@ export class TaskOrchestrator {
 
     const handleCrossOrigin = async (frameWin: Window | null): Promise<null> => {
       if (frameWin && options.onCrossOriginQuizFrame) {
-        this._log('单元测试 iframe 跨域，切换到 FrameBridge 通道');
+        this._log('单元测试 iframe 跨域，切换到 FrameBridge 通道', 'debug');
         try {
           const ok = await options.onCrossOriginQuizFrame(frameWin);
           if (ok) {
@@ -4164,13 +4177,13 @@ export class TaskOrchestrator {
           }
         } catch (error) {
           this._log(
-            `跨域单元测试桥接失败：${error instanceof Error ? error.message : String(error)}`,
+            `跨域单元测试连接失败：${error instanceof Error ? error.message : String(error)}`,
             'error',
           );
         }
         return null;
       }
-      this._log('单元测试 iframe 跨域且未提供桥接通路，保留未完成', 'error');
+      this._log('单元测试跨域页面无法连接，保留未完成', 'error');
       return null;
     };
 
@@ -4859,9 +4872,10 @@ export class TaskOrchestrator {
             'input:not([type="hidden"]), textarea',
           ).length;
           const opts = group.element.querySelectorAll('[data-option-value]').length;
+          this._log(`题组小题数不符（${questions.length}/${nodes}），暂不作答`, 'warning');
           this._log(
             `小题数不符：${group.type}（${questions.length}/${nodes}，digEmpty=${digEmpty}, inputs=${rawInputs}, options=${opts}）`,
-            'warning',
+            'debug',
           );
           return false;
         }

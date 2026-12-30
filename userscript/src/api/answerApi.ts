@@ -9,7 +9,7 @@
  * - `OfficialAnswerProvider` 的游标/对齐/停用状态机。
  */
 
-import type { AnswerItem, Question } from '../types/models';
+import type { AnswerItem, LogLevel, Question } from '../types/models';
 import {
   ANSWER_API_ITEM_KINDS,
   questionAnswerCount,
@@ -564,7 +564,7 @@ export interface FetchAnswersOptions {
   retries?: number;
   transport?: AnswerTransport;
   sleep?: (seconds: number) => Promise<void>;
-  log?: (message: string) => void;
+  log?: (message: string, level?: LogLevel) => void;
 }
 
 /** 默认 transport：`GM_xmlhttpRequest`（redirect 由 status/finalUrl 检测）。 */
@@ -782,7 +782,7 @@ export async function fetchAnswers(
 
     if (attempt < attempts - 1) {
       const delay = RETRY_DELAYS[Math.min(attempt, RETRY_DELAYS.length - 1)];
-      log(`    答案接口请求失败（${lastError}），${delay.toFixed(0)}s 后重试`);
+      log(`答案接口请求失败（${lastError}），${delay.toFixed(0)} 秒后重试`, 'warning');
       await nap(delay);
     }
   }
@@ -1108,7 +1108,7 @@ export class AnswerCache {
 export interface AnswerProviderOptions {
   cache?: AnswerCache;
   transport?: AnswerTransport;
-  log?: (message: string) => void;
+  log?: (message: string, level?: LogLevel) => void;
   sleep?: (seconds: number) => Promise<void>;
   clock?: () => number;
   readOpenId?: (driver?: unknown) => string | null;
@@ -1136,7 +1136,7 @@ export class OfficialAnswerProvider {
   readonly host: string;
   readonly timeout: number;
   readonly cache: AnswerCache;
-  readonly log: (message: string) => void;
+  readonly log: (message: string, level?: LogLevel) => void;
   readonly stats = { requests: 0, cache_hits: 0, used: 0, fallback: 0 };
 
   instance = '';
@@ -1298,7 +1298,7 @@ export class OfficialAnswerProvider {
     this._disabledReason = String(reason || '缺少必需依赖');
     this.enabled = false;
     this.reason = this._disabledReason;
-    this.log(`    官方答案接口已停用：${this._disabledReason}`);
+    this.log(`官方答案接口已停用：${this._disabledReason}`, 'warning');
   }
 
   private _ensureAesReady(): boolean {
@@ -1378,7 +1378,8 @@ export class OfficialAnswerProvider {
       this.stats.cache_hits += 1;
       if (this.active) {
         this.log(
-          `    官方答案已就绪（命中缓存）：${this.items.length} 个大题 / ${this.flat.length} 个小题`,
+          `官方答案已就绪（命中缓存）：${this.items.length} 个大题 / ${this.flat.length} 个小题`,
+          'debug',
         );
       }
       return this.active;
@@ -1454,7 +1455,8 @@ export class OfficialAnswerProvider {
                 this.stats.cache_hits += 1;
                 if (this.active) {
                   this.log(
-                    `    官方答案已就绪（课程树定位 ${node}→${leafNode}，命中缓存）：${this.items.length} 个大题 / ${this.flat.length} 个小题`,
+                    `官方答案已就绪（课程树定位 ${node}→${leafNode}，命中缓存）：${this.items.length} 个大题 / ${this.flat.length} 个小题`,
+                    'debug',
                   );
                 }
                 return this.active;
@@ -1485,7 +1487,8 @@ export class OfficialAnswerProvider {
                       publish_version: this.publishVersion,
                     });
                     this.log(
-                      `    官方答案已就绪（课程树定位 ${node}→${leafNode}）：${this.items.length} 个大题 / ${this.flat.length} 个小题`,
+                      `官方答案已就绪（课程树定位 ${node}→${leafNode}）：${this.items.length} 个大题 / ${this.flat.length} 个小题`,
+                      'debug',
                     );
                   }
                   return this.active;
@@ -1520,7 +1523,8 @@ export class OfficialAnswerProvider {
         publish_version: this.publishVersion,
       });
       this.log(
-        `    官方答案已就绪：${this.items.length} 个大题 / ${this.flat.length} 个小题`,
+        `官方答案已就绪：${this.items.length} 个大题 / ${this.flat.length} 个小题`,
+        'debug',
       );
     }
     return this.active;
@@ -1674,7 +1678,7 @@ export class OfficialAnswerProvider {
     this.abandoned = true;
     if (reason) {
       this.reason = reason;
-      this.log(`    官方答案接口本任务停用：${reason}；剩余题目交回 AI`);
+      this.log(`官方答案接口本任务停用：${reason}；剩余题目交回 AI`, 'warning');
     }
   }
 

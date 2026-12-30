@@ -42,6 +42,7 @@ export function LogTab({ demo }: LogTabProps) {
           <option value="success">成功</option>
           <option value="warning">警告</option>
           <option value="error">错误</option>
+          <option value="debug">调试</option>
         </select>
         {demo.running ? (
           <button

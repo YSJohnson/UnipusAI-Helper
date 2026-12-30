@@ -9,7 +9,7 @@
  * - 录音先播样音 ≥ 3s，再按「准备时长 + 0.8s」垫静音注入。
  */
 
-import type { Question, UserConfig } from '../types/models';
+import type { LogLevel, Question, UserConfig } from '../types/models';
 import { questionAnswerCount, questionTypeName } from '../types/models';
 import {
   capitalizeSentenceStartIfNeeded,
@@ -57,14 +57,14 @@ import {
 import { recordingLimit } from './speaking/intent';
 
 export type SolverLogLike =
-  | ((message: string) => void)
-  | { log(message: string): unknown };
+  | ((message: string, level?: LogLevel) => void)
+  | { log(message: string, level?: LogLevel): unknown };
 
 export interface PublishExecutorOptions {
   doc?: Document | null;
   logger?: SolverLogLike | null;
   win?: Window | null;
-  log?: (message: string) => void;
+  log?: (message: string, level?: LogLevel) => void;
   sleepFn?: (ms: number) => Promise<void>;
   now?: () => number;
   signal?: AbortSignal;
@@ -591,7 +591,7 @@ function sleepDeps(deps: PublishExecutorOptions): (ms: number) => Promise<void> 
 }
 
 export class PublishAnswerExecutor {
-  readonly log: (message: string) => void;
+  readonly log: (message: string, level?: LogLevel) => void;
   readonly win: Window | null;
   readonly signal?: AbortSignal;
   last_rejection = '';
@@ -611,7 +611,7 @@ export class PublishAnswerExecutor {
     if (options.log) this.log = options.log;
     else if (typeof logger === 'function') this.log = logger;
     else if (logger && typeof logger.log === 'function') {
-      this.log = (message) => logger.log(message);
+      this.log = (message, level) => logger.log(message, level);
     } else this.log = () => undefined;
     this.win = options.win ?? null;
     this.signal = options.signal;
@@ -1427,12 +1427,12 @@ export class PublishAnswerExecutor {
           signal,
         );
         if (applied) {
-          this.log(`  下拉空 ${index + 1} 通过 React onChange 同步`);
+          this.log(`下拉空 ${index + 1} 通过 React onChange 同步`, 'debug');
           continue;
         }
-        this.log(`  下拉空 ${index + 1} React onChange 未改变占位文本`);
+        this.log(`下拉空 ${index + 1} React onChange 未改变占位文本`, 'debug');
       }
-      this.log(`  下拉空 ${index + 1} 未能确认选中`);
+      this.log(`下拉空 ${index + 1} 未能确认选中`, 'warning');
       return false;
     }
     return true;
@@ -1862,23 +1862,24 @@ export class PublishAnswerExecutor {
     if (!bytes) {
       const script = String(scriptAnswer ?? '').trim() || String(question.text ?? '').trim();
       if (!this._synthesizer) {
-        this.log('  v3 录音题缺少样音且未配置 TTS，无法注入虚拟麦克风');
+        this.log('录音题缺少样音且未配置 TTS，无法合成语音', 'warning');
         return false;
       }
       if (!script) {
-        this.log('  v3 录音题缺少样音且没有可朗读文本，无法合成语音');
+        this.log('录音题缺少样音且没有可朗读文本，无法合成语音', 'warning');
         return false;
       }
       try {
         bytes = await this._synthesizer.synthesize(script);
       } catch (error) {
         this.log(
-          `  v3 口语稿语音合成失败：${error instanceof Error ? error.message : String(error)}`,
+          `口语稿语音合成失败：${error instanceof Error ? error.message : String(error)}`,
+          'error',
         );
         bytes = null;
       }
       if (!bytes) {
-        this.log('  v3 口语稿语音合成未返回音频，无法注入虚拟麦克风');
+        this.log('口语稿语音合成未返回音频', 'error');
         return false;
       }
       synthesized = true;
@@ -1888,12 +1889,12 @@ export class PublishAnswerExecutor {
     const prep = this._prepSeconds(liveGroup, question);
     const initialButton = this._recordButton(liveNode);
     if (!initialButton) {
-      this.log('  v3 录音题未找到录音按钮');
+      this.log('未找到录音按钮', 'warning');
       return false;
     }
     const mic = virtualMicOf(win);
     if (!mic) {
-      this.log('  v3 录音题虚拟麦克风不可用');
+      this.log('虚拟麦克风不可用', 'error');
       return false;
     }
     const beforeCalls = mic.calls;
@@ -1908,12 +1909,12 @@ export class PublishAnswerExecutor {
       const maxSeconds = answer && limit ? Math.max(1, Math.min(105, limit - 1.8)) : 105;
       const loaded = await loadAudioIntoVirtualMic(win, bytes, prep + 0.8, synthesized ? maxSeconds : 0);
       if (!loaded.ok) {
-        this.log(`  v3 虚拟麦克风加载音频失败：${loaded.error ?? '未知原因'}`);
+        this.log(`虚拟麦克风加载音频失败：${loaded.error ?? '未知原因'}`, 'error');
         return false;
       }
       const clip = loaded.dur ?? 0;
       const source = synthesized ? (scriptAnswer ? `AI 写稿 + TTS（${scriptAnswer.split(/\s+/).length} 词）` : '原文朗读 + TTS') : '原声';
-      this.log(`  v3 录音来源：${source}，音频 ${(loaded.srcDur ?? clip - prep - 0.8).toFixed(1)} 秒${limit ? `，录音上限 ${limit} 秒` : ''}`);
+      this.log(`录音来源：${source}，时长 ${(loaded.srcDur ?? clip - prep - 0.8).toFixed(1)} 秒${limit ? `（上限 ${limit} 秒）` : ''}`, 'info');
       liveGroup = this._resolveLiveRecordGroup(liveGroup, sig, targetId);
       liveNode = this._resolveLiveRecordNode(liveGroup, question) ?? liveNode;
       const startButton =

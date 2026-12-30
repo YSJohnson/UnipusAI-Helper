@@ -97,26 +97,38 @@ export function SettingsTab({ demo }: SettingsTabProps) {
       : demo.apiStatus === 'testing'
         ? 'wb-api-status--testing'
         : '';
+  const isLocalSpeechUrl = (url: string) =>
+    /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\]|0\.0\.0\.0)(?::\d+)?(?:\/|$)/i.test(url.trim());
   const sttPreset = !demo.settings.sttEnabled
     ? 'off'
     : demo.settings.sttEngine === 'tencent'
       ? 'cloud_tencent'
-      : demo.settings.sttBaseUrl.includes('siliconflow.cn')
-        ? 'cloud_siliconflow'
-        : demo.settings.sttBaseUrl.includes('api.openai.com')
-          ? 'cloud_openai'
-          : demo.settings.sttBaseUrl.includes('api.groq.com')
-            ? 'cloud_groq'
-            : '';
+      : demo.settings.sttEngine === 'local' || isLocalSpeechUrl(demo.settings.sttBaseUrl)
+        ? demo.settings.sttBaseUrl.includes('/inference')
+          ? 'local_whisper_cpp'
+          : 'local_whisper'
+        : demo.settings.sttBaseUrl.includes('siliconflow.cn')
+          ? 'cloud_siliconflow'
+          : demo.settings.sttBaseUrl.includes('api.openai.com')
+            ? 'cloud_openai'
+            : demo.settings.sttBaseUrl.includes('api.groq.com')
+              ? 'cloud_groq'
+              : 'cloud_custom';
   const ttsPreset = demo.settings.ttsEngine === 'off'
     ? 'off'
     : demo.settings.ttsEngine === 'custom'
       ? 'cloud_custom'
-      : demo.settings.ttsBaseUrl.includes('siliconflow.cn')
-        ? 'cloud_siliconflow'
-        : demo.settings.ttsBaseUrl.includes('api.openai.com')
-          ? 'cloud_openai'
-          : '';
+      : demo.settings.ttsEngine === 'local' || isLocalSpeechUrl(demo.settings.ttsBaseUrl)
+        ? demo.settings.ttsModel.toLowerCase().includes('kokoro')
+          ? 'local_kokoro'
+          : 'local_openai'
+        : demo.settings.ttsBaseUrl.includes('siliconflow.cn')
+          ? 'cloud_siliconflow'
+          : demo.settings.ttsBaseUrl.includes('api.openai.com')
+            ? 'cloud_openai'
+            : 'cloud_openai_custom';
+  const sttIsLocal = demo.settings.sttEnabled && demo.settings.sttEngine === 'local';
+  const ttsIsLocal = demo.settings.ttsEngine === 'local';
 
   return (
     <div className="wb-settings-shell">
@@ -310,36 +322,101 @@ export function SettingsTab({ demo }: SettingsTabProps) {
             </FoldGroup>
 
             <FoldGroup title="语音识别与合成（STT / TTS）">
-              <SelectField id="wb-stt-preset" label="STT 预设" value={sttPreset} onChange={demo.applySttPreset} options={[
-                ['', '选择 STT 方案…'], ['cloud_tencent', '腾讯云 ASR（推荐，支持防盗链音频）'], ['cloud_siliconflow', '硅基流动 SiliconFlow'], ['cloud_openai', 'OpenAI'], ['cloud_groq', 'Groq'], ['off', '关闭 STT'],
-              ]} />
-              <SwitchRow label="启用 STT" checked={demo.settings.sttEnabled} onChange={() => demo.updateSetting('sttEnabled', !demo.settings.sttEnabled)} />
-              <SelectField id="wb-stt-engine" label="STT 引擎" value={demo.settings.sttEngine} onChange={(value) => demo.updateSetting('sttEngine', value)} options={ [['openai', 'OpenAI 兼容（Whisper）'], ['tencent', '腾讯云语音识别（ASR）']] } />
-              {demo.settings.sttEngine === 'tencent' ? (
+              <div className="wb-field">
+                <label className="wb-field-label" htmlFor="wb-stt-preset">STT 方案</label>
+                <div className="wb-field-control">
+                  <select
+                    id="wb-stt-preset"
+                    className="wb-select"
+                    value={sttPreset}
+                    onChange={(event) => demo.applySttPreset(event.target.value)}
+                  >
+                    <option value="off">关闭</option>
+                    <optgroup label="云端服务">
+                      <option value="cloud_tencent">腾讯云 ASR</option>
+                      <option value="cloud_siliconflow">硅基流动 SiliconFlow</option>
+                      <option value="cloud_openai">OpenAI</option>
+                      <option value="cloud_groq">Groq</option>
+                      <option value="cloud_custom">自定义 OpenAI 兼容</option>
+                    </optgroup>
+                    <optgroup label="本地服务（免 Key）">
+                      <option value="local_whisper">本地 Whisper</option>
+                      <option value="local_whisper_cpp">本地 whisper.cpp</option>
+                    </optgroup>
+                  </select>
+                </div>
+              </div>
+              {demo.settings.sttEnabled ? (
+                demo.settings.sttEngine === 'tencent' ? (
+                  <>
+                    <TextField id="wb-stt-app-id" label="腾讯云 AppID" value={demo.settings.sttTencentAppId} onChange={(value) => demo.updateSetting('sttTencentAppId', value)} />
+                    <TextField id="wb-stt-secret-id" label="腾讯云 SecretId" value={demo.settings.sttTencentSecretId} onChange={(value) => demo.updateSetting('sttTencentSecretId', value)} />
+                    <TextField id="wb-stt-secret-key" label="腾讯云 SecretKey" type="password" value={demo.settings.sttTencentSecretKey} onChange={(value) => demo.updateSetting('sttTencentSecretKey', value)} />
+                    <TextField id="wb-stt-engine-type" label="腾讯云引擎" value={demo.settings.sttTencentEngineType} onChange={(value) => demo.updateSetting('sttTencentEngineType', value)} />
+                  </>
+                ) : (
+                  <>
+                    <TextField
+                      id="wb-stt-url"
+                      label="STT 地址"
+                      value={demo.settings.sttBaseUrl}
+                      placeholder={sttIsLocal ? 'http://127.0.0.1:8000/v1' : 'https://api.example.com/v1'}
+                      onChange={(value) => demo.updateSetting('sttBaseUrl', value)}
+                    />
+                    {!sttIsLocal ? (
+                      <TextField id="wb-stt-key" label="STT Key" type="password" value={demo.settings.sttApiKey} onChange={(value) => demo.updateSetting('sttApiKey', value)} />
+                    ) : null}
+                    <TextField
+                      id="wb-stt-model"
+                      label="STT 模型"
+                      value={demo.settings.sttModel}
+                      placeholder={sttIsLocal ? '可留空' : 'whisper-1'}
+                      onChange={(value) => demo.updateSetting('sttModel', value)}
+                    />
+                  </>
+                )
+              ) : null}
+
+              <div className="wb-field">
+                <label className="wb-field-label" htmlFor="wb-tts-preset">TTS 方案</label>
+                <div className="wb-field-control">
+                  <select
+                    id="wb-tts-preset"
+                    className="wb-select"
+                    value={ttsPreset}
+                    onChange={(event) => demo.applyTtsPreset(event.target.value)}
+                  >
+                    <option value="off">关闭</option>
+                    <optgroup label="云端服务">
+                      <option value="cloud_siliconflow">硅基流动 SiliconFlow</option>
+                      <option value="cloud_openai">OpenAI</option>
+                      <option value="cloud_openai_custom">自定义 OpenAI 兼容</option>
+                      <option value="cloud_custom">自定义 HTTP</option>
+                    </optgroup>
+                    <optgroup label="本地服务（免 Key）">
+                      <option value="local_openai">本地 OpenAI 兼容</option>
+                      <option value="local_kokoro">本地 Kokoro</option>
+                    </optgroup>
+                  </select>
+                </div>
+              </div>
+              {demo.settings.ttsEngine === 'openai' || demo.settings.ttsEngine === 'local' ? (
                 <>
-                  <TextField id="wb-stt-app-id" label="腾讯云 AppID" value={demo.settings.sttTencentAppId} onChange={(value) => demo.updateSetting('sttTencentAppId', value)} />
-                  <TextField id="wb-stt-secret-id" label="腾讯云 SecretId" value={demo.settings.sttTencentSecretId} onChange={(value) => demo.updateSetting('sttTencentSecretId', value)} />
-                  <TextField id="wb-stt-secret-key" label="腾讯云 SecretKey" type="password" value={demo.settings.sttTencentSecretKey} onChange={(value) => demo.updateSetting('sttTencentSecretKey', value)} />
-                  <TextField id="wb-stt-engine-type" label="腾讯云引擎" value={demo.settings.sttTencentEngineType} onChange={(value) => demo.updateSetting('sttTencentEngineType', value)} />
-                </>
-              ) : (
-                <>
-                  <TextField id="wb-stt-url" label="STT 地址" value={demo.settings.sttBaseUrl} placeholder="https://api.example.com/v1" onChange={(value) => demo.updateSetting('sttBaseUrl', value)} />
-                  <TextField id="wb-stt-key" label="STT Key" type="password" value={demo.settings.sttApiKey} onChange={(value) => demo.updateSetting('sttApiKey', value)} />
-                  <TextField id="wb-stt-model" label="STT 模型" value={demo.settings.sttModel} onChange={(value) => demo.updateSetting('sttModel', value)} />
-                </>
-              )}
-              <SelectField id="wb-tts-preset" label="TTS 预设" value={ttsPreset} onChange={demo.applyTtsPreset} options={ [['', '选择 TTS 方案…'], ['cloud_siliconflow', '硅基流动 SiliconFlow'], ['cloud_openai', 'OpenAI'], ['cloud_custom', '自定义 HTTP 网关'], ['off', '关闭 TTS']] } />
-              <SelectField id="wb-tts-engine" label="TTS 引擎" value={demo.settings.ttsEngine} onChange={(value) => demo.updateSetting('ttsEngine', value)} options={ [['off', '关闭'], ['openai', 'OpenAI 兼容'], ['custom', '自定义 HTTP']] } />
-              {demo.settings.ttsEngine === 'openai' ? (
-                <>
-                  <TextField id="wb-tts-url" label="TTS 地址" value={demo.settings.ttsBaseUrl} placeholder="https://api.example.com/v1" onChange={(value) => demo.updateSetting('ttsBaseUrl', value)} />
-                  <TextField id="wb-tts-key" label="TTS Key" type="password" value={demo.settings.ttsApiKey} onChange={(value) => demo.updateSetting('ttsApiKey', value)} />
-                  <TextField id="wb-tts-model" label="TTS 模型" value={demo.settings.ttsModel} onChange={(value) => demo.updateSetting('ttsModel', value)} />
-                  <TextField id="wb-tts-voice" label="TTS 音色" value={demo.settings.ttsVoice} onChange={(value) => demo.updateSetting('ttsVoice', value)} />
+                  <TextField
+                    id="wb-tts-url"
+                    label="TTS 地址"
+                    value={demo.settings.ttsBaseUrl}
+                    placeholder={ttsIsLocal ? 'http://127.0.0.1:8880/v1' : 'https://api.example.com/v1'}
+                    onChange={(value) => demo.updateSetting('ttsBaseUrl', value)}
+                  />
+                  {!ttsIsLocal ? (
+                    <TextField id="wb-tts-key" label="TTS Key" type="password" value={demo.settings.ttsApiKey} onChange={(value) => demo.updateSetting('ttsApiKey', value)} />
+                  ) : null}
+                  <TextField id="wb-tts-model" label="TTS 模型" value={demo.settings.ttsModel} placeholder="tts-1" onChange={(value) => demo.updateSetting('ttsModel', value)} />
+                  <TextField id="wb-tts-voice" label="TTS 音色" value={demo.settings.ttsVoice} placeholder="alloy" onChange={(value) => demo.updateSetting('ttsVoice', value)} />
                 </>
               ) : demo.settings.ttsEngine === 'custom' ? (
-                <TextField id="wb-tts-custom-url" label="自定义 TTS 地址" value={demo.settings.ttsCustomUrl} onChange={(value) => demo.updateSetting('ttsCustomUrl', value)} />
+                <TextField id="wb-tts-custom-url" label="自定义 TTS 地址" value={demo.settings.ttsCustomUrl} placeholder="https://api.example.com/tts" onChange={(value) => demo.updateSetting('ttsCustomUrl', value)} />
               ) : null}
             </FoldGroup>
 

@@ -3277,7 +3277,7 @@ describe('v2 container discovery regressions', () => {
     expect(ask).not.toHaveBeenCalled();
     expect(provider.markFallback).not.toHaveBeenCalled();
     const joined = logs.join('\n');
-    expect(joined).toContain('官方答案命中本页（10 题）');
+    expect(joined).toContain('使用官方答案作答（10 题）');
     expect(joined).not.toContain('结构不匹配');
     expect(joined).not.toContain('回落 AI');
   });

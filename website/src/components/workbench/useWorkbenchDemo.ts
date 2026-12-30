@@ -29,7 +29,7 @@ export interface VisibleUnit extends DemoUnit {
   doneCount: number;
 }
 
-export type LogFilter = 'all' | 'success' | 'warning' | 'error';
+export type LogFilter = 'all' | 'success' | 'warning' | 'error' | 'debug';
 
 export interface DemoSettings {
   maxTokens: number;
@@ -111,6 +111,7 @@ export function useWorkbenchDemo() {
   const [studyMinutes, setStudyMinutes] = useState(30);
   const [studyMinutesDraft, setStudyMinutesDraft] = useState('30');
   const [studyMuteMedia, setStudyMuteMedia] = useState(true);
+  const [studySubmitAfter, setStudySubmitAfter] = useState(false);
   const [studyRunning, setStudyRunning] = useState(false);
   const [studyPaused, setStudyPaused] = useState(false);
   const [studyCurrentOnly, setStudyCurrentOnly] = useState(false);
@@ -259,9 +260,17 @@ export function useWorkbenchDemo() {
         ? '还没选择题目，可一键全选后开始学习时长'
         : '先扫描课程目录，再选择要挂时长的题目';
     }
+    const picked = tasks.filter((task) => selected.has(task.id));
+    const compulsoryPicked = picked.filter((task) => task.compulsory);
+    const skippedElective =
+      compulsoryPicked.length > 0 ? picked.length - compulsoryPicked.length : 0;
+    const allElective = picked.length > 0 && compulsoryPicked.length === 0;
+    const effectiveCount =
+      compulsoryPicked.length > 0 ? compulsoryPicked.length : picked.length;
+
     const totalSeconds = studyMinutes * 60;
     const maxSegmentSeconds = 12 * 60;
-    let selectedForPlan = selected.size;
+    let selectedForPlan = effectiveCount;
     if (selectedForPlan > 1 && totalSeconds / selectedForPlan < 45) {
       selectedForPlan = Math.max(1, Math.floor(totalSeconds / 45));
     }
@@ -277,14 +286,20 @@ export function useWorkbenchDemo() {
     const minutes = Math.floor(perSegment / 60);
     const seconds = perSegment % 60;
     const estimate = minutes > 0 ? `${minutes} 分 ${seconds} 秒` : `${seconds} 秒`;
-    if (segmentCount > selected.size) {
-      return `时长较长，将分 ${Math.round(segmentCount / selectedForPlan)} 轮轮播（每段约 ${estimate}）`;
+    let base: string;
+    if (segmentCount > effectiveCount) {
+      base = `时长较长，将分 ${Math.round(segmentCount / selectedForPlan)} 轮轮播（每段约 ${estimate}）`;
+    } else if (segmentCount < effectiveCount) {
+      base = `题目较多，将均匀抽取 ${selectedForPlan} 题（每题约 ${estimate}）`;
+    } else {
+      base = `已选 ${effectiveCount} 题 · 每题约 ${estimate}（自然波动）`;
     }
-    if (segmentCount < selected.size) {
-      return `题目较多，将均匀抽取 ${selectedForPlan} 题（每题约 ${estimate}）`;
-    }
-    return `已选 ${selected.size} 题 · 每题约 ${estimate}（自然波动）`;
-  }, [selected.size, studyMinutes, tasks.length]);
+    const extras: string[] = [];
+    if (skippedElective > 0) extras.push(`已跳过 ${skippedElective} 项非必修`);
+    if (allElective) extras.push('均为非必修，平台可能不计入时长');
+    if (studySubmitAfter) extras.push('挂满后自动作答提交');
+    return extras.length ? `${base} · ${extras.join(' · ')}` : base;
+  }, [selected, studyMinutes, studySubmitAfter, tasks]);
 
   const visibleUnits = useMemo<VisibleUnit[]>(() => {
     const needle = query.trim().toLowerCase();
@@ -544,37 +559,36 @@ export function useWorkbenchDemo() {
       );
 
       appendLog(`开始处理：${task.title}`, 'info');
-      await sleep(270);
-      if (!alive()) return;
-
-      appendLog(
-        '页面就绪：v2 播放器 / ipub course-v3 子框架已桥接',
-        'info',
-      );
+      if (settings.debugMode) {
+        appendLog('通过 FrameBridge 向内容 iframe 下发作答任务', 'debug');
+      }
       await sleep(260);
-      if (!alive()) return;
-
-      appendLog(
-        '官方答案已就绪（命中缓存）：1 个大题 / 10 个小题',
-        'success',
-      );
-      await sleep(240);
-      if (!alive()) return;
-
-      appendLog('官方答案命中本页，跳过转写与 AI', 'info');
-      await sleep(220);
       if (!alive()) return;
 
       const kind: TaskKind = task.kind;
       const score = kind === 'speaking' ? 92 : 100;
-      appendLog(
-        kind === 'speaking'
-          ? '虚拟麦克风已注入原声 MediaStream，口语评测通过 · 得分 92'
-          : '提交按钮已消失，提交完成 · 得分 100',
-        kind === 'speaking' ? 'debug' : 'success',
-      );
-      await sleep(300);
+      if (kind === 'speaking') {
+        if (settings.debugMode) {
+          appendLog('[子页面] 录音题缺少样音，准备调用 AI 写稿与 TTS 合成', 'debug');
+        }
+        appendLog('录音来源：AI 写稿 + TTS，时长 12.4 秒', 'info');
+        await sleep(260);
+        if (!alive()) return;
+        appendLog(`录音评分：${score} 分`, 'info');
+      } else {
+        if (settings.debugMode) {
+          appendLog('[子页面] 官方答案已就绪（命中缓存）：1 个大题 / 10 个小题', 'debug');
+          appendLog('[子页面] 官方答案接口已就绪：course-v3:demo/u1g1（1 个大题）', 'debug');
+        }
+        appendLog('已获取官方答案（1 个大题）', 'info');
+        await sleep(220);
+        if (!alive()) return;
+        appendLog('使用官方答案作答（10 题）', 'info');
+      }
+      await sleep(280);
       if (!alive()) return;
+
+      appendLog(`已完成：${task.title}，得分 ${score}`, 'success');
 
       setTasks((current) =>
         current.map((entry) =>
@@ -633,15 +647,23 @@ export function useWorkbenchDemo() {
       showToast('请填写有效的学习时长', 'error');
       return;
     }
-    const queue = currentPage
+    const picked = currentPage
       ? [tasks.find((task) => task.status !== 'done')].filter(
           (task): task is DemoTileState => Boolean(task),
         )
       : tasks.filter((task) => selected.has(task.id));
-    if (queue.length === 0) {
+    if (picked.length === 0) {
       showToast('请先勾选学习任务', 'error');
       return;
     }
+    const compulsoryPicked = picked.filter((task) => task.compulsory);
+    const skippedElective =
+      !currentPage && compulsoryPicked.length > 0
+        ? picked.length - compulsoryPicked.length
+        : 0;
+    const allElective = !currentPage && compulsoryPicked.length === 0;
+    const queue =
+      !currentPage && compulsoryPicked.length > 0 ? compulsoryPicked : picked;
     runningRef.current = true;
     setRunning(true);
     setStudyRunning(true);
@@ -655,11 +677,21 @@ export function useWorkbenchDemo() {
     }
     setTab('logs');
     setActivity({ title: `学习时长 · ${studyMinutes} 分钟`, progress: 0, total: 3, countLabel: `00:00 / ${formatStudyClock(studyMinutes * 60)}` });
+    if (skippedElective > 0) {
+      appendLog(
+        `已自动跳过 ${skippedElective} 项非必修任务（平台仅对必修任务计入学习时长）`,
+        'info',
+      );
+    } else if (allElective) {
+      appendLog(
+        `提醒：所选 ${queue.length} 项任务均为非必修，平台可能不计入学习时长`,
+        'warning',
+      );
+    }
     appendLog(
-      `${resume ? '继续上次学习' : currentPage ? '仅挂当前页' : '开始学习时长'} · 计划 ${studyMinutes} 分钟 · ${queue.length} 个任务`,
+      `${resume ? '继续上次学习' : currentPage ? '开始学习时长（仅挂当前页）' : '开始学习时长计划'}：共 ${studyMinutes} 分钟，${queue.length} 段${studySubmitAfter ? '，挂满后自动作答提交' : ''}`,
       'info',
     );
-    appendLog(`媒体自动静音${studyMuteMedia ? '已开启' : '已关闭'} · 学习计划已生成`, 'success');
     studyTimerRef.current = window.setInterval(() => {
       if (studyPausedRef.current) return;
       studyIndexRef.current += 1;
@@ -675,7 +707,18 @@ export function useWorkbenchDemo() {
         total: 3,
         countLabel: `${formatStudyClock(elapsedSeconds)} / ${formatStudyClock(totalSeconds)} · 本题剩 ${formatStudyClock(remainingSeconds)} · ${Math.min(studyIndexRef.current, 3)}/3`,
       });
-      appendLog(`学习中：${task.title} · 播放状态正常`, 'info');
+      if (studySubmitAfter) {
+        appendLog(`本题停留完成，开始作答并提交：${task.title}`, 'info');
+        const score = task.kind === 'speaking' ? 92 : 100;
+        setTasks((current) =>
+          current.map((entry) =>
+            entry.id === task.id ? { ...entry, status: 'done', score } : entry,
+          ),
+        );
+        appendLog(`已完成：${task.title}，得分 ${score}`, 'success');
+      } else {
+        appendLog(`本题停留完成：${task.title}`, 'success');
+      }
       if (studyIndexRef.current >= 3) {
         if (studyTimerRef.current) window.clearInterval(studyTimerRef.current);
         studyTimerRef.current = null;
@@ -684,7 +727,7 @@ export function useWorkbenchDemo() {
         setStudyRunning(false);
         setStudyResumeElapsed(null);
         setActivity(null);
-        appendLog('学习时长演示已结束 · 进度可继续查看', 'success');
+        appendLog('学习时长演示已结束', 'success');
         showToast('学习时长演示完成', 'success');
       }
     }, 1200);
@@ -904,6 +947,9 @@ export function useWorkbenchDemo() {
       cloud_siliconflow: { sttEnabled: true, sttEngine: 'openai', sttBaseUrl: 'https://api.siliconflow.cn/v1', sttModel: 'FunAudioLLM/SenseVoiceSmall' },
       cloud_openai: { sttEnabled: true, sttEngine: 'openai', sttBaseUrl: 'https://api.openai.com/v1', sttModel: 'gpt-4o-mini-transcribe' },
       cloud_groq: { sttEnabled: true, sttEngine: 'openai', sttBaseUrl: 'https://api.groq.com/openai/v1', sttModel: 'whisper-large-v3-turbo' },
+      cloud_custom: { sttEnabled: true, sttEngine: 'openai', sttBaseUrl: '', sttModel: 'whisper-1' },
+      local_whisper: { sttEnabled: true, sttEngine: 'local', sttBaseUrl: 'http://127.0.0.1:8000/v1', sttApiKey: '', sttModel: 'whisper-1' },
+      local_whisper_cpp: { sttEnabled: true, sttEngine: 'local', sttBaseUrl: 'http://127.0.0.1:8080/inference', sttApiKey: '', sttModel: '' },
       off: { sttEnabled: false },
     };
     const patch = presets[preset];
@@ -911,7 +957,7 @@ export function useWorkbenchDemo() {
       setSettings((current) => ({
         ...current,
         ...patch,
-        ...(patch.sttBaseUrl && patch.sttBaseUrl !== current.sttBaseUrl
+        ...(patch.sttBaseUrl !== undefined && patch.sttBaseUrl !== current.sttBaseUrl
           ? { sttApiKey: '' }
           : {}),
       }));
@@ -922,7 +968,10 @@ export function useWorkbenchDemo() {
     const presets: Record<string, Partial<DemoSettings>> = {
       cloud_openai: { ttsEngine: 'openai', ttsBaseUrl: 'https://api.openai.com/v1', ttsModel: 'gpt-4o-mini-tts', ttsVoice: 'coral' },
       cloud_siliconflow: { ttsEngine: 'openai', ttsBaseUrl: 'https://api.siliconflow.cn/v1', ttsModel: 'FunAudioLLM/CosyVoice2-0.5B', ttsVoice: 'FunAudioLLM/CosyVoice2-0.5B:alex' },
+      cloud_openai_custom: { ttsEngine: 'openai', ttsBaseUrl: '', ttsModel: 'tts-1', ttsVoice: 'alloy' },
       cloud_custom: { ttsEngine: 'custom' },
+      local_openai: { ttsEngine: 'local', ttsBaseUrl: 'http://127.0.0.1:8000/v1', ttsApiKey: '', ttsModel: 'tts-1', ttsVoice: 'alloy' },
+      local_kokoro: { ttsEngine: 'local', ttsBaseUrl: 'http://127.0.0.1:8880/v1', ttsApiKey: '', ttsModel: 'kokoro', ttsVoice: 'af_heart' },
       off: { ttsEngine: 'off' },
     };
     const patch = presets[preset];
@@ -930,7 +979,7 @@ export function useWorkbenchDemo() {
       setSettings((current) => ({
         ...current,
         ...patch,
-        ...(patch.ttsBaseUrl && patch.ttsBaseUrl !== current.ttsBaseUrl
+        ...(patch.ttsBaseUrl !== undefined && patch.ttsBaseUrl !== current.ttsBaseUrl
           ? { ttsApiKey: '' }
           : {}),
       }));
@@ -1037,6 +1086,8 @@ export function useWorkbenchDemo() {
     studyPreview,
     studyMuteMedia,
     setStudyMuteMedia,
+    studySubmitAfter,
+    setStudySubmitAfter,
     startStudy,
     studyRunning,
     studyCurrentOnly,

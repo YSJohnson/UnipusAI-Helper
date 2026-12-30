@@ -5,8 +5,8 @@
 
 export const site = {
   name: 'UnipusAI-Helper',
-  version: 'v1.0.0-rc.1',
-  versionLabel: 'v1.0.0-rc.1',
+  version: 'v1.0.0-rc.2',
+  versionLabel: 'v1.0.0-rc.2',
   desktopVersion: 'v3.9.23',
   license: 'AGPLv3',
   repoUrl: 'https://github.com/YSJohnson/UnipusAI-Helper',
@@ -36,7 +36,7 @@ export const navItems = [
 ] as const;
 
 export const heroCopy = {
-  status: 'Userscript v1.0.0-rc.1',
+  status: 'Userscript v1.0.0-rc.2',
   titleLineOne: 'UnipusAI-Helper',
   titleLineTwoBefore: 'U 校园全自动',
   titleGradient: '学习助手',
@@ -54,8 +54,8 @@ export interface ReadmeBadge {
 
 export const readmeBadges: readonly ReadmeBadge[] = [
   {
-    alt: 'Userscript v1.0.0-rc.1',
-    src: 'https://img.shields.io/badge/userscript-v1.0.0--rc.1-007AFF',
+    alt: 'Userscript v1.0.0-rc.2',
+    src: 'https://img.shields.io/badge/userscript-v1.0.0--rc.2-007AFF',
     href: site.releasesUrl,
   },
   {
@@ -201,7 +201,7 @@ export const comparisonRows: ComparisonRow[] = [
   },
   {
     label: '音视频与口语',
-    js: '虚拟麦克风 / 在线 TTS',
+    js: '虚拟麦克风 / 云端与本地 TTS',
     python: '本地 Whisper / Edge-TTS',
   },
   {
@@ -332,7 +332,7 @@ export const faqItems: FaqItem[] = [
     id: 'speech',
     question: '听力转写与无样音口语怎么处理？',
     answer:
-      '自带样音的跟读会直接注入原声；听力转写与自由口语需在进阶设置配置 STT / TTS，未配置会安全跳过。',
+      '自带样音的跟读会直接注入原声；听力转写与自由口语需在设置中配置云端或本地免 Key STT / TTS，未配置时自动跳过且不消耗大模型调用。',
   },
   {
     id: 'privacy',

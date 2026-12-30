@@ -834,7 +834,7 @@ describe('#9.4 词汇跟读手动停止', () => {
     }).solveV2Task({ doc, win, readyTimeoutMs: 0, signal: controller.signal });
     expect(result.outcome).toBe('error');
     expect(result.reason).toBe('已停止');
-    expect(log.text.some((message) => message.includes('cancelled'))).toBe(true);
+    expect(log.text.some((message) => message.includes('已手动停止'))).toBe(true);
     expect(log.text.some((message) => message.includes('录音题未完成'))).toBe(false);
   });
 });

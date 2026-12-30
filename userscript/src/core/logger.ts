@@ -13,6 +13,12 @@ import type { LogEntry, LogLevel, UserConfig } from '../types/models';
 
 export function logLevel(message: string): LogLevel {
   const text = String(message ?? '').toLowerCase();
+  if (/^\s*\[debug\]/i.test(text)) return 'debug';
+  // 正常重试或自动回退（如首次失败后重试、直连失败后回退）归为 warning，避免被误标成红色 error
+  const isRecoverable =
+    /(重试|回退|改用)/.test(text) &&
+    !/(停止|放弃|中止|保留未完成|不提交|已达到最大重试|任务失败|处理失败|调用失败)/.test(text);
+  if (isRecoverable) return 'warning';
   if (/失败|异常|错误|阻断/.test(text) || /\b(error|exception|traceback|fatal)\b/.test(text)) {
     return 'error';
   }

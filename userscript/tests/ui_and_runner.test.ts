@@ -4100,7 +4100,10 @@ describe('AppRunner', () => {
     });
 
     const childOrchestrator = new FakeOrchestrator({
-      v3: [{ outcome: 'done', groups: 1 }],
+      v3: [
+        { outcome: 'done', groups: 1 },
+        { outcome: 'done', groups: 1 },
+      ],
     });
     const worker = attachIframeWorker(child.win, child.doc, {
       parent: host.win,
@@ -4132,7 +4135,17 @@ describe('AppRunner', () => {
     expect(notifications).toContain('子页面开始作答');
     const logs = runner.snapshot().logs.map((entry) => entry.message);
     expect(logs.some((message) => message.includes('子页面开始作答'))).toBe(true);
-    expect(logs.some((message) => message.includes('FrameBridge'))).toBe(true);
+    // 默认精简模式不暴露内部 FrameBridge 与 [子页面] 前缀；开启 debug_mode 后恢复详细日志
+    expect(logs.some((message) => message.includes('FrameBridge'))).toBe(false);
+    expect(logs.some((message) => message.startsWith('[子页面]'))).toBe(false);
+
+    expect(runner.updateConfig({ debug_mode: true }).ok).toBe(true);
+    await runner.quickSolve();
+    const debugLogs = runner.snapshot().logs;
+    expect(
+      debugLogs.some((entry) => entry.level === 'debug' && entry.message.includes('FrameBridge')),
+    ).toBe(true);
+    expect(debugLogs.some((entry) => entry.message.startsWith('[子页面] 子页面开始作答'))).toBe(true);
 
     // P0-2：外壳 URL / iframe.src / openId 必须经 bridge 下发给子 iframe
     const options = childOrchestrator.v3Options[0];
@@ -4846,7 +4859,7 @@ describe('AppRunner', () => {
     expect(
       runner
         .snapshot()
-        .logs.some((entry) => entry.message.includes('当前任务标记（activeTaskId）为空')),
+        .logs.some((entry) => entry.message.includes('当前任务标记为空')),
     ).toBe(true);
     runner.dispose();
   });

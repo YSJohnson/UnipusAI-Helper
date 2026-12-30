@@ -7,7 +7,7 @@
  * - `TEXT` / `is_evaluation` 永远不扰动。
  */
 
-import type { BlankItem, Question } from '../types/models';
+import type { BlankItem, LogLevel, Question } from '../types/models';
 import { questionAnswerCount, questionTypeName } from '../types/models';
 import {
   parseBankedAnswer,
@@ -366,13 +366,13 @@ export class AccuracyController {
   high: number;
   rng: AccuracyRng;
   private _debt = 0;
-  private readonly _log: (message: string) => void;
+  private readonly _log: (message: string, level?: LogLevel) => void;
 
   constructor(
     low = 100,
     high = 100,
     rng: AccuracyRng = defaultAccuracyRng,
-    log: (message: string) => void = () => undefined,
+    log: (message: string, level?: LogLevel) => void = () => undefined,
   ) {
     this.low = Number(low);
     this.high = Number(high);
@@ -467,7 +467,12 @@ export class AccuracyController {
     }
     if (changed) {
       this._log(
-        `    正确率控制：目标 ${this.label}（抽样 ${Math.round(rate * 100)}%），本批 ${validIndices.length} 空，刻意错答 ${changed} 空`,
+        `目标正确率 ${this.label}：本批 ${validIndices.length} 空，错答 ${changed} 空`,
+        'info',
+      );
+      this._log(
+        `正确率控制详情：目标 ${this.label}（抽样 ${Math.round(rate * 100)}%），本批 ${validIndices.length} 空，刻意错答 ${changed} 空`,
+        'debug',
       );
     }
     return [values, changed];
@@ -525,7 +530,12 @@ export class AccuracyController {
 
     if (changedUnits) {
       this._log(
-        `    正确率控制：目标 ${this.label}（抽样 ${Math.round(rate * 100)}%），共 ${totalUnits} 项客观小题，刻意错答 ${changedUnits} 项`,
+        `目标正确率 ${this.label}：共 ${totalUnits} 项客观小题，错答 ${changedUnits} 项`,
+        'info',
+      );
+      this._log(
+        `正确率控制详情：目标 ${this.label}（抽样 ${Math.round(rate * 100)}%），共 ${totalUnits} 项客观小题，刻意错答 ${changedUnits} 项`,
+        'debug',
       );
     }
     return [outputs, changedUnits];

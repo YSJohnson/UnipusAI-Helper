@@ -394,9 +394,9 @@ export function shouldRunPageReady(kind: PageKind): boolean {
 
 function defaultVersion(): string {
   try {
-    return typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '1.0.0-rc.1';
+    return typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '1.0.0-rc.2';
   } catch {
-    return '1.0.0-rc.1';
+    return '1.0.0-rc.2';
   }
 }
 
@@ -923,7 +923,7 @@ export class AppRunner {
       options.answerCache ?? new AnswerCache({ enabled: this._config.answer_api_cache });
     this._answerProvider = new OfficialAnswerProvider(this._config, {
       cache: this._answerCache,
-      log: (message) => this._logger.log(message),
+      log: (message, level) => this._logger.log(message, level),
       document: this._doc,
       win: this._win,
       openId: liveOpenId(this._win),
@@ -1395,13 +1395,14 @@ export class AppRunner {
         const pending = this._nextBatchTask();
         const directoryUrl = state.directoryUrl;
         this._logger.warn(
-          '批量会话正在运行，但当前任务标记（activeTaskId）为空' +
+          '批量会话正在运行，但当前任务标记为空' +
             (pending
               ? `；返回课程目录恢复并继续：${pending.l1_title || pending.display}`
               : '；且没有待处理任务，请返回目录重新扫描或检查已选任务'),
         );
         if (pending && directoryUrl) {
-          this._logger.info(`返回课程目录恢复批量任务：${directoryUrl}`);
+          this._logger.info('返回课程目录恢复批量任务');
+          this._logger.debug(`返回课程目录地址：${directoryUrl}`);
           this._navigate(directoryUrl);
         }
       }
@@ -1450,7 +1451,8 @@ export class AppRunner {
             this._session.state.directoryUrl,
             sourceCallbackUrl(href),
           );
-          this._logger.info(`即将返回课程目录并重新扫描：${url}`);
+          this._logger.info('即将返回课程目录并重新扫描');
+          this._logger.debug(`返回课程目录地址：${url}`);
           this._navigate(url);
           this._status = '就绪';
           return { ok: true };
@@ -1555,7 +1557,7 @@ export class AppRunner {
         return { ok: true };
       }
       if (String(result.outcome).startsWith('skipped')) {
-        this._logger.warn(`当前页面已跳过（${result.reason || result.outcome}）`);
+        this._logger.warn(`当前页面已跳过（${this._skipReasonText(result.reason, result.outcome)}）`);
         this._status = '就绪';
         return { ok: true, error: result.reason };
       }
@@ -1641,7 +1643,8 @@ export class AppRunner {
     if (this._pageKind === 'ucloud_directory') {
       await this._resumeFromDirectory();
     } else {
-      this._logger.info(`返回课程目录继续执行：${directoryUrl}`);
+      this._logger.info('返回课程目录继续执行');
+      this._logger.debug(`返回课程目录地址：${directoryUrl}`);
       this._navigate(directoryUrl);
     }
     return { ok: true };
@@ -1817,7 +1820,8 @@ export class AppRunner {
     if (this._pageKind === 'ucloud_directory') {
       await this._resumeFromDirectory();
     } else {
-      this._logger.info(`返回课程目录开始学习时长：${directoryUrl}`);
+      this._logger.info('返回课程目录开始学习时长');
+      this._logger.debug(`返回课程目录地址：${directoryUrl}`);
       this._navigate(directoryUrl);
     }
     return { ok: true };
@@ -2286,7 +2290,7 @@ export class AppRunner {
     const signal = this._abort?.signal;
     try {
       if (this._playerReadyDelayMs > 0) {
-        this._logger.info(`${this._playerReadyDelayMs} ms 后开始处理播放器任务…`);
+        this._logger.debug(`${this._playerReadyDelayMs} ms 后开始处理播放器任务…`);
         await this._sleepFn(this._playerReadyDelayMs);
       }
       // P0-3：批量任务的任务范围由 `_solveV3*` 根据 `iframe.src` 的 hash 锚点确定
@@ -2412,7 +2416,8 @@ export class AppRunner {
             this.notify();
             return;
           }
-          this._logger.info(`返回课程目录重新进入该任务重做：${directoryUrl}`);
+          this._logger.info('返回课程目录重新进入该任务重做');
+          this._logger.debug(`返回课程目录地址：${directoryUrl}`);
           this._operation = null;
           this._abort = null;
           this._retryNavigationPending = true;
@@ -2462,7 +2467,7 @@ export class AppRunner {
           this._session.markTaskSkipped(taskId, String(result.outcome));
         }
         this._logger.warn(
-          `已跳过：${task.l1_title || task.display}（${result.reason || result.outcome}）`,
+          `已跳过：${task.l1_title || task.display}（${this._skipReasonText(result.reason, result.outcome)}）`,
         );
         this.notify();
         return;
@@ -2586,7 +2591,7 @@ export class AppRunner {
           if (this._pendingStudySubmit(plan, id)) {
             // 「学习时长 + 提交」：刷新 / 断点续挂待提交 → 在确认运行权、非暂停且页面就绪后原地续交
             if (this._playerReadyDelayMs > 0) {
-              this._logger.info(`${this._playerReadyDelayMs} ms 后开始作答提交…`);
+              this._logger.debug(`${this._playerReadyDelayMs} ms 后开始作答提交…`);
               await this._sleepFn(this._playerReadyDelayMs);
               if (this._disposed || this._abort?.signal.aborted) return;
               const latest = this._session.load();
@@ -2716,7 +2721,7 @@ export class AppRunner {
           this._logger.success('当前页面已提交（解析视图），无需重复处理');
         } else if (String(result.outcome).startsWith('skipped')) {
           this._session.completeStudySubmit(id, 'skipped');
-          this._logger.warn(`当前页面已跳过（${result.reason || result.outcome}）`);
+          this._logger.warn(`当前页面已跳过（${this._skipReasonText(result.reason, result.outcome)}）`);
         } else {
           this._session.completeStudySubmit(id, 'failed');
           this._logger.error(`当前页面处理失败：${result.reason || '未确认提交完成'}`);
@@ -2879,7 +2884,7 @@ export class AppRunner {
     }
     this._answerProvider = new OfficialAnswerProvider(next, {
       cache: this._answerCache,
-      log: (message) => this._logger.log(message),
+      log: (message, level) => this._logger.log(message, level),
       document: this._doc,
       win: this._win,
       openId: liveOpenId(this._win),
@@ -2965,7 +2970,7 @@ export class AppRunner {
       this._aiClient ??
       new OpenAICompatibleClient({
         config: { ...this._config, ...overrides },
-        log: (message) => this._logger.log(message),
+        log: (message, level) => this._logger.log(message, level),
       });
     let result: FetchModelsResult;
     try {
@@ -3191,7 +3196,7 @@ export class AppRunner {
         if (!frameWin) return null;
         const host = this._ensureBridgeHost();
         if (!host) return null;
-        this._logger.info('检测到单元测试试卷 iframe，正在连接子页面执行器…');
+        this._logger.info('检测到单元测试试卷，正在连接…');
         const ready = await this._waitBridgeReady(frameWin, signal, 25000);
         if (!ready) {
           return { outcome: 'error', reason: '单元测试子页面通信桥未就绪' };
@@ -3529,7 +3534,7 @@ export class AppRunner {
         this._logger.error(`无法与内容 iframe 通信：${reason}`);
         return { outcome: 'error', reason };
       }
-      this._logger.info('通过 FrameBridge 向内容 iframe 下发作答任务');
+      this._logger.debug('通过 FrameBridge 向内容 iframe 下发作答任务');
       const result = await host.call<BridgeSolveResult>(
         frameWin,
         'solvePublishTask',
@@ -3711,8 +3716,32 @@ export class AppRunner {
     if (!isAiConfigured(config)) return null;
     return new OpenAICompatibleClient({
       config,
-      log: (message) => this._logger.log(message),
+      log: (message, level) => this._logger.log(message, level),
     }) as unknown as RunnerAiClient;
+  }
+
+  private _skipReasonText(reason?: string, outcome?: string): string {
+    const trimmed = String(reason ?? '').trim();
+    if (trimmed) return trimmed;
+    switch (String(outcome ?? '').trim()) {
+      case 'skipped_no_ai':
+        return '未配置 AI 接口';
+      case 'skipped_no_tts':
+        return '未配置 TTS 语音合成';
+      case 'skipped_record':
+        return '已按设置跳过录音';
+      case 'skipped_unsupported':
+        return '暂不支持该题型';
+      case 'skipped_upload':
+        return '需手动上传附件';
+      case 'skipped_ai_oral':
+        return 'AI 口语对话需在平台内完成';
+      case 'skipped_done':
+      case 'already_done':
+        return '已作答';
+      default:
+        return String(outcome ?? '已跳过');
+    }
   }
   /**
    * #9.2：过期单元顶部大字 `0分`，实际 `提交平均分` / `客观题正确率` 仍是满分。
@@ -3823,7 +3852,8 @@ export class AppRunner {
     this._bridgeLogOff = this._bridgeHost.onNotification('logEvent', (payload) => {
       if (!isLogEntry(payload)) return;
       const level: LogLevel = payload.level;
-      this._logger.log(`[子页面] ${payload.message}`, level);
+      const message = this._logger.debugMode ? `[子页面] ${payload.message}` : payload.message;
+      this._logger.log(message, level);
     });
     this._bridgeConfirmOff = this._bridgeHost.registerHandler('confirmQuizInShell', () =>
       this._confirmQuizInShell(),

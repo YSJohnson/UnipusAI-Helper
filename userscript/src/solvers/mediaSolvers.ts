@@ -5,7 +5,7 @@
  * 精确验证「只有 ended 才算完成」「停滞 90s 中止」「30s 无进度失败」等契约。
  */
 
-import type { OptionItem, Question } from '../types/models';
+import type { LogLevel, OptionItem, Question } from '../types/models';
 import { isReallyVisible, resolveDocument, safeClick, jsMouseClick, cleanText, elementText } from '../browser/domUtils';
 import { V2QuestionParser } from './v2Parser';
 import { md5Hex, sleep } from '../core/py';
@@ -15,16 +15,16 @@ export const AUDIO_STALL_SECONDS = 30;
 export const POPUP_PAUSE_CAP_SECONDS = 300;
 
 export type SolverLogLike =
-  | ((message: string) => void)
-  | { log(message: string): unknown };
+  | ((message: string, level?: LogLevel) => void)
+  | { log(message: string, level?: LogLevel): unknown };
 
 function loggerOf(
-  log?: (message: string) => void,
+  log?: (message: string, level?: LogLevel) => void,
   logger?: SolverLogLike | null,
-): (message: string) => void {
+): (message: string, level?: LogLevel) => void {
   if (log) return log;
   if (typeof logger === 'function') return logger;
-  if (logger && typeof logger.log === 'function') return (message) => logger.log(message);
+  if (logger && typeof logger.log === 'function') return (message, level) => logger.log(message, level);
   return () => undefined;
 }
 
@@ -32,7 +32,7 @@ export interface MediaSolverDeps {
   doc?: Document | null;
   logger?: SolverLogLike | null;
   win?: Window | null;
-  log?: (message: string) => void;
+  log?: (message: string, level?: LogLevel) => void;
   now?: () => number;
   sleepFn?: (ms: number) => Promise<void>;
   signal?: AbortSignal;
@@ -67,7 +67,7 @@ export interface PopupAnswerDeps {
   logger?: SolverLogLike | null;
   aiClient?: { ask?(prompt: string): Promise<string | null>; enabled?: boolean } | null;
   transcript?: string;
-  log?: (message: string) => void;
+  log?: (message: string, level?: LogLevel) => void;
   now?: () => number;
   sleepFn?: (ms: number) => Promise<void>;
   signal?: AbortSignal;
@@ -736,7 +736,7 @@ export interface PreprocessAudioOptions {
   officialAnswerCovered?: boolean;
   stopRequested?: () => boolean;
   onTranscript?: (kind: 'audio') => void;
-  log?: (message: string) => void;
+  log?: (message: string, level?: LogLevel) => void;
   logger?: SolverLogLike | null;
   signal?: AbortSignal;
   parser?: V2QuestionParser;
@@ -830,11 +830,11 @@ export async function preprocessAudioTranscriptIfNeeded(
   if (audioRoot.querySelector('video')) return true;
   // 2. 官方答案已覆盖 / 无需作答
   if (options.officialAnswerCovered) {
-    log('   官方答案已覆盖本页，跳过音频转写');
+    log('官方答案已覆盖本页，跳过音频转写', 'debug');
     return true;
   }
   if (options.skipTranscription) {
-    log('   该页不需要作答，跳过音频转写');
+    log('该页不需要作答，跳过音频转写', 'debug');
     return true;
   }
   // 3. 录音 / 纯音频页
@@ -863,30 +863,30 @@ export async function preprocessAudioTranscriptIfNeeded(
 
   const transcriber = options.transcriber;
   if (!transcriber || transcriber.enabled === false) {
-    log('   未启用在线音频转写，跳过转写并继续（不使用空转写答题）');
+    log('未启用音频转写，跳过听力转写', 'warning');
     return true;
   }
 
   for (let index = 0; index < pending.length; index += 1) {
     if (stop?.() || options.signal?.aborted) return false;
     const url = pending[index];
-    log(`   音频转写 ${index + 1}/${pending.length}...`);
+    log(`正在转写听力音频（${index + 1}/${pending.length}）…`, 'info');
     let transcript = '';
     try {
       transcript = await transcriber.transcribe(url, 'en');
     } catch (error) {
-      log(`   音频转写异常：${error instanceof Error ? error.message : String(error)}`);
+      log(`音频转写异常：${error instanceof Error ? error.message : String(error)}`, 'error');
       return false;
     }
     if (stop?.() || options.signal?.aborted) return false;
     if (!String(transcript ?? '').trim()) {
       // 失败即阻断，且不写入去重集合，允许下一次重试。
-      log('   音频转写为空');
+      log('音频转写为空', 'warning');
       return false;
     }
     options.aiClient?.addAudioTranscriptIfNew(transcript);
     state.processedTabs.add(url.split('#')[0]);
-    log(`   音频转写完成（${transcript.length}字符）`);
+    log(`音频转写已写入上下文（${transcript.length} 字）`, 'debug');
   }
 
   if (options.onTranscript) {

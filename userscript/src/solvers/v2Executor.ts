@@ -8,7 +8,7 @@
  * - My Voice 附件上传必须看到 `.media-status-done` / 成功 toast 才算完成。
  */
 
-import type { BlankItem, Question } from '../types/models';
+import type { BlankItem, LogLevel, Question } from '../types/models';
 import { questionAnswerCount, questionTypeName } from '../types/models';
 import {
   cleanDirectTextAnswer,
@@ -41,16 +41,16 @@ const UPLOAD_MEDIA_LIST_SELECTOR =
   '.question-multi-file-upload .media-list, .unipus-upload .media-list';
 
 export type SolverLogLike =
-  | ((message: string) => void)
-  | { log(message: string): unknown };
+  | ((message: string, level?: LogLevel) => void)
+  | { log(message: string, level?: LogLevel): unknown };
 
 function loggerOf(
-  log?: (message: string) => void,
+  log?: (message: string, level?: LogLevel) => void,
   logger?: SolverLogLike | null,
-): (message: string) => void {
+): (message: string, level?: LogLevel) => void {
   if (log) return log;
   if (typeof logger === 'function') return logger;
-  if (logger && typeof logger.log === 'function') return (message) => logger.log(message);
+  if (logger && typeof logger.log === 'function') return (message, level) => logger.log(message, level);
   return () => undefined;
 }
 
@@ -58,7 +58,7 @@ export interface V2ExecutorOptions {
   doc?: Document | null;
   logger?: SolverLogLike | null;
   win?: Window | null;
-  log?: (message: string) => void;
+  log?: (message: string, level?: LogLevel) => void;
   sleepFn?: (ms: number) => Promise<void>;
   now?: () => number;
   signal?: AbortSignal;
@@ -378,7 +378,7 @@ function ownText(element: Element): string {
 }
 
 export class V2AnswerExecutor {
-  readonly log: (message: string) => void;
+  readonly log: (message: string, level?: LogLevel) => void;
   readonly win: Window | null;
   readonly signal?: AbortSignal;
   private readonly _doc: Document | null;
@@ -793,7 +793,8 @@ export class V2AnswerExecutor {
     const root = asElement(question.element);
     if (!root) return false;
     if (!root.querySelector('.react-flow__node')) {
-      this.log('  v2 连线题没有 React Flow 节点，无法连线');
+      this.log('未找到连线题可连接节点，无法连线', 'warning');
+      this.log('v2 连线题没有 React Flow 节点，无法连线', 'debug');
       return false;
     }
     // P2-5：v2 若出现 React Flow 连线，复用 v3 的真实拖拽实现，不再写死 false。
@@ -1171,12 +1172,12 @@ export class V2AnswerExecutor {
           (await this._pollSelected(trigger, choice, signal)) ||
           (await this._pollReactChangeApplied(trigger, initial, beforeImgs, signal));
         if (applied) {
-          this.log(`  下拉空 ${index + 1} 通过 React onChange 同步`);
+          this.log(`下拉空 ${index + 1} 通过 React onChange 同步`, 'debug');
           continue;
         }
-        this.log(`  下拉空 ${index + 1} React onChange 未改变占位文本`);
+        this.log(`下拉空 ${index + 1} React onChange 未改变占位文本`, 'debug');
       }
-      this.log(`  下拉空 ${index + 1} 未能确认选中，保留未完成`);
+      this.log(`下拉空 ${index + 1} 未能确认选中，保留未完成`, 'warning');
       return false;
     }
     return true;
@@ -1552,7 +1553,8 @@ export class V2AnswerExecutor {
       if (await this._trySortingViaReact(wrapper, onSortEnd, target, signal)) return true;
       // 受控排序页的顺序由 React state 决定：`appendChild` 只能伪造视觉顺序、不会更新 state，
       // 提交后仍是平台原顺序（真机实测 0 分），所以这里必须直接放弃而不是落入 Step 2/3。
-      this.log('  排序题 React onSortEnd 未能达到目标顺序，放弃作答');
+      this.log('排序题未能调整到目标顺序，放弃作答', 'warning');
+      this.log('排序题 React onSortEnd 未能达到目标顺序，放弃作答', 'debug');
       return false;
     }
 
@@ -1688,7 +1690,8 @@ export class V2AnswerExecutor {
     if (!fileInput) {
       // B-13：needs_upload 的 My Voice 必须真的找到上传控件，否则 fail closed
       if (question.needs_upload === true) {
-        this.log('  My Voice 需要上传附件，但未找到 input[type=file]，保留未完成');
+        this.log('未找到附件上传控件，保留未完成', 'warning');
+        this.log('My Voice 需要上传附件，但未找到 input[type=file]，保留未完成', 'debug');
         return false;
       }
       return true;

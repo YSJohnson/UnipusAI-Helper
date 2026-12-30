@@ -885,9 +885,63 @@ describe('issue #152 · 新版 OpenAI 模型参数自适应', () => {
       random: () => 0,
     });
     await client.ask('q', { retryCount: 1 });
-    const failure = logs.find((line) => line.startsWith('AI调用失败')) ?? '';
+    const failure = logs.find((line) => line.startsWith('AI 调用失败')) ?? '';
     expect(failure.length).toBeGreaterThan(50);
-    expect(failure.length).toBeLessThanOrEqual('AI调用失败: '.length + 200);
+    expect(failure.length).toBeLessThanOrEqual('AI 调用失败：'.length + 200);
+  });
+
+  it('keeps concise AI request logs at info and routes context/token details to debug', async () => {
+    const entries: Array<{ message: string; level?: string }> = [];
+    const client = new OpenAICompatibleClient({
+      config: aiConfig,
+      transport: async () => ({
+        status: 200,
+        text: JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: 'A' } }] }),
+      }),
+      log: (message, level) => entries.push({ message, level }),
+      sleep: async () => undefined,
+      random: () => 0,
+    });
+    client.startNewChapter('unit-1');
+    client.addPassageIfNew('A'.repeat(80));
+    await client.ask('q', { retryCount: 1 });
+
+    expect(entries.some((e) => e.message.includes('记录章节') && e.level === 'debug')).toBe(true);
+    expect(entries.some((e) => e.message.includes('已注入材料') && e.level === 'debug')).toBe(true);
+    expect(entries.some((e) => e.message.includes('AI 请求估算') && e.level === 'debug')).toBe(true);
+    expect(entries.some((e) => e.message.includes('正在请求 AI 作答') && e.level === 'info')).toBe(true);
+    expect(entries.some((e) => e.message.includes('已收到 AI 回答') && e.level === 'info')).toBe(true);
+  });
+
+  it('routes full audio transcript to debug while keeping concise completion at info', async () => {
+    const entries: Array<{ message: string; level?: string }> = [];
+    const transcriber = new AudioTranscriber(
+      {
+        stt_enabled: true,
+        stt_engine: 'openai',
+        stt_base_url: 'https://api.example.com/v1',
+        stt_api_key: 'sk-test',
+        stt_model: 'whisper-1',
+      },
+      {
+        transport: async (req) => {
+          if (req.method === 'GET') {
+            return { status: 200, text: '', response: new Uint8Array([1, 2, 3]).buffer };
+          }
+          return { status: 200, text: JSON.stringify({ text: 'Hello world from transcript.' }) };
+        },
+        log: (message, level) => entries.push({ message, level }),
+      },
+    );
+    await expect(transcriber.transcribe('https://cdn.example.com/a.mp3')).resolves.toBe(
+      'Hello world from transcript.',
+    );
+    expect(entries.some((e) => e.message.includes('音频转写完成') && e.level === 'info')).toBe(true);
+    expect(
+      entries.some(
+        (e) => e.message.includes('Hello world from transcript.') && e.level === 'debug',
+      ),
+    ).toBe(true);
   });
 });
 

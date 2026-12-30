@@ -73,7 +73,7 @@ body:
     id: script_version
     attributes:
       label: "3.1 脚本版本号与浏览器（选填）"
-      placeholder: 例如：Userscript v1.0.0-rc.1（Edge + Tampermonkey）或 Desktop v3.9.23
+      placeholder: 例如：Userscript v1.0.0-rc.2（Edge + Tampermonkey）或 Desktop v3.9.23
     validations:
       required: false
 
