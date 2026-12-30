@@ -280,7 +280,7 @@ export function cleanStemText(text: string): string {
     value = value.split(word).join(' ');
   }
   value = value
-    .replace(/得分[：:]\s*\d+(?:\s*分)?/g, ' ')
+    .replace(/得分\s*[：:]\s*(?:\d+(?:\.\d+)?(?:\s*分)?)?/g, ' ')
     .replace(/小题\s*\d+/g, ' ')
     .replace(/^\s*\d+\s*分\s*/g, ' ');
   return cleanPublishText(value);
@@ -417,7 +417,7 @@ export class PublishQuestionParser {
       return compact === '提交' || compact === '交卷' || compact === '提交答案';
     });
     if (hasPendingSubmitButton) return false;
-    return [
+    const hasSubmittedStatusNode = [
       ...element.querySelectorAll(
         '[class*="status"], [class*="state"], [class*="tag"], [class*="badge"], [class*="tip"], [class*="submit"], [class*="redo"], [class*="retry"]',
       ),
@@ -428,6 +428,22 @@ export class PublishQuestionParser {
       const compact = textOf(el).replace(/\s+/g, '');
       return compact === '重新作答' || compact === '已提交';
     });
+    if (hasSubmittedStatusNode) return true;
+    // 无待提交按钮且题组标题已显示明确数值分数（如「得分：100 分」，常见于已锁定的判分题组）
+    const hasHeaderScore = [
+      ...element.querySelectorAll('[class*="title-content"], [class*="titleContent"]'),
+    ].some((title) => {
+      if (title.closest(QUESTION_NODE_SELECTOR)) return false;
+      if (!this._isVisibleWithin(title, element)) return false;
+      return /得分\s*[：:]\s*\d+(?:\.\d+)?\s*分/.test(textOf(title));
+    });
+    if (hasHeaderScore) return true;
+    // 无待提交按钮且已渲染提交后的作答回显节点（answerPreview_userAnswersView / answerPreview_userAnswersTxt）
+    return [
+      ...element.querySelectorAll(
+        '[class*="answerPreview_userAnswersView"], [class*="answerPreview_userAnswersTxt"]',
+      ),
+    ].some((el) => this._isVisibleWithin(el, element));
   }
 
   /**
@@ -478,9 +494,9 @@ export class PublishQuestionParser {
       '[class*="title-content"], [class*="titleContent"]',
     )) {
       if (title.closest(QUESTION_NODE_SELECTOR)) continue;
-      const text = textOf(title);
-      if (text) {
-        parts.push(text);
+      const cleanedTitle = cleanStemText(textOf(title));
+      if (cleanedTitle) {
+        parts.push(cleanedTitle);
         break;
       }
     }
@@ -544,8 +560,10 @@ export class PublishQuestionParser {
       return false;
     }
     if (kind === 'text') {
-      for (const field of groupEl.querySelectorAll('textarea, input:not([type="hidden"])')) {
-        if (attr(field, 'placeholder') === '请输入') continue;
+      const rawFields = [...groupEl.querySelectorAll('textarea, input:not([type="hidden"])')];
+      const filteredFields = rawFields.filter((field) => attr(field, 'placeholder') !== '请输入');
+      const fields = filteredFields.length ? filteredFields : rawFields;
+      for (const field of fields) {
         if (String((field as HTMLInputElement).value ?? '').trim()) return true;
       }
       return false;
@@ -829,7 +847,8 @@ export class PublishQuestionParser {
       text:
         this.stemText(node) ||
         this.domText(node, { limit: 0 }) ||
-        this.stemText(group.element),
+        this.stemText(group.element) ||
+        this.groupDirection(group.element),
       q_type: multiple ? QuestionType.MULTIPLE_CHOICE : QuestionType.SINGLE_CHOICE,
       element: node,
       options,
@@ -937,6 +956,72 @@ export class PublishQuestionParser {
     return sorted.map((item) => item.entry);
   }
 
+  /** 元素自身及祖先（至 root）未被 hidden / aria-hidden / display:none / visibility:hidden 隐藏。 */
+  private _isNotHiddenByStyle(el: Element, root: Element): boolean {
+    let node: Element | null = el;
+    while (node) {
+      const html = node as HTMLElement;
+      if (html.hidden === true || node.hasAttribute('hidden')) return false;
+      if (attr(node, 'aria-hidden').toLowerCase() === 'true') return false;
+      const inlineDisplay = String(html.style?.display ?? '').toLowerCase();
+      const inlineVisibility = String(html.style?.visibility ?? '').toLowerCase();
+      if (inlineDisplay === 'none' || inlineVisibility === 'hidden' || inlineVisibility === 'collapse') {
+        return false;
+      }
+      try {
+        const win = this.win ?? node.ownerDocument?.defaultView ?? null;
+        const style = win && typeof win.getComputedStyle === 'function' ? win.getComputedStyle(node) : null;
+        if (style) {
+          const display = String(style.display ?? '').toLowerCase();
+          const visibility = String(style.visibility ?? '').toLowerCase();
+          if (display === 'none' || visibility === 'hidden' || visibility === 'collapse') {
+            return false;
+          }
+        }
+      } catch {
+        // ignore
+      }
+      if (node === root) break;
+      node = node.parentElement;
+    }
+    return true;
+  }
+
+  /**
+   * 抽取填空题空位节点 `[data-dig-empty-id]`：优先可见节点，
+   * 兜底保留样式未隐藏的空内联 span（Chromium/Edge 下空行内 span 的 getClientRects 可能为 0）。
+   */
+  private _fillBlanks(root: Element): Element[] {
+    const visible = queryAll(root, '[data-dig-empty-id]', this.win).filter(
+      (el) => !el.closest('[data-dig-empty-id] [data-dig-empty-id]'),
+    );
+    if (visible.length) return visible;
+    return queryAllRaw(root, '[data-dig-empty-id]').filter(
+      (el) =>
+        !el.closest('[data-dig-empty-id] [data-dig-empty-id]') &&
+        this._isNotHiddenByStyle(el, root),
+    );
+  }
+
+  /**
+   * 抽取填空题输入框：
+   * - 优先匹配 `input[class*="answer_answerInput"]`（对齐 Python `_blank_inputs`）；
+   * - 不因为 `placeholder="请输入"` 过滤 `<input>`（course-v3 填空题输入框常默认带该占位符）；
+   * - 仅在存在其它输入框时排除 `<textarea placeholder="请输入">`（解释框）。
+   */
+  private _fillFields(root: Element): Element[] {
+    const rawFields = queryAll(root, 'input:not([type="hidden"]), textarea', this.win);
+    if (!rawFields.length) return [];
+    const answerInputs = rawFields.filter(
+      (field) => field.tagName === 'INPUT' && /answer_answerInput/i.test(classOf(field)),
+    );
+    if (answerInputs.length) return answerInputs;
+    const withoutExplanationTextarea = rawFields.filter(
+      (field) => !(field.tagName === 'TEXTAREA' && attr(field, 'placeholder') === '请输入'),
+    );
+    return withoutExplanationTextarea.length ? withoutExplanationTextarea : rawFields;
+  }
+
   private _parseFillGroup(group: PublishGroupRef, dropdown: boolean): PublishQuestion[] {
     const nodes = questionNodes(group.element);
     const perNode = nodes.length > 1;
@@ -945,13 +1030,12 @@ export class PublishQuestionParser {
     for (const node of nodes) {
       const localBanked = this._bankedOptions(node);
       const bankedOptions = localBanked.length ? localBanked : groupBankedOptions;
-      const blanks = queryAll(node, '[data-dig-empty-id]', this.win).filter(
-        (el) => !el.closest('[data-dig-empty-id] [data-dig-empty-id]'),
-      );
-      const rawFields = queryAll(node, 'input:not([type="hidden"]), textarea', this.win);
-      const filteredFields = rawFields.filter((field) => attr(field, 'placeholder') !== '请输入');
-      const fields =
-        filteredFields.length || !bankedOptions.length ? filteredFields : rawFields;
+      const blanks = this._fillBlanks(node);
+      let fields = this._fillFields(node);
+      if (!perNode && blanks.length && fields.length < blanks.length && node !== group.element) {
+        const groupFields = this._fillFields(group.element);
+        if (groupFields.length >= blanks.length) fields = groupFields;
+      }
       const triggers = dropdown
         ? this.dropdownTriggers(perNode ? node : group.element)
         : [];
@@ -969,7 +1053,8 @@ export class PublishQuestionParser {
         }
         const local =
           (blank
-            ? first(blank, ['input:not([type="hidden"])', 'textarea'], this.win)
+            ? first(blank, ['input:not([type="hidden"])', 'textarea'], this.win) ??
+              blank.querySelector('input:not([type="hidden"]), textarea')
             : null) ?? fields[index];
         if (local) rawEntries.push({ blank, input: local });
         else if (blank) rawEntries.push({ blank, input: blank });
@@ -999,17 +1084,8 @@ export class PublishQuestionParser {
     }
     if (!out.length) {
       // 整组只有一个空位且没有 data-question-id 节点
-      const blanks = queryAll(group.element, '[data-dig-empty-id]', this.win).filter(
-        (el) => !el.closest('[data-dig-empty-id] [data-dig-empty-id]'),
-      );
-      const rawFields = queryAll(
-        group.element,
-        'input:not([type="hidden"]), textarea',
-        this.win,
-      );
-      const filteredFields = rawFields.filter((field) => attr(field, 'placeholder') !== '请输入');
-      const fields =
-        filteredFields.length || !groupBankedOptions.length ? filteredFields : rawFields;
+      const blanks = this._fillBlanks(group.element);
+      const fields = this._fillFields(group.element);
       const triggers = dropdown ? this.dropdownTriggers(group.element) : [];
       const count = dropdown ? triggers.length || blanks.length : blanks.length || fields.length;
       if (count) {
@@ -1019,8 +1095,9 @@ export class PublishQuestionParser {
           const input = dropdown
             ? (blank ? this._dropdownTriggerInBlank(blank) : triggers[index])
             : ((blank
-                ? first(blank, ['input:not([type="hidden"])', 'textarea'], this.win)
-                : null) ?? blank ?? fields[index]);
+                ? first(blank, ['input:not([type="hidden"])', 'textarea'], this.win) ??
+                  blank.querySelector('input:not([type="hidden"]), textarea')
+                : null) ?? fields[index] ?? blank);
           if (input) rawEntries.push({ blank, input });
         }
         const ordered = this._orderBlanksByIndex(rawEntries);
@@ -1053,9 +1130,26 @@ export class PublishQuestionParser {
     const perNode = nodes.length > 1;
     const out: PublishQuestion[] = [];
     for (const node of nodes) {
-      const fields = queryAll(node, 'textarea, input:not([type="hidden"])', this.win).filter(
-        (field) => attr(field, 'placeholder') !== '请输入',
-      );
+      let rawFields = queryAll(node, 'textarea, input:not([type="hidden"])', this.win);
+      if (!rawFields.length && !perNode && node !== group.element) {
+        rawFields = queryAll(group.element, 'textarea, input:not([type="hidden"])', this.win);
+      }
+      if (!rawFields.length) {
+        // 兜底：部分新版翻译/简答题使用显式 contenteditable="true" 富文本编辑框（排除只读题干 contenteditable="false"）
+        const editableScope = !perNode && node !== group.element ? [node, group.element] : [node];
+        for (const root of editableScope) {
+          rawFields = queryAll(
+            root,
+            '[contenteditable="true"]:not([aria-readonly="true"])',
+            this.win,
+          ).filter((el) => !el.closest('[class*="q-answer-and-analysis"]'));
+          if (rawFields.length) break;
+        }
+      }
+      const filtered = rawFields.filter((field) => attr(field, 'placeholder') !== '请输入');
+      // 对齐 Python `_answer_textareas`：`return answer_areas or areas`，
+      // 翻译/简答题唯一文本框带 `placeholder="请输入"` 时必须回退保留。
+      const fields = filtered.length ? filtered : rawFields;
       if (!fields.length) continue;
       out.push({
         number: 0,
@@ -1293,11 +1387,15 @@ export class PublishQuestionParser {
     switch (group.kind) {
       case 'choice': {
         const nodes = questionNodes(group.element);
-        return nodes.map((node) => this._parseChoiceQuestion(node, group));
+        return nodes
+          .map((node) => this._parseChoiceQuestion(node, group))
+          .filter((question) => (question.options ?? []).length > 0);
       }
       case 'true_false': {
         const nodes = questionNodes(group.element);
-        return nodes.map((node) => this._parseTrueFalse(node, group));
+        return nodes
+          .map((node) => this._parseTrueFalse(node, group))
+          .filter((question) => (question.options ?? []).length > 0);
       }
       case 'fill':
         return this._parseFillGroup(group, false);
