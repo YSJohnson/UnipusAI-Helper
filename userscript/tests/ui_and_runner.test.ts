@@ -158,6 +158,7 @@ function makeSnapshot(partial: Partial<AppSnapshot> = {}): AppSnapshot {
     tasks: [],
     selectedIds: [],
     excludeUngraded: false,
+    excludeOutOfDate: false,
     progress: { completed: 0, total: 0 },
     logs: [],
     config: makeConfig(),
@@ -444,6 +445,22 @@ class FakeRunner implements WorkbenchRunner {
       const dropped = new Set(
         this.state.tasks
           .filter((task) => task.is_scored === false)
+          .map((task) => String(task.id)),
+      );
+      this.state.selectedIds = this.state.selectedIds.filter(
+        (id) => !dropped.has(id),
+      );
+    }
+    this.emit();
+    return { ok: true };
+  }
+
+  setExcludeOutOfDate(enabled: boolean): RunnerActionResult {
+    this.state.excludeOutOfDate = enabled;
+    if (enabled) {
+      const dropped = new Set(
+        this.state.tasks
+          .filter((task) => task.is_out_of_study_date === true)
           .map((task) => String(task.id)),
       );
       this.state.selectedIds = this.state.selectedIds.filter(
@@ -6781,6 +6798,74 @@ describe('FrameBridge cross-origin confirmQuizInShell RPC (#210)', () => {
       host.dom.window.close();
       child.dom.window.close();
       stranger.dom.window.close();
+    }
+  });
+});
+
+describe('excludeOutOfDate workbench toggle and runner guards', () => {
+  it('hides expired tasks in Workbench when exclude-out-of-date checkbox is toggled and renders expired badge otherwise', () => {
+    resetGmMemoryForTest();
+    setGmAdapterForTest(null);
+    const { win, doc, dom } = createWindow();
+    const runner = new FakeRunner(makeSnapshot({
+      tasks: [
+        { id: 't0', l1_idx: 0, l2_idx: -1, l1_title: 'Unit 1 Expired', l2_title: '', display: 'Unit 1 Expired', is_l2: false, is_compulsory: true, unit_label: 'Unit 1', section: '', status: 'todo', is_scored: true, is_out_of_study_date: true, study_start_time: 1_700_000_000_000, study_end_time: 1_750_000_000_000 },
+        { id: 't1', l1_idx: 1, l2_idx: -1, l1_title: 'Unit 3 Active', l2_title: '', display: 'Unit 3 Active', is_l2: false, is_compulsory: true, unit_label: 'Unit 3', section: '', status: 'todo', is_scored: true, is_out_of_study_date: false, study_start_time: 1_700_000_000_000, study_end_time: 1_900_000_000_000 },
+      ],
+      selectedIds: ['t0', 't1'],
+    }));
+    const wb = new WorkbenchUI({ runner, win, doc });
+    try {
+      const root = wb.shadowRoot!;
+      expect(root.querySelectorAll('.uph-task').length).toBe(2);
+      expect(root.querySelector('.uph-task-scoring.is-expired')?.textContent).toBe('已截止');
+
+      const toggle = root.querySelector<HTMLInputElement>('[data-role="exclude-out-of-date"]')!;
+      toggle.checked = true;
+      toggle.dispatchEvent(new win.Event('change', { bubbles: true }));
+
+      expect(runner.state.excludeOutOfDate).toBe(true);
+      expect(runner.state.selectedIds).toEqual(['t1']);
+      expect(root.querySelectorAll('.uph-task').length).toBe(1);
+    } finally {
+      wb.destroy();
+      dom.window.close();
+      resetGmMemoryForTest();
+    }
+  });
+
+  it('AppRunner blocks batch and study runs when excludeOutOfDate is enabled and only expired tasks are selected', async () => {
+    resetGmMemoryForTest();
+    setGmAdapterForTest(null);
+    const { win, doc, dom } = createWindow(
+      '<!doctype html><html><body></body></html>',
+      'https://uai.unipus.cn/app/cmgt/resource-detail/20001373330',
+    );
+    const runner = new AppRunner({
+      win,
+      doc,
+      config: makeConfig(),
+      heartbeatMs: 0,
+      relayPollMs: 0,
+      playerReadyDelayMs: 0,
+    });
+    try {
+      runner.session.setDirectoryUrl('https://uai.unipus.cn/app/cmgt/resource-detail/20001373330');
+      runner.session.setTasks([
+        { id: 't0', l1_idx: 0, l2_idx: -1, l1_title: 'Expired', l2_title: '', display: 'Expired', is_l2: false, is_compulsory: true, section: '', status: 'todo', is_scored: true, is_out_of_study_date: true },
+        { id: 't1', l1_idx: 1, l2_idx: -1, l1_title: 'Active', l2_title: '', display: 'Active', is_l2: false, is_compulsory: true, section: '', status: 'todo', is_scored: true, is_out_of_study_date: false },
+      ]);
+      runner.setExcludeOutOfDate(true);
+      expect(runner.snapshot().excludeOutOfDate).toBe(true);
+      expect(runner.config.exclude_out_of_date).toBe(true);
+      // 模拟手工传参直接调用 startStudy 传入超期任务
+      const studyRes = await runner.startStudy(5, ['t0']);
+      expect(studyRes.ok).toBe(false);
+      expect(studyRes.error).toContain('超出学习日期');
+    } finally {
+      runner.dispose();
+      dom.window.close();
+      resetGmMemoryForTest();
     }
   });
 });

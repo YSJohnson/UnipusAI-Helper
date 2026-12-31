@@ -13,6 +13,7 @@ import type {
   GradingRecord,
   UnitGradingResult,
   UnitInfo,
+  UnitStudyWindow,
 } from '../types/models';
 import { pythonRound, truncInt } from './py';
 
@@ -299,9 +300,220 @@ export function gradingText(scored: boolean | null | undefined): string {
   return '计分未知';
 }
 
-/** `is_scored === null` 仍然可选（未知不排除）。 */
-export function selectableTask(task: Pick<CatalogTask, 'is_scored'>, excludeUngraded = false): boolean {
-  return !(excludeUngraded && task.is_scored === false);
+/** `is_scored === null` / `is_out_of_study_date === null` 仍然可选（未知不排除）。 */
+export function selectableTask(
+  task: Pick<CatalogTask, 'is_scored' | 'is_out_of_study_date'>,
+  excludeUngraded = false,
+  excludeOutOfDate = false,
+): boolean {
+  if (excludeUngraded && task.is_scored === false) return false;
+  if (excludeOutOfDate && task.is_out_of_study_date === true) return false;
+  return true;
+}
+
+function asTimestampMs(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return value;
+  }
+  if (typeof value === 'string' && /^\d{10,16}$/.test(value.trim())) {
+    const parsed = Number(value.trim());
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return null;
+}
+
+/** 判定当前时间是否超出 `[startTime, endTime]` 学习日期窗口（两侧均为 `null` 表示无限制）。 */
+export function isOutOfStudyWindow(
+  startTime: number | null | undefined,
+  endTime: number | null | undefined,
+  nowMs = Date.now(),
+): boolean {
+  if (typeof endTime === 'number' && Number.isFinite(endTime) && endTime > 0 && nowMs > endTime) {
+    return true;
+  }
+  if (
+    typeof startTime === 'number' &&
+    Number.isFinite(startTime) &&
+    startTime > 0 &&
+    nowMs < startTime
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/** 超出学习日期任务的短标签（`已截止` / `未开放` / 空串）。 */
+export function studyDateLabel(
+  task: Pick<CatalogTask, 'study_start_time' | 'study_end_time' | 'is_out_of_study_date'>,
+  nowMs = Date.now(),
+): string {
+  if (task.is_out_of_study_date !== true) return '';
+  if (
+    typeof task.study_start_time === 'number' &&
+    Number.isFinite(task.study_start_time) &&
+    task.study_start_time > 0 &&
+    nowMs < task.study_start_time
+  ) {
+    return '未开放';
+  }
+  return '已截止';
+}
+
+function formatDateYmd(ms: number): string {
+  const date = new Date(ms);
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}/${m}/${d}`;
+}
+
+/** 格式化学习日期窗口用于提示文案。 */
+export function formatStudyWindowRange(
+  startTime: number | null | undefined,
+  endTime: number | null | undefined,
+): string {
+  const hasStart = typeof startTime === 'number' && Number.isFinite(startTime) && startTime > 0;
+  const hasEnd = typeof endTime === 'number' && Number.isFinite(endTime) && endTime > 0;
+  if (hasStart && hasEnd) return `${formatDateYmd(startTime)} - ${formatDateYmd(endTime)}`;
+  if (hasEnd) return `截止 ${formatDateYmd(endTime)}`;
+  if (hasStart) return `${formatDateYmd(startTime)} 起`;
+  return '无限制';
+}
+
+/** 将各单元学习日期窗口写入任务列表（未命中或接口失败时标为 `null`，不误排除）。 */
+export function assignTaskStudyDates(
+  tasks: CatalogTask[],
+  windows: ReadonlyMap<string, UnitStudyWindow> | null | undefined,
+  nowMs = Date.now(),
+): void {
+  const map = windows && windows.size > 0 ? windows : null;
+  for (const task of tasks) {
+    const unitId = String(task._unit_id ?? '').trim();
+    const win = unitId && map ? map.get(unitId) : undefined;
+    if (!win) {
+      task.study_start_time = null;
+      task.study_end_time = null;
+      task.is_out_of_study_date = null;
+      continue;
+    }
+    task.study_start_time = win.study_start_time;
+    task.study_end_time = win.study_end_time;
+    task.is_out_of_study_date = isOutOfStudyWindow(
+      win.study_start_time,
+      win.study_end_time,
+      nowMs,
+    );
+  }
+}
+
+export interface StudyWindowFetchResult {
+  windows: Map<string, UnitStudyWindow>;
+  ok: boolean;
+}
+
+/**
+ * 读取课程学习策略中的各单元学习日期（`studyStartTime` / `studyEndTime`）。
+ *
+ * 1. `GET /api/cmgt/course/getCourseResourceInfoById/${resourceId}` 获取 `strategyId`；
+ * 2. `POST /api/tla/courseStudyStrategy/detail` 获取 `courseUnitStrategyList`。
+ * 单元起止均为 `null` 时回退到课程级 `courseStudyStrategy` 起止时间。
+ */
+export async function fetchUnitStudyWindows(
+  resourceId: string,
+  options: GradingFetchOptions = {},
+): Promise<StudyWindowFetchResult> {
+  const empty: StudyWindowFetchResult = { windows: new Map(), ok: false };
+  const origin =
+    options.origin ??
+    (typeof location !== 'undefined' && location ? location.origin : '');
+  if (!ALLOWED_GRADING_ORIGINS.has(origin) || !/^\d+$/.test(String(resourceId ?? ''))) {
+    return empty;
+  }
+
+  const storage =
+    options.storage !== undefined
+      ? options.storage
+      : typeof localStorage !== 'undefined'
+        ? localStorage
+        : null;
+  const fetchImpl = options.fetchImpl ?? (typeof fetch === 'function' ? fetch : null);
+  if (!fetchImpl) return empty;
+
+  const legacy = readStorageJson(storage, '__token');
+  const portal = readStorageJson(storage, 'PORTAL_STATE_PERSISTENT');
+  const tokenInfo = isPlainObject(portal.tokenInfo) ? portal.tokenInfo : {};
+  const jwt = legacy.jwt || portal.Authorization || tokenInfo.jwt;
+  const authHeader: Record<string, string> = typeof jwt === 'string' && jwt ? { Authorization: jwt } : {};
+
+  const controller = new AbortController();
+  const timeoutMs = options.timeoutMs ?? 12000;
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  const requestJson = async (
+    path: string,
+    init?: { method?: string; body?: string },
+  ): Promise<Record<string, unknown>> => {
+    const response = await fetchImpl(path, {
+      method: init?.method ?? 'GET',
+      headers: init?.body
+        ? { ...authHeader, 'Content-Type': 'application/json' }
+        : authHeader,
+      body: init?.body,
+      credentials: 'same-origin',
+      signal: controller.signal,
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const body = (await response.json()) as unknown;
+    if (!isPlainObject(body) || body.code !== 1 || body.success === false || !body.value) {
+      throw new Error('strategy unavailable');
+    }
+    return isPlainObject(body.value) ? body.value : {};
+  };
+
+  try {
+    const info = await requestJson(
+      `/api/cmgt/course/getCourseResourceInfoById/${encodeURIComponent(String(resourceId))}`,
+    );
+    const courseResource = isPlainObject(info.courseResource) ? info.courseResource : {};
+    const strategyId = courseResource.strategyId;
+    if (strategyId === null || strategyId === undefined || strategyId === '') {
+      return empty;
+    }
+    const detail = await requestJson('/api/tla/courseStudyStrategy/detail', {
+      method: 'POST',
+      body: JSON.stringify({ id: strategyId, courseResourceId: String(resourceId) }),
+    });
+    const strategy = isPlainObject(detail.courseStudyStrategy)
+      ? detail.courseStudyStrategy
+      : {};
+    const courseStart = asTimestampMs(strategy.studyStartTime);
+    const courseEnd = asTimestampMs(strategy.studyEndTime);
+    const list = Array.isArray(detail.courseUnitStrategyList)
+      ? detail.courseUnitStrategyList
+      : [];
+    const windows = new Map<string, UnitStudyWindow>();
+    for (const raw of list) {
+      if (!isPlainObject(raw)) continue;
+      const unitId = String(raw.unitId ?? '').trim();
+      if (!unitId) continue;
+      const unitStart = asTimestampMs(raw.studyStartTime);
+      const unitEnd = asTimestampMs(raw.studyEndTime);
+      const hasUnitRange = unitStart !== null || unitEnd !== null;
+      windows.set(unitId, {
+        unit_id: unitId,
+        study_start_time: hasUnitRange ? unitStart : courseStart,
+        study_end_time: hasUnitRange ? unitEnd : courseEnd,
+      });
+    }
+    return { windows, ok: true };
+  } catch (error) {
+    options.log?.(
+      `单元学习日期读取失败：${error instanceof Error ? error.message : String(error)}`,
+    );
+    return empty;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export function taskScoring(

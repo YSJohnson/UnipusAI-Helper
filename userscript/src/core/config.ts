@@ -49,6 +49,7 @@ export const DEFAULT_CONFIG: UserConfig = {
   auto_submit: true,
   video_playback_rate: 2,
   exclude_ungraded: false,
+  exclude_out_of_date: false,
   vocab_record_enabled: true,
 };
 
@@ -162,6 +163,10 @@ export function validateConfig(raw: unknown): UserConfig {
     exclude_ungraded: truthy(
       data.exclude_ungraded ?? DEFAULT_CONFIG.exclude_ungraded,
       DEFAULT_CONFIG.exclude_ungraded,
+    ),
+    exclude_out_of_date: truthy(
+      data.exclude_out_of_date ?? DEFAULT_CONFIG.exclude_out_of_date,
+      DEFAULT_CONFIG.exclude_out_of_date,
     ),
     vocab_record_enabled: truthy(
       data.vocab_record_enabled ?? DEFAULT_CONFIG.vocab_record_enabled,

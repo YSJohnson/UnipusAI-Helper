@@ -43,6 +43,12 @@ import {
   STUDY_CURRENT_TASK_ID,
 } from '../src/engine/sessionStore';
 import { gmSetValue, resetGmMemoryForTest } from '../src/core/gm';
+import {
+  assignTaskStudyDates,
+  fetchUnitStudyWindows,
+  isOutOfStudyWindow,
+  selectableTask,
+} from '../src/core/taskGrading';
 import type { CatalogTask, Question } from '../src/types/models';
 import { QuestionType } from '../src/types/models';
 
@@ -2465,5 +2471,119 @@ describe('courseCatalog round-5 regressions', () => {
     expect(tasks.map((t) => t.name)).toEqual(['Task A', 'Task B']);
     expect(tasks.every((t) => t.section === 'Listening')).toBe(true);
     expect(tasks.every((t) => t.unitIdx === 1)).toBe(true);
+  });
+});
+
+describe('unit study-date windows and excludeOutOfDate filtering', () => {
+  it('fetches unit study windows via strategy API and falls back to course-level dates when unit dates are null', async () => {
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.includes('/api/cmgt/course/getCourseResourceInfoById/20001373330')) {
+        return {
+          ok: true,
+          json: async () => ({
+            code: 1,
+            success: true,
+            value: { courseResource: { strategyId: 1463313 } },
+          }),
+        } as Response;
+      }
+      if (url.includes('/api/tla/courseStudyStrategy/detail')) {
+        return {
+          ok: true,
+          json: async () => ({
+            code: 1,
+            success: true,
+            value: {
+              courseStudyStrategy: {
+                studyStartTime: 1_700_000_000_000,
+                studyEndTime: 1_900_000_000_000,
+              },
+              courseUnitStrategyList: [
+                { unitId: 'u1', studyStartTime: 1_700_000_000_000, studyEndTime: 1_750_000_000_000 },
+                { unitId: 'u2', studyStartTime: 1_850_000_000_000, studyEndTime: 1_890_000_000_000 },
+                { unitId: 'u3', studyStartTime: null, studyEndTime: null },
+              ],
+            },
+          }),
+        } as Response;
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+    const res = await fetchUnitStudyWindows('20001373330', {
+      origin: 'https://uai.unipus.cn',
+      storage: null,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+    expect(res.ok).toBe(true);
+    expect(res.windows.get('u1')?.study_end_time).toBe(1_750_000_000_000);
+    expect(res.windows.get('u2')?.study_start_time).toBe(1_850_000_000_000);
+    expect(res.windows.get('u3')?.study_end_time).toBe(1_900_000_000_000);
+
+    const nowMs = 1_800_000_000_000;
+    expect(isOutOfStudyWindow(1_700_000_000_000, 1_750_000_000_000, nowMs)).toBe(true);
+    expect(isOutOfStudyWindow(1_850_000_000_000, 1_890_000_000_000, nowMs)).toBe(true);
+    expect(isOutOfStudyWindow(1_700_000_000_000, 1_900_000_000_000, nowMs)).toBe(false);
+    expect(isOutOfStudyWindow(null, null, nowMs)).toBe(false);
+
+    const tasks: CatalogTask[] = [
+      { l1_idx: 0, l2_idx: -1, l1_title: 'T1', l2_title: '', display: 'T1', is_l2: false, is_compulsory: true, section: '', status: 'todo', _unit_id: 'u1' },
+      { l1_idx: 1, l2_idx: -1, l1_title: 'T2', l2_title: '', display: 'T2', is_l2: false, is_compulsory: true, section: '', status: 'todo', _unit_id: 'u2' },
+      { l1_idx: 2, l2_idx: -1, l1_title: 'T3', l2_title: '', display: 'T3', is_l2: false, is_compulsory: true, section: '', status: 'todo', _unit_id: 'u3' },
+      { l1_idx: 3, l2_idx: -1, l1_title: 'T4', l2_title: '', display: 'T4', is_l2: false, is_compulsory: true, section: '', status: 'todo', _unit_id: 'u-unknown' },
+    ];
+    assignTaskStudyDates(tasks, res.windows, nowMs);
+    expect(tasks.map((t) => t.is_out_of_study_date)).toEqual([true, true, false, null]);
+    expect(tasks.map((t) => selectableTask(t, false, true))).toEqual([false, false, true, true]);
+  });
+
+  it('SessionStore.setExcludeOutOfDate drops expired selections and blocks selecting out-of-date tasks', () => {
+    resetGmMemoryForTest();
+    const store = new SessionStore({ autoLoad: false });
+    store.setTasks([
+      { id: 't0', l1_idx: 0, l2_idx: -1, l1_title: 'Expired', l2_title: '', display: 'Expired', is_l2: false, is_compulsory: true, section: '', status: 'todo', is_scored: true, is_out_of_study_date: true },
+      { id: 't1', l1_idx: 1, l2_idx: -1, l1_title: 'Active', l2_title: '', display: 'Active', is_l2: false, is_compulsory: true, section: '', status: 'todo', is_scored: true, is_out_of_study_date: false },
+      { id: 't2', l1_idx: 2, l2_idx: -1, l1_title: 'Unknown', l2_title: '', display: 'Unknown', is_l2: false, is_compulsory: true, section: '', status: 'todo', is_scored: true, is_out_of_study_date: null },
+    ]);
+    store.selectTasks('all', ['t0', 't1', 't2']);
+    expect(store.selectedIds).toEqual(['t0', 't1', 't2']);
+
+    store.setExcludeOutOfDate(true);
+    expect(store.selectedIds).toEqual(['t1', 't2']);
+
+    store.setSelection(['t0'], true);
+    expect(store.selectedIds).toEqual(['t1', 't2']);
+
+    store.selectTasks('all', ['t0', 't1', 't2']);
+    expect(store.selectedIds).toEqual(['t1', 't2']);
+
+    store.setExcludeOutOfDate(false);
+    store.selectTasks('all', ['t0', 't1', 't2']);
+    expect(store.selectedIds).toEqual(['t0', 't1', 't2']);
+  });
+
+  it('enrichTaskGrading annotates out-of-date tasks in display and logs date summary', async () => {
+    const logs: string[] = [];
+    const tasks: CatalogTask[] = [
+      { l1_idx: 0, l2_idx: -1, l1_title: 'A', l2_title: '', display: 'A', is_l2: false, is_compulsory: true, section: '', status: 'todo', _unit_id: 'u1' },
+      { l1_idx: 1, l2_idx: -1, l1_title: 'B', l2_title: '', display: 'B', is_l2: false, is_compulsory: true, section: '', status: 'todo', _unit_id: 'u2' },
+    ];
+    await enrichTaskGrading(tasks, {
+      route: 'https://uai.unipus.cn/app/cmgt/resource-detail/20001373330',
+      logger: (msg) => logs.push(msg),
+      nowFn: () => 1_800_000_000_000,
+      fetchGradingFn: async () => ({ units: [], failed: 0 }),
+      fetchStudyWindowsFn: async () => ({
+        ok: true,
+        windows: new Map([
+          ['u1', { unit_id: 'u1', study_start_time: 1_700_000_000_000, study_end_time: 1_750_000_000_000 }],
+          ['u2', { unit_id: 'u2', study_start_time: 1_700_000_000_000, study_end_time: 1_850_000_000_000 }],
+        ]),
+      }),
+    });
+    expect(tasks[0].is_out_of_study_date).toBe(true);
+    expect(tasks[0].display).toContain('已截止');
+    expect(tasks[1].is_out_of_study_date).toBe(false);
+    expect(tasks[1].display).not.toContain('已截止');
+    expect(logs.join('\n')).toContain('学习日期标记：在期内 1，超出日期 1，未知 0');
   });
 });

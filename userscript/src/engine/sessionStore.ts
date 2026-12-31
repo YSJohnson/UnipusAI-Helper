@@ -28,6 +28,7 @@ export interface PersistedSessionState {
   tasks: CatalogTask[];
   selectedIds: string[];
   excludeUngraded: boolean;
+  excludeOutOfDate: boolean;
   running: boolean;
   mode: SessionMode;
   study: StudyPlan | null;
@@ -329,6 +330,7 @@ function defaultState(): PersistedSessionState {
     tasks: [],
     selectedIds: [],
     excludeUngraded: false,
+    excludeOutOfDate: false,
     running: false,
     mode: null,
     study: null,
@@ -495,6 +497,7 @@ function normalizeState(raw: unknown): PersistedSessionState {
     tasks,
     selectedIds,
     excludeUngraded: asBoolean(record.excludeUngraded),
+    excludeOutOfDate: asBoolean(record.excludeOutOfDate),
     running: asBoolean(record.running),
     mode,
     study,
@@ -619,6 +622,7 @@ export class SessionStore {
     return {
       ...defaultState(),
       excludeUngraded: this._state.excludeUngraded,
+      excludeOutOfDate: this._state.excludeOutOfDate,
       pendingScanUnitOnly: this._state.pendingScanUnitOnly,
     };
   }
@@ -651,7 +655,11 @@ export class SessionStore {
       const scope = new Set(ids.map((id) => String(id)));
       const valid = new Set(
         state.tasks
-          .filter((task) => !selected || selectableTask(task, state.excludeUngraded))
+          .filter(
+            (task) =>
+              !selected ||
+              selectableTask(task, state.excludeUngraded, state.excludeOutOfDate),
+          )
           .map((task) => String(task.id)),
       );
       const current = new Set(state.selectedIds);
@@ -687,7 +695,7 @@ export class SessionStore {
         for (const task of state.tasks) {
           const id = String(task.id);
           if (!scope.has(id)) continue;
-          if (!selectableTask(task, state.excludeUngraded)) continue;
+          if (!selectableTask(task, state.excludeUngraded, state.excludeOutOfDate)) continue;
           if (mode !== 'all' && !task.is_compulsory) continue;
           if (mode === 'pending' && task.status === 'done') continue;
           selected.add(id);
@@ -705,6 +713,21 @@ export class SessionStore {
         const dropped = new Set(
           state.tasks
             .filter((task) => task.is_scored === false)
+            .map((task) => String(task.id)),
+        );
+        state.selectedIds = state.selectedIds.filter((id) => !dropped.has(id));
+      }
+      return state;
+    });
+  }
+
+  setExcludeOutOfDate(enabled: boolean): PersistedSessionState {
+    return this._mutate((state) => {
+      state.excludeOutOfDate = Boolean(enabled);
+      if (state.excludeOutOfDate) {
+        const dropped = new Set(
+          state.tasks
+            .filter((task) => task.is_out_of_study_date === true)
             .map((task) => String(task.id)),
         );
         state.selectedIds = state.selectedIds.filter((id) => !dropped.has(id));

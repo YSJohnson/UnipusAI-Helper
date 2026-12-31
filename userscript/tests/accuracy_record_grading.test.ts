@@ -905,6 +905,7 @@ describe('config', () => {
       auto_submit: true,
       video_playback_rate: 2,
       exclude_ungraded: false,
+      exclude_out_of_date: false,
       vocab_record_enabled: true,
     });
   });
