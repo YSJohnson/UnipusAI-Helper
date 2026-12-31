@@ -84,7 +84,6 @@ export interface VirtualMicController {
     sr?: number;
     pad?: number;
     maxDur?: number;
-    reused?: boolean;
     error?: string;
   }>;
   arm(flag: boolean): VirtualMicState;
@@ -813,27 +812,23 @@ export function installVirtualMicHook(win?: Window | null): VirtualMicController
       sr?: number;
       pad?: number;
       maxDur?: number;
-      reused?: boolean;
       error?: string;
     }> {
-      const padSeconds = typeof pad === 'number' ? pad : 0.8;
-      const maxSeconds = typeof maxDur === 'number' ? maxDur : 0;
-      api.pad = padSeconds;
-      api.maxDur = maxSeconds;
       const bytes =
         data instanceof Uint8Array
           ? data
           : new Uint8Array(data as ArrayBuffer);
       if (!bytes.byteLength) {
-        return {
-          ok: true,
-          dur: api.dur,
-          srcDur: api.srcDur,
-          pad: padSeconds,
-          maxDur: maxSeconds,
-          reused: true,
-        };
+        api.arm(false);
+        api.buf = null;
+        api.srcDur = 0;
+        api.dur = 0;
+        return { ok: false, error: '音频字节为空' };
       }
+      const padSeconds = typeof pad === 'number' ? pad : 0.8;
+      const maxSeconds = typeof maxDur === 'number' ? maxDur : 0;
+      api.pad = padSeconds;
+      api.maxDur = maxSeconds;
       try {
         const decoded = await decodePageAudio(bytes);
         api.buf = decoded;

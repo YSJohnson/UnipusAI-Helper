@@ -7082,6 +7082,16 @@ describe('v2 multi-page pagination & choice stem extraction regressions', () => 
     expect(fetched).toEqual(['https://birdflock.unipus.cn/qs-gray/edx/course/resource/audio/adopt_96k.mp3']);
   });
 
+  it('returns null without caching empty base64 data URLs in fetchAudioBytes', async () => {
+    const cache = new Map<string, ArrayBuffer>();
+    const validUrl = 'data:audio/mpeg;base64,AQIDBA==';
+    expect(await fetchAudioBytes('data:audio/mpeg;base64,', { cache })).toBeNull();
+    expect(cache.size).toBe(0);
+    const validBytes = await fetchAudioBytes(validUrl, { cache });
+    expect(Array.from(new Uint8Array(validBytes!))).toEqual([1, 2, 3, 4]);
+    expect(cache.get(validUrl)).toBe(validBytes);
+  });
+
   it('skips TTS-required speaking questions before calling AI when TTS is disabled (#201)', async () => {
     const { win, doc } = createWindow(`
       <div class="layout-direction-container">Answer the following question in your own words.</div>
