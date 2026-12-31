@@ -169,6 +169,14 @@ function isSelectedElement(element: Element): boolean {
     !/unselected|deselected|not_selected|unchecked/i.test(cls);
 }
 
+function isMultipleOptionSelected(element: Element): boolean {
+  return (
+    isSelectedElement(element) ||
+    element.matches('input[type="checkbox"]:checked') ||
+    Boolean(element.querySelector('input[type="checkbox"]:checked'))
+  );
+}
+
 /** evaluation_group 的星级/单选项是否已选（AntD Rate 选中星级会落在 `li` 上）。 */
 function isEvaluationOptionSelected(optionEl: Element): boolean {
   if (attr(optionEl, 'aria-checked') === 'true') return true;
@@ -947,13 +955,15 @@ export class PublishAnswerExecutor {
       const should = desired.has(option.letter);
       const element = option.element;
       if (!element) continue;
-      if (isSelectedElement(element) === should) continue;
+      if (isMultipleOptionSelected(element) === should) continue;
       if (safeClick(element, this.win)) clicked += 1;
     }
     return (
       clicked > 0 ||
       options.every(
-        (option) => Boolean(option.element) && isSelectedElement(option.element as Element) === desired.has(option.letter),
+        (option) =>
+          Boolean(option.element) &&
+          isMultipleOptionSelected(option.element as Element) === desired.has(option.letter),
       )
     );
   }

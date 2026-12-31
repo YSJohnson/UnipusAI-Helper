@@ -406,6 +406,56 @@ describe('PublishAnswerExecutor', () => {
     expect(tfClicks).toEqual(['T']);
   });
 
+  it('keeps preselected multiple-choice checkboxes on repeat execution', async () => {
+    const checkedOf = (doc: Document) =>
+      [...doc.querySelectorAll<HTMLInputElement>('#g-multiple input[type="checkbox"]')]
+        .filter((el) => el.checked)
+        .map((el) => el.closest('[data-option-value]')?.getAttribute('data-option-value'));
+    for (const self of [false, true]) {
+      const { win, doc } = createWindow(multipleGroup);
+      for (const option of doc.querySelectorAll('#g-multiple .answer_option')) {
+        const value = option.getAttribute('data-option-value') ?? '';
+        const input = doc.createElement('input');
+        input.type = 'checkbox';
+        input.checked = value === 'A' || value === 'B';
+        if (self) {
+          input.setAttribute('data-option-value', value);
+          option.replaceWith(input);
+        } else {
+          const label = doc.createElement('label');
+          label.className = 'answer_option';
+          label.setAttribute('data-option-value', value);
+          label.append(input, value);
+          option.replaceWith(label);
+        }
+      }
+      const exec = new PublishAnswerExecutor({ win });
+      const q = parser(win).parseGroup(groupOf(doc, 'g-multiple'))[0];
+      expect(await exec.executeGroup(groupOf(doc, 'g-multiple'), [q], ['AC'])).toBe(true);
+      expect(checkedOf(doc)).toEqual(['A', 'C']);
+      expect(await exec.executeGroup(groupOf(doc, 'g-multiple'), [q], ['AC'])).toBe(true);
+      expect(checkedOf(doc)).toEqual(['A', 'C']);
+    }
+
+    const { win, doc } = createWindow(multipleGroup);
+    const clicks: string[] = [];
+    for (const option of doc.querySelectorAll('#g-multiple .answer_option')) {
+      const value = option.getAttribute('data-option-value') ?? '';
+      const input = doc.createElement('input');
+      input.type = 'checkbox';
+      option.prepend(input);
+      if (value === 'A') option.setAttribute('aria-checked', 'true');
+      option.addEventListener('click', () => {
+        clicks.push(value);
+        option.setAttribute('aria-checked', option.getAttribute('aria-checked') === 'true' ? 'false' : 'true');
+      });
+    }
+    const exec = new PublishAnswerExecutor({ win });
+    const q = parser(win).parseGroup(groupOf(doc, 'g-multiple'))[0];
+    expect(await exec.executeGroup(groupOf(doc, 'g-multiple'), [q], ['AC'])).toBe(true);
+    expect(clicks).toEqual(['C']);
+  });
+
   it('slices multi-question fill answers with sentence-initial capitalization', async () => {
     const questions: PublishQuestion[] = [
       {
