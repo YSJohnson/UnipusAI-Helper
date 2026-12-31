@@ -970,20 +970,22 @@ export class TaskOrchestrator {
       if (!questions.length && page === 0) {
         const pcUnsupportedRe =
           /该题型暂不支持\s*pc\s*端|暂不支持\s*pc\s*端[\s\S]{0,20}app\s*端/i;
-        const isPcUnsupported = (): boolean =>
-          pcUnsupportedRe.test(String(doc.body?.textContent ?? ''));
-        if (isPcUnsupported()) {
-          this._log(
-            '检测到平台提示「该题型暂不支持 PC 端」，请在手机 App 端完成，跳过处理',
-            'warning',
-          );
-          return {
-            outcome: 'skipped_unsupported',
-            reason: '该题型暂不支持 PC 端，请在手机 App 端完成',
-            pages,
-            question_types: questionTypes,
-          };
-        }
+        const isPcUnsupported = (): boolean => {
+          const body = doc.body;
+          if (!body || !pcUnsupportedRe.test(String(body.textContent ?? ''))) return false;
+          for (const el of [body, ...body.querySelectorAll('*')]) {
+            const tag = el.tagName.toUpperCase();
+            if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE') {
+              continue;
+            }
+            if (!pcUnsupportedRe.test(String(el.textContent ?? ''))) continue;
+            const hasMatchingChild = [...el.children].some((child) =>
+              pcUnsupportedRe.test(String(child.textContent ?? '')),
+            );
+            if (!hasMatchingChild && isReallyVisible(el, win)) return true;
+          }
+          return false;
+        };
 
         const findTodoButton = (): HTMLElement | undefined =>
           [...doc.querySelectorAll('[class*="utButtonStyle--toDoButton"], button')].find(
@@ -997,6 +999,18 @@ export class TaskOrchestrator {
         let incomplete = this.v2Parser.incomplete;
         let todoBtn = findTodoButton();
         let utFrame = findUnitTestIframe(doc);
+        if (!todoBtn && !utFrame && isPcUnsupported()) {
+          this._log(
+            '检测到平台提示「该题型暂不支持 PC 端」，请在手机 App 端完成，跳过处理',
+            'warning',
+          );
+          return {
+            outcome: 'skipped_unsupported',
+            reason: '该题型暂不支持 PC 端，请在手机 App 端完成',
+            pages,
+            question_types: questionTypes,
+          };
+        }
         if (
           !todoBtn &&
           !utFrame &&
@@ -1008,7 +1022,11 @@ export class TaskOrchestrator {
           while (this.now() - start < readyTimeoutMs && !this._stop(signal)) {
             await this.sleepFn(250);
             questions = this.v2Parser.parseAll(doc);
-            if (!questions.length && isPcUnsupported()) {
+            incomplete = this.v2Parser.incomplete;
+            probe = this.v2Parser.pageNeedsAnswer(doc);
+            todoBtn = findTodoButton();
+            utFrame = findUnitTestIframe(doc);
+            if (!questions.length && !todoBtn && !utFrame && isPcUnsupported()) {
               this._log(
                 '检测到平台提示「该题型暂不支持 PC 端」，请在手机 App 端完成，跳过处理',
                 'warning',
@@ -1020,10 +1038,6 @@ export class TaskOrchestrator {
                 question_types: questionTypes,
               };
             }
-            incomplete = this.v2Parser.incomplete;
-            probe = this.v2Parser.pageNeedsAnswer(doc);
-            todoBtn = findTodoButton();
-            utFrame = findUnitTestIframe(doc);
             if (
               questions.length ||
               todoBtn ||

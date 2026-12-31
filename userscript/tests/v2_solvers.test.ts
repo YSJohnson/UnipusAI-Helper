@@ -7121,4 +7121,39 @@ describe('v2 multi-page pagination & choice stem extraction regressions', () => 
     expect(result.outcome).toBe('skipped_unsupported');
     expect(result.reason).toContain('PC 端');
   });
+
+  it('ignores hidden or script-embedded 该题型暂不支持pc端 text when checking v2 unsupported pages', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layoutBody-container">
+        <div class="unsupported-tip" style="display: none">该题型暂不支持pc端，请在app端查看</div>
+        <script>window.__tip = "该题型暂不支持pc端，请在app端查看";</script>
+        <button class="utButtonStyle--toDoButton">开始做题</button>
+      </div>
+    `);
+    const todoBtn = doc.querySelector<HTMLButtonElement>('.utButtonStyle--toDoButton')!;
+    let clicked = false;
+    todoBtn.addEventListener('click', () => {
+      clicked = true;
+      const body = doc.querySelector('.layoutBody-container')!;
+      body.innerHTML = `
+        <div class="question-common-abs-choice">
+          <div class="option-wrap">
+            <div class="option"><input type="radio" name="q1" value="A" /><label>A. Yes</label></div>
+            <div class="option"><input type="radio" name="q1" value="B" /><label>B. No</label></div>
+          </div>
+        </div>
+        <button class="btn">提交</button>
+      `;
+    });
+    const orchestrator = new TaskOrchestrator({
+      config: baseConfig({ auto_submit: false }),
+      win,
+      aiClient: { enabled: true, ask: async () => 'A' },
+      answerProvider: null,
+      sleepFn: async () => undefined,
+    });
+    const result = await orchestrator.solveV2Task({ doc, win, readyTimeoutMs: 50 });
+    expect(clicked).toBe(true);
+    expect(result.outcome).not.toBe('skipped_unsupported');
+  });
 });

@@ -312,14 +312,16 @@ export function selectableTask(
 }
 
 function asTimestampMs(value: unknown): number | null {
+  let numeric: number | null = null;
   if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
-    return value;
-  }
-  if (typeof value === 'string' && /^\d{10,16}$/.test(value.trim())) {
+    numeric = value;
+  } else if (typeof value === 'string' && /^\d{10,16}$/.test(value.trim())) {
     const parsed = Number(value.trim());
-    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    if (Number.isFinite(parsed) && parsed > 0) numeric = parsed;
   }
-  return null;
+  if (numeric === null) return null;
+  // 兼容 10 位秒级时间戳，统一归一化为毫秒时间戳
+  return numeric >= 1e9 && numeric < 1e12 ? numeric * 1000 : numeric;
 }
 
 /** 判定当前时间是否超出 `[startTime, endTime]` 学习日期窗口（两侧均为 `null` 表示无限制）。 */

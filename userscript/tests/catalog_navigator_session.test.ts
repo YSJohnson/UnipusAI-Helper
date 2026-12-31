@@ -2586,4 +2586,50 @@ describe('unit study-date windows and excludeOutOfDate filtering', () => {
     expect(tasks[1].display).not.toContain('已截止');
     expect(logs.join('\n')).toContain('学习日期标记：在期内 1，超出日期 1，未知 0');
   });
+
+  it('normalizes 10-digit second timestamps from study strategy API into milliseconds', async () => {
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.includes('/api/cmgt/course/getCourseResourceInfoById/20001373330')) {
+        return {
+          ok: true,
+          json: async () => ({
+            code: 1,
+            success: true,
+            value: { courseResource: { strategyId: 99 } },
+          }),
+        } as Response;
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          code: 1,
+          success: true,
+          value: {
+            courseStudyStrategy: {},
+            courseUnitStrategyList: [
+              { unitId: 'u-sec', studyStartTime: 1_700_000_000, studyEndTime: '1900000000' },
+            ],
+          },
+        }),
+      } as Response;
+    });
+    const res = await fetchUnitStudyWindows('20001373330', {
+      origin: 'https://uai.unipus.cn',
+      storage: null,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+    expect(res.ok).toBe(true);
+    expect(res.windows.get('u-sec')).toEqual({
+      unit_id: 'u-sec',
+      study_start_time: 1_700_000_000_000,
+      study_end_time: 1_900_000_000_000,
+    });
+    expect(
+      isOutOfStudyWindow(
+        res.windows.get('u-sec')?.study_start_time,
+        res.windows.get('u-sec')?.study_end_time,
+        1_800_000_000_000,
+      ),
+    ).toBe(false);
+  });
 });
