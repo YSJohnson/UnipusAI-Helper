@@ -111,6 +111,7 @@ export async function fetchAudioBytes(
     if (!match) return null;
     try {
       const binary = atob(match[1]);
+      if (!binary.length) return null;
       const bytes = new Uint8Array(binary.length);
       for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
       const buffer = bytes.buffer;

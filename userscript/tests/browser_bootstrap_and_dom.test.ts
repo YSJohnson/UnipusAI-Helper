@@ -40,6 +40,7 @@ import {
   isUnipusOrigin,
 } from '../src/browser/frameBridge';
 import { resetGmMemoryForTest, setGmAdapterForTest, type GmAdapter } from '../src/core/gm';
+import { loadAudioIntoVirtualMic } from '../src/solvers/speakingSolvers';
 
 // --------------------------------------------------------------------------- //
 // helpers
@@ -342,6 +343,32 @@ describe('installVirtualMicHook', () => {
 
     rec.clearRolePlayQueue();
     expect(rec.getState().queued).toBe(0);
+  });
+
+  it('rejects empty audio bytes and clears stale state without altering queue or pad/maxDur', async () => {
+    const { win } = createWindow();
+    const { createdBuffers } = installFakeAudioContext(win);
+    const rec = installVirtualMicHook(win) as VirtualMicController;
+
+    const initial = await rec.loadAudioBytes(new ArrayBuffer(0), 0.2, 1);
+    expect(initial).toMatchObject({ ok: false });
+    expect('reused' in initial).toBe(false);
+    expect(rec.getState()).toMatchObject({ armed: false, hasBuffer: false, dur: 0, srcDur: 0, queued: 0 });
+
+    expect(await loadAudioIntoVirtualMic(win, new ArrayBuffer(8), 0.5, 2)).toEqual({ ok: true, dur: 1.5, srcDur: 1 });
+    rec.pushRolePlayBuffers([makeFakeBuffer(win, [0.3, 0.3])]);
+
+    const empty = await loadAudioIntoVirtualMic(win, new Uint8Array(0), 9, 9);
+    expect(empty.ok).toBe(false);
+    expect(rec.buf).toBeNull();
+    expect(rec.getState()).toMatchObject({ armed: false, hasBuffer: false, dur: 0, srcDur: 0, pad: 0.5, maxDur: 2, queued: 1 });
+
+    rec.clearRolePlayQueue();
+    rec.stream();
+    expect(rec.getState().calls).toBe(0);
+    expect(createdBuffers).toHaveLength(0);
+    expect(await loadAudioIntoVirtualMic(win, new ArrayBuffer(8), 0.5, 2)).toEqual({ ok: true, dur: 1.5, srcDur: 1 });
+    expect(rec.getState()).toMatchObject({ armed: true, hasBuffer: true });
   });
 });
 
