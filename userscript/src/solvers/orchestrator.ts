@@ -27,6 +27,7 @@ import { effectiveScoreThreshold, parseTargetAccuracy, AccuracyController } from
 import {
   extractAnswerByNumber,
   extractSingleAnswer,
+  formatNumberedAnswer,
   isExpressionBankQuestion,
   parseBankedAnswer,
   parseNumberedMap,
@@ -2310,9 +2311,7 @@ export class TaskOrchestrator {
           const count = this._questionAnswerCount(question);
           const local = global.slice(offset, offset + count);
           offset += count;
-          answers[allQuestions.indexOf(question)] = local
-            .map((value, index) => `${index + 1}.${value}`)
-            .join(' ');
+          answers[allQuestions.indexOf(question)] = local.map(formatNumberedAnswer).join(' ');
         }
         for (const question of batch) {
           if (fillLike.includes(question)) continue;
@@ -2394,7 +2393,7 @@ export class TaskOrchestrator {
       });
       values.push(...adjusted);
     }
-    return values.map((value, index) => `${index + 1}.${value}`).join(' ');
+    return values.map(formatNumberedAnswer).join(' ');
   }
 
   private async _fillChunkRange(
