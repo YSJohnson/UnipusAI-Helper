@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { parseBankedAnswer } from '../src/core/answerParser';
 import {
   AccuracyController,
   applyToBlankList,
@@ -363,6 +364,21 @@ describe('AccuracyController', () => {
       ],
     });
     expect(applyToItems(controller, [[evaluation, 'A']])).toEqual([['A'], 0]);
+  });
+
+  it('preserves space before digit-leading fill answers after accuracy control', () => {
+    const controller = new AccuracyController(75, 75, fixedRng([0]));
+    const fill = question({
+      q_type: QuestionType.FILL_IN,
+      inputs: [null, null, null, null],
+      banked_blanks: [{}, {}, {}, {}],
+    });
+    const [out, changed] = applyToItems(controller, [[fill, '1. 42 2. 60% 3. 08:30 4. 3.14']]);
+    expect(changed).toBe(1);
+    const parsed = parseBankedAnswer(out[0], 4);
+    expect(parsed[0]).not.toBe('42');
+    expect(parsed[0].length).toBeGreaterThan(0);
+    expect(parsed.slice(1)).toEqual(['60%', '08:30', '3.14']);
   });
 });
 

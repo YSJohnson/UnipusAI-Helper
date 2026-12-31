@@ -2824,6 +2824,36 @@ describe('v2 round-2 media and prompt regressions', () => {
     const answer = execute.mock.calls[0]?.[1] as unknown as string;
     expect(answer).toContain('10.word10');
   });
+
+  it('fills all 10 chunked numeric blanks using real v2 parser and executor', async () => {
+    const { win, doc } = createWindow(
+      '<div class="layout-direction-container"><div class="component-htmlview">Fill in the blanks.</div></div>' +
+        '<div class="layoutBody-container"><div class="question-common-abs-reply">' +
+        '<p>The value is <span class="fe-scoop"><input type="text"></span> in the survey.</p>'.repeat(10) +
+        '</div></div>',
+    );
+    const expected = Array.from({ length: 10 }, (_, index) => `${20 + index}%`);
+    const formatRange = (start: number, end: number) =>
+      expected
+        .slice(start - 1, end)
+        .map((value, offset) => `${start + offset}. ${value}`)
+        .join('\n');
+    const ask = vi
+      .fn<() => Promise<string>>()
+      .mockResolvedValueOnce(formatRange(1, 8))
+      .mockResolvedValueOnce(formatRange(9, 10));
+    const orchestrator = new TaskOrchestrator({
+      config: baseConfig(),
+      win,
+      aiClient: { enabled: true, ask },
+      answerProvider: null,
+      sleepFn: async () => undefined,
+    });
+    const result = await orchestrator.solveV2Task({ doc, win, autoSubmit: false, readyTimeoutMs: 0 });
+    expect(result.outcome).toBe('done');
+    expect(ask).toHaveBeenCalledTimes(2);
+    expect([...doc.querySelectorAll('input')].map((input) => input.value)).toEqual(expected);
+  });
 });
 
 describe('v2 round-2 flashcard rhythm', () => {

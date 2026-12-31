@@ -289,6 +289,11 @@ export function splitNumberedAnswers(answer: unknown, expectedCount: number): st
   return collect(lineTokens, true);
 }
 
+/** 编号与数字开头答案之间保留一个空格，避免 `1.60%`、`1.08:30` 等被误判为小数导致漏填。 */
+export function formatNumberedAnswer(value: string, index: number): string {
+  return /^\d/.test(value) ? `${index + 1}. ${value}` : `${index + 1}.${value}`;
+}
+
 /** `_parse_banked_answer`：编号切分 → 逐号正则 → 逐行降级。 */
 export function parseBankedAnswer(answer: unknown, expectedCount: number): string[] {
   const result = new Array<string>(Math.max(0, expectedCount)).fill('');

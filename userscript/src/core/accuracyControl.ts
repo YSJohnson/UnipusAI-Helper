@@ -10,6 +10,7 @@
 import type { BlankItem, LogLevel, Question } from '../types/models';
 import { questionAnswerCount, questionTypeName } from '../types/models';
 import {
+  formatNumberedAnswer,
   parseBankedAnswer,
   parseChoiceLetters,
   parseLinkAnswer,
@@ -216,7 +217,7 @@ function optionLetters(question: Question): string[] {
 
 function formatNumbered(values: readonly string[]): string {
   return values
-    .map((value, index) => (value ? `${index + 1}.${value}` : ''))
+    .map((value, index) => (value ? formatNumberedAnswer(value, index) : ''))
     .filter(Boolean)
     .join(' ');
 }

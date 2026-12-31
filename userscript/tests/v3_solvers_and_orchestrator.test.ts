@@ -460,6 +460,31 @@ describe('PublishAnswerExecutor', () => {
     expect((doc.querySelector('#answer-text') as HTMLTextAreaElement).value).toBe('译文内容');
   });
 
+  it('preserves space before digit-leading fill answers for single and multi-question groups', async () => {
+    const values = ['42', '60%', '08:30', '3.14'];
+    for (const [single, expected] of [
+      [false, values],
+      [true, values.slice(0, 2)],
+      [true, values.slice(2, 4)],
+    ] as const) {
+      const { win, doc } = createWindow(fillGroup);
+      if (single) doc.querySelector('[data-question-id="qf2"]')?.remove();
+      const group = groupOf(doc, 'g-fill');
+      const questions = parser(win).parseGroup(group);
+      const raw = expected.map((v, i) => `${i + 1}. ${v}`).join('\n');
+      const prepared = preparePublishAnswers(questions, raw);
+      const exec = new PublishAnswerExecutor({ win });
+      expect(
+        await exec.executeGroup(
+          group,
+          questions,
+          prepared.map(([, v]) => v),
+        ),
+      ).toBe(true);
+      expect(expected.map((_, i) => (doc.querySelector(`#f${i + 1}`) as HTMLInputElement).value)).toEqual(expected);
+    }
+  });
+
   it('truncates a text answer to the platform counter limit before writing', async () => {
     // 复现：平台给的 data-count 上限小于 AI 答案长度时，原样写入会被受控组件截回，
     // 校验失败后任务判为未完成并无限重试。

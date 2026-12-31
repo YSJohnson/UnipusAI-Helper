@@ -15,6 +15,7 @@ import {
   capitalizeSentenceStartIfNeeded,
   cleanDirectTextAnswer,
   extractAnswerByNumber,
+  formatNumberedAnswer,
   lettersFromOptionText,
   limitTextAnswer,
   parseBankedAnswer,
@@ -304,7 +305,7 @@ export function preparePublishAnswers(
         [
           only,
           capitalized
-            .map((value, blankIndex) => (value ? `${blankIndex + 1}.${value}` : ''))
+            .map((value, blankIndex) => (value ? formatNumberedAnswer(value, blankIndex) : ''))
             .filter(Boolean)
             .join(' '),
         ],
@@ -356,9 +357,7 @@ export function preparePublishAnswers(
     }
     out.push([
       question,
-      capitalized
-        .map((value, blankIndex) => `${blankIndex + 1}.${value}`)
-        .join(' '),
+      capitalized.map(formatNumberedAnswer).join(' '),
     ]);
   }
   return out;
