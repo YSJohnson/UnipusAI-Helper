@@ -968,6 +968,23 @@ export class TaskOrchestrator {
 
       // 首屏没有任何题目时，先区分「纯展示页」、「单元测试入口（开始做题）」与「容器尚未渲染」
       if (!questions.length && page === 0) {
+        const pcUnsupportedRe =
+          /该题型暂不支持\s*pc\s*端|暂不支持\s*pc\s*端[\s\S]{0,20}app\s*端/i;
+        const isPcUnsupported = (): boolean =>
+          pcUnsupportedRe.test(String(doc.body?.textContent ?? ''));
+        if (isPcUnsupported()) {
+          this._log(
+            '检测到平台提示「该题型暂不支持 PC 端」，请在手机 App 端完成，跳过处理',
+            'warning',
+          );
+          return {
+            outcome: 'skipped_unsupported',
+            reason: '该题型暂不支持 PC 端，请在手机 App 端完成',
+            pages,
+            question_types: questionTypes,
+          };
+        }
+
         const findTodoButton = (): HTMLElement | undefined =>
           [...doc.querySelectorAll('[class*="utButtonStyle--toDoButton"], button')].find(
             (el) =>
@@ -991,6 +1008,18 @@ export class TaskOrchestrator {
           while (this.now() - start < readyTimeoutMs && !this._stop(signal)) {
             await this.sleepFn(250);
             questions = this.v2Parser.parseAll(doc);
+            if (!questions.length && isPcUnsupported()) {
+              this._log(
+                '检测到平台提示「该题型暂不支持 PC 端」，请在手机 App 端完成，跳过处理',
+                'warning',
+              );
+              return {
+                outcome: 'skipped_unsupported',
+                reason: '该题型暂不支持 PC 端，请在手机 App 端完成',
+                pages,
+                question_types: questionTypes,
+              };
+            }
             incomplete = this.v2Parser.incomplete;
             probe = this.v2Parser.pageNeedsAnswer(doc);
             todoBtn = findTodoButton();

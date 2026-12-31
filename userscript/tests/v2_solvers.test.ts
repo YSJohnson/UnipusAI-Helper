@@ -6151,6 +6151,73 @@ describe('v2 image dropdown & mixed dropdown regressions', () => {
     });
   });
 
+  it('忽略 .scoop-select-wrapper 内隐藏测宽 div 与嵌入式弹层中的候选 img，避免图片下拉误报未确认', async () => {
+    const speakerImgs = [
+      'https://cdn.example.com/speaker-a.png',
+      'https://cdn.example.com/speaker-b.png',
+      'https://cdn.example.com/speaker-c.png',
+    ];
+    const hiddenMeasureHtml = `<div style="display: inline-block; height: 0px; visibility: hidden; position: absolute; z-index: -9999;">${speakerImgs
+      .map((src) => `<i><p><img src="${src}" /></p></i>`)
+      .join('')}</div>`;
+    const { win, doc } = createWindow(`
+      <div class="layoutBody-container">
+        <div class="question-common-abs-scoop comp-scoop-reply comp-scoop-reply-dropdown-selection-overflow">
+          <div class="item">
+            <span class="fe-scoop" data-scoop-index="0">
+              <span class="scoop-select-wrapper" id="w0">
+                ${hiddenMeasureHtml}
+                <span class="ant-dropdown-trigger user-answer empty">
+                  <div class="component-htmlview user-answer-text">点击选择</div>
+                </span>
+              </span>
+            </span>
+          </div>
+        </div>
+      </div>
+    `);
+    const wrapper = doc.getElementById('w0')!;
+    const trigger = wrapper.querySelector('.ant-dropdown-trigger')!;
+    // 模拟平台：弹层挂在 wrapper 内，且点击选项后弹层保持渐隐/未立刻卸载
+    trigger.addEventListener('click', () => {
+      if (wrapper.querySelector('.ant-dropdown')) return;
+      const popup = doc.createElement('div');
+      popup.className = 'ant-dropdown scoop-select-dropdown';
+      popup.innerHTML = `<ul class="ant-dropdown-menu">${speakerImgs
+        .map(
+          (src, idx) =>
+            `<li class="ant-dropdown-menu-item select-option" data-idx="${idx}"><img src="${src}" /></li>`,
+        )
+        .join('')}</ul>`;
+      popup.querySelectorAll('li.select-option').forEach((li, idx) => {
+        li.addEventListener('click', () => {
+          trigger.classList.remove('empty');
+          trigger.classList.add('selected');
+          const box = trigger.querySelector('.user-answer-text')!;
+          box.innerHTML = `<p><img src="${speakerImgs[idx]}" /></p>`;
+          // 刻意保留 popup 在 DOM 中，模拟动画未结束时必须靠 afterImgs !== beforeImgs 确认
+        });
+      });
+      wrapper.appendChild(popup);
+    });
+
+    const parser = new V2QuestionParser({ doc, win });
+    const parsed = parser.parseAll(doc);
+    expect(parsed).toHaveLength(1);
+
+    const exec = new V2AnswerExecutor({
+      doc,
+      win,
+      sleepFn: async () => undefined,
+      dropdownTimeoutMs: 500,
+    });
+    const ok = await exec.execute(parsed[0], 'C');
+    expect(ok).toBe(true);
+    expect(wrapper.querySelector('.user-answer-text img')?.getAttribute('src')).toBe(
+      speakerImgs[2],
+    );
+  });
+
   it('图片下拉与文本下拉混排时，首个图片下拉无文本不会阻断后续文本下拉选项探测', () => {
     const { win, doc } = createWindow(`
       <div class="layoutBody-container">
@@ -7035,5 +7102,23 @@ describe('v2 multi-page pagination & choice stem extraction regressions', () => 
     const result = await orchestrator.solveV2Task({ doc, win });
     expect(result.outcome).toBe('skipped_no_tts');
     expect(ask).not.toHaveBeenCalled();
+  });
+
+  it('returns skipped_unsupported immediately when v2 page displays 该题型暂不支持pc端', async () => {
+    const { win, doc } = createWindow(`
+      <div class="layoutBody-container">
+        <div class="unsupported-tip">该题型暂不支持pc端，请在app端查看</div>
+      </div>
+    `);
+    const orchestrator = new TaskOrchestrator({
+      config: baseConfig(),
+      win,
+      aiClient: { enabled: true, ask: async () => '' },
+      answerProvider: null,
+      sleepFn: async () => undefined,
+    });
+    const result = await orchestrator.solveV2Task({ doc, win });
+    expect(result.outcome).toBe('skipped_unsupported');
+    expect(result.reason).toContain('PC 端');
   });
 });
